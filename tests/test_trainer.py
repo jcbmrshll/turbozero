@@ -2346,6 +2346,55 @@ def test_a_run_resumed_from_its_saved_state_is_bit_identical(
             assert f.read() == g.read()
 
 
+def held_out_real(env, ckpt_dir, **kwargs):
+    """The real trainer's settings, holding out the second environment's games."""
+    network = eqx.nn.make_with_state(NormMLP)(
+        2, env.num_actions, key=jax.random.PRNGKey(0)
+    )
+    eval_fn = make_nn_eval_fn(network[0], env.state_to_nn_input)
+    return make_trainer(
+        env,
+        ckpt_dir,
+        network=network,
+        evaluator=tiny_mcts(env, num_iterations=2, eval_fn=eval_fn),
+        memory_buffer=EpisodeReplayBuffer(capacity=REAL_CAPACITY),
+        grad_accum_steps=2,
+        average_epochs=2,
+        average_norm_batches=2,
+        holdout_envs=1,
+        holdout_positions=4,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("how", ["resume", "branch"])
+def test_the_memorization_probe_carries_on_across_a_saved_state(env, tmp_path, how):
+    straight_monitor, monitor = FakeMonitor(), FakeMonitor()
+    held_out_real(env, tmp_path / "straight", monitor=straight_monitor).train_loop(
+        seed=0, num_epochs=4
+    )
+    expected = straight_monitor.by_epoch()
+    trunk = held_out_real(env, tmp_path / "trunk", save_state_at=[2])
+    trunk.train_loop(seed=0, num_epochs=2)
+    path = state_path(str(tmp_path / "trunk"), 2)
+    after = held_out_real(
+        env, tmp_path / ("trunk" if how == "resume" else "after"), monitor=monitor
+    )
+
+    start = after.resume(path) if how == "resume" else after.branch(path)
+    after.train_loop(seed=0, num_epochs=4, initial_state=start)
+
+    # the held-out games before the save are still there, so the probe reads as if the run
+    # hadn't stopped
+    logged = monitor.by_epoch()
+    for epoch in (2, 3):
+        assert "memorized_value" in expected[epoch]
+        for name in ("heldout_stored", "memorized_value", "memorized_policy"):
+            np.testing.assert_array_equal(
+                logged[epoch][name], expected[epoch][name], err_msg=f"{epoch}: {name}"
+            )
+
+
 def test_self_play_updates_the_collection_state_in_place(real):
     state = real.init_collection_state(jax.random.PRNGKey(0))
     keys = jax.random.split(jax.random.PRNGKey(1), real.batch_size)
