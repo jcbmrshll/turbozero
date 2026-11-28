@@ -279,8 +279,10 @@ def test_the_headroom_probe_searches_the_engine_set_as_self_play_does(
     assert engine.name == "engine" and headroom.name == "search"
     assert headroom.every == 7
     assert headroom.num_positions == 3
-    # self-play's budget and twice it, full searches from fresh trees, with its root noise
-    assert list(headroom.evaluators) == ["16", "32"]
+    # self-play's budget and twice it, named by multiple, full searches from fresh trees,
+    # with its root noise
+    assert list(headroom.evaluators) == ["x1", "x2"]
+    assert headroom.constants == {"search_sims": 16}
     for sims, evaluator in zip((16, 32), headroom.evaluators.values(), strict=True):
         assert evaluator.num_iterations == sims
         assert evaluator.max_nodes == sims + 1
@@ -291,7 +293,7 @@ def test_the_headroom_probe_searches_the_engine_set_as_self_play_does(
     assert headroom.num_clusters == 3
 
 
-def test_headroom_sims_choose_the_budgets(monkeypatch, tmp_path):
+def headroom_probe(monkeypatch, tmp_path, *flags):
     from test_engine_set import tiny_set
 
     tiny_set(np.random.default_rng(0)).save(tmp_path / "set.npz")
@@ -302,13 +304,32 @@ def test_headroom_sims_choose_the_budgets(monkeypatch, tmp_path):
             "1",
             "--engine-set",
             str(tmp_path / "set.npz"),
-            "--headroom-sims",
-            "64",
-            "256",
-            "512",
+            *flags,
         )
-    _, headroom = built.value.kwargs["validators"]
-    assert list(headroom.evaluators) == ["64", "256", "512"]
+    return built.value.kwargs["validators"][1]
+
+
+def test_headroom_multiples_choose_the_budgets(monkeypatch, tmp_path):
+    headroom = headroom_probe(
+        monkeypatch, tmp_path, "--sims", "64", "--headroom-multiples", "1", "0.5", "4"
+    )
+    assert list(headroom.evaluators) == ["x1", "x0p5", "x4"]
+    assert [e.num_iterations for e in headroom.evaluators.values()] == [64, 32, 256]
+
+
+def test_headroom_metric_names_dont_change_with_sims(monkeypatch, tmp_path):
+    names = []
+    for sims in ("128", "256"):
+        headroom = headroom_probe(monkeypatch, tmp_path, "--sims", sims)
+        names.append(list(headroom.evaluators))
+        assert headroom.constants == {"search_sims": int(sims)}
+    assert names[0] == names[1]
+
+
+@pytest.mark.parametrize("multiples", [["0", "1"], ["1", "-2"]])
+def test_headroom_multiples_are_positive(monkeypatch, tmp_path, multiples):
+    with pytest.raises(SystemExit):
+        headroom_probe(monkeypatch, tmp_path, "--headroom-multiples", *multiples)
 
 
 def test_self_play_data_is_scored_by_phase_and_side_to_move(monkeypatch):

@@ -377,9 +377,9 @@ class SearchTargetValidator:
     teach at that budget.
 
     A `Trainer` validator, costly (a search per position and budget, and one more at the first),
-    so it runs every `every` epochs. It returns, for each evaluator `<k>`, `<name><k>_<metric>`
-    for all positions and `<name><k>_<metric>_<group>` for each group; for each later
-    evaluator, `<name><k>_minus_<first>_<metric>[_<group>]`, its metric minus the first's,
+    so it runs every `every` epochs. It returns, for each evaluator `<k>`, `<name>_<k>_<metric>`
+    for all positions and `<name>_<k>_<metric>_<group>` for each group; for each later
+    evaluator, `<name>_<k>_minus_<first>_<metric>[_<group>]`, its metric minus the first's,
     paired position by position; and, over the same groups, `<name>_kl_<k>_<first>`, the KL
     divergence of each later evaluator's targets from the first's (how much the extra search
     changes them); `<name>_kl_<first>_repeat`, of the first's from a second search of its own
@@ -389,7 +389,8 @@ class SearchTargetValidator:
     `core.training.selfplay_data.floored_kl`). Each difference and KL comes with `..._se`, its
     standard error over the positions, clustered by `positions.clusters` (see
     `clustered_means`): how much it would move on another sample of the positions, so a gap
-    between budgets can be read against it.
+    between budgets can be read against it. With them, `constants` as they are: e.g. the
+    budget that evaluators named relative to it stand for.
 
     The searches' keys are drawn once from `seed`, so calls differ only by the weights."""
 
@@ -406,6 +407,7 @@ class SearchTargetValidator:
         name: str = "search",
         seed: int = 0,
         config: dict | None = None,
+        constants: Mapping[str, float] | None = None,
     ):
         """
         Args:
@@ -413,8 +415,8 @@ class SearchTargetValidator:
                 clusters the standard errors resample
             states: the same positions as environment states, with a leading axis
             metadata: their metadata, with a leading axis
-            evaluators: the searches, by the names their metrics take, e.g. {"128": ...,
-                "256": ...}: the first is the one the others are compared with
+            evaluators: the searches, by the names their metrics take, e.g. {"x1": ...,
+                "x2": ...}: the first is the one the others are compared with
             env_step_fn: (env_state, action) -> (new_env_state, metadata)
             nn: the network the searches evaluate with (only its structure is used, for the
                 prior, as `ScoredPositionsValidator`'s)
@@ -423,6 +425,7 @@ class SearchTargetValidator:
             name: prefixes the metrics
             seed: draws the searches' keys
             config: (optional) recorded with the validator's configuration
+            constants: (optional) metrics returned as they are with every call, by full name
         """
         if not evaluators:
             raise ValueError("evaluators can't be empty")
@@ -433,6 +436,7 @@ class SearchTargetValidator:
         self.seed = seed
         self.batch_size = batch_size
         self.extra_config = config or {}
+        self.constants = dict(constants or {})
         self.evaluators = dict(evaluators)
         n = len(positions.legal)
         self.num_positions = n
@@ -532,7 +536,7 @@ class SearchTargetValidator:
 
     def __call__(self, params: Any) -> dict[str, jax.Array]:
         """The searches' metrics with `params`, the network's (parameters, network state)."""
-        out: dict[str, jax.Array] = {}
+        out = {k: jnp.asarray(v) for k, v in self.constants.items()}
         targets, columns, weights = {}, {}, {}
         for k in self.evaluators:
             target, value = self.search(params, k, self.keys[k])
@@ -543,13 +547,13 @@ class SearchTargetValidator:
                 jnp.log(jnp.maximum(target, 1e-30)), value, self.legal, self.scores
             )
             means, _ = self._clustered(columns[k], weights[k])
-            out.update(self._named(f"{self.name}{k}", means, METRICS))
+            out.update(self._named(f"{self.name}_{k}", means, METRICS))
         first, *later = self.evaluators
         for k in later:
             # which metrics count where depends only on the position, so the budgets' weights
             # are the same
             means, errors = self._clustered(columns[k] - columns[first], weights[k])
-            prefix = f"{self.name}{k}_minus_{first}"
+            prefix = f"{self.name}_{k}_minus_{first}"
             out.update(self._named(prefix, means, METRICS))
             out.update(self._named(prefix, errors, METRICS, "_se"))
         repeat, _ = self.search(params, first, self.keys[f"{first}_repeat"])
