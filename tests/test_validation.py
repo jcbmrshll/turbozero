@@ -301,7 +301,7 @@ def search_positions(n, clusters=None):
     return ScoredPositions(observations, legal, scores, odd, clusters)
 
 
-def search_validator(evaluators, n=5, batch_size=2, clusters=None):
+def search_validator(evaluators, n=5, batch_size=2, clusters=None, constants=None):
     positions = search_positions(n, clusters)
     net, state = eqx.nn.make_with_state(Echo)()
     metadata = StepMetadata(
@@ -320,6 +320,7 @@ def search_validator(evaluators, n=5, batch_size=2, clusters=None):
         nn=net,
         every=5,
         batch_size=batch_size,
+        constants=constants,
     )
     return validator, (eqx.filter(net, eqx.is_inexact_array), state)
 
@@ -329,41 +330,45 @@ def test_search_targets_are_scored_against_the_engine_and_each_other():
     # the small budget's target is all on the second action, the bigger one's on the best
     small = TableSearch(np.tile([0.0, 1.0, 0.0], (n, 1)), np.full(n, 0.5))
     big = TableSearch(np.tile([1.0, 0.0, 0.0], (n, 1)), np.full(n, 1.0))
-    validator, params = search_validator({"8": small, "16": big}, n=n)
+    validator, params = search_validator(
+        {"x1": small, "x2": big}, n=n, constants={"search_sims": 8}
+    )
 
     metrics = validator(params)
 
-    assert metrics["search8_top1"] == pytest.approx(0.0)
-    assert metrics["search8_regret"] == pytest.approx(2.0)
-    assert metrics["search16_top1"] == pytest.approx(1.0)
-    assert metrics["search16_regret"] == pytest.approx(0.0)
-    assert metrics["search8_value_mse"] == pytest.approx(0.25)
-    assert metrics["search16_value_mse_odd"] == pytest.approx(0.0)
+    assert metrics["search_x1_top1"] == pytest.approx(0.0)
+    assert metrics["search_x1_regret"] == pytest.approx(2.0)
+    assert metrics["search_x2_top1"] == pytest.approx(1.0)
+    assert metrics["search_x2_regret"] == pytest.approx(0.0)
+    assert metrics["search_x1_value_mse"] == pytest.approx(0.25)
+    assert metrics["search_x2_value_mse_odd"] == pytest.approx(0.0)
     # all of the bigger budget's target is on an action the smaller gives only the floor
-    assert metrics["search_kl_16_8"] == pytest.approx(-np.log(KL_FLOOR / 3), rel=1e-4)
+    assert metrics["search_kl_x2_x1"] == pytest.approx(-np.log(KL_FLOOR / 3), rel=1e-4)
     # a search without noise repeats itself exactly: only the floor's spread costs anything
-    assert metrics["search_kl_8_repeat"] == pytest.approx(
+    assert metrics["search_kl_x1_repeat"] == pytest.approx(
         -np.log(1 - KL_FLOOR + KL_FLOOR / 3), rel=1e-3
     )
     # the prior is uniform
-    assert metrics["search_kl_8_prior"] == pytest.approx(
+    assert metrics["search_kl_x1_prior"] == pytest.approx(
         -np.log((1 - KL_FLOOR) / 3 + KL_FLOOR / 3), rel=1e-4
     )
+    # constants come back as they are
+    assert metrics["search_sims"] == 8
     assert validator.every == 5
-    assert set(validator.get_config()["evaluators"]) == {"8", "16"}
+    assert set(validator.get_config()["evaluators"]) == {"x1", "x2"}
 
 
 def test_search_validator_searches_with_the_same_keys_every_call():
     n = 5
     noisy = TableSearch(np.ones((n, 3)), np.zeros(n), noise=1.0)
-    validator, params = search_validator({"8": noisy}, n=n)
+    validator, params = search_validator({"x1": noisy}, n=n)
 
     first, second = validator(params), validator(params)
 
     for name in first:
         assert float(first[name]) == pytest.approx(float(second[name]))
     # the repeat search draws other noise
-    assert first["search_kl_8_repeat"] > 0
+    assert first["search_kl_x1_repeat"] > 0
 
 
 def clustered_reference(d, clusters):
@@ -434,7 +439,7 @@ def test_search_budgets_are_compared_position_by_position_with_clustered_errors(
     # clusters of 2 and 3 positions, two positions alone
     clusters = np.array([3, 3, -1, 8, 8, 8, -1])
     validator, params = search_validator(
-        {"8": small, "16": big}, n=n, batch_size=2, clusters=clusters
+        {"x1": small, "x2": big}, n=n, batch_size=2, clusters=clusters
     )
 
     metrics = validator(params)
@@ -448,7 +453,7 @@ def test_search_budgets_are_compared_position_by_position_with_clustered_errors(
     for metric, d in differences.items():
         for suffix, keep in (("", np.ones(n, bool)), ("_odd", odd)):
             mean, error = clustered_reference(d[keep], clusters[keep])
-            name = f"search16_minus_8_{metric}{suffix}"
+            name = f"search_x2_minus_x1_{metric}{suffix}"
             assert metrics[name] == pytest.approx(mean, abs=1e-5)
             assert metrics[f"{name}_se"] == pytest.approx(error, rel=1e-4)
     # the KL's per-position values: the floor alone where the budgets agree
@@ -456,8 +461,8 @@ def test_search_budgets_are_compared_position_by_position_with_clustered_errors(
         small_found, -np.log(1 - KL_FLOOR + KL_FLOOR / 3), -np.log(KL_FLOOR / 3)
     )
     mean, error = clustered_reference(kl, clusters)
-    assert metrics["search_kl_16_8"] == pytest.approx(mean, rel=1e-4)
-    assert metrics["search_kl_16_8_se"] == pytest.approx(error, rel=1e-4)
+    assert metrics["search_kl_x2_x1"] == pytest.approx(mean, rel=1e-4)
+    assert metrics["search_kl_x2_x1_se"] == pytest.approx(error, rel=1e-4)
     # a search without noise repeats itself: every position's KL is the same
-    assert metrics["search_kl_8_repeat_se"] == pytest.approx(0.0, abs=1e-5)
+    assert metrics["search_kl_x1_repeat_se"] == pytest.approx(0.0, abs=1e-5)
     assert validator.get_config()["clusters"] == 4

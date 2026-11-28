@@ -114,11 +114,12 @@ def declared(key, field):
         ("edax_level8_sims1000_last3", "the run's last epochs"),
         ("edax_level8_sims1000_last3_se", "standard error of the mean score"),
         ("edax_level4_sims1000_game", "A game the network"),
-        ("search128_top1_opening", "most visited action of self-play's search"),
-        ("search256_minus_128_exp_regret", "minus the first budget's"),
-        ("search256_minus_128_top1_endgame_se", "standard error"),
-        ("search_kl_256_128", "KL(a bigger budget's targets"),
-        ("search_kl_128_repeat_se", "standard error"),
+        ("search_x1_top1_opening", "most visited action of self-play's search"),
+        ("search_x2_minus_x1_exp_regret", "minus the first budget's"),
+        ("search_x2_minus_x1_top1_endgame_se", "standard error"),
+        ("search_kl_x2_x1", "KL(a bigger budget's targets"),
+        ("search_kl_x1_repeat_se", "standard error"),
+        ("search_sims", "the run's --sims"),
     ],
 )
 def test_runs_describe_the_metrics_turbozero_logs(key, says):
@@ -166,10 +167,10 @@ def test_runs_headline_what_tracks_progress_memorization_and_cost(key, headline)
         ("edax_level4_sims1000_se", None),
         ("policy_target_entropy", None),
         # a budget's gain is better in its metric's direction; its error is better small
-        ("search256_minus_128_top1", "higher"),
-        ("search256_minus_128_regret_midgame", "lower"),
-        ("search256_minus_128_top1_se", "lower"),
-        ("search_kl_256_128", None),
+        ("search_x2_minus_x1_top1", "higher"),
+        ("search_x2_minus_x1_regret_midgame", "lower"),
+        ("search_x2_minus_x1_top1_se", "lower"),
+        ("search_kl_x2_x1", None),
     ],
 )
 def test_runs_say_which_way_their_metrics_are_better(key, better):

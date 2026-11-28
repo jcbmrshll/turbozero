@@ -445,9 +445,10 @@ def make_parser() -> argparse.ArgumentParser:
         default=10,
         metavar="N",
         help="every N epochs, search --headroom-positions of the engine-labelled set with "
-        "self-play's search at each of --headroom-sims (fresh trees, root noise, no playout "
-        "cap) and score the targets against the engine: search<sims>_*, and the KL "
-        "divergences search_kl_* (see SearchTargetValidator). 0 for never",
+        "self-play's search at each of --headroom-multiples of --sims (fresh trees, root "
+        "noise, no playout cap) and score the targets against the engine: search_x<multiple>_*, "
+        "the KL divergences search_kl_*, and search_sims, --sims itself (see "
+        "SearchTargetValidator). 0 for never",
     )
     parser.add_argument(
         "--headroom-positions",
@@ -458,13 +459,15 @@ def make_parser() -> argparse.ArgumentParser:
         "the set",
     )
     parser.add_argument(
-        "--headroom-sims",
-        type=int,
+        "--headroom-multiples",
+        type=float,
         nargs="+",
-        default=None,
-        metavar="SIMS",
-        help="the budgets --headroom-every compares, the first the one the others are "
-        "compared with (default: --sims and twice it)",
+        default=[1, 2],
+        metavar="M",
+        help="the budgets --headroom-every compares, as multiples of --sims (rounded), the "
+        "first the one the others are compared with. Metrics are named by multiple "
+        "(search_x2_top1, search_x0p5_top1 for 0.5), so their series carry on when --sims "
+        "changes",
     )
     parser.add_argument(
         "--data-positions",
@@ -580,27 +583,36 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
     }
 
 
+def headroom_budgets(multiples: list[float], sims: int) -> dict[str, int]:
+    """The headroom probe's budgets, `multiples` of `sims` rounded, by the names their metrics
+    take: "x" and the multiple, its point a "p" (x1, x2, x0p5), which stay the same when `sims`
+    changes."""
+    return {f"x{m:g}".replace(".", "p"): round(m * sims) for m in multiples}
+
+
 def headroom_validator(
     engine_set: EngineSet, network, settings: dict, args: argparse.Namespace
 ) -> SearchTargetValidator:
     """--headroom-every's validator: self-play's search (`settings`, with `network` as it
-    plays, e.g. in bfloat16) at each of --headroom-sims, on --headroom-positions of the
-    engine-labelled set, from fresh trees and without a playout cap: the full searches whose
-    targets self-play stores. Its standard errors resample the set's games whole."""
+    plays, e.g. in bfloat16) at each of --headroom-multiples of --sims, on
+    --headroom-positions of the engine-labelled set, from fresh trees and without a playout
+    cap: the full searches whose targets self-play stores. Its metrics are named by multiple
+    (see `headroom_budgets`), so a run that changes --sims keeps its series; search_sims logs
+    --sims beside them. Its standard errors resample the set's games whole."""
     scored = engine_set.scored_positions()
     count = min(args.headroom_positions, len(scored.legal))
     keep = np.linspace(0, len(scored.legal) - 1, count).round().astype(int)
     positions = scored.subset(keep)
     states = position_states(positions.observations, positions.legal)
-    sims = args.headroom_sims or [args.sims, 2 * args.sims]
+    budgets = headroom_budgets(args.headroom_multiples, args.sims)
     evaluators = {
-        str(n): AlphaZero(MCTS)(
+        name: AlphaZero(MCTS)(
             **settings,
             num_iterations=n,
             # a fresh tree: every simulation adds a node
             max_nodes=n + 1,
         )
-        for n in sims
+        for name, n in budgets.items()
     }
     return SearchTargetValidator(
         positions,
@@ -611,9 +623,10 @@ def headroom_validator(
         network,
         every=args.headroom_every,
         # trees of at most about 2^20 nodes at once
-        batch_size=max(64, min(1024, (1 << 20) // (max(sims) + 1))),
+        batch_size=max(64, min(1024, (1 << 20) // (max(budgets.values()) + 1))),
         name="search",
         config={"path": str(args.engine_set or DEFAULT_ENGINE_SET)},
+        constants={"search_sims": args.sims},
     )
 
 
@@ -659,8 +672,8 @@ def main():
         parser.error("--save-weights-every must be positive")
     if args.headroom_every < 0 or args.headroom_positions < 1:
         parser.error("--headroom-every is at least 0, --headroom-positions positive")
-    if args.headroom_sims is not None and min(args.headroom_sims) < 1:
-        parser.error("--headroom-sims must be positive")
+    if min(args.headroom_multiples) <= 0:
+        parser.error("--headroom-multiples must be positive")
     if args.data_positions < 0:
         parser.error("--data-positions can't be negative")
     if args.save_raw_every is not None and args.save_raw_every < 1:
