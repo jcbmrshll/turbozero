@@ -609,8 +609,9 @@ class Trainer:
                 ones): stored like the others but never trained on, so that each epoch the
                 network is scored on `holdout_positions` of their positions and as many of the
                 trained-on games' of the same ages (see `holdout_metrics`): memorization of the
-                replay buffer. A train loop starts their buffers empty, since a saved state's may
-                hold positions trained on
+                replay buffer. A saved state keeps their positions across a resume, branch or
+                fork whose run held out the same environments; any it trained on are dropped
+                (see `without_holdout_positions`)
             holdout_positions: with `holdout_envs`, the positions sampled from each side, with
                 replacement. A multiple of the micro-batch
             validators: score the average each `validate_every` epochs, logged by the names
@@ -1584,7 +1585,8 @@ class Trainer:
         held = stored & ~self.trained_envs[:, None]
         if not bool(held.any()):
             return {}
-        # the held-out buffers start empty at the train loop's start: the trained-on positions
+        # the held-out buffers start empty with a new run (or one from a state that trained on
+        # them, see `without_holdout_positions`): the trained-on positions
         # compared with them are those no older than their oldest
         capacity = stored.shape[1]
         age = (buffer_state.next_idx[:, None] - 1 - jnp.arange(capacity)) % capacity
@@ -1635,12 +1637,16 @@ class Trainer:
         return kl, value
 
     def without_holdout_positions(
-        self, buffer_state: ReplayBufferState
+        self, buffer_state: ReplayBufferState, saved_holdout_envs: int = 0
     ) -> ReplayBufferState:
-        """`buffer_state` with the held-out environments' finished games' positions dropped (see
-        `holdout_envs`): those of a saved state may have been trained on. Positions waiting for
-        their game's result never were, so they stay."""
-        held = ~self.trained_envs[:, None] & buffer_state.has_reward
+        """`buffer_state`, a saved state's, with the finished games' positions dropped from the
+        environments this trainer holds out (see `holdout_envs`) but the saved run trained on:
+        all but its own last `saved_holdout_envs`. Those it held out too were never trained on,
+        so they stay, and the memorization probe goes on across a resume, branch or fork as if
+        the run hadn't stopped. Positions waiting for their game's result were never trained on
+        either, so they stay too."""
+        was_held = jnp.arange(self.batch_size) >= self.batch_size - saved_holdout_envs
+        held = (~self.trained_envs & ~was_held)[:, None] & buffer_state.has_reward
         return replace(buffer_state, populated=buffer_state.populated & ~held)
 
     # logging
@@ -1852,6 +1858,13 @@ class Trainer:
                 state,
                 eval_state=self.init_eval_state(),
                 search_cycles=jnp.zeros_like(state.search_cycles),
+            )
+        if self.holdout_envs:
+            state = replace(
+                state,
+                buffer_state=self.without_holdout_positions(
+                    state.buffer_state, meta["config"]["holdout_envs"]
+                ),
             )
         return state, kept.get(".eval_state", True)
 
@@ -2185,13 +2198,6 @@ class Trainer:
         train_state = self.with_fixed_hyperparams(state.train_state)
         average, averaged = state.average, state.averaged
         key, cur_epoch = state.key, state.cur_epoch
-        if self.holdout_envs:
-            collection_state = replace(
-                collection_state,
-                buffer_state=self.without_holdout_positions(
-                    collection_state.buffer_state
-                ),
-            )
         # exact endgame labels' solver, on a thread of its own, and the solve in progress: of
         # the positions waiting at the end of the last self-play, for after the next
         solver = ThreadPoolExecutor(1) if self.endgame_solve is not None else None

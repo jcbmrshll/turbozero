@@ -2120,9 +2120,7 @@ def test_training_never_samples_the_held_out_games(env, tmp_path):
     assert not trainer.can_train(unfinished)
 
 
-def test_a_loop_starts_the_held_out_buffers_with_untrained_positions_only(
-    env, tmp_path
-):
+def test_a_saved_state_that_trained_on_the_held_out_games_loses_them(env, tmp_path):
     trainer = held_out_trainer(env, tmp_path)
     unfinished = np.zeros((2, 8), bool)
     unfinished[:, :2] = True
@@ -2130,11 +2128,46 @@ def test_a_loop_starts_the_held_out_buffers_with_untrained_positions_only(
         trainer, one_position(env), np.ones((2, 8), bool), has_reward=~unfinished
     )
 
-    cleared = trainer.without_holdout_positions(state)
+    # saved by a run that held out no environment: it trained on the second's games
+    cleared = trainer.without_holdout_positions(state, saved_holdout_envs=0)
 
     # the trained-on environment keeps everything; the held-out one only its game in progress
     np.testing.assert_array_equal(cleared.populated[0], [True] * 8)
     np.testing.assert_array_equal(cleared.populated[1], [True] * 2 + [False] * 6)
+    # saved by a run that held it out too: never trained on, so it all stays
+    kept = trainer.without_holdout_positions(state, saved_holdout_envs=1)
+    np.testing.assert_array_equal(kept.populated, np.ones((2, 8), bool))
+
+
+@pytest.mark.parametrize("saved_holdout", [0, 1])
+def test_a_branch_keeps_the_held_out_games_only_if_the_saved_run_held_them_out(
+    env, tmp_path, saved_holdout
+):
+    trunk = make_trainer(
+        env,
+        tmp_path / "trunk",
+        holdout_envs=saved_holdout,
+        holdout_positions=8 if saved_holdout else 0,
+        train_batch_size=4,
+    )
+    output = a_saved_run(trunk)
+    full = replace(
+        output.collection_state.buffer_state,
+        populated=jnp.ones((2, 8), bool),
+        has_reward=jnp.ones((2, 8), bool),
+    )
+    path = trunk.save_state(
+        replace(
+            output, collection_state=replace(output.collection_state, buffer_state=full)
+        )
+    )
+
+    start = held_out_trainer(env, tmp_path / "branch").branch(path)
+
+    # the memorization probe carries on across the branch only if its games were never trained on
+    populated = start.collection_state.buffer_state.populated
+    np.testing.assert_array_equal(populated[0], [True] * 8)
+    np.testing.assert_array_equal(populated[1], [bool(saved_holdout)] * 8)
 
 
 def test_held_out_positions_are_compared_with_trained_on_ones_of_their_ages(
@@ -2356,6 +2389,55 @@ def test_a_run_resumed_from_its_saved_state_is_bit_identical(
             ) as g,
         ):
             assert f.read() == g.read()
+
+
+def held_out_real(env, ckpt_dir, **kwargs):
+    """The real trainer's settings, holding out the second environment's games."""
+    network = eqx.nn.make_with_state(NormMLP)(
+        2, env.num_actions, key=jax.random.PRNGKey(0)
+    )
+    eval_fn = make_nn_eval_fn(network[0], env.state_to_nn_input)
+    return make_trainer(
+        env,
+        ckpt_dir,
+        network=network,
+        evaluator=tiny_mcts(env, num_iterations=2, eval_fn=eval_fn),
+        memory_buffer=EpisodeReplayBuffer(capacity=REAL_CAPACITY),
+        grad_accum_steps=2,
+        average_epochs=2,
+        average_norm_batches=2,
+        holdout_envs=1,
+        holdout_positions=4,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("how", ["resume", "branch"])
+def test_the_memorization_probe_carries_on_across_a_saved_state(env, tmp_path, how):
+    straight_monitor, monitor = FakeMonitor(), FakeMonitor()
+    held_out_real(env, tmp_path / "straight", monitor=straight_monitor).train_loop(
+        seed=0, num_epochs=4
+    )
+    expected = straight_monitor.by_epoch()
+    trunk = held_out_real(env, tmp_path / "trunk", save_state_at=[2])
+    trunk.train_loop(seed=0, num_epochs=2)
+    path = state_path(str(tmp_path / "trunk"), 2)
+    after = held_out_real(
+        env, tmp_path / ("trunk" if how == "resume" else "after"), monitor=monitor
+    )
+
+    start = after.resume(path) if how == "resume" else after.branch(path)
+    after.train_loop(seed=0, num_epochs=4, initial_state=start)
+
+    # the held-out games before the save are still there, so the probe reads as if the run
+    # hadn't stopped
+    logged = monitor.by_epoch()
+    for epoch in (2, 3):
+        assert "memorized_value" in expected[epoch]
+        for name in ("heldout_stored", "memorized_value", "memorized_policy"):
+            np.testing.assert_array_equal(
+                logged[epoch][name], expected[epoch][name], err_msg=f"{epoch}: {name}"
+            )
 
 
 def test_self_play_updates_the_collection_state_in_place(real):
