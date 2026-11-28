@@ -114,10 +114,10 @@ def declared(key, field):
         ("edax_level8_sims1000_last3", "the run's last epochs"),
         ("edax_level8_sims1000_last3_se", "standard error of the mean score"),
         ("edax_level4_sims1000_game", "A game the network"),
-        ("search128_top1_opening", "self-play's search at that many sims"),
+        ("search128_top1_opening", "most visited action of self-play's search"),
         ("search256_minus_128_exp_regret", "minus the first budget's"),
         ("search256_minus_128_top1_endgame_se", "standard error"),
-        ("search_kl_256_128", "KL divergences"),
+        ("search_kl_256_128", "KL(a bigger budget's targets"),
         ("search_kl_128_repeat_se", "standard error"),
     ],
 )
