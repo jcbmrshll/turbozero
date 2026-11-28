@@ -13,6 +13,7 @@ import json
 import os
 import re
 import warnings
+import zipfile
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
@@ -806,18 +807,30 @@ def test_a_state_of_another_format_is_refused(env, tmp_path, monkeypatch):
     _, path = save_a_state(trainer)
     monkeypatch.setattr(train_module, "STATE_FORMAT", current)
 
-    with pytest.raises(
-        ValueError, match=f"format 2, this version reads format {current}"
-    ):
+    with pytest.raises(ValueError, match="format 2, this version reads formats 3, 4"):
         trainer.resume(path)
 
 
-def test_a_state_with_uncompressed_arrays_is_refused(tmp_path):
-    path = str(tmp_path / "state-1.npz")
-    np.savez(path, meta=np.array(json.dumps({"format": 3})), key=np.zeros(2))
+def test_a_format_3_state_with_uncompressed_arrays_loads(env, tmp_path):
+    trainer = make_trainer(env, tmp_path)
+    saved, path = save_a_state(trainer)
+    # rewritten as format 3 saved it: the same arrays, as plain .npy entries
+    with SavedState(path) as state:
+        arrays = {name.removesuffix(".npy.zst"): None for name in state.names}
+        arrays = {name: state[name] for name in arrays}
+    meta = json.loads(str(arrays["meta"]))
+    arrays["meta"] = np.array(json.dumps({**meta, "format": 3}))
+    with zipfile.ZipFile(path, "w", allowZip64=True) as f:
+        for name, x in arrays.items():
+            with f.open(f"{name}.npy", "w", force_zip64=True) as entry:
+                np.lib.format.write_array(entry, x, allow_pickle=False)
 
-    with pytest.raises(ValueError, match="uncompressed"):
-        read_state_meta(path)
+    loaded = trainer.load_state(path)
+
+    for x, y in zip(
+        jax.tree.leaves(snapshot(loaded)), jax.tree.leaves(saved), strict=True
+    ):
+        np.testing.assert_array_equal(x, y)
 
 
 def test_saved_state_arrays_read_back_as_written(tmp_path):

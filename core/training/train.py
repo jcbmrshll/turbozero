@@ -238,6 +238,8 @@ def read_state_meta(path: str) -> dict:
 
 # saved states' format, recorded in their metadata
 STATE_FORMAT = 4
+# those this version loads: format 3 is format 4 with its arrays uncompressed
+READABLE_STATE_FORMATS = (3, 4)
 # zstd level and threads of a saved state's arrays: about 10x smaller than raw for Othello's
 # (most of a state is the replay buffer and the games waiting for solves, mostly zeros and
 # small integers), at about 1 GB/s
@@ -263,19 +265,19 @@ def write_state_arrays(path: str, arrays: Mapping[str, Any]) -> None:
 
 class SavedState:
     """A saved state's file opened for reading (see `write_state_arrays`): `saved[name]` reads
-    one array, decompressing it as it's read, so it takes about the host memory of that array."""
+    one array, decompressing it as it's read, so it takes about the host memory of that array.
+    Reads format 3's uncompressed arrays too."""
 
     def __init__(self, path: str):
         self.path = path
         self.zip = zipfile.ZipFile(path)
-        if "meta.npy.zst" not in self.zip.namelist():
-            self.zip.close()
-            raise ValueError(
-                f"{path} stores its arrays uncompressed: it's a state saved before format 4, "
-                "which this version doesn't read"
-            )
+        self.names = set(self.zip.namelist())
 
     def __getitem__(self, name: str) -> np.ndarray:
+        if f"{name}.npy.zst" not in self.names:
+            # format 3: plain .npy entries
+            with self.zip.open(f"{name}.npy") as entry:
+                return np.lib.format.read_array(entry, allow_pickle=False)
         with (
             self.zip.open(f"{name}.npy.zst") as entry,
             zstandard.ZstdDecompressor().stream_reader(entry) as data,
@@ -1737,10 +1739,10 @@ class Trainer:
 
     def _read_state(self, path: str, saved: Any) -> dict:
         meta = json.loads(str(saved["meta"]))
-        if meta.get("format") != STATE_FORMAT:
+        if meta.get("format") not in READABLE_STATE_FORMATS:
             raise ValueError(
                 f"{path} is a saved state of format {meta.get('format')}, this version reads "
-                f"format {STATE_FORMAT}"
+                f"formats {', '.join(map(str, READABLE_STATE_FORMATS))}"
             )
         return meta
 
