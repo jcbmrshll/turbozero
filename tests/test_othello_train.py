@@ -1,5 +1,7 @@
 """train.py's command line, up to the trainer it builds, with a fake trainer."""
 
+import bisect
+import functools
 import math
 import sys
 from types import SimpleNamespace
@@ -462,9 +464,8 @@ def test_play_past_end_plays_every_game_to_its_end_with_room_for_its_solves(
         run_main(monkeypatch, "--solve-empties", "20", "--solve-play-past", value)
     solve = built.value.kwargs["endgame_solve"]
     assert solve.play_past == math.inf
-    with pytest.raises(BuiltTrainer) as mean:
-        run_main(monkeypatch, "--solve-empties", "20", "--solve-play-past", "4")
-    assert solve.slots > mean.value.kwargs["endgame_solve"].slots
+    # a solve each move, two epochs of the default 128
+    assert solve.slots == 2 * 128
 
 
 @pytest.mark.parametrize("value", ["-1", "nan", "forever"])
@@ -473,17 +474,129 @@ def test_bad_play_past_is_refused(monkeypatch, value):
         run_main(monkeypatch, "--solve-empties", "20", "--solve-play-past", value)
 
 
-def test_solve_slots_hold_whole_games_and_at_most_a_solve_a_move():
-    # 64 moves an epoch
-    cycles, every = 64 * 129, 129
-    # past a solve point at 20 a game can store more positions than it has moves before it,
-    # so the slots are two epochs' moves
-    assert train.solve_slots(cycles, every, 20, math.inf) == 2 * 64 + 2
-    # at 2, a game stores at most 5 positions past it: 2 games an epoch, each 6 solves
-    assert train.solve_slots(cycles, every, 2, math.inf) == 2 * 2 * 6 + 2
-    for empties in (2, 10, 20):
-        whole = train.solve_slots(cycles, every, empties, math.inf)
-        for mean in (0.0, 1.0, 4.0, 50.0):
-            assert train.solve_slots(cycles, every, empties, mean) <= whole
-    # a mean's room is twice the mean, as before
-    assert train.solve_slots(cycles, every, 20, 4.0) == 2 * 2 * 9 + 2
+# self-play at 256 sims with --playout-cap 0.25:32, the default budget and --advance-every
+PCR_256 = {
+    "cycles": 128 * 257,
+    "advance_every": 5,
+    "cheapest_move": 33,
+    "stored_move": 257,
+}
+
+
+def test_solve_slots_count_games_and_stored_searches():
+    # 6579 advances an epoch; a full search takes 52 of them, a fast one 7, and a game from an
+    # XOT opening reaches its solve point in its 33rd move, 231 advances at the least
+    xot = {**PCR_256, "empties": 20, "start_empties": 52}
+    # every game stops at its solve point: 1 + 6578 // 231 games an epoch
+    assert train.solve_slots(**xot) == 2 * 29
+    # a solve each full search, a full search sooner than a game: 1 + 6578 // 52 an epoch
+    assert train.solve_slots(**xot, play_past=math.inf) == 2 * 127
+    # games play on to their end at random: any of them may
+    assert train.solve_slots(**xot, play_past=4.0) == 2 * 127
+    # from the standard start, a game's 41st move: 287 advances
+    assert train.solve_slots(**{**xot, "start_empties": 60}) == 2 * 23
+
+
+def test_solve_slots_without_a_playout_cap_store_every_move():
+    # 128 moves an epoch, a move an advance
+    every = {"cycles": 128 * 129, "advance_every": 129, "cheapest_move": 129}
+    every |= {"stored_move": 129, "start_empties": 52}
+    assert train.solve_slots(**every, empties=20, play_past=math.inf) == 2 * 128
+    # 1 + 127 // 33 games an epoch
+    assert train.solve_slots(**every, empties=20) == 2 * 4
+    # at 2, 1 + 127 // 51 games an epoch, each with a solve at its solve point and at most 5
+    # past it, and 5 more of the game in progress as the epoch starts
+    assert train.solve_slots(**every, empties=2, play_past=1.0) == 2 * (3 * 6 + 5)
+
+
+def test_solve_slots_follow_the_playout_cap_and_starts(monkeypatch):
+    def slots(*args):
+        with pytest.raises(BuiltTrainer) as built:
+            run_main(monkeypatch, "--sims", "256", "--solve-empties", "20", *args)
+        return built.value.kwargs["endgame_solve"].slots
+
+    cap = ("--playout-cap", "0.25:32")
+    assert slots(*cap) == 2 * 127
+    assert slots(*cap, "--solve-play-past", "0") == 2 * 29
+    assert slots(*cap, "--solve-play-past", "0", "--standard-starts", "1") == 2 * 23
+
+
+def most_solves(cycles, advance_every, searches, empties, start_empties, play_past):
+    """Brute force: the most solves an environment can add in two epochs of `cycles` cycles,
+    playing the moves whose searches are done every `advance_every` cycles, each move's search
+    any of `searches`, (cycles, stored) pairs, and its games starting at `start_empties` empty
+    squares, as `EndgameSolve.move` adds them (with free slots). As the first epoch starts, a
+    game can be in any state, and its move's search anywhere."""
+    advances = [
+        epoch * cycles + advance_every * k
+        for epoch in range(2)
+        for k in range(1, cycles // advance_every + 1)
+    ]
+    new_game = (start_empties, False, False)
+
+    @functools.cache
+    def after(t, empty, past, passed):
+        """The most solves of the moves after one played at cycle `t`."""
+        best = 0
+        for cost, stored in searches:
+            i = bisect.bisect_left(advances, t + cost)
+            if i < len(advances):
+                best = max(best, play(advances[i], empty, past, passed, stored))
+        return best
+
+    @functools.cache
+    def play(t, empty, past, passed, stored):
+        """The most solves of the move played at cycle `t`, and of those after it."""
+        solves = int(past and stored)
+        if empty <= empties and not past:
+            if play_past == 0:
+                return 1 + after(t, *new_game)
+            solves, past = 1, True
+        # the game ends (early, or past its solve point at random), fills a square, or passes
+        moves: list[tuple[int, bool, bool]] = [new_game]
+        if empty > 0:
+            moves.append((empty - 1, past, False))
+        if not passed:
+            moves.append((empty, past, True))
+        return solves + max(after(t, *move) for move in moves)
+
+    return max(
+        play(t, empty, past, passed, stored)
+        for t in advances
+        for empty in range(start_empties + 1)
+        for past in (False, True)
+        if not past or (empty <= empties and play_past > 0)
+        for passed in (False, True)
+        for _, stored in searches
+    )
+
+
+@pytest.mark.parametrize(
+    "cycles, advance_every, cheapest, stored, empties, start_empties",
+    [
+        # a playout cap: fast and full searches
+        (40, 1, 3, 7, 2, 6),
+        (45, 4, 3, 7, 2, 6),
+        (61, 3, 2, 11, 1, 8),
+        # games reach their solve points faster than a full search
+        (50, 2, 1, 20, 2, 4),
+        # every game starts at its solve point
+        (30, 2, 3, 5, 4, 3),
+        # no playout cap: every search stored
+        (50, 5, 5, 5, 2, 6),
+    ],
+)
+@pytest.mark.parametrize("play_past", [0.0, 2.0, math.inf])
+def test_solve_slots_hold_the_most_solves_two_epochs_add(
+    cycles, advance_every, cheapest, stored, empties, start_empties, play_past
+):
+    searches = [(stored, True)]
+    if cheapest < stored:
+        searches.append((cheapest, False))
+    most = most_solves(
+        cycles, advance_every, searches, empties, start_empties, play_past
+    )
+    slots = train.solve_slots(
+        cycles, advance_every, cheapest, stored, empties, start_empties, play_past
+    )
+    assert most <= slots

@@ -11,7 +11,6 @@ Solvers:
   builds it; Modal's training image doesn't). For prototyping.
 """
 
-import math
 import os
 import re
 import subprocess
@@ -126,22 +125,46 @@ def make_solve_fn(solver: str, threads: int) -> Callable[[Any], np.ndarray]:
 
 
 def solve_slots(
-    cycles: int, advance_every: int, empties: int, play_past: float = 0.0
+    cycles: int,
+    advance_every: int,
+    cheapest_move: int,
+    stored_move: int,
+    empties: int,
+    start_empties: int,
+    play_past: float = 0.0,
 ) -> int:
-    """`EndgameSolve.slots` for self-play of `cycles` search cycles an epoch, playing moves every
-    `advance_every` cycles, with solve points at `empties` and `play_past` moves past them on
-    average (`math.inf`: to the end): two epochs of solves for the most games that can reach
-    their solve points, each at least as long as from an XOT opening (52 empty squares), each with
-    a solve there and room for twice its mean moves past it (each stored and solved, at most), or
-    for every move a game can play past it; and never more than two epochs' moves, a solve being
-    a move's position at most."""
-    moves = -(-cycles // advance_every)
-    games = -(-moves // max(52 - empties, 1))
-    # past its solve point a game plays at most a move on each empty square, a pass before each,
-    # and the two passes that end a game neither player can move in
-    most_past = 2 * empties + 1
-    per_game = 1 + min(2 * play_past, most_past)
-    return min(2 * math.ceil(games * per_game), 2 * moves) + 2
+    """`EndgameSolve.slots` for self-play of `cycles` search cycles an epoch, playing the moves
+    whose searches are done every `advance_every` cycles: the most solves an environment can add
+    in two epochs, so that none finds every slot full. A move's search takes at least
+    `cheapest_move` cycles, and a stored position's at least `stored_move` (with a playout cap, a
+    fast search's and a full one's); games start with at most `start_empties` empty squares,
+    and their solve points are at `empties`, with `play_past` moves past them on average
+    (`math.inf`: to the end).
+
+    A move is played at the first advance after its search is done, so an epoch's moves are at
+    least ceil(cycles / advance_every) of its advances apart, but for its first, which can come
+    at its first advance, searched in the epoch before. A game's solve, at its solve point, is its
+    (start_empties - empties + 1)-th move at the earliest (a move fills a square or passes), all
+    played after the last solve; a solve past a solve point is a stored position's. With
+    `play_past` 0 there are only games' solves; otherwise any game may play to its end, so
+    there is a solve a stored move, to at most 2 * empties + 1 a game."""
+    advances = cycles // advance_every
+
+    def most(apart: int) -> int:
+        """The most moves an epoch's advances can play at least `apart` advances apart."""
+        return 0 if advances == 0 else 1 + (advances - 1) // apart
+
+    to_solve = max(start_empties - empties, 0) + 1
+    game = to_solve * -(-cheapest_move // advance_every)
+    stored = -(-stored_move // advance_every)
+    solves = games = most(game)
+    if play_past > 0:
+        # past its solve point a game plays at most a move on each empty square, a pass before
+        # each, and the two passes that end a game neither player can move in; the game in
+        # progress as the epoch starts may be past its solve point already
+        most_past = 2 * empties + 1
+        solves = min(most(min(game, stored)), games * (1 + most_past) + most_past)
+    return max(2 * solves, 1)
 
 
 def default_threads() -> int:

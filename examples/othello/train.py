@@ -722,18 +722,27 @@ def main():
             )
         )
 
+    openings = load_xot()
     endgame_solve = None
     if args.solve_empties is not None:
+        search = evaluator.search_cycles()
+        cap = args.playout_cap
+        # the standard start has 60 empty squares, an XOT opening's 8 fewer
+        start_empties = 60 if args.standard_starts >= 1 else 60 - openings.shape[1]
         endgame_solve = EndgameSolve(
             stop_fn=stops_at(args.solve_empties),
             solve_fn=make_solve_fn(
                 args.solver, args.solve_threads or default_threads()
             ),
             slots=solve_slots(
-                collection_steps * evaluator.search_cycles(),
-                args.advance_every or evaluator.search_cycles(),
-                args.solve_empties,
-                args.solve_play_past,
+                collection_steps * search,
+                args.advance_every or search,
+                # self-play's searches run their whole budgets (none counts reused visits)
+                cheapest_move=search if cap is None else cap.fast_iterations + 1,
+                stored_move=search,
+                empties=args.solve_empties,
+                start_empties=start_empties,
+                play_past=args.solve_play_past,
             ),
             play_past=args.solve_play_past,
         )
@@ -762,7 +771,7 @@ def main():
         max_episode_steps=80,
         env_step_fn=step_fn,
         # self-play starts games from XOT openings (see xot.py) for varied, balanced games
-        env_init_fn=make_xot_init_fn(load_xot(), args.standard_starts),
+        env_init_fn=make_xot_init_fn(openings, args.standard_starts),
         state_to_nn_input_fn=state_to_nn_input,
         grad_accum_steps=args.grad_accum,
         average_epochs=args.average_epochs,
