@@ -9,13 +9,14 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, Self
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import zstandard
 from seaglass.client import to_number
 
 from core.common import step_with_output
@@ -231,12 +232,62 @@ def latest_state_path(path: str) -> str:
 def read_state_meta(path: str) -> dict:
     """The metadata of a saved state (see `Trainer.save_state`): the epochs done, the run's
     configuration, its monitor run and parent, and what each array is."""
-    with np.load(path) as saved:
+    with SavedState(path) as saved:
         return json.loads(str(saved["meta"]))
 
 
 # saved states' format, recorded in their metadata
-STATE_FORMAT = 3
+STATE_FORMAT = 4
+# zstd level and threads of a saved state's arrays: about 10x smaller than raw for Othello's
+# (most of a state is the replay buffer and the games waiting for solves, mostly zeros and
+# small integers), at about 1 GB/s
+STATE_ZSTD_LEVEL = 3
+STATE_ZSTD_THREADS = min(4, os.cpu_count() or 1)
+
+
+def write_state_arrays(path: str, arrays: Mapping[str, Any]) -> None:
+    """Writes `arrays` to `path` as a saved state's file: a zip of `<name>.npy.zst` entries, each
+    an .npy file compressed with zstd. Arrays are copied to the host one at a time, as they're
+    written (see `_to_host`), so it takes about the host memory of the largest."""
+    compressor = zstandard.ZstdCompressor(
+        level=STATE_ZSTD_LEVEL, threads=STATE_ZSTD_THREADS
+    )
+    with zipfile.ZipFile(path, "w", allowZip64=True) as f:
+        for name, x in arrays.items():
+            with (
+                f.open(f"{name}.npy.zst", "w", force_zip64=True) as entry,
+                compressor.stream_writer(entry, closefd=False) as out,
+            ):
+                np.lib.format.write_array(out, _to_host(x), allow_pickle=False)
+
+
+class SavedState:
+    """A saved state's file opened for reading (see `write_state_arrays`): `saved[name]` reads
+    one array, decompressing it as it's read, so it takes about the host memory of that array."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.zip = zipfile.ZipFile(path)
+        if "meta.npy.zst" not in self.zip.namelist():
+            self.zip.close()
+            raise ValueError(
+                f"{path} stores its arrays uncompressed: it's a state saved before format 4, "
+                "which this version doesn't read"
+            )
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        with (
+            self.zip.open(f"{name}.npy.zst") as entry,
+            zstandard.ZstdDecompressor().stream_reader(entry) as data,
+        ):
+            return np.lib.format.read_array(data, allow_pickle=False)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.zip.close()
+
 
 # folded into the run's key for the average's own network state (see
 # `Trainer.average_norm_state`), so that the run's rng is the same with it as without
@@ -1645,8 +1696,7 @@ class Trainer:
         `read_state_meta`).
 
         With `save_state_every`, deletes the states saved before it at multiples of it, besides
-        those at `save_state_at`. Arrays are copied to the host one at a time, as they're
-        written, so it takes about the host memory of the largest."""
+        those at `save_state_at`. The arrays are compressed (see `write_state_arrays`)."""
         parts = {
             "train_state": state.train_state,
             "average": state.average,
@@ -1673,11 +1723,7 @@ class Trainer:
             },
         }
         path = state_path(self.ckpt_dir, state.cur_epoch)
-        # as np.savez does, but copying one array at a time to the host (see `_to_host`)
-        with zipfile.ZipFile(path + ".tmp", "w", allowZip64=True) as f:
-            for name, x in arrays.items():
-                with f.open(f"{name}.npy", "w", force_zip64=True) as entry:
-                    np.lib.format.write_array(entry, _to_host(x), allow_pickle=False)
+        write_state_arrays(path + ".tmp", arrays)
         os.replace(path + ".tmp", path)
         if self.save_state_every is not None:
             for epoch in state_epochs(self.ckpt_dir):
@@ -1831,7 +1877,7 @@ class Trainer:
         trainer must be configured as the run's was, so that every array fits (`branch`
         continues one with other settings); the replay buffer keeps the capacity it was saved
         with."""
-        with np.load(path) as saved:
+        with SavedState(path) as saved:
             meta = self._read_state(path, saved)
             train_state, average = self._load_networks(saved, meta)
             collection_state, _ = self._load_collection_state(
@@ -1886,7 +1932,7 @@ class Trainer:
         they fit this trainer's search, else the moves in progress are searched again. It logs
         to a monitor run of its own, whose config records the state as its parent."""
         path = latest_state_path(path)
-        with np.load(path) as saved:
+        with SavedState(path) as saved:
             meta = self._read_state(path, saved)
             train_state, average = self._load_networks(saved, meta)
             collection_state, kept_search = self._load_collection_state(
@@ -1924,7 +1970,7 @@ class Trainer:
         progress, those waiting for exact solves, and the search states if they fit. Starting
         new games instead would leave the fork's first epochs training on a smaller, staler
         buffer."""
-        with np.load(path) as saved:
+        with SavedState(path) as saved:
             meta = self._read_state(path, saved)
             train_state, average = self._load_networks(saved, meta)
             if replay_buffer:

@@ -11,6 +11,7 @@ dependencies = [
     "jax>=0.11.2",
     "optax>=0.2.8",
     "seaglass",
+    "zstandard>=0.23",
 ]
 
 [project.optional-dependencies]

@@ -275,7 +275,7 @@ def main():
         type=epoch_list,
         default=[],
         metavar="EPOCHS",
-        help="also save the whole training state (with the replay buffers: a few GB) to "
+        help="also save the whole training state (with the replay buffers, compressed) to "
         "--ckpt-dir as state-<EPOCH>.npz once this many epochs are done, e.g. 150 or "
         "50,150, to fork runs from with --init-from",
     )
