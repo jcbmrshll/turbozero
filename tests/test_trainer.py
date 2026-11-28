@@ -9,9 +9,11 @@ resumption, and the donation of the replay buffer."""
 import fnmatch
 import gc
 import itertools
+import json
 import os
 import re
 import warnings
+import zipfile
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
@@ -40,6 +42,7 @@ from core.training.endgame_solve import EndgameSolve, Solved
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import (
     CollectionStats,
+    SavedState,
     Trainer,
     TrainLoopOutput,
     _move_average,
@@ -50,6 +53,7 @@ from core.training.train import (
     read_state_meta,
     state_epochs,
     state_path,
+    write_state_arrays,
 )
 
 # self-play steps per epoch: more than a game of the test environment's 3 moves, so that the
@@ -798,12 +802,53 @@ def test_saved_states_must_fit_the_trainer(env, tmp_path, method, kwargs, match)
 
 def test_a_state_of_another_format_is_refused(env, tmp_path, monkeypatch):
     trainer = make_trainer(env, tmp_path)
+    current = train_module.STATE_FORMAT
     monkeypatch.setattr(train_module, "STATE_FORMAT", 2)
     _, path = save_a_state(trainer)
-    monkeypatch.setattr(train_module, "STATE_FORMAT", 3)
+    monkeypatch.setattr(train_module, "STATE_FORMAT", current)
 
-    with pytest.raises(ValueError, match="format 2, this version reads format 3"):
+    with pytest.raises(ValueError, match="format 2, this version reads formats 3, 4"):
         trainer.resume(path)
+
+
+def test_a_format_3_state_with_uncompressed_arrays_loads(env, tmp_path):
+    trainer = make_trainer(env, tmp_path)
+    saved, path = save_a_state(trainer)
+    # rewritten as format 3 saved it: the same arrays, as plain .npy entries
+    with SavedState(path) as state:
+        arrays = {name.removesuffix(".npy.zst"): None for name in state.names}
+        arrays = {name: state[name] for name in arrays}
+    meta = json.loads(str(arrays["meta"]))
+    arrays["meta"] = np.array(json.dumps({**meta, "format": 3}))
+    with zipfile.ZipFile(path, "w", allowZip64=True) as f:
+        for name, x in arrays.items():
+            with f.open(f"{name}.npy", "w", force_zip64=True) as entry:
+                np.lib.format.write_array(entry, x, allow_pickle=False)
+
+    loaded = trainer.load_state(path)
+
+    for x, y in zip(
+        jax.tree.leaves(snapshot(loaded)), jax.tree.leaves(saved), strict=True
+    ):
+        np.testing.assert_array_equal(x, y)
+
+
+def test_saved_state_arrays_read_back_as_written(tmp_path):
+    arrays = {
+        "meta": np.array(json.dumps({"format": 4, "name": "é"})),
+        "board": np.arange(-1, 2, dtype=np.int32).repeat(40_000).reshape(30, 4000),
+        "mask": np.eye(65, dtype=bool),
+        "empty": np.zeros((0, 3), np.float32),
+        "key": jax.random.PRNGKey(3),
+    }
+    path = str(tmp_path / "state-1.npz")
+    write_state_arrays(path, arrays)
+
+    with SavedState(path) as saved:
+        for name, x in arrays.items():
+            got = saved[name]
+            assert got.dtype == np.asarray(x).dtype and got.shape == np.shape(x)
+            np.testing.assert_array_equal(got, np.asarray(x))
 
 
 # forks and branches of a saved run

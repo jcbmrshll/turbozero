@@ -506,8 +506,8 @@ def make_parser() -> argparse.ArgumentParser:
         type=epoch_list,
         default=[],
         metavar="EPOCHS",
-        help="also save the whole training state (with the replay buffer: a few GB) to "
-        "--ckpt-dir as state-<EPOCH>.npz once this many epochs are done, e.g. 150 or "
+        help="also save the whole training state (with the replay buffer, compressed: about "
+        "0.5 GB for a 4x64 at --buffer 2250) to --ckpt-dir as state-<EPOCH>.npz once this many epochs are done, e.g. 150 or "
         "50,150, to branch or fork runs from",
     )
     parser.add_argument(
