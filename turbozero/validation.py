@@ -4,7 +4,7 @@ from typing import Any, Protocol
 import jax
 import jax.numpy as jnp
 
-from turbozero.episodes import two_player_game
+from turbozero.episodes import two_player_episode
 from turbozero.evaluators.evaluator import Evaluator
 from turbozero.types import EnvInitFn, EnvStepFn
 
@@ -51,7 +51,7 @@ class TwoPlayerValidator:
             env_step_fn: (env_state, action) -> (new_env_state, metadata)
             env_init_fn: (key) -> (env_state, metadata), the games' starts
             max_steps: games still running after this many moves are scored as they stand
-                (see `core.common.two_player_game`)
+                (see `turbozero.episodes.two_player_episode`)
             num_episodes: games per call, an even number
             name: prefixes the metrics
             baseline_params: (optional) the opponent's parameters
@@ -67,7 +67,7 @@ class TwoPlayerValidator:
         keys = jax.random.split(jax.random.PRNGKey(seed), num_episodes)
         baseline_params = jnp.array([]) if baseline_params is None else baseline_params
         game_fn = partial(
-            two_player_game,
+            two_player_episode,
             evaluator_1=evaluator,
             evaluator_2=baseline_evaluator,
             params_2=baseline_params,
@@ -79,12 +79,12 @@ class TwoPlayerValidator:
 
         @jax.jit
         def play(params: Any) -> jax.Array:
-            first, _, _ = jax.vmap(
-                lambda k: game_fn(k, params_1=params, p1_first=True)
-            )(keys[:half])
-            second, _, _ = jax.vmap(
-                lambda k: game_fn(k, params_1=params, p1_first=False)
-            )(keys[half:])
+            first = jax.vmap(lambda k: game_fn(k, params_1=params, p1_first=True))(
+                keys[:half]
+            )
+            second = jax.vmap(lambda k: game_fn(k, params_1=params, p1_first=False))(
+                keys[half:]
+            )
             return jnp.concatenate([first, second])
 
         self._play = play
