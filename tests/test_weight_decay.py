@@ -7,17 +7,30 @@ import numpy as np
 import optax
 import pytest
 
-from turbozero.networks.azresnet import AZResnet, AZResnetConfig
 from turbozero.training.train import sgdw, update_size_metrics, weight_decay_mask
 
 
-def resnet_params():
-    """The params of a small AZResnet, as the trainer optimizes them."""
-    net, _ = eqx.nn.make_with_state(AZResnet)(
-        AZResnetConfig(policy_head_out_size=5, num_blocks=1, num_channels=4),
-        (3, 3, 2),
-        key=jax.random.PRNGKey(0),
-    )
+class TinyNet(eqx.Module):
+    """A convolution without a bias, a BatchNorm and a linear layer with one."""
+
+    conv: eqx.nn.Conv2d
+    norm: eqx.nn.BatchNorm
+    linear: eqx.nn.Linear
+
+    def __init__(self, key):
+        conv_key, linear_key = jax.random.split(key)
+        self.conv = eqx.nn.Conv2d(2, 4, 3, padding=1, use_bias=False, key=conv_key)
+        self.norm = eqx.nn.BatchNorm(4, axis_name="batch", mode="batch")
+        self.linear = eqx.nn.Linear(4 * 3 * 3, 5, key=linear_key)
+
+    def __call__(self, x, state):
+        x, state = self.norm(self.conv(x), state)
+        return self.linear(x.ravel()), state
+
+
+def net_params():
+    """The params of a small network, as the trainer optimizes them."""
+    net, _ = eqx.nn.make_with_state(TinyNet)(jax.random.PRNGKey(0))
     return eqx.filter(net, eqx.is_inexact_array)
 
 
@@ -29,38 +42,22 @@ def by_path(tree) -> dict[str, jax.Array]:
 
 
 def test_the_mask_selects_the_convolution_and_linear_weights():
-    mask = by_path(weight_decay_mask(resnet_params()))
+    mask = by_path(weight_decay_mask(net_params()))
 
     assert {path for path, decayed in mask.items() if decayed} == {
-        ".stem_conv.weight",
-        ".blocks[0].conv1.weight",
-        ".blocks[0].conv2.weight",
-        ".heads.policy_conv.weight",
-        ".heads.policy_linear.weight",
-        ".heads.value_conv.weight",
-        ".heads.value_hidden.weight",
-        ".heads.value_linear.weight",
+        ".conv.weight",
+        ".linear.weight",
     }
-    # the rest: the linear layers' biases and the BatchNorms' scales and offsets
+    # the rest: the linear layer's bias and the BatchNorm's scale and offset
     assert {path for path, decayed in mask.items() if not decayed} == {
-        ".heads.policy_linear.bias",
-        ".heads.value_hidden.bias",
-        ".heads.value_linear.bias",
-    } | {
-        f".{bn}.{param}"
-        for bn in (
-            "stem_norm",
-            "blocks[0].norm1",
-            "blocks[0].norm2",
-            "heads.policy_norm",
-            "heads.value_norm",
-        )
-        for param in ("weight", "bias")
+        ".linear.bias",
+        ".norm.weight",
+        ".norm.bias",
     }
 
 
 def test_adamw_decays_the_masked_params_only():
-    params = resnet_params()
+    params = net_params()
     # BatchNorm starts with scale 1 and offset 0: make every param nonzero, to see it decay
     params = jax.tree.map(lambda x: x + 0.5, params)
     optimizer = optax.inject_hyperparams(optax.adamw, static_args=("mask",))(
