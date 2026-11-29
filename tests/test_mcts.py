@@ -1,6 +1,6 @@
-"""MCTS: each step of a search (root update, traversal, expansion,
+"""MCTS: each part of a search (root update, traversal, expansion,
 backpropagation, eviction, action choice, tree reuse) run on small hand-built
-trees of a fixed-length environment, and a few whole searches on tic-tac-toe for
+trees of a fixed-length environment, and a few searches on tic-tac-toe for
 what only a search shows: tactics, and its bookkeeping over many iterations, in
 a tree with room to spare and in one too small for it."""
 
@@ -507,7 +507,7 @@ def test_an_iteration_in_a_full_tree_takes_an_evicted_leafs_place(env):
 
 
 def test_an_iteration_in_a_full_tree_with_nothing_to_evict_changes_nothing(env):
-    # the only leaf is the one the iteration expands under. Backing its value up anyway would
+    # the only leaf is the one the iteration expands under. Backpropagating its value anyway would
     # reach the root but no child of it, and PUCT would choose the same leaf again and again
     search = make_mcts(max_nodes=4, selector=FirstAction())
     tree = build_tree(search, env, CHAIN)
@@ -946,7 +946,7 @@ def test_a_search_is_done_after_the_roots_evaluation_and_its_iterations(env):
     assert done == [False, False, False, False, True, True]
 
 
-# whole searches, on tic-tac-toe
+# searches, on tic-tac-toe
 
 # X: 0, 1   O: 4, 8   -> X to move, wins at 2
 WIN_MOVES, WINNING_ACTION = [0, 4, 1, 8], 2

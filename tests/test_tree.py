@@ -498,7 +498,7 @@ def test_init_tree_takes_python_scalar_template_leaves():
 def test_set_child_in_a_loop_writes_the_trees_in_place():
     # like a search cycle: read a parent from the tree, write its child (evicting a
     # leaf once full), update the root from what's stored. Without the barrier in
-    # set_child, XLA copies whole arrays of the trees' nodes every iteration
+    # set_child, XLA copies whole arrays of the trees' nodes every trip
     batch, capacity = 5, 24
     trees = jax.vmap(lambda _: empty_tree(capacity, BRANCHING).set_root(node(1.0)))(
         jnp.arange(batch)

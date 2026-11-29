@@ -86,7 +86,7 @@ class Tree[NodeType]:
         # caller reads from it) before any write: the barrier makes the writes
         # depend on every read. Otherwise XLA needn't order a read before a
         # write it doesn't feed, and copies the whole array to read from instead
-        # (every iteration, in a search's loop)
+        # (every trip of a search's loop)
         (
             (child, evict, evict_parent, evict_edge, data),
             (parents, edge_map, tree_data),
@@ -177,7 +177,7 @@ class Tree[NodeType]:
         Found by pointer jumping rather than by following parents one at a time,
         so it takes the same work for every path: under vmap, a loop up each
         tree's path would run until the longest path in the batch was done, and
-        on GPU every iteration of a loop waits on the host.
+        on GPU every trip of a loop waits on the host.
         """
         # `capacity` stands in for NULL_INDEX (the root's parent) and is its own
         # parent, so jumps past the root stay there

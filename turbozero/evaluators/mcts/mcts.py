@@ -98,8 +98,8 @@ class MCTS(Evaluator):
                 unroll). The search is bit-identical whatever the number, but
                 on GPU each check waits on the host, and under vmap every
                 traversal goes on until the deepest in the batch is done: a
-                larger unroll waits less and computes more. The fastest needs
-                tuning run to run
+                larger unroll waits less and computes more. The best value
+                needs tuning run to run
             prior_temperature: every node's prior is the softmax of
                 `leaf_eval_fn`'s policy logits divided by this (Leela Chess
                 Zero's policy softmax temperature). Above 1 flattens the prior,
@@ -322,8 +322,8 @@ class MCTS(Evaluator):
         return EvalOutput(state, action, weights)
 
     def get_value(self, state: MCTSTree) -> jax.Array:
-        """Returns the root's value estimate: the mean of the values backed up
-        to it.
+        """Returns the root's value estimate: the mean of the values
+        backpropagated to it.
         """
         return state.data_at(state.ROOT_INDEX).q
 
@@ -436,11 +436,12 @@ class MCTS(Evaluator):
         value: ArrayLike,
         write: ArrayLike = True,
     ) -> MCTSTree:
-        """Adds `leaf` (from `find_leaf`) to the tree and backs its value up
-        to the root.
+        """Adds `leaf` (from `find_leaf`) to the tree and backpropagates its
+        value up to the root.
 
-        The new node's prior is the `prior` of `policy_logits`, and its value is `value`, or the reward if the leaf is
-        terminal. A terminal node already in the tree is visited again instead.
+        The new node's prior is the `prior` of `policy_logits`, and its value
+        is `value`, or the reward if the leaf is terminal. A terminal node
+        already in the tree is visited again instead.
         In a full tree the new node replaces an evicted leaf; if there's none to
         evict, nothing changes. Then every node from the parent up to the root
         gets one more visit and the value, negated (or discounted) once per
@@ -484,7 +485,7 @@ class MCTS(Evaluator):
             evict=jnp.where(candidates.any(), evict, tree.NULL_INDEX),
             write=write,
         )
-        # back the value up only if the leaf made it into the tree. Otherwise (a
+        # backpropagate only if the leaf made it into the tree. Otherwise (a
         # full tree with nothing to evict) the value would reach the root but no
         # child of it, and the selector would choose the same leaf again and
         # again. Every later iteration then does nothing
