@@ -25,10 +25,9 @@ def az_default_loss_fn(
     the weighted term, so the loss is `policy_loss + value_loss`.
 
     Illegal actions are masked out of the policy before its softmax. The
-    metrics split the policy loss into the targets' entropy, which no network
-    can lower, and `policy_kl`, the KL divergence from the targets to the
-    policy: only the KL says how well the network fits targets that change as
-    the search does.
+    metrics split the policy loss into the targets' entropy, its floor, and
+    `policy_kl`, the KL divergence from the targets to the policy, which
+    measures how well the network fits targets that change as the search does.
     """
     (logits, value), nn_state = apply_nn(nn, nn_state, experience.observation_nn)
     logits = jnp.where(experience.policy_mask, logits, jnp.finfo(jnp.float32).min)
