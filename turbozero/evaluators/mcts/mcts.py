@@ -64,9 +64,11 @@ class MCTS(Evaluator):
                 visited move is played, ties broken at random
             persist_tree: whether the next move's search starts from the
                 subtree of the move played, rather than an empty tree
-            dirichlet_alpha: the concentration of the root's Dirichlet noise:
-                lower puts it on fewer actions (AlphaZero: 0.3 in chess, 0.03
-                in Go)
+            dirichlet_alpha: the concentration of the root's Dirichlet noise, a
+                draw over the legal actions: the lower, the more of each draw
+                goes to a few actions. AlphaZero scaled it inversely to the
+                number of legal moves in a typical position: 0.3 in chess,
+                0.03 in Go
             dirichlet_epsilon: the share of the root's prior that is the noise,
                 0 for none (AlphaZero: 0.25)
             full_probability: KataGo's playout cap randomization
