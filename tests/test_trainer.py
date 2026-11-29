@@ -541,6 +541,28 @@ def uneven_search_collection(env, advance_every=1, **kwargs):
     return trainer, trainer.init_collection_state(jax.random.PRNGKey(0))
 
 
+@pytest.mark.parametrize(
+    "kwargs, advance_every",
+    [
+        # a full search's cycles: every environment's moves are played in step
+        ({}, 4),
+        # with a playout cap, a fast search's: fast moves are played as soon as they're done
+        ({"pcr_fast_prob": 0.5, "pcr_fast_iterations": 1}, 2),
+        ({"pcr_fast_prob": 0.5, "pcr_fast_iterations": 1, "advance_every": 3}, 3),
+    ],
+)
+def test_self_play_plays_moves_every_searchs_cycles_by_default(
+    env, kwargs, advance_every
+):
+    search = {k: v for k, v in kwargs.items() if k.startswith("pcr")}
+    evaluator = tiny_mcts(env, num_iterations=3, **search)
+    trainer = make_trainer(
+        env, evaluator=evaluator, advance_every=kwargs.get("advance_every")
+    )
+
+    assert trainer.advance_every == advance_every
+
+
 @pytest.mark.parametrize("moves_at_once", [1, 2, 5])
 def test_self_play_moves_on_only_the_trees_of_the_moves_played(env, moves_at_once):
     # `collect_steps` moves the trees on outside the vmap, those of the environments that played
