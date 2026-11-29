@@ -128,6 +128,11 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   normalization before the heads. Every branch reads unit-scale input however deep the
   network, and each branch's last convolution starts at zero, so the network starts as
   the stem and the heads. Not with `fixed` or `ws`.
+- `parity=true`: adds a learned per-channel bias multiplied by `±1` for the parity of
+  the occupied square count (`-1` even, `+1` odd) to the stem output. In Othello the
+  last-move advantage flips with `empties % 2`, which CNNs otherwise take hundreds of
+  epochs to infer from the `(my_discs, opp_discs)` planes, leaving a ~`±0.08` Black/White
+  value bias until they do. Supported in JAX, CPU search, and ONNX export.
 
   On the 5080, `norm=channel,layout=pre` costs 4% of self-play and 10% of a train step
   against BatchNorm (8x128), and 10-13% of CPU play in bf16; `layer`, `group` and `rms`
@@ -137,8 +142,8 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   stream grows multiplicatively with depth, and at 4x64, 68 minutes, it lost to
   BatchNorm in direct games by 49 ±12 Elo at 128 visits (`fixed` and `rms` about 110).
 
-The default, `resnet:6x128,pool_every=2,heads=pooled` (`DEFAULT_NET` in `game.py`), has
-both kinds of global pooling. Trained for 50 epochs at 64 sims a move, then searching
+The default, `resnet:6x128,pool_every=2,heads=pooled,parity=true` (`DEFAULT_NET` in `game.py`), has
+both kinds of global pooling and the stem parity bias. Trained for 50 epochs at 64 sims a move, then searching
 1000 iterations a move against Edax level 8 (512 games), `resnet:10x128` with the same
 pooling scored 0.73 in two seeds, where the plain `resnet:10x128` scored 0.57 to 0.61 in
 three, in the same training time (about 47 minutes). The pooled 6 × 128 scored 0.71, in
@@ -266,9 +271,15 @@ is the fraction of solved games drawn.
 `--solve-play-past MEAN` ends games early instead: each game stops past N before each further
 move with probability 1 / (1 + MEAN), MEAN moves on average, a geometric number, and skips those
 moves' searches to play more games in the same compute. Positions up to N keep the solved result
-at N; each position stored past N is solved on its own. With 0, games stop at N and never produce
-positions below it, though searches from just above N still reach them and the network values
-their leaves there. The default, `end`, plays every game to its end.
+at N; each position stored past N is solved on its own (or labelled with the played game outcome
+with `--solve-past-labels outcome`, though exact labels train faster). With 0, games stop at N and
+never produce positions below it, though searches from just above N still reach them and the
+network values their leaves there. The default, `end`, plays every game to its end.
+
+`--solve-balance-parity` (on by default; `--no-solve-balance-parity` to disable) defers half of
+games' solve points by one move (splitting evenly between N and N−1 empties) so the solver's
+perfect-play advantage at the solve point lands evenly on Black and White instead of always on the
+even-ply mover.
 
 ### Policy target from the search
 

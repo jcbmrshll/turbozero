@@ -42,6 +42,8 @@ class PendingSolves:
         stops: whether the game in progress stops for solves: not once its solve point found
             every slot full
         past: whether the game in progress has passed its solve point
+        deferred: whether the game in progress already deferred its solve point by one move (see
+            `EndgameSolve.balance_parity`)
         missed: solves that found every slot full (see `EndgameSolve.slots`)
     """
 
@@ -52,6 +54,7 @@ class PendingSolves:
     entry_solve: jax.Array
     stops: jax.Array
     past: jax.Array
+    deferred: jax.Array
     missed: jax.Array
 
 
@@ -68,6 +71,7 @@ class Move:
         drop: the game's entries since the last solve are discarded, unlabelled (a solve past the
             solve point found every slot full)
         missed: a solve found every slot full
+        defer: the game's solve point was deferred by one move (see `EndgameSolve.balance_parity`)
     """
 
     solve: jax.Array
@@ -75,6 +79,7 @@ class Move:
     end: jax.Array
     drop: jax.Array
     missed: jax.Array
+    defer: jax.Array
 
 
 @dataclass(frozen=True)
@@ -125,24 +130,41 @@ class EndgameSolve:
             `solve_missed`, see `Trainer.collection_metrics`)
         play_past: the mean number of moves a game plays past its solve point (see above);
             `math.inf` plays every game to its end, each position it stores past its solve
-            point solved
+            point solved (unless `solve_past` is False)
+        balance_parity: with probability 0.5, defer each game's solve point by one move when
+            `stop_fn` first triggers (so in Othello the solve point lands evenly on even and odd
+            empty-square counts / Black and White turns, instead of always giving the even-ply
+            mover the solver's perfect-play advantage over the preceding search move)
+        solve_past: whether stored positions past a game's solve point get their own individual
+            exact solves (True) or stay un-set-aside so `Trainer` labels them with the played
+            game's terminal outcome (False; requires `play_past` to be 0 or `math.inf`). False
+            avoids re-solving after each search move past the solve point (which biases targets
+            toward the active player) and cuts solver load to one solve per game
     """
 
     stop_fn: Callable[[Any], jax.Array]
     solve_fn: Callable[[Any], np.ndarray]
     slots: int
     play_past: float = 0.0
+    balance_parity: bool = False
+    solve_past: bool = True
 
     def __post_init__(self):
         if self.slots < 1:
             raise ValueError(f"slots must be positive, got {self.slots}")
         if self.play_past < 0:
             raise ValueError(f"play_past must be at least 0, got {self.play_past}")
+        if not self.solve_past and 0 < self.play_past < math.inf:
+            raise ValueError(
+                f"solve_past=False requires play_past to be 0 or inf, got {self.play_past}"
+            )
 
     def get_config(self) -> dict:
         return {
             "slots": self.slots,
             "play_past": "end" if math.isinf(self.play_past) else self.play_past,
+            "balance_parity": self.balance_parity,
+            "solve_past": self.solve_past,
         }
 
     def init(self, env_state: Any, capacity: int) -> PendingSolves:
@@ -163,6 +185,7 @@ class EndgameSolve:
             entry_solve=jnp.full((capacity,), -1, dtype=jnp.int32),
             stops=jnp.array(True),
             past=jnp.array(False),
+            deferred=jnp.array(False),
             missed=jnp.array(0, dtype=jnp.int32),
         )
 
@@ -177,15 +200,25 @@ class EndgameSolve:
         """Decides what a move about to be played does (an environment's).
 
         Args:
-            key: rng, to draw whether a game past its solve point ends
+            key: rng, to draw whether a game past its solve point ends (and whether a solve point
+                is deferred by one move when `balance_parity` is True)
             pending: the environment's pending solves
             env_state: the position the move is played from
             moving: whether a move is played (if not, nothing happens)
             stored: whether its position is stored in the replay buffer
         """
         at = moving & pending.stops & self.stop_fn(env_state)
-        first = at & ~pending.past
-        wanted = first | (at & stored)
+        first_reach = at & ~pending.past
+        if self.balance_parity:
+            key, defer_key = jax.random.split(key)
+            defer = (
+                first_reach & ~pending.deferred & jax.random.bernoulli(defer_key, 0.5)
+            )
+        else:
+            defer = jnp.array(False)
+        first = first_reach & ~defer
+        past_solve = at & pending.past & stored & jnp.array(self.solve_past)
+        wanted = first | past_solve
         full = pending.added - pending.labelled >= self.slots
         # a game whose solve point finds no slot plays on unsolved (see `slots`)
         late = wanted & ~first & full
@@ -198,9 +231,10 @@ class EndgameSolve:
         return Move(
             solve=wanted & ~full,
             whole=first & ~full,
-            end=at & ~(first & full) & (ends | late),
+            end=(first | (at & pending.past)) & ~(first & full) & (ends | late),
             drop=late,
             missed=wanted & full,
+            defer=defer,
         )
 
     def add(
@@ -224,6 +258,7 @@ class EndgameSolve:
             added=pending.added + move.solve,
             stops=pending.stops & ~first_missed,
             past=pending.past | move.whole,
+            deferred=pending.deferred | move.defer,
             missed=pending.missed + move.missed,
         )
 
@@ -234,6 +269,7 @@ class EndgameSolve:
             pending,
             stops=pending.stops | ended,
             past=pending.past & ~ended,
+            deferred=pending.deferred & ~ended,
         )
 
     def waiting(

@@ -1379,6 +1379,70 @@ def test_the_native_network_computes_its_quantized_layers(
     assert np.abs(logits - float_logits).mean() < 0.05
 
 
+PARITY_SPECS = [
+    "resnet:2x64,pool_every=2,heads=pooled,pool_channels=16,layout=pre,block=convnext,expand=2,scan=rays,parity=true",
+    "resnet:2x48,pool_every=2,heads=pooled,pool_channels=24,head_channels=16,norm=channel,parity=true",
+    "resnet:2x32,pool_every=2,heads=pooled,pool_channels=16,head_channels=16,parity=true",
+]
+
+
+@pytest.mark.parametrize("spec", PARITY_SPECS)
+def test_parity_bias_matches_across_jax_onnx_float_and_native(spec, tmp_path):
+    import cpu_net
+    from cpu_search import ort_eval, ort_session
+    from export_onnx import to_onnx
+
+    from core.networks.utils import apply_nn
+
+    model, state = random_network(spec)
+    rng = np.random.default_rng(0)
+    # include both even and odd disc counts (and non-disjoint squares)
+    x = (rng.random((32, 2, 8, 8)) < 0.3).astype(np.float32)
+    counts = np.count_nonzero(x, axis=(1, 2, 3)) & 1
+    assert (counts == 0).any() and (counts == 1).any()
+
+    # 1. JAX vs ONNX Runtime vs NumPy float_forward
+    (jax_logits, jax_values), _ = apply_nn(model, state, jnp.moveaxis(x, 1, -1))
+    ort_logits, ort_values = ort_eval(
+        ort_session(to_onnx(model, state).SerializeToString(), 1)
+    )(x)
+    program = cpu_net.extract(model, state)
+    assert program.parity_bias is not None
+    float_logits, float_values = cpu_net.float_forward(program, x)
+
+    np.testing.assert_allclose(ort_logits, np.asarray(jax_logits), atol=1e-4)
+    np.testing.assert_allclose(
+        ort_values, np.asarray(jax_values).reshape(-1), atol=1e-5
+    )
+    np.testing.assert_allclose(float_logits, np.asarray(jax_logits), atol=1e-4)
+    np.testing.assert_allclose(
+        float_values, np.asarray(jax_values).reshape(-1), atol=1e-5
+    )
+
+    # 2. quantize + save/load + NativeNet matches int8_forward
+    if not native_supported():
+        pytest.skip("needs AVX2 or NEON's dot product")
+    program, quantized = cpu_net.quantize(program, x)
+    cpu_net.save(tmp_path / "parity.npz", program, quantized)
+    loaded, loaded_q = cpu_net.load(tmp_path / "parity.npz")
+    assert loaded.parity_bias is not None
+    np.testing.assert_array_equal(loaded.parity_bias, program.parity_bias)
+
+    want_logits, want_values = cpu_net.int8_forward(loaded, loaded_q, x)
+    native = cpu_net.NativeNet(loaded, loaded_q)
+    got_logits, got_values = native.forward(x, threads=2)
+    np.testing.assert_allclose(got_logits, want_logits, atol=2e-2)
+    np.testing.assert_allclose(got_values, want_values, atol=2e-2)
+    assert np.abs(got_logits - want_logits).mean() < 1e-3
+
+    # 3. flipping parity_bias actually changes native outputs on both even and odd boards
+    flipped = cpu_net.NativeNet(
+        cpu_net.dataclasses.replace(loaded, parity_bias=-loaded.parity_bias), loaded_q
+    )
+    flip_logits, _ = flipped.forward(x)
+    assert np.abs(flip_logits - got_logits).mean() > 1e-2
+
+
 @pytest.mark.parametrize(
     "level", ["v4", "v3-vnni", "v3", "v3-7bit", "arm-i8mm", "arm-dotprod"]
 )

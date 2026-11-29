@@ -124,6 +124,8 @@ class Program:
     square_w: np.ndarray  # (head_channels)
     # how each convolution's input is quantized, by `quantize`: (scale, zero point), by name
     inputs: dict[str, tuple[float, int]] = field(default_factory=dict)
+    # learned per-channel stem bias scaled by disc-count parity (-1 even, +1 odd)
+    parity_bias: np.ndarray | None = None
 
 
 def f32(x) -> np.ndarray:
@@ -290,6 +292,9 @@ def extract(network, state) -> Program:
         value_hidden=linear(heads.value_hidden),
         value_out=linear(heads.value_linear),
         square_w=f32(heads.policy_square_conv.weight).reshape(-1),
+        parity_bias=f32(network.parity_bias)
+        if network.parity_bias is not None
+        else None,
     )
 
 
@@ -390,7 +395,12 @@ def forward(
 
     x = apply("stem", p.stem, x)
     if not p.pre:
-        x = normalize(p.stem_norm, x, relu=True)
+        x = normalize(p.stem_norm, x, relu=False)
+    if p.parity_bias is not None:
+        odd = (np.count_nonzero(observations, axis=(1, 2, 3)) & 1).astype(np.float32)
+        x = x + (2.0 * odd - 1.0)[:, None, None, None] * p.parity_bias
+    if not p.pre:
+        x = np.maximum(x, 0)
     for i, b in enumerate(p.blocks):
         if isinstance(b, ConvNeXtBlock):
             y = depthwise(b, x)
@@ -690,6 +700,8 @@ def save(path: Path, p: Program, q: dict[str, QuantizedConv]) -> None:
         "meta": np.array([p.channels, int(p.pre), p.head_channels, len(p.blocks)]),
         "square_w": p.square_w,
     }
+    if p.parity_bias is not None:
+        arrays["parity_bias"] = p.parity_bias
 
     def put(name, value):
         if isinstance(value, Conv):
@@ -807,6 +819,7 @@ def load(path: Path) -> tuple[Program, dict[str, QuantizedConv]]:
         value_hidden=linear("value_hidden"),
         value_out=linear("value_out"),
         square_w=a["square_w"],
+        parity_bias=a.get("parity_bias", None),
     )
     names = {k[2:].rsplit(".", 1)[0] for k in a.files if k.startswith("q.")}
     quantized = {
@@ -902,6 +915,8 @@ class NativeNet:
         ):
             raise ValueError(f"the C++ can't take the stem: {stem.q.shape}")
         norm("stem", 0, p.stem_norm, p.channels)
+        if p.parity_bias is not None:
+            lib.net_set_parity_bias(self.handle, ptr(p.parity_bias))
         for i, b in enumerate(p.blocks):
             if isinstance(b, ConvNeXtBlock) and b.scan is not None:
                 sc = b.scan

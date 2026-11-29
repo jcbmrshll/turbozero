@@ -519,6 +519,63 @@ def test_solve_slots_follow_the_playout_cap_and_starts(monkeypatch):
     assert slots(*cap) == 2 * 127
     assert slots(*cap, "--solve-play-past", "0") == 2 * 29
     assert slots(*cap, "--solve-play-past", "0", "--standard-starts", "1") == 2 * 23
+    # --solve-past-labels outcome queues only one solve per game, sizing slots like play_past=0
+    assert slots(*cap, "--solve-past-labels", "outcome") == 2 * 29
+
+
+def test_solve_parity_and_past_label_flags(monkeypatch):
+    # default enables solve-point parity balancing, exact past-solve labels, and parity=true
+    from core.networks.azresnet import AZResnetConfig
+    from core.networks.spec import network_config
+
+    default_cfg = network_config(train.make_parser().parse_args([]).net, 65)
+    assert isinstance(default_cfg, AZResnetConfig) and default_cfg.parity is True
+
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch, "--sims", "16", "--solve-empties", "20")
+    es = built.value.kwargs["endgame_solve"]
+    assert es.balance_parity is True
+    assert es.solve_past is True
+
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--sims",
+            "16",
+            "--solve-empties",
+            "20",
+            "--no-solve-balance-parity",
+            "--solve-past-labels",
+            "outcome",
+        )
+    es = built.value.kwargs["endgame_solve"]
+    assert es.balance_parity is False
+    assert es.solve_past is False
+    assert math.isinf(es.play_past)
+
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--sims",
+            "16",
+            "--solve-empties",
+            "20",
+            "--solve-balance-parity",
+        )
+    assert built.value.kwargs["endgame_solve"].balance_parity is True
+
+    with pytest.raises(SystemExit):
+        run_main(
+            monkeypatch,
+            "--sims",
+            "16",
+            "--solve-empties",
+            "20",
+            "--solve-play-past",
+            "4",
+            "--solve-past-labels",
+            "outcome",
+        )
 
 
 def most_solves(cycles, advance_every, searches, empties, start_empties, play_past):

@@ -111,6 +111,10 @@ class AZResnetConfig:
             the activations inside the block again from it (gradient checkpointing, see `jax.checkpoint`):
             training takes much less memory, for about one more forward pass of compute. The
             results are the same up to float rounding. Inference is unchanged.
+        parity: add a learned per-channel bias scaled by the parity of the number of non-zero input
+            entries (+1 if odd, -1 if even) to the stem's output (before any post-activation ReLU).
+            Gives games where move or empty-square parity matters (e.g. Othello's last-move parity)
+            that global 1-bit feature directly without changing the input planes
     """
 
     policy_head_out_size: int
@@ -138,6 +142,7 @@ class AZResnetConfig:
     norm_groups: int = 8
     bn_momentum: float = 0.9
     remat: bool = False
+    parity: bool = False
 
 
 def conv(
@@ -942,6 +947,7 @@ class AZResnet(eqx.Module):
 
     stem_conv: eqx.nn.Conv2d
     stem_norm: Norm | None
+    parity_bias: jax.Array | None
     blocks: list[Block]
     final_norm: Norm | None
     heads: AlphaZeroHeads | PooledHeads
@@ -994,6 +1000,7 @@ class AZResnet(eqx.Module):
         self.stem_norm = (
             make_norm(channels, INPUT_STATS, 3) if stem_norm or not pre else None
         )
+        self.parity_bias = jnp.zeros((channels,)) if config.parity else None
 
         # residual blocks: the global pooling channels of each basic block, counting those inside
         # bottleneck blocks
@@ -1094,6 +1101,12 @@ class AZResnet(eqx.Module):
         # the convolutions compute in the inference dtype in inference mode (and so do the activations
         # between them), in the train dtype in training
         dtype = jnp.dtype(self.inference_dtype if self.inference else self.train_dtype)
+        # parity of the non-zero input count, computed before casting to dtype (-1 even, +1 odd)
+        parity = (
+            2.0 * (jnp.sum(x != 0, dtype=jnp.int32) & 1).astype(jnp.float32) - 1.0
+            if self.parity_bias is not None
+            else None
+        )
         # inputs are channels-last (and may be e.g. boolean), equinox convolutions are channels-first
         x = jnp.moveaxis(x, -1, 0).astype(dtype)
         # initial conv layer
@@ -1103,8 +1116,12 @@ class AZResnet(eqx.Module):
             x = x if self.inference else x.astype(jnp.float32)
         else:
             x, state = conv_norm(self.stem_conv, self.stem_norm, x, state, dtype)
+        if self.parity_bias is not None:
+            assert parity is not None
+            x = x + (parity * self.parity_bias).reshape(-1, 1, 1).astype(x.dtype)
+        if self.stem_norm is not None and self.final_norm is None:
             # the pre-activation trunk starts from the normalized stem as it is
-            x = x if self.final_norm is not None else jax.nn.relu(x)
+            x = jax.nn.relu(x)
 
         # residual blocks
         for block in self.blocks:

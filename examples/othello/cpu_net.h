@@ -182,8 +182,8 @@ struct Depthwise {
     std::vector<float, Aligned<float>> gate_w;  // (gates, channels)
     std::vector<float, Aligned<float>> gate_b;  // (64 gates): each square's gate_b in turn
     // the first block of a pre net: its gates' sums as a function of the discs (`fold_disc_gates`),
-    // (3, 64, gates), each of a square's 3 rows' patterns' sums as `stem_table`'s, then (gates)
-    // constants: the stem's bias's sums and gate_b
+    // (3, 64, gates), each of a square's 3 rows' patterns' sums as `stem_table`'s, then (2, gates)
+    // constants: the stem's bias's sums (for even then odd disc count) and gate_b
     std::vector<float, Aligned<float>> disc_gates;
     // the scan's weights by vectors of channels, (channels / V, 1 + 8 length, V): the square's own,
     // then each direction's, from 1 step to `length`
@@ -252,6 +252,9 @@ struct Net {
     int head_channels = 0;
     Conv stem;
     Norm stem_norm;
+    std::vector<float> parity_bias;  // (channels), empty unless the network adds disc-count parity
+    std::vector<float> stem_bias_parity[2];  // stem.bias -/+ parity_bias when stem_norm is NORM_NONE
+    Norm stem_norm_parity[2];  // stem_norm with c -/+ parity_bias when !pre and stem_norm is active
     std::vector<Block> blocks;
     Norm final_norm;
     // the heads' three 1x1 convolutions in one, to 3 * head_channels: policy, its pooled part, value
@@ -348,6 +351,7 @@ struct Scratch {
     // both by vectors of channels (see `scan_gates`), (2, channels / W, 64, W)
     std::vector<float, Aligned<float>> gates, gate_x;
     int patterns[10 * 8];  // `stem`'s rows' patterns of discs
+    int parity = 0;  // 0 if the board's disc count is even, 1 if odd
     explicit Scratch(const Net& n) {
         if (const char* what = too_big(n)) throw std::length_error(std::string("too big for net::forward: ") + what);
         int c = std::max(n.channels, 4), hidden = 0, most_gates = 0;
@@ -2157,9 +2161,10 @@ inline void gate_sums(const Depthwise& d, const float* x, int C, float* gates, f
 // patterns (`stem`'s `rows`) each look up G sums, added to the constants'. For SCAN_BLOCKED the trunk
 // `x` copied to `xb` as `gate_sums` does.
 template <int G>
-inline void disc_gate_sums(const Depthwise& d, const int* rows, const float* x, int C, float* gates, float* xb) {
+inline void disc_gate_sums(const Depthwise& d, const int* rows, int parity, const float* x, int C, float* gates,
+                           float* xb) {
     const float* table = d.disc_gates.data();
-    const float* constant = table + 3 * 64 * G;
+    const float* constant = table + (size_t)(3 * 64 + parity) * G;
     for (int sq = 0; sq < SQUARES; sq++) {
         const int y = sq / 8, x0 = sq % 8;
         const float* r0 = table + (size_t)rows[y * 8 + x0] * G;
@@ -2239,19 +2244,21 @@ inline void finish_gates(const Depthwise& d, int C, float* gates, float* g) {
 // `gates` the sums, (64, gates), and for SCAN_BLOCKED the trunk copied to `xb`; from the discs' rows'
 // patterns `rows` instead when `d` has `disc_gates`
 template <int G>
-inline void scan_gates_of(const Depthwise& d, const float* x, const int* rows, int C, float* gates, float* g, float* xb) {
+inline void scan_gates_of(const Depthwise& d, const float* x, const int* rows, int parity, int C, float* gates,
+                          float* g, float* xb) {
     if (d.disc_gates.empty()) gate_sums<G>(d, x, C, gates, xb);
-    else disc_gate_sums<G>(d, rows, x, C, gates, xb);
+    else disc_gate_sums<G>(d, rows, parity, x, C, gates, xb);
     finish_gates<G>(d, C, gates, g);
 }
 
-inline void scan_gates(const Depthwise& d, const float* x, const int* rows, int C, float* gates, float* g, float* xb) {
+inline void scan_gates(const Depthwise& d, const float* x, const int* rows, int parity, int C, float* gates, float* g,
+                       float* xb) {
     switch (d.gates) {
-        case 1: return scan_gates_of<1>(d, x, rows, C, gates, g, xb);
-        case 2: return scan_gates_of<2>(d, x, rows, C, gates, g, xb);
-        case 4: return scan_gates_of<4>(d, x, rows, C, gates, g, xb);
-        case 8: return scan_gates_of<8>(d, x, rows, C, gates, g, xb);
-        default: return scan_gates_of<16>(d, x, rows, C, gates, g, xb);
+        case 1: return scan_gates_of<1>(d, x, rows, parity, C, gates, g, xb);
+        case 2: return scan_gates_of<2>(d, x, rows, parity, C, gates, g, xb);
+        case 4: return scan_gates_of<4>(d, x, rows, parity, C, gates, g, xb);
+        case 8: return scan_gates_of<8>(d, x, rows, parity, C, gates, g, xb);
+        default: return scan_gates_of<16>(d, x, rows, parity, C, gates, g, xb);
     }
 }
 
@@ -2367,7 +2374,8 @@ inline void convnext_block(const Block& b, Scratch& s, float* x, int C) {
     alignas(64) float pooled[2 * MAX_POOLED], bias[MAX_WIDTH];
     const Quantizer quantize(b.expand);
     if (b.dw.scan) {
-        scan_gates(b.dw, x, s.patterns, C, s.gates.data(), s.gate_x.data(), s.gate_x.data() + (size_t)C * SQUARES);
+        scan_gates(b.dw, x, s.patterns, s.parity, C, s.gates.data(), s.gate_x.data(),
+                   s.gate_x.data() + (size_t)C * SQUARES);
         NET_STAGE("gates");
     }
     mix(b.dw, x, s.gate_x.data(), C, P, pooled, [&](int sq, int ch, F v) { quantize1(quantize, v, sq, ch, C, expand_in); });
@@ -2404,11 +2412,14 @@ inline void convnext_block(const Block& b, Scratch& s, float* x, int C) {
 // The stem's convolution of the board, `obs`, (2, 8, 8), its discs 0 or 1, to `out`, (64, c.cout): each
 // square's sums are those of its 3 rows of 3 squares' discs' weights, looked up (`stem_table`): the
 // integers the convolution summed directly would give, scaled as the other convolutions' are.
-inline void stem(const Conv& c, const float* obs, float* out, int* rows = nullptr) {
+inline void stem(const Conv& c, const float* obs, float* out, int* rows = nullptr,
+                 const std::vector<float>* bias_parity = nullptr, int* parity = nullptr) {
     // each side's discs, a bit a square
     uint64_t discs[2] = {0, 0};
     for (int p = 0; p < 2; p++)
         for (int sq = 0; sq < SQUARES; sq += W) discs[p] |= Lanes::bits(obs + p * SQUARES + sq) << sq;
+    const int odd = __builtin_popcountll(discs[0] ^ discs[1]) & 1;
+    if (parity) *parity = odd;
     // each square's 3 squares of its row, the one it's centred on: 6 bits as `stem_table` takes them;
     // and rows of none above and below the board
     int patterns[10][8] = {};
@@ -2420,7 +2431,7 @@ inline void stem(const Conv& c, const float* obs, float* out, int* rows = nullpt
     if (rows) std::memcpy(rows, patterns, sizeof(patterns));
     const int C = c.cout;
     const float* scale = c.scale.data();
-    const float* bias = c.bias.data();
+    const float* bias = (bias_parity && !bias_parity[odd].empty()) ? bias_parity[odd].data() : c.bias.data();
     const int16_t* table = c.table.data();
     for (int sq = 0; sq < SQUARES; sq++) {
         const int y = sq / 8, x = sq % 8;
@@ -2460,11 +2471,14 @@ inline void forward(const Net& n, Scratch& s, const float* obs, float* logits, f
     float* x = s.x.data();
     float* y = s.y.data();
     Activation* padded = s.padded.data();
-    stem(n.stem, obs, x, s.patterns);
+    stem(n.stem, obs, x, s.patterns, n.stem_bias_parity, &s.parity);
     NET_STAGE("stem");
     // what takes the trunk's output next: the next block's first convolution, or the heads'
     auto next = [&](size_t i) -> const Conv& { return i < n.blocks.size() ? n.blocks[i].conv1 : n.head; };
-    if (!n.pre) normalize_quantize(n.stem_norm, x, C, next(0), padded, x);
+    if (!n.pre) {
+        const Norm& sn = n.stem_norm_parity[s.parity].type != NORM_NONE ? n.stem_norm_parity[s.parity] : n.stem_norm;
+        normalize_quantize(sn, x, C, next(0), padded, x);
+    }
     NET_STAGE("stem norm");
     for (size_t i = 0; i < n.blocks.size(); i++) {
         const Block& b = n.blocks[i];
@@ -2542,7 +2556,7 @@ inline void fold_disc_gates(Net& n) {
     Depthwise& d = n.blocks[0].dw;
     if (!d.scan) return;
     const int C = n.channels, G = d.gates;
-    d.disc_gates.assign((size_t)(3 * 64 + 1) * G, 0);
+    d.disc_gates.assign((size_t)(3 * 64 + 2) * G, 0);
     for (int o = 0; o < G; o++) {
         const float* w = d.gate_w.data() + (size_t)o * C;
         for (int dy = 0; dy < 3; dy++)
@@ -2552,10 +2566,40 @@ inline void fold_disc_gates(Net& n) {
                     sum += (double)w[c] * n.stem.scale[c] * n.stem.table[((size_t)dy * 64 + pattern) * C + c];
                 d.disc_gates[((size_t)dy * 64 + pattern) * G + o] = (float)sum;
             }
-        double sum = d.gate_b[o];
-        for (int c = 0; c < C; c++) sum += (double)w[c] * n.stem.bias[c];
-        d.disc_gates[(size_t)3 * 64 * G + o] = (float)sum;
+        for (int p = 0; p < 2; p++) {
+            const float* stem_bias =
+                n.stem_bias_parity[p].empty() ? n.stem.bias.data() : n.stem_bias_parity[p].data();
+            double sum = d.gate_b[o];
+            for (int c = 0; c < C; c++) sum += (double)w[c] * stem_bias[c];
+            d.disc_gates[(size_t)(3 * 64 + p) * G + o] = (float)sum;
+        }
     }
+}
+
+// Precomputes the even/odd stem biases (or stem_norm offsets when !pre and stem_norm is active) from
+// `n.parity_bias`, and re-folds block 0's `disc_gates`.
+inline void update_stem_parity(Net& n) {
+    n.stem_bias_parity[0].clear();
+    n.stem_bias_parity[1].clear();
+    n.stem_norm_parity[0] = Norm{};
+    n.stem_norm_parity[1] = Norm{};
+    if (!n.parity_bias.empty()) {
+        const int C = n.channels;
+        if (n.stem_norm.type == NORM_NONE && (int)n.stem.bias.size() == C) {
+            for (int p = 0; p < 2; p++) {
+                const float sign = p ? 1.0f : -1.0f;
+                n.stem_bias_parity[p].resize(C);
+                for (int c = 0; c < C; c++) n.stem_bias_parity[p][c] = n.stem.bias[c] + sign * n.parity_bias[c];
+            }
+        } else if (!n.pre && n.stem_norm.type != NORM_NONE && (int)n.stem_norm.c.size() == C) {
+            for (int p = 0; p < 2; p++) {
+                const float sign = p ? 1.0f : -1.0f;
+                n.stem_norm_parity[p] = n.stem_norm;
+                for (int c = 0; c < C; c++) n.stem_norm_parity[p].c[c] = n.stem_norm.c[c] + sign * n.parity_bias[c];
+            }
+        }
+    }
+    fold_disc_gates(n);
 }
 
 inline void pack(Conv& c, const int8_t* q, bool head = true) {
