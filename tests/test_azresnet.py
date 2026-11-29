@@ -87,13 +87,9 @@ def make_net(inference_dtype="float32", train_dtype="float32"):
 
 def batch_norms(net: AZResnet) -> list[eqx.nn.BatchNorm]:
     assert isinstance(net.heads, AlphaZeroHeads)
-    norms = [net.stem_norm, net.heads.policy_norm, net.heads.value_norm] + [
-        norm
-        for block in net.blocks
-        if isinstance(block, ResidualBlock)
-        for norm in (block.norm1, block.norm2)
+    return [net.stem_norm, net.heads.policy_norm, net.heads.value_norm] + [
+        norm for block in net.blocks for norm in (block.norm1, block.norm2)
     ]
-    return [norm for norm in norms if isinstance(norm, eqx.nn.BatchNorm)]
 
 
 def observations(rng: np.random.Generator, batch_size=4):
@@ -109,7 +105,6 @@ def unfolded(net: AZResnet, state, x):
     x = jnp.moveaxis(x, -1, 0).astype(jnp.float32)
     x = jax.nn.relu(conv_bn(net.stem_conv, net.stem_norm, x))
     for block in net.blocks:
-        assert isinstance(block, ResidualBlock)
         y = jax.nn.relu(conv_bn(block.conv1, block.norm1, x))
         x = jax.nn.relu(x + conv_bn(block.conv2, block.norm2, y))
     heads = net.heads
@@ -291,9 +286,9 @@ def test_inference_matches_training_on_the_batch_a_variant_trained_on(
 
 
 @pytest.mark.parametrize("pool_channels, reaches", [(0, False), (2, True)])
-def test_global_pooling_carries_information_across_the_board(pool_channels, reaches):
-    # a basic block's two 3x3 convolutions reach two squares away; with global pooling a change
-    # in one corner of a 7x7 board reaches the opposite corner
+def test_global_pooling_carries_information_across_the_input(pool_channels, reaches):
+    # a block's two 3x3 convolutions reach two locations away; with global pooling a change
+    # in one corner of a 7x7 input reaches the opposite corner
     block, state = eqx.nn.make_with_state(ResidualBlock)(
         6,
         pool_channels,
