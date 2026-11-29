@@ -802,11 +802,11 @@ def search_until_done(search, env):
     [
         {},
         # key 3 draws a fast search, key 10 a full one
-        {"pcr_fast_playout_prob": 0.5, "pcr_fast_playout_sims": 2, "key": 10},
-        {"pcr_fast_playout_prob": 0.5, "pcr_fast_playout_sims": 2},
+        {"pcr_fast_prob": 0.5, "pcr_fast_iterations": 2, "key": 10},
+        {"pcr_fast_prob": 0.5, "pcr_fast_iterations": 2},
         {
-            "pcr_fast_playout_prob": 0.5,
-            "pcr_fast_playout_sims": 2,
+            "pcr_fast_prob": 0.5,
+            "pcr_fast_iterations": 2,
             "traversal_steps": 3,
             "prior_temperature": 2.0,
         },
@@ -833,7 +833,7 @@ def test_a_search_a_cycle_at_a_time_is_evaluate(env, reused, budget):
         else search.init(template_embedding=root_state)
     )
     assert search.search_cycles() == 7
-    if "pcr_fast_playout_prob" in budget:
+    if "pcr_fast_prob" in budget:
         # the key draws the kind of search the test is named for
         fast = bool(search.start_search(key, tree).fast)
         assert fast == (key[-1] == 3)
@@ -900,8 +900,8 @@ def test_batched_cycles_match_each_trees_cycle_alone(env):
 # every option on
 ALL_OPTIONS: dict[str, Any] = {
     **NOISE,
-    "pcr_fast_playout_prob": 0.5,
-    "pcr_fast_playout_sims": 2,
+    "pcr_fast_prob": 0.5,
+    "pcr_fast_iterations": 2,
     "traversal_steps": 3,
     "prior_temperature": 2.0,
 }
@@ -1036,17 +1036,17 @@ def test_searches_in_a_tree_too_small_for_them(make_search, ttt):
 # playout cap randomization
 
 
-def capped(pcr_fast_playout_prob=0.75, pcr_fast_playout_sims: int | None = 2, **kwargs):
+def capped(pcr_fast_prob=0.75, pcr_fast_iterations: int | None = 2, **kwargs):
     return make_mcts(
         num_iterations=kwargs.pop("num_iterations", 5),
-        pcr_fast_playout_prob=pcr_fast_playout_prob,
-        pcr_fast_playout_sims=pcr_fast_playout_sims,
+        pcr_fast_prob=pcr_fast_prob,
+        pcr_fast_iterations=pcr_fast_iterations,
         **kwargs,
     )
 
 
 def test_a_playout_cap_draws_a_fast_search_with_its_probability(env):
-    search = capped(pcr_fast_playout_prob=0.75)
+    search = capped(pcr_fast_prob=0.75)
     root_state, _ = env.init_fn(jax.random.PRNGKey(0))
     tree = search.init(template_embedding=root_state)
     keys = jax.random.split(jax.random.PRNGKey(0), 4000)
@@ -1079,7 +1079,7 @@ def test_without_a_playout_cap_starting_a_search_draws_the_same_noise(env):
 
 @pytest.mark.parametrize("fast, done_from", [(False, 6), (True, 3)])
 def test_a_fast_search_is_done_after_its_own_iterations(env, fast, done_from):
-    search = capped(num_iterations=5, pcr_fast_playout_sims=2)
+    search = capped(num_iterations=5, pcr_fast_iterations=2)
     tree = replace(build_tree(search, env, SHAPES[0]), fast=jnp.array(fast))
 
     done = [bool(search.search_done(tree, jnp.array(c))) for c in range(8)]
@@ -1096,7 +1096,7 @@ def test_only_full_searches_roots_take_noise(fixed_length_env):
         num_actions=4,
         logits=logits,
         dirichlet_epsilon=0.5,
-        pcr_fast_playout_prob=0.5,
+        pcr_fast_prob=0.5,
     )
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = search.start_search(
@@ -1124,24 +1124,18 @@ def test_only_full_searches_make_training_positions(env):
 
 
 def test_fast_searches_take_a_quarter_of_the_iterations_by_default():
-    assert (
-        make_mcts(num_iterations=128, pcr_fast_playout_prob=0.75).pcr_fast_playout_sims
-        == 32
-    )
-    assert (
-        make_mcts(num_iterations=6, pcr_fast_playout_prob=0.5).pcr_fast_playout_sims
-        == 1
-    )
+    assert make_mcts(num_iterations=128, pcr_fast_prob=0.75).pcr_fast_iterations == 32
+    assert make_mcts(num_iterations=6, pcr_fast_prob=0.5).pcr_fast_iterations == 1
 
 
 @pytest.mark.parametrize(
-    "probability, sims", [(-0.5, 2), (1.0, 2), (0.5, 0), (0.5, 5), (0.5, None)]
+    "probability, fast", [(-0.5, 2), (1.0, 2), (0.5, 0), (0.5, 5), (0.5, None)]
 )
-def test_a_playout_cap_must_be_a_probability_and_fewer_iterations(probability, sims):
+def test_a_playout_cap_must_be_a_probability_and_fewer_iterations(probability, fast):
     # (by default, a quarter of 3 iterations: 0)
     with pytest.raises(AssertionError):
         capped(
-            num_iterations=5 if sims is not None else 3,
-            pcr_fast_playout_prob=probability,
-            pcr_fast_playout_sims=sims,
+            num_iterations=5 if fast is not None else 3,
+            pcr_fast_prob=probability,
+            pcr_fast_iterations=fast,
         )

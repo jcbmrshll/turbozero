@@ -41,8 +41,8 @@ class MCTS(Evaluator):
         persist_tree: bool = True,
         dirichlet_alpha: float = 0.3,
         dirichlet_epsilon: float = 0.0,
-        pcr_fast_playout_prob: float = 0.0,
-        pcr_fast_playout_sims: int | None = None,
+        pcr_fast_prob: float = 0.0,
+        pcr_fast_iterations: int | None = None,
         traversal_steps: int = 8,
         prior_temperature: float = 1.0,
     ):
@@ -69,15 +69,15 @@ class MCTS(Evaluator):
                 0.03 in Go
             dirichlet_epsilon: the share of the root's prior that is the noise,
                 0 for none (AlphaZero: 0.25)
-            pcr_fast_playout_prob: KataGo's playout cap randomization
+            pcr_fast_prob: KataGo's playout cap randomization
                 (https://arxiv.org/abs/1902.10565, section 3.1): the share of
-                searches that are fast ones, of `pcr_fast_playout_sims`
-                iterations rather than `num_iterations`, whose roots take no
-                noise and whose positions don't get trained on. For the same
+                searches that are fast ones, of `pcr_fast_iterations` rather
+                than `num_iterations` iterations, whose roots take no noise and
+                whose positions don't get trained on. For the same
                 compute self-play then plays more moves, producing less
                 correlated value targets, while the policy learns only from
                 full searches. 0 for none (KataGo: 0.75)
-            pcr_fast_playout_sims: the iterations of a fast search, by default
+            pcr_fast_iterations: the iterations of a fast search, by default
                 `num_iterations` // 4
             traversal_steps: the steps down the tree a traversal takes between
                 checks for its leaf. The search is bit-identical whatever the
@@ -91,11 +91,11 @@ class MCTS(Evaluator):
                 so the search tries more of the actions the network rates low;
                 root noise is mixed into the flattened prior
         """
-        if pcr_fast_playout_sims is None:
-            pcr_fast_playout_sims = num_iterations // 4
-        assert 0 <= pcr_fast_playout_prob < 1
-        if pcr_fast_playout_prob > 0:
-            assert 0 < pcr_fast_playout_sims < num_iterations
+        if pcr_fast_iterations is None:
+            pcr_fast_iterations = num_iterations // 4
+        assert 0 <= pcr_fast_prob < 1
+        if pcr_fast_prob > 0:
+            assert 0 < pcr_fast_iterations < num_iterations
         assert traversal_steps >= 1
         assert prior_temperature > 0
         super().__init__(discount=discount)
@@ -108,8 +108,8 @@ class MCTS(Evaluator):
         self.persist_tree = persist_tree
         self.dirichlet_alpha = dirichlet_alpha
         self.dirichlet_epsilon = dirichlet_epsilon
-        self.pcr_fast_playout_prob = pcr_fast_playout_prob
-        self.pcr_fast_playout_sims = pcr_fast_playout_sims
+        self.pcr_fast_prob = pcr_fast_prob
+        self.pcr_fast_iterations = pcr_fast_iterations
         self.traversal_steps = traversal_steps
         self.prior_temperature = prior_temperature
 
@@ -125,8 +125,8 @@ class MCTS(Evaluator):
             "persist_tree": self.persist_tree,
             "dirichlet_alpha": self.dirichlet_alpha,
             "dirichlet_epsilon": self.dirichlet_epsilon,
-            "pcr_fast_playout_prob": self.pcr_fast_playout_prob,
-            "pcr_fast_playout_sims": self.pcr_fast_playout_sims,
+            "pcr_fast_prob": self.pcr_fast_prob,
+            "pcr_fast_iterations": self.pcr_fast_iterations,
             "traversal_steps": self.traversal_steps,
             "prior_temperature": self.prior_temperature,
         }
@@ -157,7 +157,7 @@ class MCTS(Evaluator):
             # a fast search's iterations past its own change nothing (it has
             # run the root's evaluation and `i` iterations, `i` + 1 cycles)
             write = True
-            if self.pcr_fast_playout_prob > 0:
+            if self.pcr_fast_prob > 0:
                 write = ~self.search_done(tree, i + 1)
             return self.expand(tree, leaf, policy_logits, value, write=write), None
 
@@ -176,17 +176,17 @@ class MCTS(Evaluator):
     def search_done(self, state: MCTSTree, cycles: jax.Array) -> jax.Array:
         """Returns whether the search in `state` is done after `cycles` cycles:
         once it has evaluated the root and run `num_iterations` iterations, or
-        `pcr_fast_playout_sims` if it's a fast one (see
-        `pcr_fast_playout_prob`).
+        `pcr_fast_iterations` if it's a fast one (see
+        `pcr_fast_prob`).
         """
         iterations = jnp.where(
-            state.fast, self.pcr_fast_playout_sims, self.num_iterations
+            state.fast, self.pcr_fast_iterations, self.num_iterations
         )
         return cycles >= iterations + 1
 
     def trains_on(self, state: MCTSTree) -> jax.Array:
         """Returns whether self-play trains on the position searched in `state`:
-        unless the search is a fast one (see `pcr_fast_playout_prob`).
+        unless the search is a fast one (see `pcr_fast_prob`).
         """
         return ~state.fast
 
@@ -196,7 +196,7 @@ class MCTS(Evaluator):
         """Draws the root's noise for a new search and stores it in the tree:
         log-Gamma(`dirichlet_alpha`) draws, one per action, which `expand_root`
         turns into a Dirichlet sample over the legal actions (zeros without
-        noise). With `pcr_fast_playout_prob` above 0, also draws whether the
+        noise). With `pcr_fast_prob` above 0, also draws whether the
         search is a fast one.
 
         Done once per search, before its cycles, rather than in `search_cycle`:
@@ -219,9 +219,9 @@ class MCTS(Evaluator):
                 noise_key, self.dirichlet_alpha, shape, method="approximate"
             )
         state = replace(state, root_noise=jnp.where(active, noise, state.root_noise))
-        if self.pcr_fast_playout_prob == 0:
+        if self.pcr_fast_prob == 0:
             return state
-        fast = jax.random.bernoulli(fast_key, self.pcr_fast_playout_prob)
+        fast = jax.random.bernoulli(fast_key, self.pcr_fast_prob)
         return replace(state, fast=jnp.where(active, fast, state.fast))
 
     def search_cycle(
@@ -345,7 +345,7 @@ class MCTS(Evaluator):
             # fast searches' roots take no noise. The barrier keeps XLA from
             # fusing the mix into the select, which it does differently in
             # `evaluate` and in a search a cycle at a time, rounding differently
-            if self.pcr_fast_playout_prob > 0:
+            if self.pcr_fast_prob > 0:
                 mixed = jnp.where(tree.fast, prior, jax.lax.optimization_barrier(mixed))
             prior = mixed
         node = tree.data_at(tree.ROOT_INDEX)

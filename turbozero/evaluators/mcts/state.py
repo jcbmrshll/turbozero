@@ -24,7 +24,7 @@ class MCTSNode:
 class MCTSTree(Tree[MCTSNode]):
     """A search tree, with the noise its root's prior takes (e.g. AlphaZero's
     Dirichlet noise), and whether the search is a fast one (see MCTS's
-    `pcr_fast_playout_prob`), both drawn once when the search starts.
+    `pcr_fast_prob`), both drawn once when the search starts.
     """
 
     root_noise: jax.Array  # (F,)
