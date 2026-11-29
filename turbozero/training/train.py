@@ -133,11 +133,9 @@ class Trainer:
         self.collection_steps_per_epoch = collection_steps_per_epoch
         self.memory_buffer = memory_buffer
         self.evaluator = evaluator
-        if advance_every is not None and advance_every < 1:
-            raise ValueError(f"advance_every must be positive, got {advance_every}")
+        assert advance_every is None or advance_every >= 1
         self.advance_every = advance_every
-        if moves_at_once < 1:
-            raise ValueError(f"moves_at_once must be positive, got {moves_at_once}")
+        assert moves_at_once >= 1
         self.moves_at_once = moves_at_once
         self.exploration = exploration
         self.episode_metrics_fn = episode_metrics_fn
