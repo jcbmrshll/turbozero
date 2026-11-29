@@ -199,9 +199,9 @@ alike):
 Try `--remat` first, since it doesn't change training; `--grad-accum` is for
 networks too big even with it.
 
-### Picking `--envs` and `--advance-every`
+### Picking `--envs`, `--advance-every` and `--traversal-steps`
 
-`tune_selfplay.py` picks the two for the fastest run of a configuration, in under a minute: it
+`tune_selfplay.py` picks the three for the fastest run of a configuration: it
 takes train.py's arguments (and `--ckpt`, the network to play with: a trained network's trees
 are deeper than a new one's).
 
@@ -212,7 +212,10 @@ Self-play is chunks of `--advance-every` search cycles, each followed by an adva
 plays the moves whose searches are done, so it times those alone: at each environment count
 (1024, 2048 and 4096 by default, `--env-counts`), a few calls of the loop at a few
 advance_every give a cycle's time, an advance's and each 32 moves' it plays; a model of when
-moves finish (a search starts only at an advance) then gives the fastest advance_every. Counts
+moves finish (a search starts only at an advance) then gives the fastest advance_every. Each
+count's loop is compiled at each of a few `--traversal-steps` (4, 8 and 16 by default,
+`--traversal-step-counts`), whose best moves with the network and the trees' depth; the search
+is the same at any, so a count's programs take turns on one state. Counts
 whose estimated peak memory doesn't fit are left out: the collection state from its shapes,
 then the largest of training's, self-play's and the headroom probe's temporaries, from their
 compiled programs.
@@ -226,9 +229,11 @@ replay buffer positions and held-out share, so training's steps, reuse and weigh
 the same; games then take more epochs each. A saved state forks into another count only with
 `--init-without-buffers`, so it's for new runs.
 
-On the RTX 5080 (scan 9x64 at 64 sims, playout cap 0.25:16), it took about 20-30 s with its
-compilation cache warm and 35-50 s cold. Its self-play predictions (with `--solve-empties
-off`) came within 3% of `bench_selfplay.py`'s measurements:
+On the RTX 5080 (scan 9x64 at 512 sims, playout cap 0.25:128), it took 67 s with its
+compilation cache warm and 89 s cold. There, and at 64 sims (0.25:16), traversal steps 4 and 8
+tied within the timings' noise at every count and 16 was 1-2% slower. Timing one traversal
+steps count at 64 sims, its self-play predictions (with `--solve-empties off`) came within 3% of
+`bench_selfplay.py`'s measurements:
 
 | envs | advance every | measured moves/s | predicted |
 |---|---|---|---|
