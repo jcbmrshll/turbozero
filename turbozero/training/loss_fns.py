@@ -13,13 +13,16 @@ def az_default_loss_fn(
     nn: Any,
     nn_state: eqx.nn.State | None,
     experience: BaseExperience,
+    value_weight: float = 1.0,
 ) -> tuple[jax.Array, tuple[dict, eqx.nn.State | None]]:
     """Computes AlphaZero's loss on a batch: the cross-entropy of the
-    network's policy against the search's policy target, plus the squared
-    error of its value against the episode's outcome for the player to move,
-    unweighted as in AlphaZero's paper.
+    network's policy against the search's policy target, plus `value_weight`
+    times the mean squared error of its value against the episode's outcome
+    for the player to move. The default of 1 is AlphaZero's paper's.
     The metrics and the network's new state come back as the auxiliary output
-    `eqx.filter_value_and_grad(..., has_aux=True)` expects.
+    `eqx.filter_value_and_grad(..., has_aux=True)` expects; `value_loss` is
+    the unweighted squared error. Bind `value_weight` with `functools.partial`
+    to change it.
 
     Illegal actions are masked out of the policy before its softmax. The
     metrics split the policy loss into the targets' entropy, which no network
@@ -44,4 +47,4 @@ def az_default_loss_fn(
         "policy_target_entropy": target_entropy,
         "policy_kl": policy_loss - target_entropy,
     }
-    return policy_loss + value_loss, (metrics, nn_state)
+    return policy_loss + value_weight * value_loss, (metrics, nn_state)

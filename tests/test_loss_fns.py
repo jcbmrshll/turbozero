@@ -131,6 +131,19 @@ def test_the_loss_is_the_policy_loss_plus_the_value_loss():
     )
 
 
+def test_value_weight_scales_the_value_loss_in_the_loss_only():
+    batch, logits, value = two_positions()
+    net = OutputAsParams(logits, value)
+    _, (unweighted, _) = az_default_loss_fn(net, None, batch)
+
+    loss, (metrics, _) = az_default_loss_fn(net, None, batch, value_weight=0.25)
+
+    np.testing.assert_allclose(
+        loss, metrics["policy_loss"] + 0.25 * metrics["value_loss"], rtol=1e-6
+    )
+    assert metrics == unweighted
+
+
 def test_network_state_comes_back_updated():
     batch, logits, value = two_positions()
     net, nn_state = eqx.nn.make_with_state(CountingCalls)(logits, value)
