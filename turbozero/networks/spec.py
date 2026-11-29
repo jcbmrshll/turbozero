@@ -9,14 +9,12 @@ import equinox as eqx
 import jax
 
 from turbozero.networks.azresnet import AZResnet, AZResnetConfig
-from turbozero.networks.transformer import BoardTransformer, BoardTransformerConfig
 
-NetworkConfig = AZResnetConfig | BoardTransformerConfig
+NetworkConfig = AZResnetConfig
 
 # each kind of network: its module, its configuration, and the fields a spec's DEPTHxWIDTH sets
 KINDS: dict[str, tuple[type[Any], type[Any], str, str]] = {
     "resnet": (AZResnet, AZResnetConfig, "num_blocks", "num_channels"),
-    "transformer": (BoardTransformer, BoardTransformerConfig, "num_layers", "dim"),
 }
 
 
@@ -46,9 +44,6 @@ def network_config(
     ,FIELD=VALUE. For example
     - "resnet:10x128": AlphaZero's ResNet (see `AZResnetConfig`), 10 blocks of 128 channels
     - "resnet:10x128,pool_every=3,heads=pooled": with KataGo's global pooling
-    - "resnet:12x192,block=bottleneck": of KataGo's bottleneck blocks
-    - "transformer:8x256,num_heads=8,ffn_dim=256": a transformer (see `BoardTransformerConfig`),
-      8 layers of width 256
 
     Args:
         spec: the spec
