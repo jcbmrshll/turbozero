@@ -440,12 +440,13 @@ class MCTS(Evaluator):
         value up to the root.
 
         The new node's prior is the `prior` of `policy_logits`, and its value
-        is `value`, or the reward if the leaf is terminal. A terminal node
-        already in the tree is visited again instead.
-        In a full tree the new node replaces an evicted leaf; if there's none to
-        evict, nothing changes. Then every node from the parent up to the root
-        gets one more visit and the value, negated (or discounted) once per
-        level. Does nothing if `write` is False.
+        is `value`, or the reward if the leaf is terminal. If the action leads
+        to a terminal node already in the tree, no node is added: that node gets
+        one more visit, valued at the game's outcome. In a full tree the new
+        node replaces an evicted leaf; if there's none to evict, nothing
+        changes. Then every node from the parent up to the root gets one more
+        visit and the value, negated (or discounted) once per level. Does
+        nothing if `write` is False.
         """
         parent, action, embedding, metadata = leaf
         player_reward = metadata.rewards[metadata.cur_player_id]
