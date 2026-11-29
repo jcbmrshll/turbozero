@@ -651,8 +651,8 @@ class KeyRecordingMCTS(MCTS):
 
 
 def test_evaluate_gives_every_consumer_an_independent_key(env):
-    # no unroll: unrolled descents past a traversal's leaf select again, with repeated keys,
-    # but their choices are discarded
+    # no unroll: with one, the levels a traversal descends past its leaf select again, with
+    # repeated keys, but their choices are discarded
     search = KeyRecordingMCTS(
         branching_factor=3, max_nodes=8, num_iterations=4, traversal_unroll=1
     )
@@ -749,7 +749,7 @@ def test_iterations_do_not_depend_on_the_trees_capacity(env):
 
 @pytest.mark.parametrize("traversal_unroll", [2, 3, 8])
 def test_iterations_do_not_depend_on_the_traversals_unroll(env, traversal_unroll):
-    # batched, the trees' traversals end at different depths, and descents past a traversal's
+    # batched, the trees' traversals end at different depths, and descending past a traversal's
     # leaf (to the next check, or until the deepest in the batch is done) must change nothing
     trees = [build_tree(make_mcts(max_nodes=16), env, nodes) for nodes in SHAPES]
     trees = jax.tree.map(lambda *x: jnp.stack(x), *trees)
