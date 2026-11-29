@@ -644,10 +644,10 @@ class KeyRecordingMCTS(MCTS):
 
 
 def test_evaluate_gives_every_consumer_an_independent_key(env):
-    # one step a check: the steps past a traversal's leaf select again, with repeated keys, but
-    # their choices are discarded
+    # no unroll: unrolled descents past a traversal's leaf select again, with repeated keys,
+    # but their choices are discarded
     search = KeyRecordingMCTS(
-        branching_factor=3, max_nodes=8, num_iterations=4, traversal_steps=1
+        branching_factor=3, max_nodes=8, num_iterations=4, traversal_unroll=1
     )
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = search.init(template_embedding=state)
@@ -740,12 +740,10 @@ def test_iterations_do_not_depend_on_the_trees_capacity(env):
             np.testing.assert_array_equal(x, y[: a.capacity])
 
 
-@pytest.mark.parametrize("traversal_steps", [2, 3, 8])
-def test_iterations_do_not_depend_on_the_traversals_steps_between_checks(
-    env, traversal_steps
-):
-    # batched, the trees' traversals end at different depths, and steps past a traversal's leaf
-    # (to the next check, or until the deepest in the batch is done) must change nothing
+@pytest.mark.parametrize("traversal_unroll", [2, 3, 8])
+def test_iterations_do_not_depend_on_the_traversals_unroll(env, traversal_unroll):
+    # batched, the trees' traversals end at different depths, and descents past a traversal's
+    # leaf (to the next check, or until the deepest in the batch is done) must change nothing
     trees = [build_tree(make_mcts(max_nodes=16), env, nodes) for nodes in SHAPES]
     trees = jax.tree.map(lambda *x: jnp.stack(x), *trees)
     keys = jax.random.split(jax.random.PRNGKey(0), len(SHAPES))
@@ -759,16 +757,16 @@ def test_iterations_do_not_depend_on_the_traversals_steps_between_checks(
             make_mcts(
                 max_nodes=16,
                 leaf_eval_fn=varying_eval_fn,
-                traversal_steps=traversal_steps,
+                traversal_unroll=traversal_unroll,
             )
         ),
-        run(make_mcts(max_nodes=16, leaf_eval_fn=varying_eval_fn, traversal_steps=1)),
+        run(make_mcts(max_nodes=16, leaf_eval_fn=varying_eval_fn, traversal_unroll=1)),
     )
 
 
-def test_traversal_steps_is_at_least_1():
+def test_traversal_unroll_is_at_least_1():
     with pytest.raises(AssertionError):
-        make_mcts(traversal_steps=0)
+        make_mcts(traversal_unroll=0)
 
 
 # a search a cycle at a time, as self-play runs it
@@ -807,7 +805,7 @@ def search_until_done(search, env):
         {
             "pcr_fast_prob": 0.5,
             "pcr_fast_iterations": 2,
-            "traversal_steps": 3,
+            "traversal_unroll": 3,
             "prior_temperature": 2.0,
         },
     ],
@@ -902,7 +900,7 @@ ALL_OPTIONS: dict[str, Any] = {
     **NOISE,
     "pcr_fast_prob": 0.5,
     "pcr_fast_iterations": 2,
-    "traversal_steps": 3,
+    "traversal_unroll": 3,
     "prior_temperature": 2.0,
 }
 

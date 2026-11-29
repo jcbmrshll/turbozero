@@ -43,7 +43,7 @@ class MCTS(Evaluator):
         dirichlet_epsilon: float = 0.0,
         pcr_fast_prob: float = 0.0,
         pcr_fast_iterations: int | None = None,
-        traversal_steps: int = 8,
+        traversal_unroll: int = 8,
         prior_temperature: float = 1.0,
     ):
         """
@@ -79,11 +79,12 @@ class MCTS(Evaluator):
                 full searches. 0 for none (KataGo: 0.75)
             pcr_fast_iterations: the iterations of a fast search, by default
                 `num_iterations` // 4
-            traversal_steps: the steps down the tree a traversal takes between
-                checks for its leaf. The search is bit-identical whatever the
-                number, but on GPU each check waits on the host, and under vmap
-                every traversal steps until the deepest in the batch is done:
-                more steps a check wait less and compute more. The fastest needs
+            traversal_unroll: how many times a traversal descends a level of
+                the tree between checks for its leaf (the traversal loop's
+                unroll). The search is bit-identical whatever the number, but
+                on GPU each check waits on the host, and under vmap every
+                traversal goes on until the deepest in the batch is done: a
+                larger unroll waits less and computes more. The fastest needs
                 tuning run to run
             prior_temperature: every node's prior is the softmax of
                 `leaf_eval_fn`'s policy logits divided by this (Leela Chess
@@ -96,7 +97,7 @@ class MCTS(Evaluator):
         assert 0 <= pcr_fast_prob < 1
         if pcr_fast_prob > 0:
             assert 0 < pcr_fast_iterations < num_iterations
-        assert traversal_steps >= 1
+        assert traversal_unroll >= 1
         assert prior_temperature > 0
         super().__init__(discount=discount)
         self.leaf_eval_fn = leaf_eval_fn
@@ -110,7 +111,7 @@ class MCTS(Evaluator):
         self.dirichlet_epsilon = dirichlet_epsilon
         self.pcr_fast_prob = pcr_fast_prob
         self.pcr_fast_iterations = pcr_fast_iterations
-        self.traversal_steps = traversal_steps
+        self.traversal_unroll = traversal_unroll
         self.prior_temperature = prior_temperature
 
     def get_config(self) -> dict:
@@ -127,7 +128,7 @@ class MCTS(Evaluator):
             "dirichlet_epsilon": self.dirichlet_epsilon,
             "pcr_fast_prob": self.pcr_fast_prob,
             "pcr_fast_iterations": self.pcr_fast_iterations,
-            "traversal_steps": self.traversal_steps,
+            "traversal_unroll": self.traversal_unroll,
             "prior_temperature": self.prior_temperature,
         }
 
@@ -382,7 +383,7 @@ class MCTS(Evaluator):
 
         # keep going while the chosen action leads to an existing child that
         # isn't terminal
-        def descend(state: tuple[jax.Array, jax.Array]) -> jax.Array:
+        def can_descend(state: tuple[jax.Array, jax.Array]) -> jax.Array:
             parent, action = state
             child = tree.edge_map[parent, action]
             return tree.is_edge(parent, action) & ~tree.data_at(child).terminated
@@ -393,21 +394,26 @@ class MCTS(Evaluator):
             node_key = jax.random.fold_in(key, index)
             return self.action_selector(node_key, tree, index, self.discount)
 
-        def step(state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+        def descend_once(
+            state: tuple[jax.Array, jax.Array],
+        ) -> tuple[jax.Array, jax.Array]:
             child = tree.edge_map[state[0], state[1]]
             return child, select(child)
 
-        # `traversal_steps` steps a check (see `__init__`): the check holds for
-        # the first, and the others stay put once the traversal is at its leaf
-        def steps(state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
-            state = step(state)
-            for _ in range(self.traversal_steps - 1):
-                down = descend(state)
-                state = jax.tree.map(partial(jnp.where, down), step(state), state)
+        # `traversal_unroll` descents a check (see `__init__`): the check holds
+        # for the first, and the others stay put once the traversal is at its
+        # leaf
+        def unrolled(state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+            state = descend_once(state)
+            for _ in range(self.traversal_unroll - 1):
+                down = can_descend(state)
+                state = jax.tree.map(
+                    partial(jnp.where, down), descend_once(state), state
+                )
             return state
 
         root = jnp.asarray(tree.ROOT_INDEX)
-        parent, action = jax.lax.while_loop(descend, steps, (root, select(root)))
+        parent, action = jax.lax.while_loop(can_descend, unrolled, (root, select(root)))
         embedding, metadata = env_step_fn(tree.data_at(parent).embedding, action)
         return parent, action, embedding, metadata
 
