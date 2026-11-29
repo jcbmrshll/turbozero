@@ -177,9 +177,8 @@ def make_parser() -> argparse.ArgumentParser:
         type=int,
         default=1024,
         help="self-play environments: games played at once, each with --buffer positions of "
-        "replay memory. On an L40S, 2048 played about 29%% more moves a second than 1024 "
-        "(scan 11x64), 4096 fewer again. A saved state forks into another count only with "
-        "--init-without-buffers",
+        "replay memory (tune_selfplay.py picks the fastest that fits). A saved state forks "
+        "into another count only with --init-without-buffers",
     )
     parser.add_argument(
         "--sims", type=int, default=128, help="MCTS iterations per self-play move"
@@ -206,7 +205,7 @@ def make_parser() -> argparse.ArgumentParser:
         default=None,
         help="self-play cycles between plays of the moves whose searches are done (a search "
         "done in between goes on until then): by default a whole search's, or 5 with "
-        "--playout-cap",
+        "--playout-cap (tune_selfplay.py picks the fastest)",
     )
     parser.add_argument(
         "--playout-cap",
@@ -609,6 +608,12 @@ def headroom_budgets(multiples: list[float], sims: int) -> dict[str, int]:
     return {f"x{m:g}".replace(".", "p"): round(m * sims) for m in multiples}
 
 
+def headroom_batch(sims: int) -> int:
+    """Sizes the headroom probe's batch at budget `sims`: positions searched at once, their trees
+    about 2^20 nodes at most."""
+    return max(64, min(1024, (1 << 20) // (sims + 1)))
+
+
 def headroom_validator(
     engine_set: EngineSet, network, settings: dict, args: argparse.Namespace
 ) -> SearchTargetValidator:
@@ -641,17 +646,28 @@ def headroom_validator(
         step_fn,
         network,
         every=args.headroom_every,
-        # trees of at most about 2^20 nodes at once
-        batch_size=max(64, min(1024, (1 << 20) // (max(budgets.values()) + 1))),
+        batch_size=headroom_batch(max(budgets.values())),
         name="search",
         config={"path": str(args.engine_set or DEFAULT_ENGINE_SET)},
         constants={"search_sims": args.sims},
     )
 
 
-def main():
-    parser = make_parser()
-    args = parser.parse_args()
+def make_evaluator(args: argparse.Namespace, network) -> MCTS:
+    """Builds self-play's search, evaluating with `network`."""
+    # AlphaZero takes an arbitrary search backend, here classic MCTS. Temperature 1.0 samples
+    # moves in proportion to visit counts, for exploration during self-play
+    return AlphaZero(MCTS)(
+        **evaluator_settings(args, network),
+        num_iterations=args.sims,
+        max_nodes=int(args.tree_factor * args.sims),
+        playout_cap=args.playout_cap,
+    )
+
+
+def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    """Checks train.py's arguments, filling in those whose defaults depend on others; returns
+    self-play's moves' compute an epoch (`Trainer`'s `collection_steps_per_epoch`)."""
     if args.resume and args.ckpt_dir is None:
         parser.error("--resume needs the run's --ckpt-dir")
     if args.optimizer != "sgd" and args.decoupled_decay:
@@ -706,49 +722,20 @@ def main():
     if args.save_raw_every is not None and args.save_raw_every < 1:
         parser.error("--save-raw-every must be positive")
 
-    network, network_state = make_network(
-        args.net,
-        seed=args.seed,
-        inference_dtype=args.inference_dtype,
-        train_dtype=args.train_dtype,
-        remat=args.remat,
-    )
-    # AlphaZero takes an arbitrary search backend, here classic MCTS. Temperature 1.0 samples
-    # moves in proportion to visit counts, for exploration during self-play
-    evaluator = AlphaZero(MCTS)(
-        **evaluator_settings(args, network),
-        num_iterations=args.sims,
-        max_nodes=int(args.tree_factor * args.sims),
-        playout_cap=args.playout_cap,
-    )
+    return collection_steps
 
-    # the average's raw moves and values against an engine's, on the engine-labelled set, in
-    # float32: in bfloat16 a checkpoint's value MSE is off by up to 0.006, more than ten epochs
-    # of a slow run's progress
-    engine_set = load_engine_set(parser, args)
-    validators: list[Validator] = (
-        [
-            ScoredPositionsValidator(
-                engine_set.scored_positions(),
-                make_network(args.net, inference_dtype="float32")[0],
-                name="engine",
-                config={
-                    "path": str(args.engine_set or DEFAULT_ENGINE_SET),
-                    **engine_set.describe(),
-                },
-                prior_temperature=PLAY_PRIOR_TEMPERATURE,
-            )
-        ]
-        if engine_set is not None
-        else []
-    )
-    if engine_set is not None and args.headroom_every:
-        validators.append(
-            headroom_validator(
-                engine_set, network, evaluator_settings(args, network), args
-            )
-        )
 
+def make_trainer(
+    args: argparse.Namespace,
+    collection_steps: int,
+    network,
+    network_state,
+    evaluator: MCTS,
+    validators: list[Validator],
+    monitor: Monitor | None = None,
+) -> Trainer:
+    """Builds the trainer of a run with `args` (as `check_args` left them, with
+    `collection_steps` from it): `network` trains, and self-play searches with `evaluator`."""
     openings = load_xot()
     endgame_solve = None
     if args.solve_empties is not None:
@@ -778,7 +765,7 @@ def main():
         )
 
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix="turbozero-othello-")
-    trainer = Trainer(
+    return Trainer(
         batch_size=args.envs,
         train_batch_size=args.train_batch,
         collection_steps_per_epoch=collection_steps,
@@ -819,11 +806,7 @@ def main():
         # training maps each sample through one of the board's 8 symmetries, at random
         data_transform_fns=SYMMETRY_TRANSFORM_FNS,
         advance_every=args.advance_every,
-        monitor=Monitor(
-            args.monitor, project="othello", name=args.name, notes=args.notes
-        )
-        if args.monitor
-        else None,
+        monitor=monitor,
         ckpt_dir=ckpt_dir,
         save_weights_every=args.save_weights_every,
         save_raw_every=args.save_raw_every,
@@ -844,6 +827,58 @@ def main():
                 )
             }
         },
+    )
+
+
+def main():
+    parser = make_parser()
+    args = parser.parse_args()
+    collection_steps = check_args(parser, args)
+    network, network_state = make_network(
+        args.net,
+        seed=args.seed,
+        inference_dtype=args.inference_dtype,
+        train_dtype=args.train_dtype,
+        remat=args.remat,
+    )
+    evaluator = make_evaluator(args, network)
+
+    # the average's raw moves and values against an engine's, on the engine-labelled set, in
+    # float32: in bfloat16 a checkpoint's value MSE is off by up to 0.006, more than ten epochs
+    # of a slow run's progress
+    engine_set = load_engine_set(parser, args)
+    validators: list[Validator] = (
+        [
+            ScoredPositionsValidator(
+                engine_set.scored_positions(),
+                make_network(args.net, inference_dtype="float32")[0],
+                name="engine",
+                config={
+                    "path": str(args.engine_set or DEFAULT_ENGINE_SET),
+                    **engine_set.describe(),
+                },
+                prior_temperature=PLAY_PRIOR_TEMPERATURE,
+            )
+        ]
+        if engine_set is not None
+        else []
+    )
+    if engine_set is not None and args.headroom_every:
+        validators.append(
+            headroom_validator(
+                engine_set, network, evaluator_settings(args, network), args
+            )
+        )
+    trainer = make_trainer(
+        args,
+        collection_steps,
+        network,
+        network_state,
+        evaluator,
+        validators,
+        Monitor(args.monitor, project="othello", name=args.name, notes=args.notes)
+        if args.monitor
+        else None,
     )
     initial_state = None
     if args.resume:

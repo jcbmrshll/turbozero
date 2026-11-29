@@ -194,6 +194,55 @@ alike):
 Try `--remat` first, since it doesn't change training; `--grad-accum` is for
 networks too big even with it.
 
+### Picking `--envs` and `--advance-every`
+
+`tune_selfplay.py` picks the two for the fastest run of a configuration, in under a minute: it
+takes train.py's arguments (and `--ckpt`, the network to play with: a trained network's trees
+are deeper than a new one's).
+
+    uv run --extra cuda examples/othello/tune_selfplay.py --net NET --ckpt CKPT.eqx \
+        --sims 64 --playout-cap 0.25:16 --solve-threads 12
+
+Self-play is chunks of `--advance-every` search cycles, each followed by an advance that
+plays the moves whose searches are done, so it times those alone: at each environment count
+(1024, 2048 and 4096 by default, `--env-counts`), a few calls of the loop at a few
+advance_every give a cycle's time, an advance's and each 32 moves' it plays; a model of when
+moves finish (a search starts only at an advance) then gives the fastest advance_every. Counts
+whose estimated peak memory doesn't fit are left out: the collection state from its shapes,
+then the largest of training's, self-play's and the headroom probe's temporaries, from their
+compiled programs.
+
+Counts are then compared over whole epochs of the run: self-play's time, then training's (its
+step, timed), or with `--solve-empties` the exact solver's if that's longer, since it solves an
+epoch's games while the next epoch plays and trains, and self-play waits for it. The solver is
+timed on games like self-play's, from the engine-labelled set's positions nearest the solve
+point. Other counts keep the run's epoch: as many positions (`--selfplay-cycles` scaled down),
+replay buffer positions and held-out share, so training's steps, reuse and weight average are
+the same; games then take more epochs each. A saved state forks into another count only with
+`--init-without-buffers`, so it's for new runs.
+
+On the RTX 5080 (scan 9x64 at 64 sims, playout cap 0.25:16), it took about 20-30 s with its
+compilation cache warm and 35-50 s cold. Its self-play predictions (with `--solve-empties
+off`) came within 3% of `bench_selfplay.py`'s measurements:
+
+| envs | advance every | measured moves/s | predicted |
+|---|---|---|---|
+| 1024 | 17 | 12,909 | 12,705-12,832 |
+| 1024 | 5 | 11,640 | 11,356-11,518 |
+| 2048 | 17 | 13,688 | 13,985-14,046 |
+| 2048 | 5 | 12,113 | 12,050-12,100 |
+| 4096 | 17 | 14,201 | 14,247-14,306 |
+| 4096 | 5 | 13,266 | 13,206-13,262 |
+
+The best advance_every there is the fast searches' length, 17 cycles: every fast move plays as
+soon as it can, and a full search waits 3 cycles. With that run's settings (solve from 20,
+played to the end, 12 solver threads, 68 train steps) it put the solver at 27.2 s an epoch at
+1024 environments, against the run's logged 28.2: about as long as self-play and training
+(26.8 s), so more environments don't help until the solver gets more threads (with 24, 4096
+environments made the run about 9% faster). Validation, probes and saves aren't counted: about
+2-3 s of that run's 29-30 s epochs. Counts within 2% of the best are listed beside it, as good
+within the timings' noise.
+
 ### Exact endgame labels
 
 By default every self-play position with 20 or fewer empty squares gets an exact value
