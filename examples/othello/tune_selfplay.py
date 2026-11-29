@@ -1,5 +1,6 @@
-"""Picks --envs and --advance-every for the fastest self-play of a train.py configuration, in
-under a minute, from timings of the search cycles and advances self-play is made of.
+"""Picks --envs and --advance-every for the fastest training run of a train.py configuration, in
+under a minute, from timings of the search cycles and advances self-play is made of, of
+training's step and of the exact solver.
 
     uv run --extra cuda examples/othello/tune_selfplay.py --net NET --sims 128 \\
         --playout-cap 0.25:32 --ckpt CKPT.eqx
@@ -23,6 +24,14 @@ loop is timed in self-play's structure (a cycle timed in a program of its own ra
 faster than in self-play, from XLA scheduling it differently). A is then the best for each count,
 and the count the fastest whose memory fits.
 
+Self-play is only part of an epoch, so counts are compared by the run's moves a second: an
+epoch of the run's positions (other counts hold it, see `held_epoch`) takes self-play's time and
+training's (its steps, timed), or with --solve-empties the solver's, if longer: it solves an
+epoch's games while the next epoch plays and trains, and self-play waits for it. The solver is
+timed on games like self-play's (see `solve_mix`) from the engine-labelled set's positions, on
+--solve-threads; on the 5080's host it came within 5% of a run's logged solve times. An
+epoch's validation, probes and saves aren't counted (2-3 s of a scan 9x64 run's 30 s).
+
 Memory is estimated from shapes, not runs: the collection state (trees, replay buffer, games)
 and training state, then the largest of self-play's, training's and the headroom probe's
 temporaries, from their compiled programs.
@@ -39,6 +48,7 @@ are listed beside it: repeated calls differed by about 1%.
 import argparse
 import math
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -48,6 +58,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from engine_set import DEFAULT_PATH as DEFAULT_ENGINE_SET
+from engine_set import EngineSet
+from exact_labels import bitboards, default_threads
 from game import load_checkpoint, make_network
 from train import (
     check_args,
@@ -264,6 +277,213 @@ def time_chunks(
     )
 
 
+FULL = np.uint64(0xFFFFFFFFFFFFFFFF)
+NOT_A = np.uint64(0xFEFEFEFEFEFEFEFE)  # every square but the a-file's (bit 0 is a1)
+NOT_H = np.uint64(0x7F7F7F7F7F7F7F7F)
+# (shift, mask of the squares a shift may land on without wrapping round from the other edge)
+SHIFTS = ((1, NOT_A), (-1, NOT_H), (8, FULL), (-8, FULL))
+SHIFTS += ((9, NOT_A), (-9, NOT_H), (7, NOT_H), (-7, NOT_A))
+
+
+def shifted(x: np.ndarray, shift: int, mask: np.uint64) -> np.ndarray:
+    """Moves every disc of bitboards `x` one square in a direction (see `SHIFTS`)."""
+    moved = x << np.uint64(shift) if shift > 0 else x >> np.uint64(-shift)
+    return moved & mask
+
+
+def legal_moves(me: np.ndarray, opp: np.ndarray) -> np.ndarray:
+    """Finds the legal moves of the player to move (`me`'s discs) in each position, as
+    bitboards."""
+    empty = ~(me | opp)
+    moves = np.zeros_like(me)
+    for shift, mask in SHIFTS:
+        run = shifted(me, shift, mask) & opp
+        for _ in range(5):
+            run |= shifted(run, shift, mask) & opp
+        moves |= shifted(run, shift, mask) & empty
+    return moves
+
+
+def play(me: np.ndarray, opp: np.ndarray, move: np.ndarray) -> tuple:
+    """Plays each position's `move` (a one-square bitboard, legal) and returns the position for
+    the next player: (their discs, the mover's)."""
+    turned = np.zeros_like(me)
+    for shift, mask in SHIFTS:
+        run = shifted(move, shift, mask) & opp
+        for _ in range(5):
+            run |= shifted(run, shift, mask) & opp
+        bounded = (shifted(run, shift, mask) & me) != 0
+        turned |= np.where(bounded, run, np.uint64(0))
+    return opp & ~turned, me | turned | move
+
+
+def random_moves(rng: np.random.Generator, moves: np.ndarray) -> np.ndarray:
+    """Draws one of each position's legal `moves` (none where there's none)."""
+    bits = (moves[:, None] >> np.arange(64, dtype=np.uint64)) & np.uint64(1)
+    pick = np.argmax(rng.random((len(moves), 64)) * bits, axis=1)
+    return np.where(moves != 0, np.uint64(1) << pick.astype(np.uint64), np.uint64(0))
+
+
+def solve_mix(
+    rng: np.random.Generator,
+    me: np.ndarray,
+    opp: np.ndarray,
+    empties: int,
+    stored: float,
+    play_past: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Makes the positions self-play's games have solved, from positions with at least
+    `empties` empty squares: each game plays random moves to its solve point at `empties`
+    (solved), then on, ending before each move with probability 1 / (1 + `play_past`), each
+    position it reaches solved with probability `stored` (a full search's). Returns their
+    discs and games (numbered from 0, those that reached a solve point)."""
+
+    def step(me, opp, playing):
+        moves = legal_moves(me, opp)
+        # a player without a move passes; the game is over if neither has one
+        over = (moves == 0) & (legal_moves(opp, me) == 0)
+        move = random_moves(rng, moves)
+        new_me, new_opp = play(me, opp, move)
+        go = playing & ~over
+        return np.where(go, new_me, me), np.where(go, new_opp, opp), go
+
+    playing = np.ones(len(me), dtype=bool)
+    while True:
+        left = 64 - np.bitwise_count(me | opp)
+        going = playing & (left > empties)
+        if not going.any():
+            break
+        me, opp, moved = step(me, opp, going)
+        playing &= moved | ~going
+    reached = playing & (64 - np.bitwise_count(me | opp) == empties)
+    me, opp = me[reached], opp[reached]
+    game = np.arange(len(me))
+    solved = [(me, opp, game)]
+    playing = np.ones(len(me), dtype=bool)
+    while playing.any():
+        if math.isfinite(play_past):
+            playing &= rng.random(len(me)) >= 1 / (1 + play_past)
+        me, opp, playing = step(me, opp, playing)
+        # a finished game's last position isn't searched
+        moves = legal_moves(me, opp) | legal_moves(opp, me)
+        keep = playing & (moves != 0) & (rng.random(len(me)) < stored)
+        solved.append((me[keep], opp[keep], game[keep]))
+    solved_me, solved_opp, games = (np.concatenate(x) for x in zip(*solved))
+    # a game's positions together, as self-play's solves take them
+    order = np.argsort(games, kind="stable")
+    return solved_me[order], solved_opp[order], games[order]
+
+
+def time_solver(
+    me: np.ndarray, opp: np.ndarray, game: np.ndarray, threads: int, seconds: float
+) -> float:
+    """Times the native exact solver (`endgame.solve_batch`, as self-play's labels use it) on
+    `threads` threads on games' positions (see `solve_mix`) and returns games solved a second.
+    A batch waits for its slowest solve, and solves' times have a long tail, so a few small
+    batches would understate it (by 4x seen): a batch of a few games a thread, then one sized
+    for about `seconds` in all, as self-play hands it an epoch's solves at once."""
+    import endgame
+
+    starts = np.searchsorted(game, np.arange(game[-1] + 2))
+    # loads the solver's library first
+    endgame.solve_batch(me[:1], opp[:1], threads=1, exact=False)
+
+    def solve(first: int, games: int) -> float:
+        lo, hi = starts[first], starts[min(first + games, len(starts) - 1)]
+        t = time.perf_counter()
+        endgame.solve_batch(me[lo:hi], opp[lo:hi], threads=threads, exact=False)
+        return time.perf_counter() - t
+
+    pilot = min(4 * threads, len(starts) - 1)
+    took = solve(0, pilot)
+    more = min(round(pilot * (seconds - took) / took), len(starts) - 1 - pilot)
+    if more <= pilot:
+        return pilot / took
+    return more / solve(pilot, more)
+
+
+@dataclass(frozen=True)
+class SolverSpeed:
+    """How fast the exact solver labels self-play's games (see `time_epoch_solver`)."""
+
+    games_per_second: float
+    moves_per_game: float
+    threads: int
+
+
+def time_epoch_solver(
+    args: argparse.Namespace, evaluator: MCTS, seconds: float = 2.0
+) -> SolverSpeed | None:
+    """Times the exact solver of --solve-empties on games like self-play's (see `solve_mix`),
+    from the engine-labelled set's positions; None without --solve-empties, or without a set or
+    the native solver to time (with a warning)."""
+    if args.solve_empties is None:
+        return None
+    path = Path(args.engine_set or DEFAULT_ENGINE_SET)
+    if args.solver != "native" or not path.exists():
+        warnings.warn(
+            f"the {args.solver} solver isn't timed (it needs the native solver and an "
+            f"engine-labelled set, {path}): the epochs leave it out",
+            stacklevel=2,
+        )
+        return None
+    positions = EngineSet.load(path)
+    # the positions nearest the solve point (at least 512), played on from there: random moves
+    # to it make harder solves than self-play's (one move: 200 games a second on 12 threads,
+    # as a run's 192; two to four: 110), so as few as there can be
+    candidates = np.flatnonzero(positions.empties >= args.solve_empties)
+    if not len(candidates):
+        warnings.warn(
+            f"{path} has no position with {args.solve_empties} or more empty squares: the "
+            "epochs leave the solver out",
+            stacklevel=2,
+        )
+        return None
+    candidates = candidates[np.argsort(positions.empties[candidates], kind="stable")]
+    levels = positions.empties[candidates]
+    nearest = candidates[levels <= levels[min(511, len(levels) - 1)]]
+    me, opp = bitboards(positions.obs[nearest])
+    cap = evaluator.playout_cap
+    me, opp, game = solve_mix(
+        np.random.default_rng(0),
+        me,
+        opp,
+        args.solve_empties,
+        cap.full_probability if cap else 1.0,
+        args.solve_play_past,
+    )
+    threads = args.solve_threads or default_threads()
+    start = 60 if args.standard_starts >= 1 else 52
+    past = (
+        args.solve_empties
+        if math.isinf(args.solve_play_past)
+        else min(args.solve_play_past, args.solve_empties)
+    )
+    return SolverSpeed(
+        games_per_second=time_solver(me, opp, game, threads, seconds),
+        moves_per_game=start - args.solve_empties + past,
+        threads=threads,
+    )
+
+
+def held_epoch(
+    args: argparse.Namespace, collection_steps: int, evaluator: MCTS, envs: int
+) -> str:
+    """Spells out the options that keep the run's epoch at `envs` environments: as many
+    positions (--selfplay-cycles scaled down as the count goes up), replay buffer positions
+    (--buffer, see --hold-buffer) and held-out share, so training's steps, its reuse and the
+    weight average's horizon in steps stay the same. Games then take more epochs each."""
+    if envs == args.envs:
+        return ""
+    moves = collection_steps * args.envs / envs
+    text = f" --buffer {buffer_at(args, envs)}"
+    if moves != collection_steps:
+        text += f" --selfplay-cycles {max(round(moves), 1) * evaluator.search_cycles()}"
+    if args.holdout_envs:
+        text += f" --holdout-envs {round(args.holdout_envs * envs / args.envs)}"
+    return text
+
+
 def add_tuner_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("tuning")
     group.add_argument(
@@ -455,6 +675,33 @@ def main():
             )
         rows.append(row)
 
+    # the epoch beside self-play: training's steps (the compiled step, on a batch of zeros),
+    # and with exact labels the solver, which solves an epoch's games during the next epoch
+    step = train_compiled.result()
+    train_state = reference.init_train_state()
+    zeros = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), batch)
+    jax.block_until_ready(step(train_state, zeros))
+    t = time.perf_counter()
+    for _ in range(3):
+        jax.block_until_ready(step(train_state, zeros))
+    train_seconds = args.train_steps * (time.perf_counter() - t) / 3
+    del train_state, zeros
+    solver = time_epoch_solver(args, evaluator)
+    t_timed = time.perf_counter()
+
+    # an epoch's positions as the given run plays them, whatever the count (see `held_epoch`)
+    cycles = collection_steps * evaluator.search_cycles() * args.envs
+    for row in rows:
+        if "speed" not in row:
+            continue
+        moves = cycles / cycles_per_move(lengths, row["advance_every"])
+        row["selfplay_s"] = moves / row["speed"]
+        row["solve_s"] = (
+            moves / solver.moves_per_game / solver.games_per_second if solver else 0.0
+        )
+        row["epoch_s"] = max(row["selfplay_s"] + train_seconds, row["solve_s"])
+        row["run"] = moves / row["epoch_s"]
+
     print(
         f"{args.net}, {args.sims} sims"
         + (
@@ -493,15 +740,42 @@ def main():
             f" {row['advance_every']:>7} {row['speed']:>9,.0f} {row['default']:>10,.0f}"
         )
     timed = [row for row in rows if "speed" in row]
-    t_timed = time.perf_counter()
     if not timed:
         print("no count fits in memory")
         return
-    best = max(timed, key=lambda row: row["speed"])
+    print(
+        f"\nan epoch of the run's {cycles / evaluator.search_cycles():,.0f} moves' searches, "
+        f"training {args.train_steps} steps in {train_seconds:.1f} s"
+        + (
+            f"; the solver ({solver.threads} threads) solves {solver.games_per_second:,.0f} "
+            f"games a second, about {solver.moves_per_game:.0f} moves each, while the next "
+            "epoch plays and trains"
+            if solver
+            else ""
+        )
+        + ":"
+    )
+    print(
+        f"{'envs':>6} {'self-play s':>12} {'+ training s':>13} {'solve s':>8} "
+        f"{'epoch s':>8} {'moves/s':>9}"
+    )
+    for row in timed:
+        print(
+            f"{row['envs']:>6} {row['selfplay_s']:>12.1f} {train_seconds:>13.1f} "
+            f"{row['solve_s']:>8.1f} {row['epoch_s']:>8.1f} {row['run']:>9,.0f}"
+            + (
+                "  (the solver's)"
+                if row["solve_s"] > row["selfplay_s"] + train_seconds
+                else ""
+            )
+        )
+
+    best = max(timed, key=lambda row: row["run"])
     envs = best["envs"]
     print(
-        f"\nbest: --envs {envs} --advance-every {best['advance_every']} --buffer "
-        f"{buffer_at(args, envs)}: {best['speed']:,.0f} moves/s predicted "
+        f"\nbest: --envs {envs} --advance-every {best['advance_every']}"
+        + held_epoch(args, collection_steps, evaluator, envs)
+        + f": {best['run']:,.0f} moves/s over the run, self-play {best['speed']:,.0f} "
         f"({time.perf_counter() - t_start:.0f} s to tune: {t_setup - t_start:.0f} s to set "
         f"up, {t_lowered - t_setup:.0f} s to build and trace the rest, "
         f"{t_compiled - t_lowered:.0f} more to compile, {t_timed - t_compiled:.0f} s of "
@@ -509,18 +783,17 @@ def main():
     )
     close = [
         f"--envs {row['envs']} --advance-every {row['advance_every']} "
-        f"({row['speed'] / best['speed'] - 1:+.1%})"
+        f"({row['run'] / best['run'] - 1:+.1%})"
         for row in timed
-        if row is not best and row["speed"] >= 0.98 * best["speed"]
+        if row is not best and row["run"] >= 0.98 * best["run"]
     ]
     if close:
         # repeated calls differ by about 1%
         print(f"within 2% (as good, within the timings' noise): {', '.join(close)}")
-    if envs != args.envs:
+    if solver and best["solve_s"] > best["selfplay_s"] + train_seconds:
         print(
-            f"{envs} environments play {envs / args.envs:g}x the positions an epoch of "
-            f"--envs {args.envs}: for the same reuse, --train-steps "
-            f"{round(args.train_steps * envs / args.envs)}"
+            "the solver holds the epoch up: self-play waits for it, so more --solve-threads "
+            "(or a later --solve-empties) would help more than self-play's speed"
         )
 
 
