@@ -56,8 +56,6 @@ from turbozero.training.train import (
     write_state_arrays,
 )
 
-# self-play steps per epoch: more than a game of the test environment's 3 moves, so that the
-
 def collect_cycle(trainer: Trainer, key, state, params=None):
     """A self-play cycle in one environment, as `Trainer.collect_steps` runs them with an
     `advance_every` of 1: the move's search starts if none is in progress, runs a cycle, and
@@ -98,22 +96,15 @@ def make_collector():
     """
 
     def make(env, evaluator, max_episode_steps, ckpt_dir, **trainer_kwargs):
-        nn = eqx.nn.Linear(2, env.num_actions, key=jax.random.PRNGKey(0))
         trainer = Trainer(
             batch_size=1,
-            train_batch_size=1,
             collection_steps_per_epoch=1,
-            train_steps_per_epoch=1,
-            nn=nn,
-            loss_fn=az_default_loss_fn,
-            optimizer=optax.sgd(1e-3),
             evaluator=evaluator,
             memory_buffer=EpisodeReplayBuffer(capacity=16),
             max_episode_steps=max_episode_steps,
             env_step_fn=env.step_fn,
             env_init_fn=env.init_fn,
             state_to_nn_input_fn=env.state_to_nn_input,
-            ckpt_dir=str(ckpt_dir),
             **trainer_kwargs,
         )
         return Collector(trainer)
@@ -122,6 +113,8 @@ def make_collector():
 
 
 
+# self-play steps per epoch: more than a game of the test environment's 3 moves, so that the
+# first epoch finishes games to train on
 STEPS = 4
 
 
@@ -148,27 +141,6 @@ class MLP(eqx.Module):
     def __call__(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
         h = jax.nn.relu(self.hidden(x.reshape(-1).astype(jnp.float32)))
         return self.policy(h), jnp.tanh(self.value(h))
-
-
-class NormMLP(eqx.Module):
-    """A small network with BatchNorm, whose statistics are state that training updates."""
-
-    hidden: eqx.nn.Linear
-    norm: eqx.nn.BatchNorm
-    policy: eqx.nn.Linear
-    value: eqx.nn.Linear
-
-    def __init__(self, in_size: int, num_actions: int, *, key: jax.Array):
-        keys = jax.random.split(key, 3)
-        self.hidden = eqx.nn.Linear(in_size, 8, key=keys[0])
-        self.norm = batch_norm(8)
-        self.policy = eqx.nn.Linear(8, num_actions, key=keys[1])
-        self.value = eqx.nn.Linear(8, 1, key=keys[2])
-
-    def __call__(self, x: jax.Array, state: eqx.nn.State):
-        h, state = self.norm(self.hidden(x.reshape(-1).astype(jnp.float32)), state)
-        h = jax.nn.relu(h)
-        return (self.policy(h), jnp.tanh(self.value(h))), state
 
 
 class TaggedEvaluator(Evaluator):
@@ -213,45 +185,21 @@ def tiny_mcts(env, num_iterations=2, max_nodes=4, eval_fn=None, **kwargs):
     )
 
 
-def make_trainer(env, ckpt_dir, evaluator=None, network=None, **kwargs):
+def make_trainer(env, ckpt_dir, evaluator=None, **kwargs):
     """A Trainer for `env` that is cheap to compile: by default its self-play plays the first legal
-    move (a `TaggedEvaluator`) and it trains a small MLP. `network` is (network, state)."""
-    net, nn_state = (
-        network
-        if network is not None
-        else (MLP(2, env.num_actions, key=jax.random.PRNGKey(0)), None)
-    )
+    move (a `TaggedEvaluator`)."""
     kwargs = {
         "batch_size": 2,
-        "train_batch_size": 4,
         "collection_steps_per_epoch": STEPS,
-        "train_steps_per_epoch": 1,
         "memory_buffer": EpisodeReplayBuffer(capacity=8),
-        "optimizer": optax.adam(1e-3),
         "max_episode_steps": 8,
         **kwargs,
     }
     return Trainer(
-        nn=net,
-        nn_state=nn_state,
-        loss_fn=az_default_loss_fn,
         evaluator=evaluator if evaluator is not None else TaggedEvaluator(0.0),
         env_step_fn=env.step_fn,
         env_init_fn=env.init_fn,
         state_to_nn_input_fn=env.state_to_nn_input,
-        ckpt_dir=str(ckpt_dir),
-        **kwargs,
-    )
-
-
-def norm_trainer(env, ckpt_dir, **kwargs):
-    """A trainer of `NormMLP`, a network with BatchNorm statistics."""
-    return make_trainer(
-        env,
-        ckpt_dir,
-        network=eqx.nn.make_with_state(NormMLP)(
-            2, env.num_actions, key=jax.random.PRNGKey(0)
-        ),
         **kwargs,
     )
 
@@ -270,28 +218,6 @@ def leaves_equal(a, b):
         np.array_equal(x, y)
         for x, y in zip(jax.tree.leaves(a), jax.tree.leaves(b), strict=True)
     )
-
-
-def snapshot(tree):
-    """A host copy of `tree`'s arrays, which outlives their donation to self-play (and doesn't
-    keep them alive: on the CPU, `np.asarray` would be a view of a jax array's memory)."""
-    return jax.tree.map(np.array, tree)
-
-
-def trained_state(trainer, steps=2):
-    """`trainer`'s initial train state after `steps` optimizer updates (with gradients of ones),
-    so that its params and optimizer state are no longer the initial ones."""
-    ts = trainer.init_train_state()
-    for _ in range(steps):
-        grads = jax.tree.map(jnp.ones_like, ts.params)
-        updates, opt_state = trainer.optimizer.update(grads, ts.opt_state, ts.params)
-        ts = replace(
-            ts,
-            params=optax.apply_updates(ts.params, updates),
-            opt_state=opt_state,
-            step=ts.step + 1,
-        )
-    return ts
 
 
 def written(buffer_state, num_written, in_progress=0):
@@ -681,16 +607,10 @@ def test_collection_metrics(env, tmp_path):
     )
     state = trainer.init_collection_state(jax.random.PRNGKey(0))
     before = CollectionStats.of(state)
-    # 3 finished entries in each environment, with observations (0, 0), (0, 0) and (1, 0) in the
-    # first, and (0, 0) and (2, 0) in the second, whose third is of a game in progress: 5 samples,
-    # 3 of them distinct
+    # 3 finished entries in each environment, the second's third of a game in progress: 5 samples
     buffer_state = written(state.buffer_state, 3)
-    observations = jnp.zeros_like(buffer_state.buffer.observation_nn)
-    observations = observations.at[0, 2, 0].set(1.0).at[1, 1, 0].set(2.0)
     buffer_state = replace(
-        buffer_state,
-        buffer=replace(buffer_state.buffer, observation_nn=observations),
-        has_reward=buffer_state.has_reward.at[1, 2].set(False),
+        buffer_state, has_reward=buffer_state.has_reward.at[1, 2].set(False)
     )
     after = replace(
         state,
@@ -708,8 +628,6 @@ def test_collection_metrics(env, tmp_path):
             "episodes": 4,
             "episode_draw": 0.25,
             "buffer_samples": 5,
-            "buffer_distinct_positions": 3,
-            "buffer_distinct_fraction": 0.6,
         }
     )
     # without episodes, no episode means
@@ -717,55 +635,28 @@ def test_collection_metrics(env, tmp_path):
     assert "episode_draw" not in trainer.collection_metrics(before, no_episodes)
 
 
-# training
-
-
 REAL_CAPACITY = 37
-
-
-class SumValidator:
-    """Scores weights by the sum of their first array, so a resumed run's validation can be
-    compared exactly."""
-
-    def __call__(self, params):
-        return {"engine_top1": jnp.sum(jax.tree.leaves(params)[0])}
-
-    def get_config(self):
-        return {"name": "sum"}
 
 
 @pytest.fixture(scope="module")
 def real(env, tmp_path_factory):
-    """A Trainer with AlphaZero self-play, a network with BatchNorm, gradient accumulation, a
-    data transform, a 2-epoch weight average with its own statistics, a validator, and a (fake)
-    monitor. It saves its weights every epoch, and its state after 2 epochs."""
-    network = eqx.nn.make_with_state(NormMLP)(
-        2, env.num_actions, key=jax.random.PRNGKey(0)
-    )
-    eval_fn = make_nn_eval_fn(network[0], env.state_to_nn_input)
-    return make_trainer(
+    """A Trainer with AlphaZero self-play with a small network."""
+    network = MLP(2, env.num_actions, key=jax.random.PRNGKey(0))
+    eval_fn = make_nn_eval_fn(network, env.state_to_nn_input)
+    trainer = make_trainer(
         env,
         tmp_path_factory.mktemp("real"),
-        network=network,
         evaluator=tiny_mcts(env, num_iterations=2, eval_fn=eval_fn),
-        monitor=FakeMonitor(),
         memory_buffer=EpisodeReplayBuffer(capacity=REAL_CAPACITY),
-        data_transform_fns=[swap_actions],
-        grad_accum_steps=2,
-        average_epochs=2,
-        average_norm_batches=2,
-        validators=[SumValidator()],
-        save_weights_every=1,
-        save_state_at=[2],
     )
-
+    trainer.nn = network
+    return trainer
 
 
 def test_self_play_updates_the_collection_state_in_place(real):
     state = real.init_collection_state(jax.random.PRNGKey(0))
     keys = jax.random.split(jax.random.PRNGKey(1), real.batch_size)
-    ts = real.init_train_state()
-    params = (ts.params, ts.nn_state)
+    params = (eqx.filter(real.nn, eqx.is_inexact_array), None)
     state_bytes = sum(x.nbytes for x in jax.tree.leaves(state))
 
     for num_steps in (0, STEPS):

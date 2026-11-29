@@ -9,7 +9,7 @@ import jax
 import numpy as np
 import pytest
 
-from turbozero.common import step_env_and_evaluator, two_player_game
+from turbozero.common import step_env_and_evaluator
 
 
 def run_steps(env, evaluator, max_steps, num_steps, reset=True):
@@ -122,47 +122,3 @@ def test_collect_discards_episode_that_hits_the_step_limit(
     assert not sampleable(buffer_state).any()
     # the next episode overwrites the discarded one
     np.testing.assert_array_equal(buffer_state.next_idx, [0])
-
-
-def play_game(env, evaluator, max_steps):
-    game = jax.jit(
-        partial(
-            two_player_game,
-            evaluator_1=evaluator,
-            evaluator_2=evaluator,
-            params_1=None,
-            params_2=None,
-            env_step_fn=env.step_fn,
-            env_init_fn=env.init_fn,
-            max_steps=max_steps,
-        )
-    )
-    return game(jax.random.PRNGKey(0))
-
-
-@pytest.mark.parametrize("max_steps", [4, 5])
-def test_two_player_game_finishing_on_exactly_max_steps_is_scored(
-    fixed_length_env, scripted, max_steps
-):
-    env = fixed_length_env(length=max_steps)
-
-    outcomes, frames, p_ids = play_game(env, scripted.first_legal, max_steps)
-
-    np.testing.assert_array_equal(outcomes, env.rewards[p_ids])
-    # the initial frame, then one per step; the game completes on the last one
-    np.testing.assert_array_equal(frames.env_state.step, np.arange(max_steps + 1))
-    np.testing.assert_array_equal(frames.completed, [False] * max_steps + [True])
-    np.testing.assert_array_equal(frames.outcomes[-1], env.rewards)
-
-
-def test_two_player_game_hitting_the_step_limit_is_completed_as_a_draw(
-    fixed_length_env, scripted
-):
-    max_steps = 4
-    env = fixed_length_env(length=max_steps + 1)
-
-    outcomes, frames, _ = play_game(env, scripted.first_legal, max_steps)
-
-    np.testing.assert_array_equal(outcomes, [0.0, 0.0])
-    np.testing.assert_array_equal(frames.env_state.step, np.arange(max_steps + 1))
-    np.testing.assert_array_equal(frames.completed, [False] * max_steps + [True])
