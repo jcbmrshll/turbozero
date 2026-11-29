@@ -43,8 +43,6 @@ class MCTS(Evaluator):
         dirichlet_epsilon: float = 0.0,
         pcr_fast_playout_prob: float = 0.0,
         pcr_fast_playout_sims: int | None = None,
-        count_reused_visits: bool = False,
-        min_iterations: int = 0,
         traversal_steps: int = 1,
         prior_temperature: float = 1.0,
     ):
@@ -81,19 +79,6 @@ class MCTS(Evaluator):
                 full searches. 0 for none (KataGo: 0.75)
             pcr_fast_playout_sims: the iterations of a fast search, by default
                 `num_iterations` // 4
-            count_reused_visits: with `persist_tree`, a search is done once its
-                root has `num_iterations` + 1 visits (`pcr_fast_playout_sims`
-                + 1 for a fast search), counting those of the subtree it
-                reused, rather than after `num_iterations` iterations. Searches
-                from well-explored subtrees then take fewer iterations, and
-                every root ends with the visits of a search from scratch. The
-                tree never holds more than `num_iterations` + 1 +
-                `min_iterations` nodes, plus one per cycle self-play runs past
-                `search_done`
-            min_iterations: with `count_reused_visits`, the fewest iterations a
-                search runs however many visits it reused, at most
-                `num_iterations`: the root's noise only steers the visits of the
-                search that drew it
             traversal_steps: the steps down the tree a traversal takes between
                 checks for its leaf. The search is the same whatever the number,
                 but on GPU each check waits on the host, and under vmap every
@@ -111,7 +96,6 @@ class MCTS(Evaluator):
         assert 0 <= pcr_fast_playout_prob < 1
         if pcr_fast_playout_prob > 0:
             assert 0 < pcr_fast_playout_sims < num_iterations
-        assert 0 <= min_iterations <= num_iterations
         assert traversal_steps >= 1
         assert prior_temperature > 0
         super().__init__(discount=discount)
@@ -126,8 +110,6 @@ class MCTS(Evaluator):
         self.dirichlet_epsilon = dirichlet_epsilon
         self.pcr_fast_playout_prob = pcr_fast_playout_prob
         self.pcr_fast_playout_sims = pcr_fast_playout_sims
-        self.count_reused_visits = count_reused_visits
-        self.min_iterations = min_iterations
         self.traversal_steps = traversal_steps
         self.prior_temperature = prior_temperature
 
@@ -145,8 +127,6 @@ class MCTS(Evaluator):
             "dirichlet_epsilon": self.dirichlet_epsilon,
             "pcr_fast_playout_prob": self.pcr_fast_playout_prob,
             "pcr_fast_playout_sims": self.pcr_fast_playout_sims,
-            "count_reused_visits": self.count_reused_visits,
-            "min_iterations": self.min_iterations,
             "traversal_steps": self.traversal_steps,
             "prior_temperature": self.prior_temperature,
         }
@@ -182,10 +162,10 @@ class MCTS(Evaluator):
             traverse_key, eval_key, _ = jax.random.split(key, 3)
             leaf = self.find_leaf(traverse_key, tree, env_step_fn)
             policy_logits, value = self.leaf_eval_fn(leaf[2], params, eval_key)
-            # iterations after the search is done change nothing (it has run
-            # the root's evaluation and `i` iterations, `i` + 1 cycles)
+            # a fast search's iterations past its own change nothing (it has
+            # run the root's evaluation and `i` iterations, `i` + 1 cycles)
             write = True
-            if self.pcr_fast_playout_prob > 0 or self.count_reused_visits:
+            if self.pcr_fast_playout_prob > 0:
                 write = ~self.search_done(tree, i + 1)
             return self.expand(tree, leaf, policy_logits, value, write=write), None
 
@@ -205,18 +185,12 @@ class MCTS(Evaluator):
         """Returns whether the search in `state` is done after `cycles` cycles:
         once it has evaluated the root and run `num_iterations` iterations, or
         `pcr_fast_playout_sims` if it's a fast one (see
-        `pcr_fast_playout_prob`). With `count_reused_visits`, also once the
-        root has one visit more than that and the search has evaluated the
-        root and run `min_iterations` iterations.
+        `pcr_fast_playout_prob`).
         """
         iterations = jnp.where(
             state.fast, self.pcr_fast_playout_sims, self.num_iterations
         )
-        done = cycles >= iterations + 1
-        if self.count_reused_visits:
-            visited = state.data.n[state.ROOT_INDEX] > iterations
-            done |= visited & (cycles >= 1 + self.min_iterations)
-        return done
+        return cycles >= iterations + 1
 
     def trains_on(self, state: MCTSTree) -> jax.Array:
         """Returns whether self-play trains on the position searched in `state`:

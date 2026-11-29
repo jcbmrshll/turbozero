@@ -800,18 +800,9 @@ def search_until_done(search, env):
         # key 3 draws a fast search, key 10 a full one
         {"pcr_fast_playout_prob": 0.5, "pcr_fast_playout_sims": 2, "key": 10},
         {"pcr_fast_playout_prob": 0.5, "pcr_fast_playout_sims": 2},
-        {"count_reused_visits": True},
-        {"count_reused_visits": True, "min_iterations": 2},
         {
             "pcr_fast_playout_prob": 0.5,
             "pcr_fast_playout_sims": 2,
-            "count_reused_visits": True,
-        },
-        {
-            "pcr_fast_playout_prob": 0.5,
-            "pcr_fast_playout_sims": 2,
-            "count_reused_visits": True,
-            "min_iterations": 1,
             "traversal_steps": 3,
             "prior_temperature": 2.0,
         },
@@ -820,9 +811,6 @@ def search_until_done(search, env):
         "iterations",
         "playout-cap-full",
         "playout-cap-fast",
-        "visits",
-        "visits-min-2",
-        "playout-cap-fast-visits",
         "every-option",
     ],
 )
@@ -910,8 +898,6 @@ ALL_OPTIONS: dict[str, Any] = {
     **NOISE,
     "pcr_fast_playout_prob": 0.5,
     "pcr_fast_playout_sims": 2,
-    "count_reused_visits": True,
-    "min_iterations": 1,
     "traversal_steps": 3,
     "prior_temperature": 2.0,
 }
@@ -949,62 +935,6 @@ def test_a_search_is_done_after_the_roots_evaluation_and_its_iterations(env):
     done = [bool(search.search_done(tree, jnp.array(c))) for c in range(6)]
 
     assert done == [False, False, False, False, True, True]
-
-
-@pytest.mark.parametrize(
-    "nodes, min_iterations, done_from",
-    [
-        # the root has 1 visit: done after its evaluation and 4 iterations, as without
-        (SHAPES[0], 0, 5),
-        # 6 visits: done once evaluated
-        (SHAPES[2], 0, 1),
-        # but for 2 iterations more
-        (SHAPES[2], 2, 3),
-    ],
-)
-def test_a_search_counting_reused_visits_is_done_with_the_roots_visits(
-    env, nodes, min_iterations, done_from
-):
-    search = make_mcts(
-        num_iterations=4, count_reused_visits=True, min_iterations=min_iterations
-    )
-    tree = build_tree(search, env, nodes)
-
-    done = [bool(search.search_done(tree, jnp.array(c))) for c in range(7)]
-
-    assert done == [c >= done_from for c in range(7)]
-
-
-@pytest.mark.parametrize(
-    "nodes, min_iterations, visits",
-    [(SHAPES[0], 0, 9), (SHAPES[2], 0, 9), (SHAPES[2], 2, 9), (SHAPES[2], 5, 11)],
-)
-def test_a_search_counting_reused_visits_ends_with_as_many_root_visits(
-    env, nodes, min_iterations, visits
-):
-    # 8 iterations of a search from scratch: 9 visits, from the root's 1 or the reused 6; with
-    # 5 iterations at least, 11
-    search = make_mcts(
-        max_nodes=16,
-        leaf_eval_fn=state_eval_fn,
-        num_iterations=8,
-        count_reused_visits=True,
-        min_iterations=min_iterations,
-    )
-    tree = build_tree(search, env, nodes)
-    state, meta = env.init_fn(jax.random.PRNGKey(0))
-
-    searched = search.evaluate(
-        jax.random.PRNGKey(0), tree, state, meta, None, env_step_fn=env.step_fn
-    ).eval_state
-
-    assert int(root(searched).n) == visits
-    assert_consistent(searched)
-
-
-def test_min_iterations_is_at_most_num_iterations():
-    with pytest.raises(AssertionError):
-        make_mcts(num_iterations=2, count_reused_visits=True, min_iterations=3)
 
 
 # whole searches, on tic-tac-toe
@@ -1152,18 +1082,6 @@ def test_a_fast_search_is_done_after_its_own_iterations(env, fast, done_from):
 
     assert done == [c >= done_from for c in range(8)]
     assert search.search_cycles() == 6
-
-
-def test_a_fast_search_counting_reused_visits_stops_at_its_own_visits(env):
-    # 6 reused visits: past a fast search's 2 + 1, done once the root is evaluated
-    search = capped(num_iterations=8, pcr_fast_playout_sims=2, count_reused_visits=True)
-    tree = build_tree(search, env, SHAPES[2])
-
-    fast = replace(tree, fast=jnp.array(True))
-    full = replace(tree, fast=jnp.array(False))
-
-    assert bool(search.search_done(fast, jnp.array(1)))
-    assert not bool(search.search_done(full, jnp.array(1)))
 
 
 def test_only_full_searches_roots_take_noise(fixed_length_env):
