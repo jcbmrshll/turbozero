@@ -43,7 +43,7 @@ class MCTS(Evaluator):
         dirichlet_epsilon: float = 0.0,
         pcr_fast_playout_prob: float = 0.0,
         pcr_fast_playout_sims: int | None = None,
-        traversal_steps: int = 1,
+        traversal_steps: int = 8,
         prior_temperature: float = 1.0,
     ):
         """
@@ -83,7 +83,9 @@ class MCTS(Evaluator):
                 checks for its leaf. The search is the same whatever the number,
                 but on GPU each check waits on the host, and under vmap every
                 traversal steps until the deepest in the batch is done: more
-                steps a check wait less and compute more, and which is fastest
+                steps a check wait less and compute more. 8 was the fastest of
+                1, 2, 4, 8 and 16 in one measurement of self-play on one GPU
+                (64-256 iterations, 1.2-1.25x faster than 1); which is fastest
                 depends on the trees' depth
             prior_temperature: every node's prior is the softmax of
                 `leaf_eval_fn`'s policy logits divided by this (Leela Chess

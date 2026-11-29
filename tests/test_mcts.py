@@ -644,7 +644,11 @@ class KeyRecordingMCTS(MCTS):
 
 
 def test_evaluate_gives_every_consumer_an_independent_key(env):
-    search = KeyRecordingMCTS(branching_factor=3, max_nodes=8, num_iterations=4)
+    # one step a check: the steps past a traversal's leaf select again, with repeated keys, but
+    # their choices are discarded
+    search = KeyRecordingMCTS(
+        branching_factor=3, max_nodes=8, num_iterations=4, traversal_steps=1
+    )
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = search.init(template_embedding=state)
     key = jax.random.PRNGKey(0)
@@ -736,7 +740,7 @@ def test_iterations_do_not_depend_on_the_trees_capacity(env):
             np.testing.assert_array_equal(x, y[: a.capacity])
 
 
-@pytest.mark.parametrize("traversal_steps", [2, 3])
+@pytest.mark.parametrize("traversal_steps", [2, 3, 8])
 def test_iterations_do_not_depend_on_the_traversals_steps_between_checks(
     env, traversal_steps
 ):
@@ -758,7 +762,7 @@ def test_iterations_do_not_depend_on_the_traversals_steps_between_checks(
                 traversal_steps=traversal_steps,
             )
         ),
-        run(make_mcts(max_nodes=16, leaf_eval_fn=varying_eval_fn)),
+        run(make_mcts(max_nodes=16, leaf_eval_fn=varying_eval_fn, traversal_steps=1)),
     )
 
 
