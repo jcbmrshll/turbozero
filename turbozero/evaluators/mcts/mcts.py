@@ -24,8 +24,8 @@ class MCTS(Evaluator):
     Terms, each defined by the ones before it:
         iteration: a walk down the tree from the root to a new leaf (the
             traversal), choosing an action at each node with
-            `action_selector`, then the leaf's evaluation with `leaf_eval_fn`
-            and its value backed up to the root
+            `action_selector`, then the new leaf's evaluation with
+            `leaf_eval_fn` and is backpropagated up to the root
         search: the work for one move: the root's evaluation with
             `leaf_eval_fn`, then `num_iterations` iterations
             (`pcr_fast_iterations` for a fast search, see `pcr_fast_prob`),
