@@ -1,4 +1,4 @@
-"""Two-player episodes between evaluators."""
+"""Episodes between evaluators."""
 
 from dataclasses import replace
 from functools import partial
@@ -10,80 +10,61 @@ import numpy as np
 import pytest
 from conftest import ScriptedEvaluator
 
-from turbozero.episodes import two_player_episode
+from turbozero.episodes import play_episodes
+from turbozero.evaluators.random_evaluator import RandomEvaluator
 
 
-def play_episodes(env, evaluator_1, evaluator_2, max_steps, p1_first, num_episodes=16):
-    episode = partial(
-        two_player_episode,
-        evaluator_1=evaluator_1,
-        evaluator_2=evaluator_2,
-        params_1=None,
-        params_2=None,
-        env_step_fn=env.step_fn,
+def play(env, evaluators, max_steps, num_episodes=16, batch_size=None):
+    episodes = partial(
+        play_episodes,
+        agents=[(evaluator, None) for evaluator in evaluators],
         env_init_fn=env.init_fn,
+        env_step_fn=env.step_fn,
+        num_episodes=num_episodes,
         max_steps=max_steps,
-        p1_first=p1_first,
+        batch_size=batch_size,
     )
-    keys = jax.random.split(jax.random.PRNGKey(0), num_episodes)
-    return jax.jit(jax.vmap(episode))(keys)
+    return np.asarray(jax.jit(episodes)(jax.random.PRNGKey(0)))
 
 
-@pytest.mark.parametrize("p1_first", [None, True, False])
-@pytest.mark.parametrize("winner", [1, 2])
-def test_two_player_episode_attributes_outcomes_to_evaluators(
-    ttt, scripted, winner, p1_first
-):
-    # the winner wins whoever moves first: unlike in an episode decided by who moves
-    # first, the outcomes show which evaluator they're credited to
-    evaluators = (
-        (scripted.beats_first_legal, scripted.first_legal)
-        if winner == 1
-        else (scripted.first_legal, scripted.beats_first_legal)
-    )
-    env = SimpleNamespace(step_fn=ttt.step_fn, init_fn=lambda key: ttt.init_fn(0))
+def tic_tac_toe(ttt, first_player):
+    """Tic-tac-toe with `first_player` to move first, or a random one per
+    episode if None (so the episodes' players to move differ)."""
 
-    outcomes = play_episodes(env, *evaluators, max_steps=9, p1_first=p1_first)
+    def init_fn(key):
+        if first_player is None:
+            return ttt.init_fn(jax.random.bernoulli(key).astype(jnp.int32))
+        return ttt.init_fn(first_player)
 
-    expected = [1.0, -1.0] if winner == 1 else [-1.0, 1.0]
+    return SimpleNamespace(init_fn=init_fn, step_fn=ttt.step_fn)
+
+
+@pytest.mark.parametrize("first_player", [0, 1, None])
+@pytest.mark.parametrize("winner", [0, 1])
+def test_outcomes_are_by_player_id(ttt, scripted, winner, first_player):
+    # the winner wins whoever moves first: unlike in an episode decided by who
+    # moves first, the outcomes show which player they're credited to
+    evaluators = [scripted.first_legal, scripted.first_legal]
+    evaluators[winner] = scripted.beats_first_legal
+
+    outcomes = play(tic_tac_toe(ttt, first_player), evaluators, max_steps=9)
+
+    expected = np.where(np.arange(2) == winner, 1.0, -1.0)
     np.testing.assert_array_equal(outcomes, np.tile(expected, (len(outcomes), 1)))
 
 
-@pytest.mark.parametrize("p1_first", [None, True, False])
-def test_two_player_episode_is_won_by_whoever_moves_first(
-    fixed_length_env, scripted, p1_first
-):
-    # an episode of 3 moves, won by the first to move; the step limit is odd too
-    env = fixed_length_env(length=3)
-
-    outcomes = play_episodes(
-        env, scripted.first_legal, scripted.first_legal, 5, p1_first=p1_first
-    )
-
-    evaluator_1_first = outcomes[:, 0] == 1.0
-    np.testing.assert_array_equal(outcomes[:, 1], -outcomes[:, 0])
-    if p1_first is None:
-        # chosen at random
-        assert evaluator_1_first.any() and (~evaluator_1_first).any()
-    else:
-        assert (evaluator_1_first == p1_first).all()
-
-
-@pytest.mark.parametrize("max_steps", [4, 5])
-def test_two_player_episode_finishing_on_exactly_max_steps_is_scored(
+@pytest.mark.parametrize("max_steps", [3, 4, 5])
+def test_an_episode_finishing_by_max_steps_is_scored(
     fixed_length_env, scripted, max_steps
 ):
-    env = fixed_length_env(length=max_steps)
+    env = fixed_length_env(length=3)
 
-    outcomes = play_episodes(
-        env, scripted.first_legal, scripted.first_legal, max_steps, p1_first=True
-    )
+    outcomes = play(env, [scripted.first_legal] * 2, max_steps)
 
-    # evaluator_1 moves first, as player 0
     np.testing.assert_array_equal(outcomes, np.tile(env.rewards, (len(outcomes), 1)))
 
 
-def test_two_player_episode_hitting_the_step_limit_is_scored_with_its_last_rewards(
+def test_a_truncated_episode_is_scored_with_its_last_rewards(
     fixed_length_env, scripted
 ):
     base = fixed_length_env(length=10)
@@ -96,9 +77,7 @@ def test_two_player_episode_hitting_the_step_limit_is_scored_with_its_last_rewar
 
     env = SimpleNamespace(step_fn=step_fn, init_fn=base.init_fn)
 
-    outcomes = play_episodes(
-        env, scripted.first_legal, scripted.first_legal, 4, p1_first=True
-    )
+    outcomes = play(env, [scripted.first_legal] * 2, max_steps=4)
 
     np.testing.assert_array_equal(outcomes, np.tile([4.0, -4.0], (len(outcomes), 1)))
 
@@ -113,15 +92,50 @@ class Follower(ScriptedEvaluator):
         return replace(output, action=eval_state.last_step + 1)
 
 
-@pytest.mark.parametrize("p1_first", [True, False])
-def test_both_evaluators_follow_every_move(ttt, scripted, p1_first):
-    # with first_legal, a follower that sees every move plays 0, 1, 2, ... in
-    # turn with it, so the first to move takes 2, 4 and 6 on its fourth move
-    env = SimpleNamespace(step_fn=ttt.step_fn, init_fn=lambda key: ttt.init_fn(0))
+@pytest.mark.parametrize("first_player", [0, 1, None])
+def test_every_evaluator_follows_every_move(ttt, scripted, first_player):
+    # first_legal against itself plays 0, 1, 2, ... and the first to move wins
+    # with 2, 4 and 6; so does a follower that sees every move
+    env = tic_tac_toe(ttt, first_player)
+    first_wins = play(env, [scripted.first_legal] * 2, max_steps=9)
 
-    outcomes = play_episodes(
-        env, Follower(), scripted.first_legal, max_steps=9, p1_first=p1_first
+    outcomes = play(env, [Follower(), scripted.first_legal], max_steps=9)
+
+    np.testing.assert_array_equal(outcomes, first_wins)
+    if first_player is None:
+        assert len(np.unique(first_wins, axis=0)) == 2
+
+
+def test_a_single_player_episode(fixed_length_env, scripted):
+    base = fixed_length_env(length=3)
+
+    def single(state_and_meta):
+        state, meta = state_and_meta
+        meta = replace(
+            meta,
+            cur_player_id=jnp.zeros_like(meta.cur_player_id),
+            rewards=meta.rewards[:1],
+        )
+        return state, meta
+
+    env = SimpleNamespace(
+        init_fn=lambda key: single(base.init_fn(key)),
+        step_fn=lambda state, action: single(base.step_fn(state, action)),
     )
 
-    expected = [1.0, -1.0] if p1_first else [-1.0, 1.0]
-    np.testing.assert_array_equal(outcomes, np.tile(expected, (len(outcomes), 1)))
+    outcomes = play(env, [scripted.first_legal], max_steps=5)
+
+    np.testing.assert_array_equal(outcomes, np.ones((len(outcomes), 1)))
+
+
+@pytest.mark.parametrize("first_player", [0, None])
+def test_batches_play_the_same_episodes(ttt, first_player):
+    env = tic_tac_toe(ttt, first_player)
+    agents = [RandomEvaluator(), RandomEvaluator()]
+
+    together = play(env, agents, max_steps=9)
+    batched = play(env, agents, max_steps=9, batch_size=4)
+
+    np.testing.assert_array_equal(batched, together)
+    # random play, so the episodes differ
+    assert len(np.unique(together, axis=0)) > 1

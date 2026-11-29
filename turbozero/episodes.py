@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+from functools import partial
 from typing import Any
 
 import jax
@@ -8,80 +10,88 @@ from turbozero.pytree_utils import where_tree
 from turbozero.types import EnvInitFn, EnvStepFn
 
 
-def two_player_episode(
+def play_episodes(
     key: jax.Array,
-    evaluator_1: Evaluator,
-    evaluator_2: Evaluator,
-    params_1: Any,
-    params_2: Any,
-    env_step_fn: EnvStepFn,
+    agents: Sequence[tuple[Evaluator, Any]],
     env_init_fn: EnvInitFn,
+    env_step_fn: EnvStepFn,
+    num_episodes: int,
     max_steps: int,
-    p1_first: bool | None = None,
+    batch_size: int | None = None,
 ) -> jax.Array:
-    """Plays an episode between two evaluators and returns the outcomes (final
-    rewards) of `evaluator_1` and `evaluator_2`, whichever seat each played.
+    """Plays `num_episodes` episodes, with `agents[i]` (an evaluator and its
+    network's params) as player `i`, and returns each episode's outcome (final
+    rewards) by player id, shaped (num_episodes, agents).
 
-    An episode still going after `max_steps` steps is truncated: it's scored
-    with the rewards of its last step (0 in environments that only reward their
-    end). `p1_first` is whether `evaluator_1` moves first, at random if None.
-    Under vmap, a random first player makes whose turn it is differ across
-    episodes, so every step runs both evaluators and keeps one move from each
-    episode; with a fixed `p1_first`, only the evaluator to move runs.
+    Episodes run `batch_size` at a time (by default all at once), one batch
+    after another, so a smaller batch fits more episodes in memory; each
+    episode's outcome is the same whatever the batch size. Each move is made by
+    the agent of the episode's `cur_player_id`. When every unfinished episode
+    in a batch has the same player to move, only that agent's evaluator runs;
+    otherwise every agent's runs on every episode, and each episode keeps its
+    own player's move. An episode still going after `max_steps` steps is
+    truncated: it's scored with the rewards of its last step (0 in environments
+    that only reward their end).
     """
-    env_key, turn_key, key = jax.random.split(key, 3)
-    env_state, metadata = env_init_fn(env_key)
-    evaluators = (evaluator_1, evaluator_2)
-    params = (params_1, params_2)
-    eval_states = tuple(evaluator.init(env_state) for evaluator in evaluators)
-    p1_moves_first = p1_first
-    if p1_moves_first is None:
-        p1_moves_first = jax.random.randint(turn_key, (), 0, 2) == 0
-    p1_id = jnp.where(
-        p1_moves_first, metadata.cur_player_id, 1 - metadata.cur_player_id
-    )
+    batch_size = batch_size or num_episodes
+    assert num_episodes % batch_size == 0, "batch_size must divide num_episodes"
+    split = jax.vmap(jax.random.split, in_axes=(0, None))
+    # leaf by leaf, each episode's from `new` where its `condition`, else `old`
+    select = jax.vmap(where_tree)
 
-    def move(state: tuple, p: int) -> tuple:
-        """Has evaluator `p` (0 or 1) choose and play a move; both evaluators
-        then step with it, e.g. to reuse their search trees."""
-        key, env_state, metadata, eval_states, outcomes, _ = state
-        step_key, key = jax.random.split(key)
-        _, evaluate_key = jax.random.split(step_key)
-        output = evaluators[p].evaluate(
-            evaluate_key, eval_states[p], env_state, metadata, params[p], env_step_fn
-        )
-        env_state, metadata = env_step_fn(env_state, output.action)
+    def move(i: int, episodes: tuple) -> tuple:
+        """Has agent `i` choose and play a move in every episode; every agent's
+        evaluator then steps with it, e.g. to reuse its search tree."""
+        keys, env_state, metadata, eval_states, outcomes, _ = episodes
+        step_keys, keys = jnp.unstack(split(keys, 2), axis=1)
+        _, evaluate_keys = jnp.unstack(split(step_keys, 2), axis=1)
+        evaluator, params = agents[i]
+        output = jax.vmap(
+            lambda k, s, e, m: evaluator.evaluate(k, s, e, m, params, env_step_fn)
+        )(evaluate_keys, eval_states[i], env_state, metadata)
+        env_state, metadata = jax.vmap(env_step_fn)(env_state, output.action)
         eval_states = list(eval_states)
-        eval_states[p] = output.eval_state
+        eval_states[i] = output.eval_state
         eval_states = tuple(
-            evaluator.step(eval_state, output.action)
-            for evaluator, eval_state in zip(evaluators, eval_states)
+            jax.vmap(agent.step)(eval_state, output.action)
+            for (agent, _), eval_state in zip(agents, eval_states)
         )
         # `step` counts the steps taken so far
         ended = metadata.terminated | (metadata.step >= max_steps)
-        outcomes = jnp.where(ended, metadata.rewards, outcomes)
-        return key, env_state, metadata, eval_states, outcomes, ended
+        outcomes = jnp.where(ended[:, None], metadata.rewards, outcomes)
+        return keys, env_state, metadata, eval_states, outcomes, ended
 
-    def turn(state: tuple, step: jax.Array) -> tuple[tuple, None]:
-        p1_moves = (step % 2 == 0) == p1_moves_first
-        # Branches whose predicate can differ across a vmapped batch of episodes
-        # are written as selects rather than lax.cond. vmap turns such a cond
-        # into a select anyway, running both branches, but it does so by
-        # batching every operand of the branches, the evaluators' parameters
-        # included: their convolutions then run per episode, which has been seen
-        # to run about an order of magnitude slower.
-        if isinstance(p1_moves_first, bool):
-            moved = jax.lax.cond(
-                p1_moves, lambda s: move(s, 0), lambda s: move(s, 1), state
-            )
-        else:
-            moved = where_tree(p1_moves, move(state, 0), move(state, 1))
+    moves = [partial(move, i) for i in range(len(agents))]
+
+    def mixed(episodes: tuple) -> tuple:
+        to_move = episodes[2].cur_player_id
+        moved = moves[0](episodes)
+        for i in range(1, len(agents)):
+            moved = select(to_move == i, moves[i](episodes), moved)
+        return moved
+
+    def turn(episodes: tuple, _: Any) -> tuple[tuple, None]:
+        to_move, completed = episodes[2].cur_player_id, episodes[-1]
+        mover = to_move[jnp.argmax(~completed)]
+        uniform = jnp.all((to_move == mover) | completed)
+        moved = jax.lax.switch(
+            jnp.where(uniform, mover, len(agents)), [*moves, mixed], episodes
+        )
         # a completed episode keeps its final state
-        return where_tree(state[-1], state, moved), None
+        return select(completed, episodes, moved), None
 
-    completed = jnp.zeros((), dtype=jnp.bool_)
-    outcomes = jnp.zeros((2,), dtype=jnp.float32)
-    state = (key, env_state, metadata, eval_states, outcomes, completed)
-    state, _ = jax.lax.scan(turn, state, jnp.arange(max_steps))
-    outcomes = state[4]
-    return jnp.array([outcomes[p1_id], outcomes[1 - p1_id]])
+    def play_batch(keys: jax.Array) -> jax.Array:
+        env_keys, _, keys = jnp.unstack(split(keys, 3), axis=1)
+        env_state, metadata = jax.vmap(env_init_fn)(env_keys)
+        eval_states = tuple(
+            jax.vmap(evaluator.init)(env_state) for evaluator, _ in agents
+        )
+        completed = jnp.zeros(batch_size, dtype=jnp.bool_)
+        outcomes = jnp.zeros((batch_size, len(agents)), dtype=jnp.float32)
+        episodes = (keys, env_state, metadata, eval_states, outcomes, completed)
+        episodes, _ = jax.lax.scan(turn, episodes, None, length=max_steps)
+        return episodes[4]
+
+    keys = jax.random.split(key, num_episodes)
+    batches = keys.reshape(-1, batch_size, *keys.shape[1:])
+    return jax.lax.map(play_batch, batches).reshape(num_episodes, len(agents))
