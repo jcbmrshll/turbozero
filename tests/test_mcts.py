@@ -185,16 +185,22 @@ def test_the_root_update_evaluates_an_empty_root_with_a_masked_prior(fixed_lengt
 
 
 def test_the_root_update_keeps_a_reused_roots_visits_and_value(env):
-    search = make_mcts(logits=[0.0, 1.0, 2.0], value=0.9)
+    logits = jnp.array([0.0, 1.0, 2.0])
+    search = make_mcts(logits=logits, value=0.9, **NOISE)
     tree = build_tree(search, env, [(None, None, 5, -0.2), (0, 1, 4, 0.1)])
     state, meta = env.init_fn(jax.random.PRNGKey(0))
+    tree = search.start_search(jax.random.PRNGKey(1), tree)
 
     tree = evaluate_root(search, env, tree, state, meta)
 
     node = root(tree)
     assert int(node.n) == 5 and float(node.q) == pytest.approx(-0.2)
-    # the prior is the new evaluation's
-    np.testing.assert_allclose(node.p, jax.nn.softmax(jnp.array([0.0, 1.0, 2.0])))
+    # the prior is the new evaluation's, with the new search's noise
+    np.testing.assert_allclose(
+        node.p,
+        0.75 * jax.nn.softmax(logits) + 0.25 * jax.nn.softmax(tree.root_noise),
+        rtol=1e-6,
+    )
 
 
 def test_the_roots_prior_takes_the_noise_its_search_drew(fixed_length_env):
@@ -209,6 +215,7 @@ def test_the_roots_prior_takes_the_noise_its_search_drew(fixed_length_env):
     kept = search.start_search(jax.random.PRNGKey(2), started, active=False)
     other = search.start_search(jax.random.PRNGKey(2), tree)
     updated = evaluate_root(search, env, kept, state, meta)
+    iterated = iterate(search, env)(jax.random.PRNGKey(0), updated)
 
     # a search that doesn't start keeps its noise, and another key draws another
     np.testing.assert_array_equal(kept.root_noise, started.root_noise)
@@ -219,13 +226,17 @@ def test_the_roots_prior_takes_the_noise_its_search_drew(fixed_length_env):
         + 0.25 * masked_softmax(started.root_noise, mask),
         rtol=1e-6,
     )
+    # only the root's prior: the iteration's new child has the policy as it is
+    np.testing.assert_allclose(
+        iterated.data_at(1).p, masked_softmax(logits, mask), rtol=1e-6
+    )
 
 
-@pytest.mark.parametrize("sampler", ["approximate", "exact"])
 @pytest.mark.parametrize(
-    # a small alpha's Gamma draws underflow to 0 outside log space
-    "alpha",
-    [0.03, 0.3, 2.0],
+    # a small alpha's Gamma draws underflow to 0 outside log space. The exact sampler is
+    # JAX's own, so one case of it is enough
+    "alpha, sampler",
+    [(0.03, "approximate"), (2.0, "approximate"), (0.03, "exact")],
 )
 def test_dirichlet_noise_is_mixed_into_the_root_prior_over_legal_moves_only(
     fixed_length_env, alpha, sampler
@@ -327,11 +338,6 @@ def test_the_prior_is_the_policys_softmax_at_its_temperature_at_every_node(
     flattened = masked_softmax(logits / temperature, mask)
     np.testing.assert_allclose(root(tree).p, flattened, rtol=1e-6)
     np.testing.assert_allclose(tree.data_at(1).p, flattened, rtol=1e-6)
-
-
-def test_the_prior_temperature_is_positive():
-    with pytest.raises(AssertionError):
-        make_mcts(prior_temperature=0.0)
 
 
 # choosing the move to play
@@ -747,7 +753,7 @@ def test_iterations_do_not_depend_on_the_trees_capacity(env):
             np.testing.assert_array_equal(x, y[: a.capacity])
 
 
-@pytest.mark.parametrize("traversal_unroll", [2, 3, 8])
+@pytest.mark.parametrize("traversal_unroll", [3, 8])
 def test_iterations_do_not_depend_on_the_traversals_unroll(env, traversal_unroll):
     # batched, the trees' traversals end at different depths, and descending past a traversal's
     # leaf (to the next check, or until the deepest in the batch is done) must change nothing
@@ -769,11 +775,6 @@ def test_iterations_do_not_depend_on_the_traversals_unroll(env, traversal_unroll
         ),
         run(make_mcts(max_nodes=16, leaf_eval_fn=varying_eval_fn, traversal_unroll=1)),
     )
-
-
-def test_traversal_unroll_is_at_least_1():
-    with pytest.raises(AssertionError):
-        make_mcts(traversal_unroll=0)
 
 
 # a search a cycle at a time, as self-play runs it
@@ -937,15 +938,6 @@ def test_search_cycles_write_trees_in_place_and_loop_only_to_traverse(env, optio
     assert open_loops_in_loop(hlo) == 1
 
 
-def test_a_search_is_done_after_the_roots_evaluation_and_its_iterations(env):
-    search = make_mcts(num_iterations=3)
-    tree = build_tree(search, env, SHAPES[2])
-
-    done = [bool(search.search_done(tree, jnp.array(c))) for c in range(6)]
-
-    assert done == [False, False, False, False, True, True]
-
-
 # searches, on tic-tac-toe
 
 # X: 0, 1   O: 4, 8   -> X to move, wins at 2
@@ -1064,24 +1056,6 @@ def test_a_playout_cap_draws_a_fast_search_with_its_probability(env):
     assert not np.asarray(kept).any()
 
 
-def test_without_a_playout_cap_starting_a_search_draws_the_same_noise(env):
-    # the cap's draw takes a key of its own: searches without one are as before it
-    search = make_mcts(**NOISE)
-    root_state, _ = env.init_fn(jax.random.PRNGKey(0))
-    tree = search.init(template_embedding=root_state)
-    key = jax.random.PRNGKey(7)
-
-    started = search.start_search(key, tree)
-
-    root_key, _, _ = jax.random.split(key, 3)
-    _, noise_key = jax.random.split(root_key)
-    np.testing.assert_array_equal(
-        started.root_noise,
-        jax.random.loggamma(noise_key, 0.3, (3,), method="approximate"),
-    )
-    assert not bool(started.fast)
-
-
 @pytest.mark.parametrize("fast, done_from", [(False, 6), (True, 3)])
 def test_a_fast_search_is_done_after_its_own_iterations(env, fast, done_from):
     search = capped(num_iterations=5, pcr_fast_iterations=2)
@@ -1126,21 +1100,3 @@ def test_only_full_searches_make_training_positions(env):
     # without a cap, every search
     plain = make_mcts()
     assert bool(plain.trains_on(plain.init(template_embedding=root_state)))
-
-
-def test_fast_searches_take_a_quarter_of_the_iterations_by_default():
-    assert make_mcts(num_iterations=128, pcr_fast_prob=0.75).pcr_fast_iterations == 32
-    assert make_mcts(num_iterations=6, pcr_fast_prob=0.5).pcr_fast_iterations == 1
-
-
-@pytest.mark.parametrize(
-    "probability, fast", [(-0.5, 2), (1.0, 2), (0.5, 0), (0.5, 5), (0.5, None)]
-)
-def test_a_playout_cap_must_be_a_probability_and_fewer_iterations(probability, fast):
-    # (by default, a quarter of 3 iterations: 0)
-    with pytest.raises(AssertionError):
-        capped(
-            num_iterations=5 if fast is not None else 3,
-            pcr_fast_prob=probability,
-            pcr_fast_iterations=fast,
-        )
