@@ -1029,6 +1029,70 @@ class Trainer:
         )
         return state, (done, eval_output.action, terminated | truncated | stopped)
 
+    def search_chunk(
+        self,
+        keys: jax.Array,
+        state: CollectionState,
+        started: jax.Array,
+        params: Any,
+        num: int | jax.Array,
+    ) -> tuple[CollectionState, jax.Array]:
+        """Runs `num` cycles of search in every environment, without playing any move: they
+        only write the trees, in place. Moves start only in the first (after moves are played,
+        or at the start of `collect_steps`), so their searches start before it, rather than in
+        every cycle. One of `collect_steps`' two parts, with `advance`.
+
+        Args:
+            keys: (environments, keys) each environment's keys for the moves it starts, the
+                i-th move to start taking the i-th
+            state: collection state
+            started: (environments,) the moves each environment has started so far
+            params: the network's (parameters, network state) to play with
+            num: cycles, a constant or traced
+
+        Returns:
+            the collection state, and `started` counting the moves started in the first cycle
+        """
+
+        def search_env(
+            keys: jax.Array, state: CollectionState, started: jax.Array
+        ) -> tuple[CollectionState, jax.Array]:
+            starting = state.search_cycles == 0
+            state = self.start_searches(keys[started], state)
+            state = jax.lax.fori_loop(
+                0, num, lambda _, s: self.search(s, params), state
+            )
+            return state, started + starting
+
+        return jax.vmap(search_env)(keys, state, started)
+
+    def advance(self, state: CollectionState, params: Any) -> CollectionState:
+        """Plays the moves whose searches are done (`play_moves`, in every environment), then
+        moves the evaluator's states on for the moves played, `moves_at_once` at a time. One of
+        `collect_steps`' two parts, with `search_chunk`: its cost is a fixed part, and a part
+        for each `moves_at_once` moves played."""
+        state, (done, action, ended) = jax.vmap(lambda s: self.play_moves(s, params))(
+            state
+        )
+        # everything read from the evaluator's states (to play the moves), then they move on in
+        # place: the barrier makes the loop that writes them depend on every read. XLA otherwise
+        # copies the arrays read to keep them for reads it doesn't order first (see
+        # `Tree.set_child`)
+        state, (done, action, ended) = jax.lax.optimization_barrier(
+            (state, (done, action, ended))
+        )
+        # the evaluator's states (e.g. the search trees) move on only where a move was played:
+        # under vmap, every one would be read and written
+        eval_state = map_where(
+            self.evaluator.next_state,
+            done,
+            state.eval_state,
+            action,
+            ended,
+            size=self.moves_at_once,
+        )
+        return replace(state, eval_state=eval_state)
+
     # `self` is static, hashing by identity. `state` is donated: it holds the replay buffer, so
     # self-play updates it in place rather than in a second copy
     @partial(jax.jit, static_argnums=(0, 4), donate_argnames=("state",))
@@ -1042,8 +1106,8 @@ class Trainer:
         """Self-play for the compute of `num_steps` moves in every environment: as many cycles
         as `num_steps` moves' searches take at most (see `Evaluator.search_cycles`).
 
-        Each cycle, every environment runs a cycle of its move's search (`search`); every
-        `advance_every` cycles, those whose search is done play their moves (`play_moves`, the
+        Each cycle, every environment runs a cycle of its move's search (`search_chunk`); every
+        `advance_every` cycles, those whose search is done play their moves (`advance`, the
         evaluator's states moved on only for the moves played, `moves_at_once` at a time). With
         searches that all take the same cycles, from environments that start together, and the
         default `advance_every`, that's `num_steps` moves in each.
@@ -1068,51 +1132,14 @@ class Trainer:
         # in each environment, the i-th move to start in this call gets the i-th key
         keys = jax.vmap(lambda k: jax.random.split(k, num_cycles))(key)
 
-        def search_env(
-            keys: jax.Array, state: CollectionState, started: jax.Array, num: int
-        ) -> tuple[CollectionState, jax.Array]:
-            """`num` cycles of search in an environment, without playing any move: they only
-            write the trees, in place. Moves start only in the first (after moves are played,
-            or at the call's start), so their searches start before it, rather than in every
-            cycle."""
-            starting = state.search_cycles == 0
-            state = self.start_searches(keys[started], state)
-            state = jax.lax.fori_loop(
-                0, num, lambda _, s: self.search(s, params), state
-            )
-            return state, started + starting
-
-        def search(
-            state: CollectionState, started: jax.Array, num: int
-        ) -> tuple[CollectionState, jax.Array]:
-            return jax.vmap(partial(search_env, num=num))(keys, state, started)
-
         def chunk(
             _: jax.Array, carry: tuple[CollectionState, jax.Array]
         ) -> tuple[CollectionState, jax.Array]:
             state, started = carry
-            state, started = search(state, started, advance_every)
-            state, (done, action, ended) = jax.vmap(
-                lambda s: self.play_moves(s, params)
-            )(state)
-            # everything read from the evaluator's states (to play the moves), then they move
-            # on in place: the barrier makes the loop that writes them depend on every read.
-            # XLA otherwise copies the arrays read to keep them for reads it doesn't order
-            # first (see `Tree.set_child`)
-            state, (done, action, ended) = jax.lax.optimization_barrier(
-                (state, (done, action, ended))
+            state, started = self.search_chunk(
+                keys, state, started, params, advance_every
             )
-            # the evaluator's states (e.g. the search trees) move on only where a move was
-            # played: under vmap, every one would be read and written
-            eval_state = map_where(
-                evaluator.next_state,
-                done,
-                state.eval_state,
-                action,
-                ended,
-                size=self.moves_at_once,
-            )
-            return replace(state, eval_state=eval_state), started
+            return self.advance(state, params), started
 
         # every `advance_every` cycles, the moves whose searches are done are played: loops
         # within a loop rather than a lax.cond every cycle, through which XLA would copy the
@@ -1124,7 +1151,9 @@ class Trainer:
             (state, jnp.zeros(batch, dtype=jnp.int32)),
         )
         if num_cycles % advance_every:
-            state, started = search(state, started, num_cycles % advance_every)
+            state, started = self.search_chunk(
+                keys, state, started, params, num_cycles % advance_every
+            )
         return state
 
     @partial(jax.jit, static_argnums=(0,), donate_argnames=("state",))
