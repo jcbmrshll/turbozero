@@ -140,7 +140,7 @@ class MCTS(Evaluator):
         params: Any,
         env_step_fn: EnvStepFn,
     ) -> EvalOutput:
-        """Runs a whole search for one move and picks the move.
+        """Runs a search and selects a move.
 
         Gives the same result as running the search a cycle at a time with the
         same key (`start_search`, `search_cycle` until `search_done`, then
