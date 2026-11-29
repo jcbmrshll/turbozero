@@ -15,18 +15,27 @@ from turbozero.types import EnvStepFn, LeafEvalFn, StepMetadata
 class MCTS(Evaluator):
     """Monte Carlo tree search.
 
-    Each iteration walks down the tree from the root, choosing actions with
-    `action_selector`, until it reaches an action with no child yet (or a
-    terminal one). It steps the environment along that action, evaluates the
-    new state with `leaf_eval_fn` (policy logits and a value, e.g. from a
-    network as in AlphaZero, instead of rollouts), adds it to the tree and backs
-    the value up to the root. After `num_iterations` iterations, the move is
-    sampled from the root's visit counts. As in AlphaZero, the root's prior can
-    take Dirichlet noise, so that self-play tries moves the network rates low.
-    Options can make some searches shorter (see `search_done`).
+    As in AlphaZero, leaves are evaluated with `leaf_eval_fn` (policy logits
+    and a value, e.g. from a network) instead of rollouts, and the root's prior
+    can take Dirichlet noise, so that self-play tries moves the network rates
+    low. The search's state is an `MCTSTree`, which methods take and return
+    rather than store, so searches can be jitted and vmapped.
 
-    The search's state is an `MCTSTree`, which methods take and return rather
-    than store, so searches can be jitted and vmapped.
+    Terms:
+        search: the work for one move: evaluating the root, then
+            `num_iterations` iterations (`pcr_fast_iterations` for a fast
+            search, see `pcr_fast_prob`), then sampling the move from the
+            root's visit counts
+        iteration: a traversal, an environment step along the action it ends
+            at, the new state's evaluation, and its addition to the tree with
+            its value backed up to the root
+        traversal: an iteration's walk down from the root, choosing an action
+            at each node with `action_selector`, to the first action without
+            a child (or with a terminal one)
+        cycle: one call of `leaf_eval_fn` when a search runs a cycle at a time,
+            as in self-play: cycle 0 evaluates the root, every later cycle runs
+            one iteration. A batch of searches at different cycles shares one
+            batched evaluation each cycle
     """
 
     def __init__(
