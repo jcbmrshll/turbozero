@@ -22,10 +22,10 @@ class MCTS(Evaluator):
     rather than store, so searches can be jitted and vmapped.
 
     Terms, each defined by the ones before it:
-        traversal: a walk down the tree from the root to a new leaf, choosing
-            an action at each node with `action_selector`
-        iteration: a traversal, the evaluation of the new leaf with
-            `leaf_eval_fn`, and its value backed up to the root
+        iteration: a walk down the tree from the root to a new leaf (the
+            traversal), choosing an action at each node with
+            `action_selector`, then the leaf's evaluation with `leaf_eval_fn`
+            and its value backed up to the root
         search: the work for one move: the root's evaluation with
             `leaf_eval_fn`, then `num_iterations` iterations
             (`pcr_fast_iterations` for a fast search, see `pcr_fast_prob`),
