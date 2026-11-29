@@ -142,12 +142,9 @@ class MCTS(Evaluator):
     ) -> EvalOutput:
         """Runs a whole search for one move and picks the move.
 
-        Evaluates the root, runs `num_iterations` iterations (or fewer, see
-        `search_done`), then samples the move from the root's visit counts (see
-        `search_output`). `eval_state` is an empty tree or the subtree kept from
-        the previous move. Uses the same keys as running the search a cycle at a
-        time (`start_search`, `search_cycle` until `search_done`,
-        `search_output`), so both give the same result.
+        Gives the same result as running the search a cycle at a time with the
+        same key (`start_search`, `search_cycle` until `search_done`, then
+        `search_output`).
         """
         tree = self.start_search(key, eval_state)
         root_key, iterate_key, _ = jax.random.split(key, 3)
