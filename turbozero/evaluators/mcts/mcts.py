@@ -1,5 +1,6 @@
 from dataclasses import replace
-from typing import Any
+from functools import partial
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -14,17 +15,25 @@ from turbozero.types import EnvStepFn, LeafEvalFn, StepMetadata
 class MCTS(Evaluator):
     """Monte Carlo tree search.
 
-    Each iteration walks down the tree from the root, choosing actions with
-    `action_selector`, until it reaches an action with no child yet (or a
-    terminal one). It steps the environment along that action, evaluates the
-    new state with `leaf_eval_fn` (policy logits and a value, e.g. from a
-    network as in AlphaZero, instead of rollouts), adds it to the tree and backs
-    the value up to the root. After `num_iterations` iterations, the move is
-    sampled from the root's visit counts.
+    As in AlphaZero, leaves are evaluated with `leaf_eval_fn` (policy logits
+    and a value, e.g. from a network) instead of rollouts, and the root's prior
+    takes Dirichlet noise, so that self-play tries moves the network rates
+    low. The search's state is an `MCTSTree`, which methods take and return
+    rather than store, so searches can be jitted and vmapped.
 
-    The search's state is an `MCTSTree`, which methods take and return rather
-    than store, so searches can be jitted and vmapped. Subclasses can add noise
-    to the root's prior by overriding `root_noise` and `root_prior`.
+    Terms, each defined by the ones before it:
+        iteration: a walk down the tree from the root to a new leaf (the
+            traversal), choosing an action at each node with
+            `action_selector`, then the new leaf's evaluation with
+            `leaf_eval_fn` and is backpropagated up to the root
+        search: the work for one move: the root's evaluation with
+            `leaf_eval_fn`, then `num_iterations` iterations
+            (`pcr_fast_iterations` for a fast search, see `pcr_fast_prob`),
+            then sampling the move from the root's visit counts
+        cycle: one call of `leaf_eval_fn` in a search: the root's evaluation
+            or an iteration's. Self-play runs a batch of searches, each at its
+            own point, one cycle of each at a time, so the batch shares one
+            batched evaluation each time
     """
 
     def __init__(
@@ -37,6 +46,13 @@ class MCTS(Evaluator):
         discount: float = -1.0,
         temperature: float = 1.0,
         persist_tree: bool = True,
+        dirichlet_alpha: float = 0.3,
+        dirichlet_epsilon: float = 0.25,
+        dirichlet_sampler: Literal["approximate", "exact"] = "approximate",
+        pcr_fast_prob: float = 0.0,
+        pcr_fast_iterations: int | None = None,
+        traversal_unroll: int = 8,
+        prior_temperature: float = 1.0,
     ):
         """
         Args:
@@ -54,7 +70,49 @@ class MCTS(Evaluator):
                 visited move is played, ties broken at random
             persist_tree: whether the next move's search starts from the
                 subtree of the move played, rather than an empty tree
+            dirichlet_alpha: the concentration of the root's Dirichlet noise, a
+                draw over the legal actions: the lower, the more of each draw
+                goes to a few actions. AlphaZero scaled it inversely to the
+                number of legal moves in a typical position: 0.3 in chess,
+                0.03 in Go
+            dirichlet_epsilon: the share of the root's prior that is the noise,
+                by default AlphaZero's 0.25; 0 for none, e.g. when evaluating
+                a network rather than generating self-play games
+            dirichlet_sampler: JAX's log-Gamma sampler the noise is drawn
+                with. "exact" is rejection sampling: a loop until every draw in
+                the batch is accepted, and on GPU each trip waits on the host.
+                "approximate" is loop-free, and its draws have been observed to
+                be as close to the exact sampler's as two sets of exact draws
+            pcr_fast_prob: KataGo's playout cap randomization
+                (https://arxiv.org/abs/1902.10565, section 3.1): the share of
+                searches that are fast ones, of `pcr_fast_iterations` rather
+                than `num_iterations` iterations, whose roots take no noise and
+                whose positions don't get trained on. For the same
+                compute self-play then plays more moves, producing less
+                correlated value targets, while the policy learns only from
+                full searches. 0 for none (KataGo: 0.75)
+            pcr_fast_iterations: the iterations of a fast search, by default
+                `num_iterations` // 4
+            traversal_unroll: how many times a traversal descends a level of
+                the tree between checks for its leaf (the traversal loop's
+                unroll). The search is bit-identical whatever the number, but
+                on GPU each check waits on the host, and under vmap every
+                traversal goes on until the deepest in the batch is done: a
+                larger unroll waits less and computes more. The best value
+                needs tuning run to run
+            prior_temperature: every node's prior is the softmax of
+                `leaf_eval_fn`'s policy logits divided by this (Leela Chess
+                Zero's policy softmax temperature). Above 1 flattens the prior,
+                so the search tries more of the actions the network rates low;
+                root noise is mixed into the flattened prior
         """
+        if pcr_fast_iterations is None:
+            pcr_fast_iterations = num_iterations // 4
+        assert 0 <= pcr_fast_prob < 1
+        if pcr_fast_prob > 0:
+            assert 0 < pcr_fast_iterations < num_iterations
+        assert traversal_unroll >= 1
+        assert prior_temperature > 0
         super().__init__(discount=discount)
         self.leaf_eval_fn = leaf_eval_fn
         self.num_iterations = num_iterations
@@ -63,6 +121,13 @@ class MCTS(Evaluator):
         self.action_selector = action_selector
         self.temperature = temperature
         self.persist_tree = persist_tree
+        self.dirichlet_alpha = dirichlet_alpha
+        self.dirichlet_epsilon = dirichlet_epsilon
+        self.dirichlet_sampler = dirichlet_sampler
+        self.pcr_fast_prob = pcr_fast_prob
+        self.pcr_fast_iterations = pcr_fast_iterations
+        self.traversal_unroll = traversal_unroll
+        self.prior_temperature = prior_temperature
 
     def get_config(self) -> dict:
         return {
@@ -74,6 +139,13 @@ class MCTS(Evaluator):
             "discount": self.discount,
             "temperature": self.temperature,
             "persist_tree": self.persist_tree,
+            "dirichlet_alpha": self.dirichlet_alpha,
+            "dirichlet_epsilon": self.dirichlet_epsilon,
+            "dirichlet_sampler": self.dirichlet_sampler,
+            "pcr_fast_prob": self.pcr_fast_prob,
+            "pcr_fast_iterations": self.pcr_fast_iterations,
+            "traversal_unroll": self.traversal_unroll,
+            "prior_temperature": self.prior_temperature,
         }
 
     def evaluate(
@@ -85,66 +157,84 @@ class MCTS(Evaluator):
         params: Any,
         env_step_fn: EnvStepFn,
     ) -> EvalOutput:
-        """Runs a whole search for one move and picks the move.
-
-        Evaluates the root, runs `num_iterations` iterations, then samples the
-        move from the root's visit counts (see `search_output`). `eval_state` is
-        an empty tree or the subtree kept from the previous move. Uses the same
-        keys as running the search a cycle at a time (`start_search`,
-        `search_cycle`, `search_output`), so both give the same result.
-        """
+        """Runs a search and selects a move."""
         tree = self.start_search(key, eval_state)
         root_key, iterate_key, _ = jax.random.split(key, 3)
         eval_key, _ = jax.random.split(root_key)
         policy_logits, value = self.leaf_eval_fn(env_state, params, eval_key)
         tree = self.expand_root(tree, env_state, root_metadata, policy_logits, value)
 
-        def iterate(tree: MCTSTree, key: jax.Array) -> tuple[MCTSTree, None]:
+        def iterate(
+            tree: MCTSTree, i_key: tuple[jax.Array, jax.Array]
+        ) -> tuple[MCTSTree, None]:
+            i, key = i_key
             traverse_key, eval_key, _ = jax.random.split(key, 3)
             leaf = self.find_leaf(traverse_key, tree, env_step_fn)
             policy_logits, value = self.leaf_eval_fn(leaf[2], params, eval_key)
-            return self.expand(tree, leaf, policy_logits, value), None
+            # a fast search's iterations past its own change nothing (it has
+            # run the root's evaluation and `i` iterations, `i` + 1 cycles)
+            write = True
+            if self.pcr_fast_prob > 0:
+                write = ~self.search_done(tree, i + 1)
+            return self.expand(tree, leaf, policy_logits, value, write=write), None
 
         keys = jax.random.split(iterate_key, self.num_iterations)
-        tree, _ = jax.lax.scan(iterate, tree, keys)
+        tree, _ = jax.lax.scan(iterate, tree, (jnp.arange(self.num_iterations), keys))
         return self.search_output(
             key, tree, env_state, root_metadata, params, env_step_fn
         )
 
     def search_cycles(self) -> int:
-        """The number of cycles in a search: one to evaluate the root, then one
-        per iteration.
+        """The number of cycles in a full search: one to evaluate the root,
+        then one per iteration.
         """
         return self.num_iterations + 1
+
+    def search_done(self, state: MCTSTree, cycles: jax.Array) -> jax.Array:
+        """Returns whether the search in `state` is done after `cycles` cycles:
+        once it has evaluated the root and run `num_iterations` iterations, or
+        `pcr_fast_iterations` if it's a fast one (see
+        `pcr_fast_prob`).
+        """
+        iterations = jnp.where(
+            state.fast, self.pcr_fast_iterations, self.num_iterations
+        )
+        return cycles >= iterations + 1
+
+    def trains_on(self, state: MCTSTree) -> jax.Array:
+        """Returns whether self-play trains on the position searched in `state`:
+        unless the search is a fast one (see `pcr_fast_prob`).
+        """
+        return ~state.fast
 
     def start_search(
         self, key: jax.Array, state: MCTSTree, active: ArrayLike = True
     ) -> MCTSTree:
-        """Draws the root noise for a new search and stores it in the tree.
+        """Draws the root's noise for a new search and stores it in the tree:
+        log-Gamma(`dirichlet_alpha`) draws, one per action, which `expand_root`
+        turns into a Dirichlet sample over the legal actions (zeros without
+        noise). With `pcr_fast_prob` above 0, also draws whether the
+        search is a fast one.
 
         Done once per search, before its cycles, rather than in `search_cycle`:
         under vmap every cycle computes the root's update, so the draw would be
         repeated every cycle. Trees where `active` is False are left unchanged.
         """
-        root_key, _, _ = jax.random.split(key, 3)
+        # the first 3 keys are those `evaluate` splits off: the i-th key of a
+        # split doesn't depend on how many it makes
+        root_key, _, _, fast_key = jax.random.split(key, 4)
         _, noise_key = jax.random.split(root_key)
-        noise = self.root_noise(noise_key, state.root_noise.shape)
-        return replace(state, root_noise=jnp.where(active, noise, state.root_noise))
-
-    def root_noise(self, key: jax.Array, shape: tuple[int, ...]) -> jax.Array:
-        """Draws the noise `root_prior` mixes into the root's prior, float32 of
-        shape `shape`. MCTS adds no noise, so this returns zeros.
-        """
-        return jnp.zeros(shape, dtype=jnp.float32)
-
-    def root_prior(
-        self, noise: jax.Array, policy: jax.Array, action_mask: jax.Array
-    ) -> jax.Array:
-        """Computes the root's prior from the search's root noise and the policy
-        from `leaf_eval_fn` (0 for illegal actions). MCTS uses the policy as it
-        is.
-        """
-        return policy
+        shape = state.root_noise.shape
+        noise = jnp.zeros(shape, dtype=jnp.float32)
+        if self.dirichlet_epsilon:
+            noise = jax.random.loggamma(
+                noise_key, self.dirichlet_alpha, shape, method=self.dirichlet_sampler
+            )
+        state = replace(state, root_noise=jnp.where(active, noise, state.root_noise))
+        if self.pcr_fast_prob == 0:
+            return state
+        fast = jax.random.bernoulli(fast_key, self.pcr_fast_prob)
+        return replace(state, fast=jnp.where(active, fast, state.fast))
 
     def search_cycle(
         self,
@@ -161,7 +251,8 @@ class MCTS(Evaluator):
 
         Every cycle calls `leaf_eval_fn` exactly once, so a batch of searches at
         different cycles shares one batched evaluation. Cycles past
-        `num_iterations` keep iterating, each with a key of its own.
+        `search_done` keep iterating (self-play runs them while it waits to
+        play its moves), each with a key of its own.
         """
         root_key, iterate_key, _ = jax.random.split(key, 3)
         # the same key `evaluate` gives this iteration: the i-th key of a split
@@ -231,8 +322,8 @@ class MCTS(Evaluator):
         return EvalOutput(state, action, weights)
 
     def get_value(self, state: MCTSTree) -> jax.Array:
-        """Returns the root's value estimate: the mean of the values backed up
-        to it.
+        """Returns the root's value estimate: the mean of the values
+        backpropagated to it.
         """
         return state.data_at(state.ROOT_INDEX).q
 
@@ -247,17 +338,28 @@ class MCTS(Evaluator):
     ) -> MCTSTree:
         """Writes the evaluation of the root into the tree.
 
-        The root gets the softmax of `policy_logits` over the legal actions,
-        passed through `root_prior`, as its prior, and `root_embedding` as its
+        The root gets the `prior` of `policy_logits`, with the search's
+        Dirichlet noise mixed in, as its prior, and `root_embedding` as its
         state. A new root also gets `value` and one visit; a root kept from the
         previous move keeps its visits and value. Does nothing if `write` is
         False (see `Tree.set_root`).
         """
         mask = root_metadata.action_mask
-        policy = jax.nn.softmax(
-            jnp.where(mask, policy_logits, jnp.finfo(policy_logits).min)
-        )
-        prior = self.root_prior(tree.root_noise, policy, mask)
+        prior = self.prior(policy_logits, mask)
+        if self.dirichlet_epsilon:
+            # the softmax of log-Gamma(alpha) draws is a Dirichlet(alpha) sample,
+            # here over the legal actions only, as in AlphaZero. Both are
+            # distributions over the legal actions, so their mix is too
+            lowest = jnp.finfo(policy_logits).min
+            noise = jax.nn.softmax(jnp.where(mask, tree.root_noise, lowest))
+            epsilon = self.dirichlet_epsilon
+            mixed = (1 - epsilon) * prior + epsilon * noise
+            # fast searches' roots take no noise. The barrier keeps XLA from
+            # fusing the mix into the select, which it does differently in
+            # `evaluate` and in a search a cycle at a time, rounding differently
+            if self.pcr_fast_prob > 0:
+                mixed = jnp.where(tree.fast, prior, jax.lax.optimization_barrier(mixed))
+            prior = mixed
         node = tree.data_at(tree.ROOT_INDEX)
         visited = node.n > 0
         node = replace(
@@ -268,6 +370,15 @@ class MCTS(Evaluator):
             embedding=root_embedding,
         )
         return tree.set_root(node, write=write)
+
+    def prior(self, policy_logits: jax.Array, action_mask: jax.Array) -> jax.Array:
+        """Computes a node's prior: the softmax of `policy_logits` divided by
+        `prior_temperature`, over the legal actions (0 for the others).
+        """
+        # divided before masking: the lowest float divided by a temperature
+        # below 1 would overflow
+        logits = policy_logits / self.prior_temperature
+        return jax.nn.softmax(jnp.where(action_mask, logits, jnp.finfo(logits).min))
 
     def find_leaf(
         self, key: jax.Array, tree: MCTSTree, env_step_fn: EnvStepFn
@@ -283,7 +394,7 @@ class MCTS(Evaluator):
 
         # keep going while the chosen action leads to an existing child that
         # isn't terminal
-        def descend(state: tuple[jax.Array, jax.Array]) -> jax.Array:
+        def can_descend(state: tuple[jax.Array, jax.Array]) -> jax.Array:
             parent, action = state
             child = tree.edge_map[parent, action]
             return tree.is_edge(parent, action) & ~tree.data_at(child).terminated
@@ -294,12 +405,26 @@ class MCTS(Evaluator):
             node_key = jax.random.fold_in(key, index)
             return self.action_selector(node_key, tree, index, self.discount)
 
-        def step(state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+        def descend_once(
+            state: tuple[jax.Array, jax.Array],
+        ) -> tuple[jax.Array, jax.Array]:
             child = tree.edge_map[state[0], state[1]]
             return child, select(child)
 
+        # one trip of the loop descends `traversal_unroll` levels. The loop's
+        # check of `can_descend` covers the first level; each later level leaves
+        # the state unchanged once the traversal has reached its leaf
+        def unrolled(state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+            state = descend_once(state)
+            for _ in range(self.traversal_unroll - 1):
+                down = can_descend(state)
+                state = jax.tree.map(
+                    partial(jnp.where, down), descend_once(state), state
+                )
+            return state
+
         root = jnp.asarray(tree.ROOT_INDEX)
-        parent, action = jax.lax.while_loop(descend, step, (root, select(root)))
+        parent, action = jax.lax.while_loop(can_descend, unrolled, (root, select(root)))
         embedding, metadata = env_step_fn(tree.data_at(parent).embedding, action)
         return parent, action, embedding, metadata
 
@@ -311,16 +436,17 @@ class MCTS(Evaluator):
         value: ArrayLike,
         write: ArrayLike = True,
     ) -> MCTSTree:
-        """Adds `leaf` (from `find_leaf`) to the tree and backs its value up
-        to the root.
+        """Adds `leaf` (from `find_leaf`) to the tree and backpropagates its
+        value up to the root.
 
-        The new node's prior is the softmax of `policy_logits` over its legal
-        actions, and its value is `value`, or the reward if the leaf is
-        terminal. A terminal node already in the tree is visited again instead.
-        In a full tree the new node replaces an evicted leaf; if there's none to
-        evict, nothing changes. Then every node from the parent up to the root
-        gets one more visit and the value, negated (or discounted) once per
-        level. Does nothing if `write` is False.
+        The new node's prior is the `prior` of `policy_logits`, and its value
+        is `value`, or the reward if the leaf is terminal. If the action leads
+        to a terminal node already in the tree, no node is added: that node gets
+        one more visit, valued at the game's outcome. In a full tree the new
+        node replaces an evicted leaf; if there's none to evict, nothing
+        changes. Then every node from the parent up to the root gets one more
+        visit and the value, negated (or discounted) once per level. Does
+        nothing if `write` is False.
         """
         parent, action, embedding, metadata = leaf
         player_reward = metadata.rewards[metadata.cur_player_id]
@@ -333,11 +459,7 @@ class MCTS(Evaluator):
         node = MCTSNode(
             n=jnp.where(exists, node.n + 1, 1),
             q=jnp.where(exists, (node.q * node.n + value) / (node.n + 1), value),
-            p=jax.nn.softmax(
-                jnp.where(
-                    metadata.action_mask, policy_logits, jnp.finfo(policy_logits).min
-                )
-            ),
+            p=self.prior(policy_logits, metadata.action_mask),
             terminated=metadata.terminated,
             embedding=embedding,
         )
@@ -364,7 +486,7 @@ class MCTS(Evaluator):
             evict=jnp.where(candidates.any(), evict, tree.NULL_INDEX),
             write=write,
         )
-        # back the value up only if the leaf made it into the tree. Otherwise (a
+        # backpropagate only if the leaf made it into the tree. Otherwise (a
         # full tree with nothing to evict) the value would reach the root but no
         # child of it, and the selector would choose the same leaf again and
         # again. Every later iteration then does nothing

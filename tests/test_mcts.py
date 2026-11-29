@@ -1,8 +1,11 @@
-"""MCTS: each step of a search (root update, traversal, expansion,
+"""MCTS: each part of a search (root update, traversal, expansion,
 backpropagation, eviction, action choice, tree reuse) run on small hand-built
-trees of a fixed-length environment, and a few whole searches on tic-tac-toe for
+trees of a fixed-length environment, and a few searches on tic-tac-toe for
 what only a search shows: tactics, and its bookkeeping over many iterations, in
 a tree with room to spare and in one too small for it."""
+
+from dataclasses import replace
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -17,17 +20,8 @@ from turbozero.evaluators.mcts.state import MCTSNode
 NULL = -1
 
 
-class NoisyMCTS(MCTS):
-    """MCTS whose root prior mixes in uniform noise over the legal actions, a
-    stand-in for AlphaZero's Dirichlet noise: a search with a root noise draw and
-    mix to compile and check."""
-
-    def root_noise(self, key, shape):
-        return jax.random.uniform(key, shape)
-
-    def root_prior(self, noise, policy, action_mask):
-        noise = jnp.where(action_mask, noise, 0.0)
-        return 0.75 * policy + 0.25 * noise / noise.sum()
+# AlphaZero's root noise
+NOISE: dict[str, Any] = {"dirichlet_alpha": 0.3, "dirichlet_epsilon": 0.25}
 
 
 @pytest.fixture(scope="module")
@@ -176,7 +170,7 @@ def evaluate_root(search, env, tree, state, meta):
 
 def test_the_root_update_evaluates_an_empty_root_with_a_masked_prior(fixed_length_env):
     env = fixed_length_env(length=10, num_actions=3, action_mask=(True, False, True))
-    search = make_mcts(logits=[1.0, 5.0, 0.0], value=0.3)
+    search = make_mcts(logits=[1.0, 5.0, 0.0], value=0.3, dirichlet_epsilon=0.0)
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = search.init(template_embedding=state)
 
@@ -191,23 +185,29 @@ def test_the_root_update_evaluates_an_empty_root_with_a_masked_prior(fixed_lengt
 
 
 def test_the_root_update_keeps_a_reused_roots_visits_and_value(env):
-    search = make_mcts(logits=[0.0, 1.0, 2.0], value=0.9)
+    logits = jnp.array([0.0, 1.0, 2.0])
+    search = make_mcts(logits=logits, value=0.9, **NOISE)
     tree = build_tree(search, env, [(None, None, 5, -0.2), (0, 1, 4, 0.1)])
     state, meta = env.init_fn(jax.random.PRNGKey(0))
+    tree = search.start_search(jax.random.PRNGKey(1), tree)
 
     tree = evaluate_root(search, env, tree, state, meta)
 
     node = root(tree)
     assert int(node.n) == 5 and float(node.q) == pytest.approx(-0.2)
-    # the prior is the new evaluation's
-    np.testing.assert_allclose(node.p, jax.nn.softmax(jnp.array([0.0, 1.0, 2.0])))
+    # the prior is the new evaluation's, with the new search's noise
+    np.testing.assert_allclose(
+        node.p,
+        0.75 * jax.nn.softmax(logits) + 0.25 * jax.nn.softmax(tree.root_noise),
+        rtol=1e-6,
+    )
 
 
 def test_the_roots_prior_takes_the_noise_its_search_drew(fixed_length_env):
     mask = np.array([True, False, True, True])
     env = fixed_length_env(length=10, num_actions=4, action_mask=mask)
     logits = jnp.array([2.0, 1.0, 0.5, -1.0])
-    search = make_mcts(NoisyMCTS, num_actions=4, logits=logits)
+    search = make_mcts(num_actions=4, logits=logits, **NOISE)
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = search.init(template_embedding=state)
 
@@ -215,17 +215,132 @@ def test_the_roots_prior_takes_the_noise_its_search_drew(fixed_length_env):
     kept = search.start_search(jax.random.PRNGKey(2), started, active=False)
     other = search.start_search(jax.random.PRNGKey(2), tree)
     updated = evaluate_root(search, env, kept, state, meta)
+    iterated = iterate(search, env)(jax.random.PRNGKey(0), updated)
 
     # a search that doesn't start keeps its noise, and another key draws another
     np.testing.assert_array_equal(kept.root_noise, started.root_noise)
     assert not np.allclose(other.root_noise, started.root_noise)
     np.testing.assert_allclose(
         root(updated).p,
-        search.root_prior(
-            started.root_noise, masked_softmax(logits, mask), meta.action_mask
-        ),
+        0.75 * masked_softmax(logits, mask)
+        + 0.25 * masked_softmax(started.root_noise, mask),
         rtol=1e-6,
     )
+    # only the root's prior: the iteration's new child has the policy as it is
+    np.testing.assert_allclose(
+        iterated.data_at(1).p, masked_softmax(logits, mask), rtol=1e-6
+    )
+
+
+@pytest.mark.parametrize(
+    # a small alpha's Gamma draws underflow to 0 outside log space. The exact sampler is
+    # JAX's own, so one case of it is enough
+    "alpha, sampler",
+    [(0.03, "approximate"), (2.0, "approximate"), (0.03, "exact")],
+)
+def test_dirichlet_noise_is_mixed_into_the_root_prior_over_legal_moves_only(
+    fixed_length_env, alpha, sampler
+):
+    mask = np.array([True, True, False, True, False, True])
+    env = fixed_length_env(length=10, num_actions=6, action_mask=mask)
+    logits = jnp.array([2.0, -1.0, 0.5, 0.0, 3.0, -2.0])
+    epsilon = 0.25
+    search = make_mcts(
+        num_actions=6,
+        logits=logits,
+        dirichlet_alpha=alpha,
+        dirichlet_epsilon=epsilon,
+        dirichlet_sampler=sampler,
+    )
+    state, meta = env.init_fn(jax.random.PRNGKey(0))
+    tree = search.init(template_embedding=state)
+    keys = jax.random.split(jax.random.PRNGKey(0), 1024)
+
+    priors = jax.jit(
+        jax.vmap(
+            lambda key: (
+                root(
+                    search.search_cycle(
+                        key,
+                        search.start_search(key, tree),
+                        jnp.array(0),
+                        state,
+                        meta,
+                        None,
+                        env.step_fn,
+                    )
+                ).p
+            )
+        )
+    )(keys)
+
+    np.testing.assert_allclose(priors.sum(axis=-1), 1.0, rtol=1e-5)
+    np.testing.assert_array_equal(priors[:, ~mask], 0.0)
+    # the noise differs from key to key
+    assert not np.allclose(priors[0], priors[1])
+    # what's left after taking out the network's share is the noise: a distribution
+    # over the legal moves, carrying exactly `epsilon` of the root prior
+    noise = (priors - (1 - epsilon) * masked_softmax(logits, mask)) / epsilon
+    assert (noise > -1e-5).all()
+    np.testing.assert_allclose(noise.sum(axis=-1), 1.0, rtol=1e-5)
+    np.testing.assert_allclose(noise[:, ~mask], 0.0, atol=1e-6)
+    # a symmetric Dirichlet: each legal move gets an equal share on average, spread as
+    # Dirichlet(alpha)'s, (1/k)(1 - 1/k) / (k alpha + 1) over k legal moves
+    k = mask.sum()
+    np.testing.assert_allclose(noise[:, mask].mean(axis=0), 1 / k, atol=0.06)
+    np.testing.assert_allclose(
+        noise[:, mask].var(), (1 / k) * (1 - 1 / k) / (k * alpha + 1), rtol=0.15
+    )
+
+
+@pytest.mark.parametrize(
+    "sampler, open_loops", [("approximate", False), ("exact", True)]
+)
+def test_only_the_exact_sampler_draws_the_root_noise_in_open_loops(
+    env, sampler, open_loops
+):
+    # on GPU, each trip of a loop whose trip count XLA doesn't know waits on the host: self-play
+    # starts searches (and draws their noise) for every environment at every check
+    search = make_mcts(**NOISE, dirichlet_sampler=sampler)
+    tree = search.init(template_embedding=env.init_fn(None)[0])
+    keys = jax.random.split(jax.random.PRNGKey(0), 5)
+
+    hlo = (
+        jax.jit(jax.vmap(lambda key: search.start_search(key, tree)))
+        .lower(keys)
+        .compile()
+        .as_text()
+    )
+
+    assert hlo is not None
+    # (the random bits' hash rounds may stay a loop, of a known trip count)
+    loops = [line for line in hlo.splitlines() if " while(" in line]
+    assert any("known_trip_count" not in line for line in loops) == open_loops
+
+
+@pytest.mark.parametrize("temperature", [0.5, 2.0])
+def test_the_prior_is_the_policys_softmax_at_its_temperature_at_every_node(
+    fixed_length_env, temperature
+):
+    mask = (True, False, True)
+    env = fixed_length_env(length=10, num_actions=3, action_mask=mask)
+    logits = jnp.array([1.0, 5.0, 0.0])
+    search = make_mcts(
+        logits=logits,
+        selector=FirstAction(),
+        prior_temperature=temperature,
+        dirichlet_epsilon=0.0,
+    )
+    state, meta = env.init_fn(jax.random.PRNGKey(0))
+    tree = evaluate_root(
+        search, env, search.init(template_embedding=state), state, meta
+    )
+
+    tree = iterate(search, env)(jax.random.PRNGKey(0), tree)
+
+    flattened = masked_softmax(logits / temperature, mask)
+    np.testing.assert_allclose(root(tree).p, flattened, rtol=1e-6)
+    np.testing.assert_allclose(tree.data_at(1).p, flattened, rtol=1e-6)
 
 
 # choosing the move to play
@@ -401,7 +516,7 @@ def test_an_iteration_in_a_full_tree_takes_an_evicted_leafs_place(env):
 
 
 def test_an_iteration_in_a_full_tree_with_nothing_to_evict_changes_nothing(env):
-    # the only leaf is the one the iteration expands under. Backing its value up anyway would
+    # the only leaf is the one the iteration expands under. Backpropagating its value anyway would
     # reach the root but no child of it, and PUCT would choose the same leaf again and again
     search = make_mcts(max_nodes=4, selector=FirstAction())
     tree = build_tree(search, env, CHAIN)
@@ -545,7 +660,11 @@ class KeyRecordingMCTS(MCTS):
 
 
 def test_evaluate_gives_every_consumer_an_independent_key(env):
-    search = KeyRecordingMCTS(branching_factor=3, max_nodes=8, num_iterations=4)
+    # no unroll: with more, the levels a traversal descends past its leaf select again, with
+    # repeated keys, but their choices are discarded
+    search = KeyRecordingMCTS(
+        branching_factor=3, max_nodes=8, num_iterations=4, traversal_unroll=1
+    )
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = search.init(template_embedding=state)
     key = jax.random.PRNGKey(0)
@@ -637,15 +756,84 @@ def test_iterations_do_not_depend_on_the_trees_capacity(env):
             np.testing.assert_array_equal(x, y[: a.capacity])
 
 
+@pytest.mark.parametrize("traversal_unroll", [3, 8])
+def test_iterations_do_not_depend_on_the_traversals_unroll(env, traversal_unroll):
+    # batched, the trees' traversals end at different depths, and descending past a traversal's
+    # leaf (to the next check, or until the deepest in the batch is done) must change nothing
+    trees = [build_tree(make_mcts(max_nodes=16), env, nodes) for nodes in SHAPES]
+    trees = jax.tree.map(lambda *x: jnp.stack(x), *trees)
+    keys = jax.random.split(jax.random.PRNGKey(0), len(SHAPES))
+
+    def run(search):
+        cycles = jnp.arange(1, 7)
+        return jax.jit(jax.vmap(search_cycles(search, env, cycles)))(keys, trees)
+
+    assert_trees_equal(
+        run(
+            make_mcts(
+                max_nodes=16,
+                leaf_eval_fn=varying_eval_fn,
+                traversal_unroll=traversal_unroll,
+            )
+        ),
+        run(make_mcts(max_nodes=16, leaf_eval_fn=varying_eval_fn, traversal_unroll=1)),
+    )
+
+
 # a search a cycle at a time, as self-play runs it
 
 
+def search_until_done(search, env):
+    """The search for a move with key `key` of the position in the tree's root: `start_search`,
+    then its cycles until it's done."""
+    root_state, root_meta = env.init_fn(jax.random.PRNGKey(0))
+
+    def run(key, tree):
+        def cycle(carry):
+            tree, c = carry
+            tree = search.search_cycle(
+                key, tree, c, root_state, root_meta, None, env.step_fn
+            )
+            return tree, c + 1
+
+        return jax.lax.while_loop(
+            lambda carry: ~search.search_done(*carry),
+            cycle,
+            (search.start_search(key, tree), jnp.array(0, dtype=jnp.int32)),
+        )[0]
+
+    return run
+
+
 @pytest.mark.parametrize("reused", [False, True], ids=["empty", "reused"])
-def test_a_search_a_cycle_at_a_time_is_evaluate(env, reused):
-    # with the root's evaluation first, the same keys, and a tree too small for every iteration
-    key = jax.random.PRNGKey(3)
+@pytest.mark.parametrize(
+    "budget",
+    [
+        {},
+        # key 3 draws a fast search, key 10 a full one
+        {"pcr_fast_prob": 0.5, "pcr_fast_iterations": 2, "key": 10},
+        {"pcr_fast_prob": 0.5, "pcr_fast_iterations": 2},
+        {
+            "pcr_fast_prob": 0.5,
+            "pcr_fast_iterations": 2,
+            "traversal_unroll": 3,
+            "prior_temperature": 2.0,
+        },
+    ],
+    ids=[
+        "iterations",
+        "playout-cap-full",
+        "playout-cap-fast",
+        "every-option",
+    ],
+)
+def test_a_search_a_cycle_at_a_time_is_evaluate(env, reused, budget):
+    # with the root's evaluation first, the same keys, a tree too small for every iteration, and
+    # searches that stop early
+    budget = dict(budget)
+    key = jax.random.PRNGKey(budget.pop("key", 3))
     search = make_mcts(
-        NoisyMCTS, max_nodes=8, leaf_eval_fn=state_eval_fn, num_iterations=6
+        max_nodes=8, leaf_eval_fn=state_eval_fn, num_iterations=6, **NOISE, **budget
     )
     root_state, root_meta = env.init_fn(jax.random.PRNGKey(0))
     tree = (
@@ -654,11 +842,14 @@ def test_a_search_a_cycle_at_a_time_is_evaluate(env, reused):
         else search.init(template_embedding=root_state)
     )
     assert search.search_cycles() == 7
+    if "pcr_fast_prob" in budget:
+        # the key draws the kind of search the test is named for
+        fast = bool(search.start_search(key, tree).fast)
+        assert fast == (key[-1] == 3)
 
     @jax.jit
     def by_cycles(key, tree):
-        cycles = jnp.arange(search.search_cycles())
-        tree = search_cycles(search, env, cycles)(key, tree)
+        tree = search_until_done(search, env)(key, tree)
         return search.search_output(key, tree, root_state, root_meta, None, env.step_fn)
 
     expected = jax.jit(search.evaluate, static_argnames="env_step_fn")(
@@ -715,7 +906,18 @@ def test_batched_cycles_match_each_trees_cycle_alone(env):
         )
 
 
-def test_search_cycles_write_trees_in_place_and_loop_only_to_traverse(env):
+# every option on
+ALL_OPTIONS: dict[str, Any] = {
+    **NOISE,
+    "pcr_fast_prob": 0.5,
+    "pcr_fast_iterations": 2,
+    "traversal_unroll": 3,
+    "prior_temperature": 2.0,
+}
+
+
+@pytest.mark.parametrize("options", [NOISE, ALL_OPTIONS], ids=["noise", "every-option"])
+def test_search_cycles_write_trees_in_place_and_loop_only_to_traverse(env, options):
     # a copy of an array of the trees' nodes in a cycle makes each cycle's cost grow
     # with the trees' capacity: e.g. where the root's update reads what the iteration
     # writes (or the other way round) and XLA doesn't order the reads first, it
@@ -724,7 +926,7 @@ def test_search_cycles_write_trees_in_place_and_loop_only_to_traverse(env):
     # noise is drawn once, before the cycles)
     batch, capacity = 5, 24
     search = make_mcts(
-        NoisyMCTS, max_nodes=capacity, leaf_eval_fn=state_eval_fn, num_iterations=6
+        max_nodes=capacity, leaf_eval_fn=state_eval_fn, num_iterations=6, **options
     )
     trees = jax.vmap(lambda _: search.init(template_embedding=env.init_fn(None)[0]))(
         jnp.arange(batch)
@@ -739,7 +941,7 @@ def test_search_cycles_write_trees_in_place_and_loop_only_to_traverse(env):
     assert open_loops_in_loop(hlo) == 1
 
 
-# whole searches, on tic-tac-toe
+# searches, on tic-tac-toe
 
 # X: 0, 1   O: 4, 8   -> X to move, wins at 2
 WIN_MOVES, WINNING_ACTION = [0, 4, 1, 8], 2
@@ -829,3 +1031,75 @@ def test_searches_in_a_tree_too_small_for_them(make_search, ttt):
     # and values still reach the root
     out, _ = run_search(search, jax.random.PRNGKey(0), WIN_MOVES, ttt)
     assert out.action == WINNING_ACTION and root(out.eval_state).q > 0
+
+
+# playout cap randomization
+
+
+def capped(pcr_fast_prob=0.75, pcr_fast_iterations: int | None = 2, **kwargs):
+    return make_mcts(
+        num_iterations=kwargs.pop("num_iterations", 5),
+        pcr_fast_prob=pcr_fast_prob,
+        pcr_fast_iterations=pcr_fast_iterations,
+        **kwargs,
+    )
+
+
+def test_a_playout_cap_draws_a_fast_search_with_its_probability(env):
+    search = capped(pcr_fast_prob=0.75)
+    root_state, _ = env.init_fn(jax.random.PRNGKey(0))
+    tree = search.init(template_embedding=root_state)
+    keys = jax.random.split(jax.random.PRNGKey(0), 4000)
+
+    fast = jax.vmap(lambda k: search.start_search(k, tree).fast)(keys)
+    kept = jax.vmap(lambda k: search.start_search(k, tree, active=False).fast)(keys)
+
+    assert np.mean(fast) == pytest.approx(0.75, abs=0.03)
+    # a search that doesn't start keeps its draw
+    assert not np.asarray(kept).any()
+
+
+@pytest.mark.parametrize("fast, done_from", [(False, 6), (True, 3)])
+def test_a_fast_search_is_done_after_its_own_iterations(env, fast, done_from):
+    search = capped(num_iterations=5, pcr_fast_iterations=2)
+    tree = replace(build_tree(search, env, SHAPES[0]), fast=jnp.array(fast))
+
+    done = [bool(search.search_done(tree, jnp.array(c))) for c in range(8)]
+
+    assert done == [c >= done_from for c in range(8)]
+    assert search.search_cycles() == 6
+
+
+def test_only_full_searches_roots_take_noise(fixed_length_env):
+    mask = np.array([True, False, True, True])
+    env = fixed_length_env(length=10, num_actions=4, action_mask=mask)
+    logits = jnp.array([2.0, 1.0, 0.5, -1.0])
+    search = capped(
+        num_actions=4,
+        logits=logits,
+        dirichlet_epsilon=0.5,
+        pcr_fast_prob=0.5,
+    )
+    state, meta = env.init_fn(jax.random.PRNGKey(0))
+    tree = search.start_search(
+        jax.random.PRNGKey(0), search.init(template_embedding=state)
+    )
+
+    def prior(fast):
+        searched = replace(tree, fast=jnp.array(fast))
+        return root(evaluate_root(search, env, searched, state, meta)).p
+
+    np.testing.assert_allclose(prior(True), masked_softmax(logits, mask), rtol=1e-6)
+    assert not np.allclose(prior(False), masked_softmax(logits, mask))
+
+
+def test_only_full_searches_make_training_positions(env):
+    root_state, _ = env.init_fn(jax.random.PRNGKey(0))
+    search = capped()
+    tree = search.init(template_embedding=root_state)
+
+    assert bool(search.trains_on(tree))
+    assert not bool(search.trains_on(replace(tree, fast=jnp.array(True))))
+    # without a cap, every search
+    plain = make_mcts()
+    assert bool(plain.trains_on(plain.init(template_embedding=root_state)))
