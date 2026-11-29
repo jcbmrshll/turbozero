@@ -411,9 +411,9 @@ class MCTS(Evaluator):
             child = tree.edge_map[state[0], state[1]]
             return child, select(child)
 
-        # `traversal_unroll` descents a check (see `__init__`): the check holds
-        # for the first, and the others stay put once the traversal is at its
-        # leaf
+        # one trip of the loop: `traversal_unroll` descents. The loop's check
+        # of `can_descend` covers the first; each later one leaves the state
+        # unchanged once the traversal has reached its leaf
         def unrolled(state: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
             state = descend_once(state)
             for _ in range(self.traversal_unroll - 1):
