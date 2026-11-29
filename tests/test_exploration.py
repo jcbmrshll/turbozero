@@ -8,7 +8,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from turbozero.common import step_env_and_evaluator
 from turbozero.evaluators.evaluator import EvalOutput
 from turbozero.training.exploration import Exploration
 from turbozero.types import StepMetadata
@@ -99,50 +98,3 @@ def test_greedy_moves_break_ties_at_random_among_legal_moves():
 
     assert set(actions.tolist()) == {0, 2}
     assert (actions == 0).mean() == pytest.approx(0.5, abs=0.05)
-
-
-def test_step_plays_the_chosen_move_and_keeps_the_evaluators_policy(ttt, scripted):
-    step = jax.jit(
-        partial(
-            step_env_and_evaluator,
-            params=None,
-            evaluator=scripted.first_legal,
-            env_step_fn=ttt.step_fn,
-            env_init_fn=ttt.init_fn,
-            max_steps=9,
-            choose_action=lambda key, output, metadata: jnp.array(4),
-        )
-    )
-    env_state, meta = ttt.init_fn(jax.random.PRNGKey(0))
-
-    output, env_state, *_ = step(
-        jax.random.PRNGKey(1),
-        env_state=env_state,
-        env_state_metadata=meta,
-        eval_state=scripted.first_legal.init(),
-    )
-
-    assert output.action == 4
-    # the center square is taken, not the first legal one the evaluator played
-    assert not env_state.legal_action_mask[4]
-    assert env_state.legal_action_mask[0]
-    np.testing.assert_array_equal(output.policy_weights, np.eye(9)[0])
-    # and the evaluator follows the move played (e.g. to its subtree), not its own
-    assert int(output.eval_state.last_step) == 4
-
-
-def test_collect_stores_the_evaluators_policy_not_the_move_played(
-    fixed_length_env, scripted, make_collector, tmp_path
-):
-    env = fixed_length_env(length=4, num_actions=3)
-    collect = make_collector(
-        env,
-        scripted.first_legal,
-        max_episode_steps=4,
-        ckpt_dir=tmp_path,
-        exploration=Exploration(random_move_prob=1.0),
-    )
-
-    buffer = collect(num_steps=4).buffer_state.buffer
-
-    np.testing.assert_array_equal(buffer.policy_weights[0, :4], [[1, 0, 0]] * 4)

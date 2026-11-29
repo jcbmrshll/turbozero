@@ -1,60 +1,39 @@
-"""Tests of the Trainer.
+"""Tests of the Trainer's self-play.
 
-Most tests call one Trainer method on small hand-built states, or run the training loop with
-self-play and training replaced by fakes that record their calls (see `fake_loop`), so that they
-compile nothing. A few compile the real thing on the smallest configuration that shows what they
-test: self-play's cycles, and (on one shared trainer, see `real`) a whole run, its exact
-resumption, and the donation of the replay buffer."""
+Most tests run self-play a cycle at a time in one environment (see `make_collector`), or call
+one Trainer method on small hand-built states. A few compile `collect_steps` on the smallest
+configuration that shows what they test: its cycles, the trees it reads and writes, and the
+donation of its state."""
 
-import fnmatch
-import gc
-import itertools
-import json
-import os
 import re
-import warnings
-import zipfile
 from dataclasses import dataclass, replace
+from functools import partial
 from types import SimpleNamespace
-from typing import Any
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 import pytest
-from conftest import collect_cycle
-from seaglass import Monitor
-from test_mcts import outer_loop_bodies
+from conftest import outer_loop_bodies
 
-import turbozero.training.train as train_module
-from turbozero.evaluators.alphazero import AlphaZero
-from turbozero.evaluators.evaluation_fns import make_nn_eval_fn
 from turbozero.evaluators.evaluator import EvalOutput, Evaluator
+from turbozero.evaluators.leaf_eval import make_nn_leaf_eval_fn
 from turbozero.evaluators.mcts.action_selection import PUCTSelector
-from turbozero.evaluators.mcts.mcts import MCTS, PlayoutCap
-from turbozero.memory.replay_memory import BaseExperience, EpisodeReplayBuffer
-from turbozero.monitoring import DECLARED
-from turbozero.networks.azresnet import batch_norm
-from turbozero.networks.utils import apply_nn
-from turbozero.training.endgame_solve import EndgameSolve, Solved
-from turbozero.training.loss_fns import az_default_loss_fn
-from turbozero.training.train import (
-    CollectionStats,
-    SavedState,
-    Trainer,
-    TrainLoopOutput,
-    _move_average,
-    average_share,
-    checkpoint_epochs,
-    checkpoint_path,
-    injected_hyperparams,
-    read_state_meta,
-    state_epochs,
-    state_path,
-    write_state_arrays,
-)
+from turbozero.evaluators.mcts.mcts import MCTS
+from turbozero.memory.replay_memory import EpisodeReplayBuffer
+from turbozero.training.exploration import Exploration
+from turbozero.training.train import CollectionStats, Trainer
+
+# self-play steps per epoch: more than a game of the test environment's 3 moves, so that the
+# first epoch finishes games
+STEPS = 4
+
+
+def fixed_length_input(state):
+    """A fixed-length environment's state as a network's input."""
+    return jnp.stack([state.step, state.current_player]).astype(jnp.float32)
+
 
 def collect_cycle(trainer: Trainer, key, state, params=None):
     """A self-play cycle in one environment, as `Trainer.collect_steps` runs them with an
@@ -86,36 +65,22 @@ class Collector:
         return state
 
 
-@pytest.fixture(scope="session")
-def make_collector():
-    """Factory for self-play in a single environment, a cycle at a time (see `collect_cycle`).
-
-    `make_collector(env, evaluator, max_episode_steps, ckpt_dir, **trainer_kwargs)` returns
-    `collect(num_steps)`: the `CollectionState` after `num_steps` cycles from the initial
-    state. `collect.trainer` is the trainer.
-    """
-
-    def make(env, evaluator, max_episode_steps, ckpt_dir, **trainer_kwargs):
-        trainer = Trainer(
-            batch_size=1,
-            collection_steps_per_epoch=1,
-            evaluator=evaluator,
-            memory_buffer=EpisodeReplayBuffer(capacity=16),
-            max_episode_steps=max_episode_steps,
-            env_step_fn=env.step_fn,
-            env_init_fn=env.init_fn,
-            state_to_nn_input_fn=env.state_to_nn_input,
-            **trainer_kwargs,
-        )
-        return Collector(trainer)
-
-    return make
-
-
-
-# self-play steps per epoch: more than a game of the test environment's 3 moves, so that the
-# first epoch finishes games to train on
-STEPS = 4
+def make_collector(env, evaluator, max_episode_steps, **trainer_kwargs):
+    """Self-play in a single environment of `env`, a cycle at a time (see `collect_cycle`):
+    `collect(num_steps)` is the `CollectionState` after `num_steps` cycles from the initial
+    state, and `collect.trainer` the trainer."""
+    trainer = Trainer(
+        batch_size=1,
+        collection_steps_per_epoch=1,
+        evaluator=evaluator,
+        memory_buffer=EpisodeReplayBuffer(capacity=16),
+        max_episode_steps=max_episode_steps,
+        env_step_fn=env.step_fn,
+        env_init_fn=env.init_fn,
+        state_to_nn_input_fn=fixed_length_input,
+        **trainer_kwargs,
+    )
+    return Collector(trainer)
 
 
 @pytest.fixture(scope="module")
@@ -125,8 +90,7 @@ def env(fixed_length_env):
 
 
 class MLP(eqx.Module):
-    """A small network without BatchNorm: its outputs for a batch don't depend on the batch's
-    other samples."""
+    """A small network for the leaf evaluation of self-play's search."""
 
     hidden: eqx.nn.Linear
     policy: eqx.nn.Linear
@@ -143,6 +107,16 @@ class MLP(eqx.Module):
         return self.policy(h), jnp.tanh(self.value(h))
 
 
+def first_legal(eval_state, root_metadata):
+    """`eval_state` playing the first legal action, with its one-hot policy."""
+    action = jnp.argmax(root_metadata.action_mask)
+    return EvalOutput(
+        eval_state=eval_state,
+        action=action,
+        policy_weights=jax.nn.one_hot(action, root_metadata.action_mask.shape[-1]),
+    )
+
+
 class TaggedEvaluator(Evaluator):
     """Plays the first legal move. Its value is `tag`, so the experiences it collects show which
     evaluator collected them."""
@@ -151,32 +125,25 @@ class TaggedEvaluator(Evaluator):
         super().__init__(discount=-1.0)
         self.tag = tag
 
-    def init(self, *args, **kwargs):
+    def init(self, template_embedding):
         return jnp.zeros((1,))
 
-    def reset(self, state):
-        return state
-
-    def evaluate(self, key, eval_state, env_state, root_metadata, **kwargs):
-        action = jnp.argmax(root_metadata.action_mask)
-        return EvalOutput(
-            eval_state=eval_state,
-            action=action,
-            policy_weights=jax.nn.one_hot(action, root_metadata.action_mask.shape[-1]),
-        )
+    def evaluate(self, key, eval_state, env_state, root_metadata, params, env_step_fn):
+        return first_legal(eval_state, root_metadata)
 
     def get_value(self, state):
         return jnp.array(self.tag, dtype=jnp.float32)
 
 
-def tiny_mcts(env, num_iterations=2, max_nodes=4, eval_fn=None, **kwargs):
-    """An AlphaZero MCTS evaluator for `env`, by default with a uniform policy and a value of 0."""
+def tiny_mcts(env, num_iterations=2, max_nodes=4, leaf_eval_fn=None, **kwargs):
+    """An MCTS evaluator for `env`, with root noise, by default with a uniform policy and a
+    value of 0."""
 
-    def uniform(state, params, key):  # pylint: disable=unused-argument
+    def uniform(state, params, key):
         return jnp.zeros((env.num_actions,)), jnp.array(0.0)
 
-    return AlphaZero(MCTS)(
-        eval_fn=eval_fn if eval_fn is not None else uniform,
+    return MCTS(
+        leaf_eval_fn=leaf_eval_fn if leaf_eval_fn is not None else uniform,
         action_selector=PUCTSelector(),
         branching_factor=env.num_actions,
         max_nodes=max_nodes,
@@ -185,21 +152,21 @@ def tiny_mcts(env, num_iterations=2, max_nodes=4, eval_fn=None, **kwargs):
     )
 
 
-def make_trainer(env, ckpt_dir, evaluator=None, **kwargs):
-    """A Trainer for `env` that is cheap to compile: by default its self-play plays the first legal
-    move (a `TaggedEvaluator`)."""
+def make_trainer(env, evaluator=None, **kwargs):
+    """A Trainer for `env` that is cheap to compile: by default its self-play plays the first
+    legal move (a `TaggedEvaluator`)."""
     kwargs = {
         "batch_size": 2,
         "collection_steps_per_epoch": STEPS,
         "memory_buffer": EpisodeReplayBuffer(capacity=8),
         "max_episode_steps": 8,
+        "state_to_nn_input_fn": fixed_length_input,
         **kwargs,
     }
     return Trainer(
         evaluator=evaluator if evaluator is not None else TaggedEvaluator(0.0),
         env_step_fn=env.step_fn,
         env_init_fn=env.init_fn,
-        state_to_nn_input_fn=env.state_to_nn_input,
         **kwargs,
     )
 
@@ -210,13 +177,6 @@ def swap_actions(experience):
         experience,
         policy_mask=experience.policy_mask[::-1],
         policy_weights=experience.policy_weights[::-1],
-    )
-
-
-def leaves_equal(a, b):
-    return all(
-        np.array_equal(x, y)
-        for x, y in zip(jax.tree.leaves(a), jax.tree.leaves(b), strict=True)
     )
 
 
@@ -257,22 +217,13 @@ def written(buffer_state, num_written, in_progress=0):
     ],
 )
 def test_self_play_counts_terminated_episodes_and_sums_their_metrics(
-    fixed_length_env,
-    scripted,
-    make_collector,
-    tmp_path,
-    rewards,
-    max_episode_steps,
-    episodes,
-    draws,
-    first_player,
+    fixed_length_env, rewards, max_episode_steps, episodes, draws, first_player
 ):
     env = fixed_length_env(length=3, rewards=rewards)
     collect = make_collector(
         env,
-        scripted.first_legal,
+        TaggedEvaluator(0.0),
         max_episode_steps,
-        tmp_path,
         episode_metrics_fn=lambda r: {"draw": (r == 0).all(), "first": r[0]},
     )
 
@@ -282,9 +233,7 @@ def test_self_play_counts_terminated_episodes_and_sums_their_metrics(
     assert float(state.episode_metrics["draw"][0]) == draws
     assert float(state.episode_metrics["first"][0]) == first_player
     # without episode_metrics_fn nothing is tracked
-    assert (
-        make_collector(env, scripted.first_legal, 3, tmp_path)(1).episode_metrics == {}
-    )
+    assert make_collector(env, TaggedEvaluator(0.0), 3)(1).episode_metrics == {}
 
 
 class CountingEvaluator(Evaluator):
@@ -293,29 +242,22 @@ class CountingEvaluator(Evaluator):
     def __init__(self):
         super().__init__(discount=-1.0)
 
-    def init(self, *args, **kwargs):
+    def init(self, template_embedding):
         return jnp.array(0, dtype=jnp.int32)
 
     def reset(self, state):
         return jnp.zeros_like(state)
 
-    def evaluate(self, key, eval_state, env_state, root_metadata, **kwargs):
-        action = jnp.argmax(root_metadata.action_mask)
-        return EvalOutput(
-            eval_state=eval_state + 1,
-            action=action,
-            policy_weights=jax.nn.one_hot(action, root_metadata.action_mask.shape[-1]),
-        )
+    def evaluate(self, key, eval_state, env_state, root_metadata, params, env_step_fn):
+        return first_legal(eval_state + 1, root_metadata)
 
     def get_value(self, state):
         return state.astype(jnp.float32)
 
 
-def test_self_play_stores_the_searchs_root_value(
-    fixed_length_env, make_collector, tmp_path
-):
+def test_self_play_stores_the_searchs_root_value(fixed_length_env):
     env = fixed_length_env(length=3)
-    collect = make_collector(env, CountingEvaluator(), 10, tmp_path)
+    collect = make_collector(env, CountingEvaluator(), 10)
 
     buffer_state = collect(num_steps=4).buffer_state
 
@@ -326,12 +268,10 @@ def test_self_play_stores_the_searchs_root_value(
     )
 
 
-def test_self_play_stores_no_uninitialized_rewards(
-    fixed_length_env, scripted, make_collector, tmp_path
-):
+def test_self_play_stores_no_uninitialized_rewards(fixed_length_env):
     # games cut off after 2 of their 3 moves: their entries keep the reward they were stored with
     env = fixed_length_env(length=3)
-    collect = make_collector(env, scripted.first_legal, 2, tmp_path)
+    collect = make_collector(env, TaggedEvaluator(0.0), 2)
     state = collect.trainer.init_collection_state(jax.random.PRNGKey(0))
 
     # on GPU, `empty` is uninitialized memory; on CPU it's zeros, so only the trace shows it
@@ -343,6 +283,127 @@ def test_self_play_stores_no_uninitialized_rewards(
     buffer_state = collect(num_steps=4).buffer_state
     assert not buffer_state.populated.any()
     np.testing.assert_array_equal(buffer_state.buffer.reward, 0.0)
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class StepState:
+    """`MoveRecorder`'s state: the action it was last stepped with (-1 for none)."""
+
+    last_step: jax.Array
+
+
+class MoveRecorder(Evaluator):
+    """Plays the first legal move, recording the move it is stepped with."""
+
+    def __init__(self):
+        super().__init__(discount=-1.0)
+
+    def init(self, template_embedding):
+        return StepState(last_step=jnp.array(-1, dtype=jnp.int32))
+
+    def step(self, state, action):
+        return StepState(last_step=action.astype(jnp.int32))
+
+    def evaluate(self, key, eval_state, env_state, root_metadata, params, env_step_fn):
+        return first_legal(eval_state, root_metadata)
+
+    def get_value(self, state):
+        return jnp.array(0.0)
+
+
+def test_self_play_plays_the_explorations_move_and_stores_the_evaluators_policy(
+    ttt,
+):
+    collect = Collector(
+        Trainer(
+            batch_size=1,
+            collection_steps_per_epoch=1,
+            evaluator=MoveRecorder(),
+            memory_buffer=EpisodeReplayBuffer(capacity=16),
+            max_episode_steps=9,
+            env_step_fn=ttt.step_fn,
+            env_init_fn=lambda key: ttt.init_fn(0),
+            state_to_nn_input_fn=lambda state: state.board,
+            exploration=Exploration(random_move_prob=1.0),
+        )
+    )
+
+    state = collect(num_steps=1)
+
+    # the move played is the exploration's, not the first legal one the evaluator played
+    (played,) = np.flatnonzero(state.env_state.board[0])
+    assert played != 0
+    # the evaluator follows the move played (e.g. to its subtree), not its own
+    assert int(state.eval_state.last_step[0]) == played
+    # and the policy stored is the evaluator's
+    np.testing.assert_array_equal(
+        state.buffer_state.buffer.policy_weights[0, 0], np.eye(9)[0]
+    )
+
+
+def test_self_play_stores_the_evaluators_policy_not_the_move_played(fixed_length_env):
+    env = fixed_length_env(length=4, num_actions=3)
+    collect = make_collector(
+        env,
+        TaggedEvaluator(0.0),
+        max_episode_steps=4,
+        exploration=Exploration(random_move_prob=1.0),
+    )
+
+    buffer = collect(num_steps=4).buffer_state.buffer
+
+    np.testing.assert_array_equal(buffer.policy_weights[0, :4], [[1, 0, 0]] * 4)
+
+
+def sampleable(buffer_state):
+    return np.asarray(buffer_state.populated & buffer_state.has_reward)[0]
+
+
+def test_self_play_keeps_an_episode_that_terminates_on_its_last_allowed_step(
+    fixed_length_env,
+):
+    env = fixed_length_env(length=4)
+    collect = make_collector(env, TaggedEvaluator(0.0), max_episode_steps=4)
+
+    state = collect(num_steps=4)
+
+    buffer_state = state.buffer_state
+    np.testing.assert_array_equal(
+        np.flatnonzero(sampleable(buffer_state)), np.arange(4)
+    )
+    np.testing.assert_array_equal(
+        buffer_state.buffer.reward[0, :4], np.tile(env.rewards, (4, 1))
+    )
+    np.testing.assert_array_equal(
+        buffer_state.buffer.cur_player_id[0, :4], [0, 1, 0, 1]
+    )
+    # it counts, and the next episode is written after it
+    np.testing.assert_array_equal(state.episodes, [1])
+    np.testing.assert_array_equal(buffer_state.next_idx, [4])
+    np.testing.assert_array_equal(buffer_state.episode_start_idx, [4])
+
+
+@pytest.mark.parametrize("max_episode_steps", [1, 2, 3])
+def test_self_play_discards_an_episode_on_its_max_episode_steps_th_step(
+    fixed_length_env, max_episode_steps
+):
+    env = fixed_length_env(length=10)
+    collect = make_collector(
+        env, TaggedEvaluator(0.0), max_episode_steps=max_episode_steps
+    )
+
+    before = collect(num_steps=max_episode_steps - 1)
+    after = collect(num_steps=max_episode_steps)
+
+    # the episode is still going a step before, and is cut off (not counted) on that step
+    assert int(before.metadata.step[0]) == max_episode_steps - 1
+    assert int(after.metadata.step[0]) == 0
+    np.testing.assert_array_equal(after.episodes, [0])
+    np.testing.assert_array_equal(after.moves, [max_episode_steps])
+    # its positions are dropped: the next episode overwrites them
+    assert not sampleable(after.buffer_state).any()
+    np.testing.assert_array_equal(after.buffer_state.next_idx, [0])
 
 
 @jax.tree_util.register_dataclass
@@ -362,7 +423,7 @@ class BudgetEvaluator(Evaluator):
     def __init__(self):
         super().__init__(discount=-1.0)
 
-    def init(self, *args, **kwargs):
+    def init(self, template_embedding):
         return BudgetState(budget=jnp.array(3), searched=jnp.array(0))
 
     def reset(self, state):
@@ -377,25 +438,22 @@ class BudgetEvaluator(Evaluator):
     def search_done(self, state, cycles):
         return cycles >= state.budget
 
-    def search_cycle(self, key, state, cycle, *args, **kwargs):
+    def search_cycle(
+        self, key, state, cycle, env_state, root_metadata, params, env_step_fn
+    ):
         return replace(state, searched=state.searched + 1)
 
-    def evaluate(self, key, eval_state, env_state, root_metadata, **kwargs):
-        action = jnp.argmax(root_metadata.action_mask)
-        return EvalOutput(
-            eval_state=eval_state,
-            action=action,
-            policy_weights=jax.nn.one_hot(action, root_metadata.action_mask.shape[-1]),
-        )
+    def evaluate(self, key, eval_state, env_state, root_metadata, params, env_step_fn):
+        return first_legal(eval_state, root_metadata)
 
     def get_value(self, state):
         return state.searched.astype(jnp.float32)
 
 
-def budget_collection(env, tmp_path, budgets, **kwargs):
+def budget_collection(env, budgets, **kwargs):
     """A trainer with a `BudgetEvaluator`, and a collection state whose environments' searches
     take `budgets` cycles."""
-    trainer = make_trainer(env, tmp_path, evaluator=BudgetEvaluator(), **kwargs)
+    trainer = make_trainer(env, evaluator=BudgetEvaluator(), **kwargs)
     state = trainer.init_collection_state(jax.random.PRNGKey(0))
     eval_state = replace(state.eval_state, budget=jnp.array(budgets))
     return trainer, replace(state, eval_state=eval_state)
@@ -414,11 +472,9 @@ def budget_collection(env, tmp_path, budgets, **kwargs):
     ],
 )
 def test_each_environment_plays_its_move_when_its_search_is_done(
-    env, tmp_path, advance_every, moves, searches, in_progress
+    env, advance_every, moves, searches, in_progress
 ):
-    trainer, state = budget_collection(
-        env, tmp_path, [1, 3], advance_every=advance_every
-    )
+    trainer, state = budget_collection(env, [1, 3], advance_every=advance_every)
     keys = jax.random.split(jax.random.PRNGKey(1), trainer.batch_size)
 
     # 2 moves of the longest search: 6 cycles
@@ -435,10 +491,8 @@ def test_each_environment_plays_its_move_when_its_search_is_done(
         )
 
 
-def test_playing_moves_leaves_an_environment_whose_search_is_not_done_as_it_is(
-    env, tmp_path
-):
-    trainer, state = budget_collection(env, tmp_path, [2, 2])
+def test_playing_moves_leaves_an_environment_whose_search_is_not_done_as_it_is(env):
+    trainer, state = budget_collection(env, [2, 2])
     state = replace(state, search_cycles=jnp.array([1, 1]))
 
     def advance(s):
@@ -455,8 +509,8 @@ def test_playing_moves_leaves_an_environment_whose_search_is_not_done_as_it_is(
     jax.tree.map(np.testing.assert_array_equal, advanced, state)
 
 
-def test_each_move_starting_in_a_call_takes_the_calls_next_key(env, tmp_path):
-    trainer, state = budget_collection(env, tmp_path, [1, 3], advance_every=1)
+def test_each_move_starting_in_a_call_takes_the_calls_next_key(env):
+    trainer, state = budget_collection(env, [1, 3], advance_every=1)
     keys = jax.random.split(jax.random.PRNGKey(1), trainer.batch_size)
 
     state = trainer.collect_steps(keys, state, None, 2)
@@ -466,33 +520,28 @@ def test_each_move_starting_in_a_call_takes_the_calls_next_key(env, tmp_path):
     np.testing.assert_array_equal(state.move_key[1], jax.random.split(keys[1], 6)[1])
 
 
-def uneven_search_collection(env, tmp_path, advance_every=1, **kwargs):
+def uneven_search_collection(env, advance_every=1, **kwargs):
     """A trainer whose MCTS self-play searches take 2 or 4 cycles (a playout cap), in trees of
     10 nodes, and plays the moves of those done every `advance_every` cycles; and its
     collection state of 5 environments."""
     evaluator = tiny_mcts(
-        env, num_iterations=3, max_nodes=10, playout_cap=PlayoutCap(0.5, 1)
+        env,
+        num_iterations=3,
+        max_nodes=10,
+        pcr_fast_prob=0.5,
+        pcr_fast_iterations=1,
     )
     trainer = make_trainer(
-        env,
-        tmp_path,
-        evaluator=evaluator,
-        batch_size=5,
-        advance_every=advance_every,
-        **kwargs,
+        env, evaluator=evaluator, batch_size=5, advance_every=advance_every, **kwargs
     )
     return trainer, trainer.init_collection_state(jax.random.PRNGKey(0))
 
 
 @pytest.mark.parametrize("moves_at_once", [1, 2, 5])
-def test_self_play_moves_on_only_the_trees_of_the_moves_played(
-    env, tmp_path, moves_at_once
-):
+def test_self_play_moves_on_only_the_trees_of_the_moves_played(env, moves_at_once):
     # `collect_steps` moves the trees on outside the vmap, those of the environments that played
     # `moves_at_once` at a time: as every environment's own cycle does (see `collect_cycle`)
-    trainer, state = uneven_search_collection(
-        env, tmp_path, moves_at_once=moves_at_once
-    )
+    trainer, state = uneven_search_collection(env, moves_at_once=moves_at_once)
     keys = jax.random.split(jax.random.PRNGKey(1), 5)
 
     # `collect_steps` donates the state it's given
@@ -510,14 +559,12 @@ def test_self_play_moves_on_only_the_trees_of_the_moves_played(
     jax.tree.map(np.testing.assert_array_equal, collected, state)
 
 
-def test_playing_moves_reads_and_writes_only_the_trees_of_the_moves_played(
-    env, tmp_path
-):
+def test_playing_moves_reads_and_writes_only_the_trees_of_the_moves_played(env):
     # in the loop of search cycles and plays, a pass over every tree (e.g. moving them all on,
     # under vmap) shows as an instruction writing a whole array of the trees' nodes; outside the
     # loops within it (the cycles', and moving on the played trees a few at a time). (Every 2
     # cycles: a loop of 1 cycle would be inlined.)
-    trainer, state = uneven_search_collection(env, tmp_path, advance_every=2)
+    trainer, state = uneven_search_collection(env, advance_every=2)
     keys = jax.random.split(jax.random.PRNGKey(1), 5)
 
     hlo = trainer.collect_steps.lower(trainer, keys, state, None, 3).compile().as_text()
@@ -548,7 +595,7 @@ class EveryOtherMove(Evaluator):
     def __init__(self):
         super().__init__(discount=-1.0)
 
-    def init(self, *args, **kwargs):
+    def init(self, template_embedding):
         return PlyState(ply=jnp.array(0))
 
     def reset(self, state):
@@ -560,22 +607,17 @@ class EveryOtherMove(Evaluator):
     def trains_on(self, state):
         return state.ply % 2 == 0
 
-    def evaluate(self, key, eval_state, env_state, root_metadata, **kwargs):
-        action = jnp.argmax(root_metadata.action_mask)
-        return EvalOutput(
-            eval_state=eval_state,
-            action=action,
-            policy_weights=jax.nn.one_hot(action, root_metadata.action_mask.shape[-1]),
-        )
+    def evaluate(self, key, eval_state, env_state, root_metadata, params, env_step_fn):
+        return first_legal(eval_state, root_metadata)
 
     def get_value(self, state):
         return state.ply.astype(jnp.float32)
 
 
-def test_self_play_stores_only_the_moves_the_evaluator_trains_on(env, tmp_path):
+def test_self_play_stores_only_the_moves_the_evaluator_trains_on(env):
     # and each once, untransformed: training transforms samples as it draws them
     trainer = make_trainer(
-        env, tmp_path, evaluator=EveryOtherMove(), data_transform_fns=[swap_actions]
+        env, evaluator=EveryOtherMove(), data_transform_fns=[swap_actions]
     )
     state = trainer.init_collection_state(jax.random.PRNGKey(0))
     keys = jax.random.split(jax.random.PRNGKey(1), trainer.batch_size)
@@ -601,10 +643,8 @@ def test_self_play_stores_only_the_moves_the_evaluator_trains_on(env, tmp_path):
     np.testing.assert_array_equal(buffer_state.buffer.policy_weights[:, :5, 0], 1.0)
 
 
-def test_collection_metrics(env, tmp_path):
-    trainer = make_trainer(
-        env, tmp_path, episode_metrics_fn=lambda r: {"draw": (r == 0).all()}
-    )
+def test_collection_metrics(env):
+    trainer = make_trainer(env, episode_metrics_fn=lambda r: {"draw": (r == 0).all()})
     state = trainer.init_collection_state(jax.random.PRNGKey(0))
     before = CollectionStats.of(state)
     # 3 finished entries in each environment, the second's third of a game in progress: 5 samples
@@ -623,45 +663,37 @@ def test_collection_metrics(env, tmp_path):
     metrics = trainer.collection_metrics(before, after)
 
     assert {k: float(v) for k, v in metrics.items()} == pytest.approx(
-        {
-            "moves": 8,
-            "episodes": 4,
-            "episode_draw": 0.25,
-            "buffer_samples": 5,
-        }
+        {"moves": 8, "episodes": 4, "episode_draw": 0.25, "buffer_samples": 5}
     )
     # without episodes, no episode means
     no_episodes = replace(after, episodes=state.episodes)
     assert "episode_draw" not in trainer.collection_metrics(before, no_episodes)
 
 
-REAL_CAPACITY = 37
-
-
 @pytest.fixture(scope="module")
-def real(env, tmp_path_factory):
-    """A Trainer with AlphaZero self-play with a small network."""
+def real(env):
+    """A Trainer with MCTS self-play on a small network, and the network's parameters."""
     network = MLP(2, env.num_actions, key=jax.random.PRNGKey(0))
-    eval_fn = make_nn_eval_fn(network, env.state_to_nn_input)
+    leaf_eval_fn = make_nn_leaf_eval_fn(network, fixed_length_input)
     trainer = make_trainer(
         env,
-        tmp_path_factory.mktemp("real"),
-        evaluator=tiny_mcts(env, num_iterations=2, eval_fn=eval_fn),
-        memory_buffer=EpisodeReplayBuffer(capacity=REAL_CAPACITY),
+        evaluator=tiny_mcts(env, num_iterations=2, leaf_eval_fn=leaf_eval_fn),
+        memory_buffer=EpisodeReplayBuffer(capacity=37),
     )
-    trainer.nn = network
-    return trainer
+    return SimpleNamespace(
+        trainer=trainer, params=(eqx.filter(network, eqx.is_inexact_array), None)
+    )
 
 
 def test_self_play_updates_the_collection_state_in_place(real):
-    state = real.init_collection_state(jax.random.PRNGKey(0))
-    keys = jax.random.split(jax.random.PRNGKey(1), real.batch_size)
-    params = (eqx.filter(real.nn, eqx.is_inexact_array), None)
+    trainer, params = real.trainer, real.params
+    state = trainer.init_collection_state(jax.random.PRNGKey(0))
+    keys = jax.random.split(jax.random.PRNGKey(1), trainer.batch_size)
     state_bytes = sum(x.nbytes for x in jax.tree.leaves(state))
 
     for num_steps in (0, STEPS):
         analysis = (
-            Trainer.collect_steps.lower(real, keys, state, params, num_steps)
+            Trainer.collect_steps.lower(trainer, keys, state, params, num_steps)
             .compile()
             .memory_analysis()
         )
@@ -670,10 +702,9 @@ def test_self_play_updates_the_collection_state_in_place(real):
         assert analysis.alias_size_in_bytes == state_bytes
 
     stats = CollectionStats.of(state)
-    new_state = real.collect_steps(keys, state, params, STEPS)
+    new_state = trainer.collect_steps(keys, state, params, STEPS)
 
     assert all(x.is_deleted() for x in jax.tree.leaves(state))
     assert not any(x.is_deleted() for x in jax.tree.leaves(new_state))
     # the copied stats outlive the donated state
     assert not any(x.is_deleted() for x in jax.tree.leaves(vars(stats)))
-

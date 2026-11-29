@@ -6,7 +6,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 
-from turbozero.common import step_with_output
 from turbozero.evaluators.evaluator import Evaluator
 from turbozero.memory.replay_memory import (
     BaseExperience,
@@ -217,28 +216,24 @@ class Trainer:
             self.env_step_fn,
         )
         search_value = evaluator.get_value(output.eval_state)
-        (
-            eval_output,
-            new_env_state,
-            new_metadata,
-            terminated,
-            truncated,
-            rewards,
-            searched_eval_state,
-        ) = step_with_output(
-            key=key,
-            output=output,
-            env_state=state.env_state,
-            env_state_metadata=state.metadata,
-            evaluator=evaluator,
-            env_step_fn=self.env_step_fn,
-            env_init_fn=self.env_init_fn,
-            max_steps=self.max_episode_steps,
-            choose_action=self.exploration.choose_action
-            if self.exploration is not None
-            else None,
-            active=done,
-            step_evaluator=False,
+        if self.exploration is not None:
+            choose_key, key = jax.random.split(key)
+            output = replace(
+                output,
+                action=self.exploration.choose_action(
+                    choose_key, output, state.metadata
+                ),
+            )
+        new_env_state, new_metadata = self.env_step_fn(state.env_state, output.action)
+        terminated = new_metadata.terminated
+        # `step` counts the steps taken so far, so this is the episode's `max_steps`-th step
+        truncated = ~terminated & (new_metadata.step >= self.max_episode_steps)
+        rewards = new_metadata.rewards
+        new_env_state, new_metadata = jax.lax.cond(
+            terminated | truncated,
+            lambda _: self.env_init_fn(key),
+            lambda _: (new_env_state, new_metadata),
+            None,
         )
         terminated, truncated = done & terminated, done & truncated
 
@@ -247,7 +242,7 @@ class Trainer:
             experience=BaseExperience(
                 observation_nn=self.state_to_nn_input_fn(state.env_state),
                 policy_mask=state.metadata.action_mask,
-                policy_weights=eval_output.policy_weights,
+                policy_weights=output.policy_weights,
                 # its game's result replaces it; zeros, not `empty_like`: on GPU that's
                 # uninitialized memory, which stays in the entries of games set aside or cut off
                 reward=jnp.zeros_like(state.metadata.rewards),
@@ -271,7 +266,7 @@ class Trainer:
             # as `search_output` left it, which is as the search did (an evaluator whose
             # `search_output` does the search, see `Evaluator.search_cycle`, is done every
             # cycle)
-            eval_state=searched_eval_state,
+            eval_state=output.eval_state,
             env_state=where_tree(done, new_env_state, state.env_state),
             buffer_state=buffer_state,
             metadata=where_tree(done, new_metadata, state.metadata),
@@ -282,7 +277,7 @@ class Trainer:
             ),
             search_cycles=jnp.where(done, 0, state.search_cycles),
         )
-        return state, (done, eval_output.action, terminated | truncated)
+        return state, (done, output.action, terminated | truncated)
 
     def search_chunk(
         self,
@@ -453,8 +448,9 @@ class Trainer:
 
     def init_eval_state(self) -> Any:
         """The self-play evaluator's states, one per environment."""
-        return self.evaluator.init_batched(
-            self.batch_size, template_embedding=self.template_env_state
+        tree = self.evaluator.init(template_embedding=self.template_env_state)
+        return jax.tree.map(
+            lambda x: jnp.broadcast_to(x, (self.batch_size,) + x.shape), tree
         )
 
     def init_episode_metrics(self, rewards: jax.Array) -> dict[str, jax.Array]:
