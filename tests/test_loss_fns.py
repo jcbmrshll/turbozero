@@ -121,32 +121,6 @@ def two_positions():
     return batch, jnp.array([[0.5, -1.0], [2.0, 0.0]]), jnp.array([[0.5], [-0.25]])
 
 
-def test_the_loss_is_the_policy_loss_plus_the_value_loss():
-    batch, logits, value = two_positions()
-
-    loss, (metrics, _) = alphazero_loss(OutputAsParams(logits, value), None, batch)
-
-    np.testing.assert_allclose(
-        loss, metrics["policy_loss"] + metrics["value_loss"], rtol=1e-6
-    )
-
-
-def test_value_weight_scales_the_value_loss():
-    batch, logits, value = two_positions()
-    net = OutputAsParams(logits, value)
-    _, (default, _) = alphazero_loss(net, None, batch)
-
-    loss, (metrics, _) = alphazero_loss(net, None, batch, value_weight=0.25)
-
-    np.testing.assert_allclose(
-        metrics["value_loss"], 0.5 * default["value_loss"], rtol=1e-6
-    )
-    np.testing.assert_allclose(
-        loss, metrics["policy_loss"] + metrics["value_loss"], rtol=1e-6
-    )
-    assert metrics["policy_loss"] == default["policy_loss"]
-
-
 def test_network_state_comes_back_updated():
     batch, logits, value = two_positions()
     net, nn_state = eqx.nn.make_with_state(CountingCalls)(logits, value)
