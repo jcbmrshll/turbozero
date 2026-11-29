@@ -75,10 +75,10 @@ class MCTS(Evaluator):
                 (https://arxiv.org/abs/1902.10565, section 3.1): the share of
                 searches that are fast ones, of `pcr_fast_playout_sims`
                 iterations rather than `num_iterations`, whose roots take no
-                noise and whose positions don't get trained on. For the
-                same compute self-play then plays more moves, so more games for
-                the value to learn from, while the policy learns only from full
-                searches. 0 for none (KataGo: 0.75)
+                noise and whose positions don't get trained on. For the same
+                compute self-play then plays more moves, producing less
+                correlated value targets, while the policy learns only from
+                full searches. 0 for none (KataGo: 0.75)
             pcr_fast_playout_sims: the iterations of a fast search, by default
                 `num_iterations` // 4
             count_reused_visits: with `persist_tree`, a search is done once its
