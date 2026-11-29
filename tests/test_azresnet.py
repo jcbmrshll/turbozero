@@ -304,3 +304,99 @@ def test_global_pooling_carries_information_across_the_input(pool_channels, reac
         return block(jnp.asarray(x), state, jnp.dtype("float32"))[0][:, 6, 6]
 
     assert np.allclose(far_corner(x), far_corner(y)) != reaches
+
+
+def test_the_parity_bias_starts_at_zero_and_follows_the_parity_of_the_input():
+    def make(parity):
+        config = AZResnetConfig(
+            policy_head_out_size=10, num_blocks=1, num_channels=8, parity=parity
+        )
+        return eqx.nn.make_with_state(AZResnet)(
+            config, INPUT_SHAPE, key=jax.random.PRNGKey(0)
+        )
+
+    (plain, state), (net, _) = make(False), make(True)
+    # inputs with 2 (even) and 3 (odd) non-zero entries
+    even = np.zeros(INPUT_SHAPE, dtype=np.bool_)
+    even[0, 0, 0] = even[1, 1, 1] = True
+    odd = even.copy()
+    odd[0, 2, 0] = True
+    x = jnp.asarray(np.stack([even, odd]))
+
+    def outputs(net):
+        return apply_nn(eqx.nn.inference_mode(net), state, x)[0]
+
+    # zero at initialization: the same outputs as without it
+    for a, b in zip(outputs(net), outputs(plain), strict=True):
+        np.testing.assert_array_equal(a, b)
+    # trained: on odd inputs as if the stem's BatchNorm offset were `bias` higher,
+    # on even ones `bias` lower
+    bias = jnp.asarray(np.random.default_rng(7).normal(size=8).astype(np.float32))
+    net = eqx.tree_at(lambda n: n.parity_bias, net, bias)
+    (policy, value), (plain_policy, _) = outputs(net), outputs(plain)
+    assert np.abs(policy - plain_policy).max(axis=1).min() > 1e-3
+    assert plain.stem_norm.bias is not None
+    for i, sign in ((0, -1), (1, 1)):
+        shifted = eqx.tree_at(
+            lambda n: n.stem_norm.bias, plain, plain.stem_norm.bias + sign * bias
+        )
+        (shifted_policy, shifted_value) = outputs(shifted)
+        np.testing.assert_allclose(policy[i], shifted_policy[i], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(value[i], shifted_value[i], rtol=1e-5, atol=1e-5)
+
+
+def test_the_parity_bias_lets_a_small_network_learn_the_parity_of_its_input():
+    import optax
+
+    rng = np.random.default_rng(42)
+
+    def make_split(n: int):
+        x = np.zeros((n, 8, 8, 2), dtype=np.bool_)
+        targets = np.empty((n,), dtype=np.float32)
+        for i in range(n):
+            k = int(rng.integers(20, 41))
+            cells = rng.choice(64, size=k, replace=False)
+            x[i, cells // 8, cells % 8, rng.integers(0, 2, size=k)] = True
+            targets[i] = 1.0 if (k & 1) else -1.0
+        return jnp.asarray(x), jnp.asarray(targets)
+
+    x_train, y_train = make_split(64)
+    x_test, y_test = make_split(128)
+
+    def test_mse(parity: bool) -> float:
+        config = AZResnetConfig(
+            policy_head_out_size=65,
+            num_blocks=1,
+            num_channels=8,
+            heads="pooled",
+            head_channels=8,
+            value_hidden_size=16,
+            parity=parity,
+        )
+        net, state = eqx.nn.make_with_state(AZResnet)(
+            config, (8, 8, 2), key=jax.random.PRNGKey(0)
+        )
+        params, static = eqx.partition(net, eqx.is_inexact_array)
+        opt = optax.adam(2e-2)
+        opt_state = opt.init(params)
+
+        def loss_fn(params, state):
+            (_, v), state = apply_nn(eqx.combine(params, static), state, x_train)
+            return jnp.mean((v.reshape(-1) - y_train) ** 2), state
+
+        @jax.jit
+        def step(params, state, opt_state):
+            (loss, state), grads = jax.value_and_grad(loss_fn, has_aux=True)(
+                params, state
+            )
+            updates, opt_state = opt.update(grads, opt_state, params)
+            return eqx.apply_updates(params, updates), state, opt_state, loss
+
+        for _ in range(40):
+            params, state, opt_state, _ = step(params, state, opt_state)
+        eval_net = eqx.nn.inference_mode(eqx.combine(params, static))
+        (_, v_test), _ = apply_nn(eval_net, state, x_test)
+        return float(jnp.mean((v_test.reshape(-1) - y_test) ** 2))
+
+    assert test_mse(True) < 0.05
+    assert test_mse(False) > 0.7

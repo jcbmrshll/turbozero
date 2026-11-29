@@ -70,3 +70,17 @@ def test_bn_momentum_reaches_every_batch_norm():
     ]
     assert len(norms) == 8
     assert {bn.momentum for bn in norms} == {0.95}
+
+
+@pytest.mark.parametrize("text, parity", [("", False), (",parity=true", True)])
+def test_a_spec_enables_the_parity_bias(text, parity):
+    config = network_config(f"resnet:2x8,heads=pooled{text}", 65)
+    network, _ = make_network(config, (8, 8, 2), jax.random.PRNGKey(0))
+
+    assert config.parity == parity
+    assert (network.parity_bias is not None) == parity
+
+
+def test_booleans_in_a_spec_are_true_or_false():
+    with pytest.raises(ValueError, match="parity is true or false"):
+        network_config("resnet:2x8,parity=1", 65)

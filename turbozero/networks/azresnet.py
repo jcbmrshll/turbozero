@@ -39,6 +39,11 @@ class AZResnetConfig:
             while they move fast: 0.9 has been observed to have about a third
             of 0.99's jumps in value error between epochs at a learning rate
             of 1e-3 (one run), and to play level with it
+        parity: add a learned bias to each of the stem's channels, before its
+            ReLU, times +1 if the input has an odd number of non-zero entries
+            and -1 if even. Where values depend on that parity, the network
+            gets it directly instead of learning to count across the whole
+            input, which convolutions have been observed to learn slowly
     """
 
     policy_head_out_size: int
@@ -52,6 +57,7 @@ class AZResnetConfig:
     inference_dtype: str = "float32"
     train_dtype: str = "float32"
     bn_momentum: float = 0.9
+    parity: bool = False
 
 
 def conv(
@@ -314,6 +320,7 @@ class AZResnet(eqx.Module):
 
     stem_conv: eqx.nn.Conv2d
     stem_norm: eqx.nn.BatchNorm
+    parity_bias: jax.Array | None
     blocks: list[ResidualBlock]
     heads: AlphaZeroHeads | PooledHeads
     inference: bool
@@ -333,6 +340,7 @@ class AZResnet(eqx.Module):
         momentum = config.bn_momentum
         self.stem_conv = conv(in_channels, channels, 3, stem_key)
         self.stem_norm = batch_norm(channels, momentum)
+        self.parity_bias = jnp.zeros((channels,)) if config.parity else None
         pool_every = config.pool_every
         self.blocks = [
             ResidualBlock(
@@ -370,9 +378,13 @@ class AZResnet(eqx.Module):
     ) -> tuple[tuple[jax.Array, jax.Array], eqx.nn.State]:
         dtype = jnp.dtype(self.inference_dtype if self.inference else self.train_dtype)
         # equinox's convolutions take channels first
-        x = jnp.moveaxis(x, -1, 0).astype(dtype)
-        x, state = conv_norm(self.stem_conv, self.stem_norm, x, state, dtype)
-        x = jax.nn.relu(x)
+        h = jnp.moveaxis(x, -1, 0).astype(dtype)
+        h, state = conv_norm(self.stem_conv, self.stem_norm, h, state, dtype)
+        if self.parity_bias is not None:
+            odd = (jnp.sum(x != 0, dtype=jnp.int32) & 1).astype(jnp.float32)
+            bias = (2.0 * odd - 1.0) * self.parity_bias
+            h = h + bias.reshape(-1, 1, 1).astype(h.dtype)
+        h = jax.nn.relu(h)
         for block in self.blocks:
-            x, state = block(x, state, dtype)
-        return self.heads(x, state, dtype)
+            h, state = block(h, state, dtype)
+        return self.heads(h, state, dtype)

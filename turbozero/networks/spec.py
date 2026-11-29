@@ -43,6 +43,10 @@ def network_config(
             if text not in choices:
                 raise ValueError(f"{name} is one of {', '.join(choices)}, not {text!r}")
             options[name] = text
+        elif annotation is bool:
+            if text not in ("true", "false"):
+                raise ValueError(f"{name} is true or false, not {text!r}")
+            options[name] = text == "true"
         else:
             options[name] = annotation(text)
     return AZResnetConfig(policy_head_out_size, num_blocks, num_channels, **options)
