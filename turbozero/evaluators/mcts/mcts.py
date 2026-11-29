@@ -21,21 +21,22 @@ class MCTS(Evaluator):
     low. The search's state is an `MCTSTree`, which methods take and return
     rather than store, so searches can be jitted and vmapped.
 
-    Terms:
-        search: the work for one move: evaluating the root, then
-            `num_iterations` iterations (`pcr_fast_iterations` for a fast
-            search, see `pcr_fast_prob`), then sampling the move from the
-            root's visit counts
-        iteration: a traversal, an environment step along the action it ends
-            at, the new state's evaluation, and its addition to the tree with
-            its value backed up to the root
-        traversal: an iteration's walk down from the root, choosing an action
-            at each node with `action_selector`, to the first action without
-            a child (or with a terminal one)
-        cycle: one call of `leaf_eval_fn` when a search runs a cycle at a time,
-            as in self-play: cycle 0 evaluates the root, every later cycle runs
-            one iteration. A batch of searches at different cycles shares one
-            batched evaluation each cycle
+    Terms, each defined by the ones before it:
+        traversal: a walk down the tree from the root, choosing an action at
+            each node with `action_selector`, that stops at the first action
+            without a child (or with a terminal one)
+        iteration: a traversal, then an environment step along the action it
+            stopped at, the evaluation of the new state with `leaf_eval_fn`,
+            and the state's addition to the tree, its value backed up to the
+            root
+        search: the work for one move: the root's evaluation with
+            `leaf_eval_fn`, then `num_iterations` iterations
+            (`pcr_fast_iterations` for a fast search, see `pcr_fast_prob`),
+            then sampling the move from the root's visit counts
+        cycle: one call of `leaf_eval_fn` in a search: the root's evaluation
+            or an iteration's. Self-play runs a batch of searches, each at its
+            own point, one cycle of each at a time, so the batch shares one
+            batched evaluation each time
     """
 
     def __init__(
