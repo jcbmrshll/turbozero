@@ -35,28 +35,32 @@ def fixed_length_input(state):
     return jnp.stack([state.step, state.current_player]).astype(jnp.float32)
 
 
-def collect_cycle(trainer: Trainer, key, state, params=None):
-    """A self-play cycle in one environment, as `Trainer.collect_steps` runs them with an
-    `advance_every` of 1: the move's search starts if none is in progress, runs a cycle, and
-    the move is played if its search is done, the evaluator's state moving on with it."""
-    state = trainer.start_searches(key, state)
-    state = trainer.search(state, params)
-    state, (done, action, ended) = trainer.play_moves(state, params)
-    return replace(
-        state,
-        eval_state=trainer.evaluator.next_state(
-            state.eval_state, action, ended, active=done
-        ),
+def collect_cycle(trainer: Trainer, keys, state, started, params=None):
+    """A self-play cycle in every environment, as `Trainer.collect_steps` runs them with an
+    `advance_every` of 1, but moving the evaluators' states on under vmap: a move's search
+    starts if none is in progress (the i-th in an environment taking its `keys[i]`), runs a
+    cycle, and the move is played if its search is done."""
+    state, started = trainer.search_chunk(keys, state, started, params, 1)
+    state, (done, action, ended) = jax.vmap(lambda s: trainer.play_moves(s, params))(
+        state
     )
+    eval_state = jax.vmap(trainer.evaluator.next_state)(
+        state.eval_state, action, ended, done
+    )
+    return replace(state, eval_state=eval_state), started
 
 
 class Collector:
     """`make_collector`'s `collect`, with its `trainer`, and `step`, a jitted cycle of its one
-    environment (see `collect_cycle`)."""
+    environment (see `collect_cycle`), whose move key is the one given."""
 
     def __init__(self, trainer: Trainer):
         self.trainer = trainer
-        self.step = jax.jit(jax.vmap(partial(collect_cycle, trainer)))
+        self.step = jax.jit(
+            lambda key, state: collect_cycle(
+                trainer, key[:, None], state, jnp.zeros(1, dtype=jnp.int32)
+            )[0]
+        )
 
     def __call__(self, num_steps: int):
         state = self.trainer.init_collection_state(jax.random.PRNGKey(0))
@@ -540,7 +544,7 @@ def uneven_search_collection(env, advance_every=1, **kwargs):
 @pytest.mark.parametrize("moves_at_once", [1, 2, 5])
 def test_self_play_moves_on_only_the_trees_of_the_moves_played(env, moves_at_once):
     # `collect_steps` moves the trees on outside the vmap, those of the environments that played
-    # `moves_at_once` at a time: as every environment's own cycle does (see `collect_cycle`)
+    # `moves_at_once` at a time: as under vmap (see `collect_cycle`)
     trainer, state = uneven_search_collection(env, moves_at_once=moves_at_once)
     keys = jax.random.split(jax.random.PRNGKey(1), 5)
 
@@ -549,12 +553,10 @@ def test_self_play_moves_on_only_the_trees_of_the_moves_played(env, moves_at_onc
 
     cycles = 3 * trainer.evaluator.search_cycles()
     move_keys = jax.vmap(lambda k: jax.random.split(k, cycles))(keys)
-    collect = jax.jit(jax.vmap(lambda k, s: collect_cycle(trainer, k, s)))
-    started = np.zeros(5, dtype=int)
+    collect = jax.jit(partial(collect_cycle, trainer))
+    started = jnp.zeros(5, dtype=jnp.int32)
     for _ in range(cycles):
-        starting = np.asarray(state.search_cycles == 0)
-        state = collect(move_keys[np.arange(5), started], state)
-        started += starting
+        state, started = collect(move_keys, state, started)
     assert 0 < int(collected.moves.sum()) and int(collected.episodes.sum()) > 0
     jax.tree.map(np.testing.assert_array_equal, collected, state)
 
