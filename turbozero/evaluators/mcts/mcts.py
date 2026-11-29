@@ -89,7 +89,7 @@ class MCTS(Evaluator):
                 `leaf_eval_fn`'s policy logits divided by this (Leela Chess
                 Zero's policy softmax temperature). Above 1 flattens the prior,
                 so the search tries more of the actions the network rates low;
-                the root's noise is mixed into the flattened prior
+                root noise is mixed into the flattened prior
         """
         if pcr_fast_playout_sims is None:
             pcr_fast_playout_sims = num_iterations // 4
