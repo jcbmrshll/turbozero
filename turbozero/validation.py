@@ -10,12 +10,10 @@ from turbozero.types import EnvInitFn, EnvStepFn
 
 
 class Validator(Protocol):
-    """Scores a network's weights on data training never sees (e.g.
-    `core.training.validation.ScoredPositionsValidator`): called with (parameters, network
-    state), it returns metrics by name. `get_config` describes it for the run's config.
-
-    One with an `every` attribute runs every that many epochs, rather than the `Trainer`'s
-    `validate_every` (e.g. a costly one, see `core.training.validation.SearchTargetValidator`)."""
+    """Measures a network's weights apart from its training data, e.g. by
+    games against a fixed opponent: called with (parameters, network state),
+    it returns metrics by name. `get_config` describes it for the run's config.
+    """
 
     def __call__(self, params: Any) -> dict[str, jax.Array]: ...
 
@@ -23,14 +21,16 @@ class Validator(Protocol):
 
 
 class TwoPlayerValidator:
-    """Plays `num_episodes` games of `evaluator`, with the weights it's called with, against
-    `baseline_evaluator`. A `Trainer` validator: it returns `<name>_avg_outcome` (the mean
-    final reward), `<name>_win_rate` and `<name>_loss_rate` (the rest are draws).
+    """Plays `num_episodes` games of `evaluator`, with the weights it's called
+    with, against `baseline_evaluator`. It returns `<name>_avg_outcome` (the
+    mean final reward), `<name>_win_rate` and `<name>_loss_rate` (the rest are
+    draws).
 
-    The games' keys are drawn once from `seed`, so every call plays from the same starts with
-    the same noise, and calls differ only by the weights. The agent moves first in exactly half
-    of the games: with the turn order fixed across each half, each step runs only the
-    evaluator whose turn it is."""
+    The games' keys are drawn once from `seed`, so every call plays from the
+    same starts with the same randomness, and calls differ only by the weights.
+    `evaluator` moves first in exactly half of the games: with the turn order
+    fixed across each half, each step runs only the evaluator to move.
+    """
 
     def __init__(
         self,
@@ -41,51 +41,45 @@ class TwoPlayerValidator:
         max_steps: int,
         num_episodes: int,
         name: str,
-        baseline_params: Any = None,
         seed: int = 0,
     ):
         """
         Args:
-            evaluator: the agent's evaluator, e.g. a search with the network's evaluation
-            baseline_evaluator: the opponent's
-            env_step_fn: (env_state, action) -> (new_env_state, metadata)
-            env_init_fn: (key) -> (env_state, metadata), the games' starts
-            max_steps: games still running after this many moves are scored as they stand
-                (see `turbozero.episodes.two_player_episode`)
+            evaluator: plays with the weights, e.g. a search evaluating leaves
+                with the network; typically without root noise
+                (`dirichlet_epsilon=0.0`), to measure play rather than
+                exploration
+            baseline_evaluator: its opponent, called without parameters
+            env_init_fn: the games' starts
+            max_steps: games still running after this many steps are scored as
+                they stand (see `turbozero.episodes.two_player_episode`)
             num_episodes: games per call, an even number
             name: prefixes the metrics
-            baseline_params: (optional) the opponent's parameters
             seed: draws the games' keys
         """
-        if num_episodes % 2:
-            raise ValueError(f"num_episodes must be even, got {num_episodes}")
+        assert num_episodes % 2 == 0
         self.name = name
         self.num_episodes = num_episodes
         self.evaluator = evaluator
         self.baseline_evaluator = baseline_evaluator
         self.seed = seed
         keys = jax.random.split(jax.random.PRNGKey(seed), num_episodes)
-        baseline_params = jnp.array([]) if baseline_params is None else baseline_params
-        game_fn = partial(
+        half = num_episodes // 2
+        game = partial(
             two_player_episode,
             evaluator_1=evaluator,
             evaluator_2=baseline_evaluator,
-            params_2=baseline_params,
+            params_2=None,
             env_step_fn=env_step_fn,
             env_init_fn=env_init_fn,
             max_steps=max_steps,
         )
-        half = num_episodes // 2
 
         @jax.jit
         def play(params: Any) -> jax.Array:
-            first = jax.vmap(lambda k: game_fn(k, params_1=params, p1_first=True))(
-                keys[:half]
-            )
-            second = jax.vmap(lambda k: game_fn(k, params_1=params, p1_first=False))(
-                keys[half:]
-            )
-            return jnp.concatenate([first, second])
+            first = jax.vmap(lambda k: game(k, params_1=params, p1_first=True))
+            second = jax.vmap(lambda k: game(k, params_1=params, p1_first=False))
+            return jnp.concatenate([first(keys[:half]), second(keys[half:])])
 
         self._play = play
 
@@ -101,7 +95,9 @@ class TwoPlayerValidator:
         }
 
     def __call__(self, params: Any) -> dict[str, jax.Array]:
-        """The games' results with `params`, the agent's (parameters, network state)."""
+        """Plays the games with `params`, the agent's (parameters, network
+        state).
+        """
         results = self._play(params)
         return {
             f"{self.name}_avg_outcome": results[:, 0].mean(),

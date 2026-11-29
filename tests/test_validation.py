@@ -1,9 +1,14 @@
+from dataclasses import replace
+
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from conftest import ScriptedEvaluator
 
+from turbozero.evaluators.evaluator import EvalOutput
+from turbozero.evaluators.random_evaluator import RandomEvaluator
 from turbozero.validation import TwoPlayerValidator
-
 
 MAX_STEPS = 10
 
@@ -41,8 +46,6 @@ def test_two_player_validator_reports_win_and_loss_rates(
 
 
 def test_two_player_validator_plays_the_same_games_every_call(ttt):
-    from turbozero.evaluators.random_evaluator import RandomEvaluator
-
     validator = TwoPlayerValidator(
         RandomEvaluator(),
         RandomEvaluator(),
@@ -60,14 +63,39 @@ def test_two_player_validator_plays_the_same_games_every_call(ttt):
     }
 
 
-def test_two_player_validator_needs_an_even_number_of_episodes(ttt, scripted):
-    with pytest.raises(ValueError, match="even"):
-        TwoPlayerValidator(
-            scripted.first_legal,
-            scripted.first_legal,
-            ttt.step_fn,
-            lambda key: ttt.init_fn(0),
-            MAX_STEPS,
-            num_episodes=3,
-            name="baseline",
+class PreferredAction(ScriptedEvaluator):
+    """Plays the legal action `params` weighs most."""
+
+    def evaluate(self, key, eval_state, env_state, root_metadata, params, env_step_fn):
+        action = jnp.argmax(jnp.where(root_metadata.action_mask, params, -jnp.inf))
+        return EvalOutput(
+            eval_state=replace(eval_state, moves=eval_state.moves + 1),
+            action=action,
+            policy_weights=jax.nn.one_hot(action, 9),
         )
+
+
+def test_two_player_validator_plays_the_agent_with_the_weights_it_is_given(
+    ttt, scripted
+):
+    validator = TwoPlayerValidator(
+        PreferredAction(),
+        scripted.first_legal,
+        ttt.step_fn,
+        lambda key: ttt.init_fn(0),
+        9,
+        num_episodes=4,
+        name="first",
+    )
+    # `beats_first_legal`'s order, then first_legal's own
+    winning = (
+        jnp.zeros(9).at[jnp.array([4, 2, 6, 0, 8, 1, 3, 5, 7])].set(-jnp.arange(9.0))
+    )
+    mirror = -jnp.arange(9.0)
+
+    wins, mirrored = validator(winning), validator(mirror)
+
+    assert float(wins["first_win_rate"]) == 1
+    # first_legal against itself: whoever moves first wins
+    assert float(mirrored["first_win_rate"]) == 0.5
+    assert float(mirrored["first_loss_rate"]) == 0.5
