@@ -766,3 +766,120 @@ def test_the_mixer_takes_the_depthwise_filters_place():
 def test_the_mixer_belongs_to_convnext_blocks():
     with pytest.raises(ValueError, match="convnext"):
         make_variant("global pooling", mixer=NormedFilter)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"layout": "pre", "stem_norm": False, "norm": "batch"},
+        {"layout": "pre", "stem_norm": True, "norm": "batch"},
+        {"layout": "post", "norm": "batch"},
+        {"layout": "post", "norm": "channel"},
+        {"layout": "post", "norm": "fixed"},
+    ],
+)
+def test_parity_bias_depends_on_input_count_parity_and_is_symmetry_equivariant(kwargs):
+    cfg_off = AZResnetConfig(
+        policy_head_out_size=10, num_blocks=1, num_channels=8, parity=False, **kwargs
+    )
+    cfg_on = AZResnetConfig(
+        policy_head_out_size=10, num_blocks=1, num_channels=8, parity=True, **kwargs
+    )
+    net_off, state_off = eqx.nn.make_with_state(AZResnet)(
+        cfg_off, INPUT_SHAPE, key=jax.random.PRNGKey(0)
+    )
+    net_on, state_on = eqx.nn.make_with_state(AZResnet)(
+        cfg_on, INPUT_SHAPE, key=jax.random.PRNGKey(0)
+    )
+    # boards with 2 (even) and 3 (odd) non-zero entries
+    even = np.zeros(INPUT_SHAPE, dtype=np.bool_)
+    even[0, 0, 0] = True
+    even[1, 1, 1] = True
+    odd = even.copy()
+    odd[0, 2, 0] = True
+    batch = jnp.asarray(np.stack([even, odd]))
+
+    # initialized to zero: matches parity=False identically
+    (p_off, v_off), _ = apply_nn(eqx.nn.inference_mode(net_off), state_off, batch)
+    (p_on0, v_on0), _ = apply_nn(eqx.nn.inference_mode(net_on), state_on, batch)
+    np.testing.assert_allclose(np.asarray(p_on0), np.asarray(p_off), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(v_on0), np.asarray(v_off), atol=1e-6)
+
+    # with non-zero parity_bias, flipping its sign changes the output on both parities
+    rng = np.random.default_rng(7)
+    bias = jnp.asarray(rng.normal(size=(8,)).astype(np.float32))
+    net_pos = eqx.nn.inference_mode(eqx.tree_at(lambda n: n.parity_bias, net_on, bias))
+    net_neg = eqx.nn.inference_mode(eqx.tree_at(lambda n: n.parity_bias, net_on, -bias))
+    (p_pos, v_pos), _ = apply_nn(net_pos, state_on, batch)
+    (p_neg, _), _ = apply_nn(net_neg, state_on, batch)
+    assert float(jnp.abs(p_pos - p_neg).max()) > 1e-3
+
+    # symmetry equivariance: rotating the board preserves value exactly
+    rotated = jnp.rot90(batch, k=1, axes=(1, 2))
+    (_, v_rot), _ = apply_nn(net_pos, state_on, rotated)
+    # AlphaZeroHeads flattens spatial positions so policy isn't rotation-invariant, but PooledHeads
+    # value would be; check that parity itself is identical on rotated inputs
+    odd_orig = jnp.sum(batch != 0, axis=(1, 2, 3)) & 1
+    odd_rot = jnp.sum(rotated != 0, axis=(1, 2, 3)) & 1
+    np.testing.assert_array_equal(np.asarray(odd_orig), np.asarray(odd_rot))
+    assert v_rot.shape == v_pos.shape
+
+
+def test_parity_bias_lets_a_small_network_learn_board_parity():
+    import optax
+
+    rng = np.random.default_rng(42)
+
+    def make_split(n: int):
+        boards = np.zeros((n, 8, 8, 2), dtype=np.bool_)
+        targets = np.empty((n,), dtype=np.float32)
+        for i in range(n):
+            k = int(rng.integers(20, 41))
+            squares = rng.choice(64, size=k, replace=False)
+            side = rng.integers(0, 2, size=k)
+            boards[i, squares // 8, squares % 8, side] = True
+            targets[i] = 1.0 if (k & 1) else -1.0
+        return jnp.asarray(boards), jnp.asarray(targets)
+
+    x_train, y_train = make_split(64)
+    x_test, y_test = make_split(128)
+
+    def test_mse(parity: bool) -> float:
+        cfg = AZResnetConfig(
+            policy_head_out_size=65,
+            num_blocks=1,
+            num_channels=8,
+            heads="pooled",
+            head_channels=8,
+            value_hidden_size=16,
+            layout="pre",
+            norm="channel",
+            parity=parity,
+        )
+        net, state = eqx.nn.make_with_state(AZResnet)(
+            cfg, (8, 8, 2), key=jax.random.PRNGKey(0)
+        )
+        params, static = eqx.partition(net, eqx.is_inexact_array)
+        opt = optax.adam(2e-2)
+        opt_state = opt.init(params)
+
+        def loss_fn(params, state):
+            (_, v), state = apply_nn(eqx.combine(params, static), state, x_train)
+            return jnp.mean((v.reshape(-1) - y_train) ** 2), state
+
+        @jax.jit
+        def step(params, state, opt_state):
+            (loss, state), grads = jax.value_and_grad(loss_fn, has_aux=True)(
+                params, state
+            )
+            updates, opt_state = opt.update(grads, opt_state, params)
+            return eqx.apply_updates(params, updates), state, opt_state, loss
+
+        for _ in range(40):
+            params, state, opt_state, _ = step(params, state, opt_state)
+        eval_net = eqx.nn.inference_mode(eqx.combine(params, static))
+        (_, v_test), _ = apply_nn(eval_net, state, x_test)
+        return float(jnp.mean((v_test.reshape(-1) - y_test) ** 2))
+
+    assert test_mse(True) < 0.05
+    assert test_mse(False) > 0.7

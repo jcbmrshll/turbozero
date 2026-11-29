@@ -1431,8 +1431,14 @@ int net_set_stem(net::Net* n, int cout, const int16_t* q, const float* scale, co
     net::stem_table(c, q);
     c.scale.assign(scale, scale + cout);
     c.bias.assign(bias, bias + cout);
-    net::fold_disc_gates(*n);
+    net::update_stem_parity(*n);
     return 0;
+}
+
+// Per-channel stem bias scaled by disc-count parity (-1 even, +1 odd), (channels).
+void net_set_parity_bias(net::Net* n, const float* bias) {
+    n->parity_bias.assign(bias, bias + n->channels);
+    net::update_stem_parity(*n);
 }
 
 // A normalization (see `net::Norm`): "stem", "final", a block's "norm1" or "norm2", or the heads'
@@ -1456,6 +1462,7 @@ int net_set_norm(net::Net* n, const char* where, int block, int type, int channe
         norm->c.assign(c, c + channels);
     }
     norm->eps = eps;
+    if (name == "stem") net::update_stem_parity(*n);
     return 0;
 }
 

@@ -110,3 +110,17 @@ def test_a_spec_names_the_pre_activation_layout():
 def test_fields_without_a_text_form_cannot_be_set_in_a_spec():
     with pytest.raises(ValueError, match="dw_taps"):
         network_config("resnet:2x8,block=convnext,layout=pre,dw_taps=1", 65)
+
+
+def test_a_spec_enables_the_parity_bias():
+    plain_cfg = network_config("resnet:2x8,heads=pooled", 65)
+    assert isinstance(plain_cfg, AZResnetConfig) and not plain_cfg.parity
+    plain, _ = make_network(plain_cfg, (8, 8, 2), jax.random.PRNGKey(0))
+    assert isinstance(plain, AZResnet) and plain.parity_bias is None
+
+    parity_cfg = network_config("resnet:2x8,heads=pooled,parity=true", 65)
+    assert isinstance(parity_cfg, AZResnetConfig) and parity_cfg.parity
+    net, _ = make_network(parity_cfg, (8, 8, 2), jax.random.PRNGKey(0))
+    assert isinstance(net, AZResnet) and net.parity_bias is not None
+    assert net.parity_bias.shape == (8,)
+    assert float(net.parity_bias.sum()) == 0.0

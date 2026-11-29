@@ -286,8 +286,27 @@ def make_parser() -> argparse.ArgumentParser:
         help="with --solve-empties, games play on past N empty squares, ending before each "
         "further move with probability 1 / (1 + MEAN): MEAN moves on average; end (or inf) "
         "plays every game to its end. Each position stored past N is solved and labelled on "
-        "its own, so the network still trains on positions past N, which searches from above "
-        "N reach. 0 stops games at N. Default end",
+        "its own (or labelled with the played game outcome with --solve-past-labels outcome), "
+        "so the network still trains on positions past N, which searches from above N reach. "
+        "0 stops games at N. Default end",
+    )
+    parser.add_argument(
+        "--solve-balance-parity",
+        action="store_true",
+        help="with --solve-empties, defer each game's solve point by one move with probability "
+        "0.5 (e.g. splitting evenly between N and N-1 empty squares), so the solver's "
+        "perfect-play advantage at the solve point lands evenly on Black and White instead of "
+        "always on the even-ply mover",
+    )
+    parser.add_argument(
+        "--solve-past-labels",
+        choices=("exact", "outcome"),
+        default="exact",
+        help="with --solve-empties, how positions stored past a game's solve point are labelled: "
+        "exact solves each stored position individually with the exact solver; outcome labels "
+        "them with the played game's terminal result (needs --solve-play-past end or 0), "
+        "eliminating the active-player blunder bias of re-solving after each move and cutting "
+        "solver load to one solve per game. Default exact",
     )
     parser.add_argument(
         "--solver",
@@ -654,6 +673,14 @@ def main():
         args.advance_every = 5
     if args.playout_cap is not None and args.playout_cap.fast_iterations >= args.sims:
         parser.error("--playout-cap's fast sims must be fewer than --sims")
+    if (
+        args.solve_empties is not None
+        and args.solve_past_labels == "outcome"
+        and 0 < args.solve_play_past < math.inf
+    ):
+        parser.error(
+            "--solve-past-labels outcome requires --solve-play-past to be end or 0"
+        )
     collection_steps = COLLECTION_STEPS
     if args.selfplay_cycles is not None:
         if args.selfplay_cycles < 1 or args.selfplay_cycles % (args.sims + 1):
@@ -729,6 +756,7 @@ def main():
         cap = args.playout_cap
         # the standard start has 60 empty squares, an XOT opening's 8 fewer
         start_empties = 60 if args.standard_starts >= 1 else 60 - openings.shape[1]
+        solve_past = args.solve_past_labels == "exact"
         endgame_solve = EndgameSolve(
             stop_fn=stops_at(args.solve_empties),
             solve_fn=make_solve_fn(
@@ -742,9 +770,11 @@ def main():
                 stored_move=search,
                 empties=args.solve_empties,
                 start_empties=start_empties,
-                play_past=args.solve_play_past,
+                play_past=args.solve_play_past if solve_past else 0.0,
             ),
             play_past=args.solve_play_past,
+            balance_parity=args.solve_balance_parity,
+            solve_past=solve_past,
         )
 
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix="turbozero-othello-")

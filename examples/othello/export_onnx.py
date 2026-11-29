@@ -75,6 +75,26 @@ class Graph:
     def add(self, x: str, y: str) -> str:
         return self.node("Add", x, y)
 
+    def parity_bias(self, x: str, inputs: str, bias: jax.Array) -> str:
+        """Adds +-`bias` to (batch, channels, 8, 8) `x`, +1 if `inputs` has an odd number of
+        non-zero entries, -1 if even."""
+        zero = self.weight(np.array(0, np.float32), "zero")
+        nz = self.node("Not", self.node("Equal", inputs, zero))
+        bits = self.node("Cast", nz, to=TensorProto.INT64)
+        axes = self.weight(np.array([1, 2, 3], np.int64), "axes")
+        count = self.node("ReduceSum", bits, axes, keepdims=1)
+        odd = self.node("Mod", count, self.weight(np.array(2, np.int64), "two"))
+        odd_f = self.node("Cast", odd, to=TensorProto.FLOAT)
+        sign = self.node(
+            "Sub",
+            self.node("Mul", odd_f, self.weight(np.array(2, np.float32), "two")),
+            self.weight(np.array(1, np.float32), "one"),
+        )
+        b = self.weight(
+            np.asarray(bias, np.float32).reshape(1, -1, 1, 1), "parity_bias"
+        )
+        return self.add(x, self.node("Mul", sign, b))
+
     def conv(self, layer: eqx.nn.Conv2d, x: str, weight=None, bias=None) -> str:
         """`layer`, a convolution with no bias, with `weight` and `bias` if given in its place."""
         weight = np.asarray(layer.weight if weight is None else weight, np.float32)
@@ -389,8 +409,11 @@ def to_onnx(network: AZResnet, state: eqx.nn.State) -> onnx.ModelProto:
         x = graph.conv(network.stem_conv, x)
     else:
         x = graph.conv_norm(network.stem_conv, network.stem_norm, state, x)
+    if network.parity_bias is not None:
+        x = graph.parity_bias(x, "input", network.parity_bias)
+    if network.stem_norm is not None and network.final_norm is None:
         # the pre-activation trunk starts from the normalized stem as it is
-        x = x if network.final_norm is not None else graph.relu(x)
+        x = graph.relu(x)
     for block in network.blocks:
         if isinstance(block, ResidualBlock):
             x = graph.block(block, state, x)
