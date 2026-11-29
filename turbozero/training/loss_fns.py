@@ -15,8 +15,9 @@ def az_default_loss_fn(
     experience: BaseExperience,
 ) -> tuple[jax.Array, tuple[dict, eqx.nn.State | None]]:
     """Computes AlphaZero's loss on a batch: the cross-entropy of the
-    network's policy against the search's policy target, plus half the squared
-    error of its value against the episode's outcome for the player to move.
+    network's policy against the search's policy target, plus the squared
+    error of its value against the episode's outcome for the player to move,
+    unweighted as in AlphaZero's paper.
     The metrics and the network's new state come back as the auxiliary output
     `eqx.filter_value_and_grad(..., has_aux=True)` expects.
 
@@ -33,7 +34,7 @@ def az_default_loss_fn(
     outcome = experience.reward[
         jnp.arange(experience.reward.shape[0]), experience.cur_player_id
     ]
-    value_loss = optax.l2_loss(value.squeeze(), outcome).mean()
+    value_loss = optax.squared_error(value.squeeze(), outcome).mean()
     target_entropy = (
         -jnp.where(targets > 0, targets * jnp.log(targets), 0.0).sum(-1).mean()
     )

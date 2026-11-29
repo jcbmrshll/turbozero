@@ -106,8 +106,8 @@ def test_value_target_is_outcome_for_player_to_move():
         return float(metrics["value_loss"])
 
     assert value_loss([1.0, -1.0]) == 0.0
-    # optax.l2_loss is 0.5 * squared error
-    np.testing.assert_allclose(value_loss([-1.0, 1.0]), 0.5 * 4, rtol=1e-6)
+    # the full squared error, not optax.l2_loss's half of it
+    np.testing.assert_allclose(value_loss([-1.0, 1.0]), 4.0, rtol=1e-6)
 
 
 def two_positions():
