@@ -8,7 +8,7 @@ from turbozero.pytree_utils import where_tree
 from turbozero.types import EnvInitFn, EnvStepFn
 
 
-def two_player_game(
+def two_player_episode(
     key: jax.Array,
     evaluator_1: Evaluator,
     evaluator_2: Evaluator,
@@ -19,15 +19,15 @@ def two_player_game(
     max_steps: int,
     p1_first: bool | None = None,
 ) -> jax.Array:
-    """Plays a game between two evaluators and returns the outcomes (final
+    """Plays an episode between two evaluators and returns the outcomes (final
     rewards) of `evaluator_1` and `evaluator_2`, whichever seat each played.
 
-    A game still going after `max_steps` steps is truncated: it's scored with
-    the rewards of its last step (0 in games that only reward their end).
-    `p1_first` is whether `evaluator_1` moves first, at random if None. Under
-    vmap, a random first player makes whose turn it is differ across games, so
-    every step runs both evaluators and keeps one move from each game; with a
-    fixed `p1_first`, only the evaluator to move runs.
+    An episode still going after `max_steps` steps is truncated: it's scored
+    with the rewards of its last step (0 in environments that only reward their
+    end). `p1_first` is whether `evaluator_1` moves first, at random if None.
+    Under vmap, a random first player makes whose turn it is differ across
+    episodes, so every step runs both evaluators and keeps one move from each
+    episode; with a fixed `p1_first`, only the evaluator to move runs.
     """
     env_key, turn_key, key = jax.random.split(key, 3)
     env_state, metadata = env_init_fn(env_key)
@@ -64,11 +64,11 @@ def two_player_game(
 
     def turn(state: tuple, step: jax.Array) -> tuple[tuple, None]:
         p1_moves = (step % 2 == 0) == p1_moves_first
-        # Branches whose predicate can differ across a vmapped batch of games
+        # Branches whose predicate can differ across a vmapped batch of episodes
         # are written as selects rather than lax.cond. vmap turns such a cond
         # into a select anyway, running both branches, but it does so by
         # batching every operand of the branches, the evaluators' parameters
-        # included: their convolutions then run per game, which has been seen
+        # included: their convolutions then run per episode, which has been seen
         # to run about an order of magnitude slower.
         if isinstance(p1_moves_first, bool):
             moved = jax.lax.cond(
@@ -76,7 +76,7 @@ def two_player_game(
             )
         else:
             moved = where_tree(p1_moves, move(state, 0), move(state, 1))
-        # a completed game keeps its final state
+        # a completed episode keeps its final state
         return where_tree(state[-1], state, moved), None
 
     completed = jnp.zeros((), dtype=jnp.bool_)
