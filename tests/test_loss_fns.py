@@ -106,8 +106,8 @@ def test_value_target_is_outcome_for_player_to_move():
         return float(metrics["value_loss"])
 
     assert value_loss([1.0, -1.0]) == 0.0
-    # the full squared error, not optax.l2_loss's half of it
-    np.testing.assert_allclose(value_loss([-1.0, 1.0]), 4.0, rtol=1e-6)
+    # half the squared error by default (value_weight 0.5)
+    np.testing.assert_allclose(value_loss([-1.0, 1.0]), 0.5 * 4, rtol=1e-6)
 
 
 def two_positions():
@@ -121,27 +121,30 @@ def two_positions():
     return batch, jnp.array([[0.5, -1.0], [2.0, 0.0]]), jnp.array([[0.5], [-0.25]])
 
 
-def test_the_loss_is_the_policy_loss_plus_half_the_value_loss_by_default():
+def test_the_loss_is_the_policy_loss_plus_the_value_loss():
     batch, logits, value = two_positions()
 
     loss, (metrics, _) = az_default_loss_fn(OutputAsParams(logits, value), None, batch)
 
     np.testing.assert_allclose(
-        loss, metrics["policy_loss"] + 0.5 * metrics["value_loss"], rtol=1e-6
+        loss, metrics["policy_loss"] + metrics["value_loss"], rtol=1e-6
     )
 
 
-def test_value_weight_scales_the_value_loss_in_the_loss_only():
+def test_value_weight_scales_the_value_loss():
     batch, logits, value = two_positions()
     net = OutputAsParams(logits, value)
-    _, (unweighted, _) = az_default_loss_fn(net, None, batch)
+    _, (default, _) = az_default_loss_fn(net, None, batch)
 
     loss, (metrics, _) = az_default_loss_fn(net, None, batch, value_weight=0.25)
 
     np.testing.assert_allclose(
-        loss, metrics["policy_loss"] + 0.25 * metrics["value_loss"], rtol=1e-6
+        metrics["value_loss"], 0.5 * default["value_loss"], rtol=1e-6
     )
-    assert metrics == unweighted
+    np.testing.assert_allclose(
+        loss, metrics["policy_loss"] + metrics["value_loss"], rtol=1e-6
+    )
+    assert metrics["policy_loss"] == default["policy_loss"]
 
 
 def test_network_state_comes_back_updated():

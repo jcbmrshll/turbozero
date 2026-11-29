@@ -22,8 +22,8 @@ def az_default_loss_fn(
     training recipes were tuned with; AlphaZero's paper uses 1.
     The metrics and the network's new state come back as the auxiliary output
     `eqx.filter_value_and_grad(..., has_aux=True)` expects; `value_loss` is
-    the unweighted squared error. Bind `value_weight` with `functools.partial`
-    to change it.
+    the weighted term, so the loss is `policy_loss + value_loss`. Bind
+    `value_weight` with `functools.partial` to change it.
 
     Illegal actions are masked out of the policy before its softmax. The
     metrics split the policy loss into the targets' entropy, which no network
@@ -38,7 +38,7 @@ def az_default_loss_fn(
     outcome = experience.reward[
         jnp.arange(experience.reward.shape[0]), experience.cur_player_id
     ]
-    value_loss = optax.squared_error(value.squeeze(), outcome).mean()
+    value_loss = value_weight * optax.squared_error(value.squeeze(), outcome).mean()
     target_entropy = (
         -jnp.where(targets > 0, targets * jnp.log(targets), 0.0).sum(-1).mean()
     )
@@ -48,4 +48,4 @@ def az_default_loss_fn(
         "policy_target_entropy": target_entropy,
         "policy_kl": policy_loss - target_entropy,
     }
-    return policy_loss + value_weight * value_loss, (metrics, nn_state)
+    return policy_loss + value_loss, (metrics, nn_state)
