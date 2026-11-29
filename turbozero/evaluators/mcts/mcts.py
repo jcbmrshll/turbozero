@@ -82,7 +82,6 @@ class MCTS(Evaluator):
                 the batch is accepted, and on GPU each trip waits on the host.
                 "approximate" is loop-free, and its draws have been observed to
                 be as close to the exact sampler's as two sets of exact draws
-                (KS distance, alpha 0.03-2)
             pcr_fast_prob: KataGo's playout cap randomization
                 (https://arxiv.org/abs/1902.10565, section 3.1): the share of
                 searches that are fast ones, of `pcr_fast_iterations` rather
