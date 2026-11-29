@@ -651,7 +651,7 @@ class KeyRecordingMCTS(MCTS):
 
 
 def test_evaluate_gives_every_consumer_an_independent_key(env):
-    # no unroll: with one, the levels a traversal descends past its leaf select again, with
+    # no unroll: with more, the levels a traversal descends past its leaf select again, with
     # repeated keys, but their choices are discarded
     search = KeyRecordingMCTS(
         branching_factor=3, max_nodes=8, num_iterations=4, traversal_unroll=1
