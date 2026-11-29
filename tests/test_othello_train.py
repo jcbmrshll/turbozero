@@ -524,6 +524,35 @@ def test_solve_slots_follow_the_playout_cap_and_starts(monkeypatch):
 
 
 def test_solve_parity_and_past_label_flags(monkeypatch):
+    # default enables solve-point parity balancing, exact past-solve labels, and parity=true
+    from core.networks.azresnet import AZResnetConfig
+    from core.networks.spec import network_config
+
+    default_cfg = network_config(train.make_parser().parse_args([]).net, 65)
+    assert isinstance(default_cfg, AZResnetConfig) and default_cfg.parity is True
+
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch, "--sims", "16", "--solve-empties", "20")
+    es = built.value.kwargs["endgame_solve"]
+    assert es.balance_parity is True
+    assert es.solve_past is True
+
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--sims",
+            "16",
+            "--solve-empties",
+            "20",
+            "--no-solve-balance-parity",
+            "--solve-past-labels",
+            "outcome",
+        )
+    es = built.value.kwargs["endgame_solve"]
+    assert es.balance_parity is False
+    assert es.solve_past is False
+    assert math.isinf(es.play_past)
+
     with pytest.raises(BuiltTrainer) as built:
         run_main(
             monkeypatch,
@@ -532,13 +561,8 @@ def test_solve_parity_and_past_label_flags(monkeypatch):
             "--solve-empties",
             "20",
             "--solve-balance-parity",
-            "--solve-past-labels",
-            "outcome",
         )
-    es = built.value.kwargs["endgame_solve"]
-    assert es.balance_parity is True
-    assert es.solve_past is False
-    assert math.isinf(es.play_past)
+    assert built.value.kwargs["endgame_solve"].balance_parity is True
 
     with pytest.raises(SystemExit):
         run_main(

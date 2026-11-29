@@ -291,11 +291,12 @@ def make_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--solve-balance-parity",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="with --solve-empties, defer each game's solve point by one move with probability "
         "0.5 (e.g. splitting evenly between N and N-1 empty squares), so the solver's "
         "perfect-play advantage at the solve point lands evenly on Black and White instead of "
-        "always on the even-ply mover",
+        "always on the even-ply mover. Default on (--no-solve-balance-parity to disable)",
     )
     parser.add_argument(
         "--solve-past-labels",

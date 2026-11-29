@@ -191,10 +191,12 @@ TRAVERSAL_STEPS = 8
 PLAY_PRIOR_TEMPERATURE = 2.0
 
 # the network every script here defaults to: a ResNet of 6 blocks of 128 channels with
-# KataGo's global pooling, in every 2nd block and in the policy and value heads. Pooling
-# beat the AlphaZero paper's plain ResNet, resnet:6x128 before, against Edax and on the
-# engine-labelled set (see README.md)
-DEFAULT_NET = "resnet:6x128,pool_every=2,heads=pooled"
+# KataGo's global pooling (in every 2nd block and in the policy and value heads) and an
+# explicit disc-count parity bias in the stem. Pooling beat the AlphaZero paper's plain
+# ResNet, resnet:6x128 before, against Edax and on the engine-labelled set, and parity=true
+# removes the parity-blindness value bias without waiting hundreds of epochs to learn
+# empties % 2 from the board planes (see README.md)
+DEFAULT_NET = "resnet:6x128,pool_every=2,heads=pooled,parity=true"
 
 # Othello's lines: from a square, 7 squares each way along its row, its column and its two
 # diagonals, the lines along which a move flips discs. With them as a depthwise filter's taps, every
