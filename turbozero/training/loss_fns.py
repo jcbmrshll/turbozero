@@ -22,8 +22,7 @@ def az_default_loss_fn(
     training recipes were tuned with; AlphaZero's paper uses 1.
     The metrics and the network's new state come back as the auxiliary output
     `eqx.filter_value_and_grad(..., has_aux=True)` expects; `value_loss` is
-    the weighted term, so the loss is `policy_loss + value_loss`. Bind
-    `value_weight` with `functools.partial` to change it.
+    the weighted term, so the loss is `policy_loss + value_loss`.
 
     Illegal actions are masked out of the policy before its softmax. The
     metrics split the policy loss into the targets' entropy, which no network
