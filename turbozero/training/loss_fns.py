@@ -13,12 +13,13 @@ def az_default_loss_fn(
     nn: Any,
     nn_state: eqx.nn.State | None,
     experience: BaseExperience,
-    value_weight: float = 1.0,
+    value_weight: float = 0.5,
 ) -> tuple[jax.Array, tuple[dict, eqx.nn.State | None]]:
     """Computes AlphaZero's loss on a batch: the cross-entropy of the
     network's policy against the search's policy target, plus `value_weight`
     times the mean squared error of its value against the episode's outcome
-    for the player to move. The default of 1 is AlphaZero's paper's.
+    for the player to move. The default, 0.5, is the weight turbozero's
+    training recipes were tuned with; AlphaZero's paper uses 1.
     The metrics and the network's new state come back as the auxiliary output
     `eqx.filter_value_and_grad(..., has_aux=True)` expects; `value_loss` is
     the unweighted squared error. Bind `value_weight` with `functools.partial`

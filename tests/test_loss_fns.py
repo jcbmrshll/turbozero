@@ -121,13 +121,13 @@ def two_positions():
     return batch, jnp.array([[0.5, -1.0], [2.0, 0.0]]), jnp.array([[0.5], [-0.25]])
 
 
-def test_the_loss_is_the_policy_loss_plus_the_value_loss():
+def test_the_loss_is_the_policy_loss_plus_half_the_value_loss_by_default():
     batch, logits, value = two_positions()
 
     loss, (metrics, _) = az_default_loss_fn(OutputAsParams(logits, value), None, batch)
 
     np.testing.assert_allclose(
-        loss, metrics["policy_loss"] + metrics["value_loss"], rtol=1e-6
+        loss, metrics["policy_loss"] + 0.5 * metrics["value_loss"], rtol=1e-6
     )
 
 
