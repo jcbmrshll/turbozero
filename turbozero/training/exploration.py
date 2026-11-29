@@ -9,32 +9,28 @@ from turbozero.types import StepMetadata
 
 @dataclass(frozen=True)
 class Exploration:
-    """Chooses the move data collection actually plays, given the evaluator's output.
+    """Chooses the move self-play plays, given the evaluator's output.
 
-    The evaluator's `policy_weights` (for MCTS, the root visit distribution) stay the
-    policy training target either way: only the move played changes, so these settings
-    change which positions collection reaches, not the targets it trains on there.
-
-    Applied by the `Trainer` to data collection only; test games play the evaluator's own move.
+    Only the move played changes: the evaluator's `policy_weights` (for MCTS,
+    the root's visit distribution) stay the policy target, so these settings
+    change which positions self-play reaches, not the targets it stores there.
 
     Attributes:
-        num_sampling_moves: play the evaluator's move for the first `num_sampling_moves`
-            moves of an episode, then the action with the highest policy weight (ties broken
-            at random). With an MCTS evaluator at temperature 1 this is AlphaZero's schedule
-            (`num_sampling_moves = 30` in its pseudocode): sample in proportion to visit counts
-            early, play the most-visited move after.
-            It explores *less* than sampling every move, trading late-game variety for value
-            targets that reflect good play. None (the default) plays the evaluator's move
+        num_sampling_moves: play the evaluator's move for the first
+            `num_sampling_moves` moves of an episode, then the action with the
+            highest policy weight (ties broken at random). With MCTS at
+            temperature 1 this is AlphaZero's schedule (30 moves in its
+            pseudocode): sample in proportion to visit counts early, play the
+            most-visited move after. It explores less than sampling every
+            move, trading variety late in episodes for value targets that
+            reflect good play. None (the default) plays the evaluator's move
             throughout.
-        random_move_prob: probability of playing a uniformly random legal move instead,
-            on every move. Not part of AlphaZero, whose only other source of variety is root
-            Dirichlet noise: this is epsilon-greedy exploration on top. Keeps collection visiting
-            positions a sharpened policy never reaches on its own (e.g. after an opponent's
-            blunder), at the cost of value targets that partly reflect the random moves.
-
-    Both are applied with traced arithmetic, so a schedule or adaptive controller can later
-    pass them in as traced values. Changing the attributes of a `Trainer`'s instance between
-    epochs has no effect: its data collection is compiled once, with these values baked in.
+        random_move_prob: the probability of playing a uniformly random legal
+            move instead, on every move: epsilon-greedy exploration, which
+            AlphaZero doesn't use (its only other source of variety is root
+            noise). It keeps self-play visiting positions a sharpened policy
+            never reaches on its own, at the cost of value targets that partly
+            reflect the random moves.
     """
 
     num_sampling_moves: int | None = None
@@ -43,17 +39,9 @@ class Exploration:
     def choose_action(
         self, key: jax.Array, output: EvalOutput, metadata: StepMetadata
     ) -> jax.Array:
-        """Chooses the move to play.
-
-        Args:
-            key: rng
-            output: the evaluator's output for the current environment state
-            metadata: metadata of the current environment state; `step` counts the moves
-                played so far this episode, `action_mask` marks the legal actions
-
-        Returns:
-            jax.Array: the action to play
-        """
+        """Chooses the move to play from `output`, the evaluator's for the
+        position `metadata` describes (its `step` counts the moves played so
+        far this episode)."""
         greedy_key, random_key, explore_key = jax.random.split(key, 3)
         mask = metadata.action_mask
         action = output.action
