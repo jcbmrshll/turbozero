@@ -67,10 +67,3 @@ class Exploration:
         )
         explore = jax.random.uniform(explore_key) < self.random_move_prob
         return jnp.where(explore, random_action, action)
-
-    def get_config(self) -> dict:
-        """Returns the configuration of the exploration settings. Used for logging."""
-        return {
-            "num_sampling_moves": self.num_sampling_moves,
-            "random_move_prob": self.random_move_prob,
-        }

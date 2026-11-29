@@ -133,7 +133,9 @@ class Trainer:
         self.collection_steps_per_epoch = collection_steps_per_epoch
         self.memory_buffer = memory_buffer
         self.evaluator = evaluator
-        assert advance_every is None or advance_every >= 1
+        if advance_every is None:
+            advance_every = evaluator.search_cycles()
+        assert advance_every >= 1
         self.advance_every = advance_every
         assert moves_at_once >= 1
         self.moves_at_once = moves_at_once
@@ -255,7 +257,7 @@ class Trainer:
         state: CollectionState,
         started: jax.Array,
         params: Any,
-        num: int | jax.Array,
+        num: int,
     ) -> tuple[CollectionState, jax.Array]:
         """Runs `num` cycles of search in every environment, without playing any move: they
         only write the trees, in place. Moves start only in the first (after moves are played,
@@ -268,7 +270,7 @@ class Trainer:
             state: collection state
             started: (environments,) the moves each environment has started so far
             params: the network's (parameters, network state) to play with
-            num: cycles, a constant or traced
+            num: cycles
 
         Returns:
             the collection state, and `started` counting the moves started in the first cycle
@@ -335,15 +337,10 @@ class Trainer:
             params: the network's (parameters, network state) to play with
             num_steps: number of moves' compute
         """
-        evaluator = self.evaluator
-        num_cycles = num_steps * evaluator.search_cycles()
+        num_cycles = num_steps * self.evaluator.search_cycles()
         if num_cycles == 0:
             return state
-        advance_every = (
-            evaluator.search_cycles()
-            if self.advance_every is None
-            else self.advance_every
-        )
+        advance_every = self.advance_every
         batch = key.shape[0]
         # in each environment, the i-th move to start in this call gets the i-th key
         keys = jax.vmap(lambda k: jax.random.split(k, num_cycles))(key)
