@@ -61,7 +61,7 @@ def conv(
     )
 
 
-def batch_norm(channels: int, momentum: float = 0.99) -> eqx.nn.BatchNorm:
+def batch_norm(channels: int, momentum: float) -> eqx.nn.BatchNorm:
     """BatchNorm whose running averages of the batch statistics both start at 0.
 
     Equinox (0.13) starts the running variance at 1, but divides both running averages by
@@ -97,9 +97,8 @@ def inference_affine(
     mean = running_mean / debias
     var = jnp.where(steps == 0, 1, running_var / debias)
     scale = jax.lax.rsqrt(var + bn.eps)
-    if bn.weight is not None and bn.bias is not None:
-        return scale * bn.weight, bn.bias - mean * scale * bn.weight
-    return scale, -mean * scale
+    assert bn.weight is not None and bn.bias is not None
+    return scale * bn.weight, bn.bias - mean * scale * bn.weight
 
 
 def convolve(conv: eqx.nn.Conv2d, x: jax.Array, dtype: jnp.dtype) -> jax.Array:
@@ -123,14 +122,11 @@ def conv_norm(
     `inference_affine`): it's folded into the convolution's weights and a bias, one pass over the
     activations instead of two.
     """
-
-    def weighted(weight: jax.Array) -> jax.Array:
-        return convolve(eqx.tree_at(lambda c: c.weight, conv, weight), x, dtype)
-
     if not norm.inference:
         return norm(convolve(conv, x, dtype).astype(jnp.float32), state)
     scale, offset = inference_affine(norm, state)
-    y = weighted(conv.weight * scale.reshape(-1, 1, 1, 1))
+    weight = conv.weight * scale.reshape(-1, 1, 1, 1)
+    y = convolve(eqx.tree_at(lambda c: c.weight, conv, weight), x, dtype)
     return y + offset.reshape(-1, 1, 1).astype(dtype), state
 
 
@@ -335,16 +331,15 @@ class AZResnet(eqx.Module):
         self.stem_conv = conv(in_channels, channels, 3, stem_key)
         self.stem_norm = batch_norm(channels, momentum)
 
-        # residual blocks: the global pooling channels of each
-        pool_channels = [
-            config.pool_channels
-            if config.pool_every and (i + 1) % config.pool_every == 0
-            else 0
-            for i in range(config.num_blocks)
-        ]
+        pool_every = config.pool_every
         self.blocks = [
-            ResidualBlock(channels, pool, key=k, momentum=momentum)
-            for pool, k in zip(pool_channels, block_keys, strict=True)
+            ResidualBlock(
+                channels,
+                config.pool_channels if pool_every and (i + 1) % pool_every == 0 else 0,
+                key=k,
+                momentum=momentum,
+            )
+            for i, k in enumerate(block_keys)
         ]
 
         if config.heads == "alphazero":
@@ -357,11 +352,7 @@ class AZResnet(eqx.Module):
                 momentum=momentum,
             )
         else:
-            if config.policy_head_out_size != height * width + 1:
-                raise ValueError(
-                    "the pooled heads output a logit per square and one to pass: "
-                    f"{height * width + 1} actions, not {config.policy_head_out_size}"
-                )
+            assert config.policy_head_out_size == height * width + 1
             self.heads = PooledHeads(
                 channels,
                 config.head_channels,

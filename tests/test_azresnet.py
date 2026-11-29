@@ -51,7 +51,7 @@ def with_affine(bn: eqx.nn.BatchNorm, rng: np.random.Generator):
 def test_inference_folds_batch_norm_into_the_convolution(dtype, tolerance):
     rng = np.random.default_rng(0)
     convolution = conv(2, 3, 3, jax.random.PRNGKey(0))
-    bn, state = eqx.nn.make_with_state(batch_norm)(3)
+    bn, state = eqx.nn.make_with_state(batch_norm)(3, 0.99)
     bn = eqx.nn.inference_mode(with_affine(bn, rng))
     mean, var = random_statistics(rng, 3)
     state = with_statistics(bn, state, mean, var)
@@ -217,7 +217,7 @@ def test_inference_matches_training_on_the_batch_it_trained_on(steps):
     # statistics from the first step on, so inference gives the outputs training mode does. Not
     # with equinox's own BatchNorm, whose running variance starts at 1 (see `batch_norm`)
     rng = np.random.default_rng(0)
-    bn, state = eqx.nn.make_with_state(batch_norm)(3)
+    bn, state = eqx.nn.make_with_state(batch_norm)(3, 0.99)
     bn = with_affine(bn, rng)
     # channels far from mean 0 and variance 1
     x = (3 + 0.1 * rng.normal(size=(8, 3, 2, 2))).astype(np.float32)
@@ -233,7 +233,7 @@ def test_inference_matches_training_on_the_batch_it_trained_on(steps):
 
 def test_inference_before_any_training_leaves_batch_norm_inputs_as_they_are():
     # without statistics yet, inference normalizes by mean 0 and variance 1
-    bn, state = eqx.nn.make_with_state(batch_norm)(3)
+    bn, state = eqx.nn.make_with_state(batch_norm)(3, 0.99)
 
     scale, offset = inference_affine(bn, state)
 
