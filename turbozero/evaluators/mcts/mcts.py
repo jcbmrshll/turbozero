@@ -41,8 +41,8 @@ class MCTS(Evaluator):
         persist_tree: bool = True,
         dirichlet_alpha: float = 0.3,
         dirichlet_epsilon: float = 0.0,
-        full_probability: float = 1.0,
-        fast_iterations: int = 0,
+        fast_playout_prob: float = 0.0,
+        fast_playout_sims: int | None = None,
         count_reused_visits: bool = False,
         min_iterations: int = 0,
         traversal_steps: int = 1,
@@ -71,18 +71,19 @@ class MCTS(Evaluator):
                 0.03 in Go
             dirichlet_epsilon: the share of the root's prior that is the noise,
                 0 for none (AlphaZero: 0.25)
-            full_probability: KataGo's playout cap randomization
+            fast_playout_prob: KataGo's playout cap randomization
                 (https://arxiv.org/abs/1902.10565, section 3.1): the share of
-                searches that are full ones, of `num_iterations` iterations. The
-                others are fast ones, of `fast_iterations`, whose roots take no
-                noise and whose positions don't train (see `trains_on`). For the
-                same compute self-play then plays more moves, so more games for
-                the value to learn from, while the policy learns only from full
-                searches
-            fast_iterations: the iterations of a fast search
+                searches that are fast ones, of `fast_playout_sims` iterations
+                rather than `num_iterations`, whose roots take no noise and
+                whose positions don't train (see `trains_on`). For the same
+                compute self-play then plays more moves, so more games for the
+                value to learn from, while the policy learns only from full
+                searches. 0 for none (KataGo: 0.75)
+            fast_playout_sims: the iterations of a fast search, by default
+                `num_iterations` // 4
             count_reused_visits: with `persist_tree`, a search is done once its
-                root has `num_iterations` + 1 visits (`fast_iterations` + 1 for
-                a fast search), counting those of the subtree it reused, rather
+                root has `num_iterations` + 1 visits (`fast_playout_sims` + 1
+                for a fast search), counting those of the subtree it reused, rather
                 than after `num_iterations` iterations. Searches from
                 well-explored subtrees then take fewer iterations, and every
                 root ends with the visits of a search from scratch. The tree
@@ -104,8 +105,10 @@ class MCTS(Evaluator):
                 so the search tries more of the actions the network rates low;
                 the root's noise is mixed into the flattened prior
         """
-        assert 0 < full_probability <= 1
-        assert full_probability == 1 or 0 < fast_iterations < num_iterations
+        if fast_playout_sims is None:
+            fast_playout_sims = num_iterations // 4
+        assert 0 <= fast_playout_prob < 1
+        assert fast_playout_prob == 0 or 0 < fast_playout_sims < num_iterations
         assert 0 <= min_iterations <= num_iterations
         assert traversal_steps >= 1
         assert prior_temperature > 0
@@ -119,8 +122,8 @@ class MCTS(Evaluator):
         self.persist_tree = persist_tree
         self.dirichlet_alpha = dirichlet_alpha
         self.dirichlet_epsilon = dirichlet_epsilon
-        self.full_probability = full_probability
-        self.fast_iterations = fast_iterations
+        self.fast_playout_prob = fast_playout_prob
+        self.fast_playout_sims = fast_playout_sims
         self.count_reused_visits = count_reused_visits
         self.min_iterations = min_iterations
         self.traversal_steps = traversal_steps
@@ -138,8 +141,8 @@ class MCTS(Evaluator):
             "persist_tree": self.persist_tree,
             "dirichlet_alpha": self.dirichlet_alpha,
             "dirichlet_epsilon": self.dirichlet_epsilon,
-            "full_probability": self.full_probability,
-            "fast_iterations": self.fast_iterations,
+            "fast_playout_prob": self.fast_playout_prob,
+            "fast_playout_sims": self.fast_playout_sims,
             "count_reused_visits": self.count_reused_visits,
             "min_iterations": self.min_iterations,
             "traversal_steps": self.traversal_steps,
@@ -180,7 +183,7 @@ class MCTS(Evaluator):
             # iterations after the search is done change nothing (it has run
             # the root's evaluation and `i` iterations, `i` + 1 cycles)
             write = True
-            if self.full_probability < 1 or self.count_reused_visits:
+            if self.fast_playout_prob > 0 or self.count_reused_visits:
                 write = ~self.search_done(tree, i + 1)
             return self.expand(tree, leaf, policy_logits, value, write=write), None
 
@@ -199,12 +202,12 @@ class MCTS(Evaluator):
     def search_done(self, state: MCTSTree, cycles: jax.Array) -> jax.Array:
         """Returns whether the search in `state` is done after `cycles` cycles:
         once it has evaluated the root and run `num_iterations` iterations, or
-        `fast_iterations` if it's a fast one (see `full_probability`). With
+        `fast_playout_sims` if it's a fast one (see `fast_playout_prob`). With
         `count_reused_visits`, also once the root has one visit more than that
         and the search has evaluated the root and run `min_iterations`
         iterations.
         """
-        iterations = jnp.where(state.fast, self.fast_iterations, self.num_iterations)
+        iterations = jnp.where(state.fast, self.fast_playout_sims, self.num_iterations)
         done = cycles >= iterations + 1
         if self.count_reused_visits:
             visited = state.data.n[state.ROOT_INDEX] > iterations
@@ -213,7 +216,7 @@ class MCTS(Evaluator):
 
     def trains_on(self, state: MCTSTree) -> jax.Array:
         """Returns whether self-play trains on the position searched in `state`:
-        unless the search is a fast one (see `full_probability`).
+        unless the search is a fast one (see `fast_playout_prob`).
         """
         return ~state.fast
 
@@ -223,7 +226,7 @@ class MCTS(Evaluator):
         """Draws the root's noise for a new search and stores it in the tree:
         log-Gamma(`dirichlet_alpha`) draws, one per action, which `expand_root`
         turns into a Dirichlet sample over the legal actions (zeros without
-        noise). With `full_probability` below 1, also draws whether the search
+        noise). With `fast_playout_prob` above 0, also draws whether the search
         is a fast one.
 
         Done once per search, before its cycles, rather than in `search_cycle`:
@@ -246,9 +249,9 @@ class MCTS(Evaluator):
                 noise_key, self.dirichlet_alpha, shape, method="approximate"
             )
         state = replace(state, root_noise=jnp.where(active, noise, state.root_noise))
-        if self.full_probability == 1:
+        if self.fast_playout_prob == 0:
             return state
-        fast = ~jax.random.bernoulli(fast_key, self.full_probability)
+        fast = jax.random.bernoulli(fast_key, self.fast_playout_prob)
         return replace(state, fast=jnp.where(active, fast, state.fast))
 
     def search_cycle(
@@ -372,7 +375,7 @@ class MCTS(Evaluator):
             # fast searches' roots take no noise. The barrier keeps XLA from
             # fusing the mix into the select, which it does differently in
             # `evaluate` and in a search a cycle at a time, rounding differently
-            if self.full_probability < 1:
+            if self.fast_playout_prob > 0:
                 mixed = jnp.where(tree.fast, prior, jax.lax.optimization_barrier(mixed))
             prior = mixed
         node = tree.data_at(tree.ROOT_INDEX)
