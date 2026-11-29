@@ -17,7 +17,7 @@ class MCTS(Evaluator):
 
     As in AlphaZero, leaves are evaluated with `leaf_eval_fn` (policy logits
     and a value, e.g. from a network) instead of rollouts, and the root's prior
-    can take Dirichlet noise, so that self-play tries moves the network rates
+    takes Dirichlet noise, so that self-play tries moves the network rates
     low. The search's state is an `MCTSTree`, which methods take and return
     rather than store, so searches can be jitted and vmapped.
 
@@ -47,7 +47,7 @@ class MCTS(Evaluator):
         temperature: float = 1.0,
         persist_tree: bool = True,
         dirichlet_alpha: float = 0.3,
-        dirichlet_epsilon: float = 0.0,
+        dirichlet_epsilon: float = 0.25,
         dirichlet_sampler: Literal["approximate", "exact"] = "approximate",
         pcr_fast_prob: float = 0.0,
         pcr_fast_iterations: int | None = None,
@@ -76,7 +76,8 @@ class MCTS(Evaluator):
                 number of legal moves in a typical position: 0.3 in chess,
                 0.03 in Go
             dirichlet_epsilon: the share of the root's prior that is the noise,
-                0 for none (AlphaZero: 0.25)
+                by default AlphaZero's 0.25; 0 for none, e.g. when evaluating
+                a network rather than generating self-play games
             dirichlet_sampler: JAX's log-Gamma sampler the noise is drawn
                 with. "exact" is rejection sampling: a loop until every draw in
                 the batch is accepted, and on GPU each trip waits on the host.

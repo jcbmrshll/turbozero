@@ -170,7 +170,7 @@ def evaluate_root(search, env, tree, state, meta):
 
 def test_the_root_update_evaluates_an_empty_root_with_a_masked_prior(fixed_length_env):
     env = fixed_length_env(length=10, num_actions=3, action_mask=(True, False, True))
-    search = make_mcts(logits=[1.0, 5.0, 0.0], value=0.3)
+    search = make_mcts(logits=[1.0, 5.0, 0.0], value=0.3, dirichlet_epsilon=0.0)
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = search.init(template_embedding=state)
 
@@ -326,7 +326,10 @@ def test_the_prior_is_the_policys_softmax_at_its_temperature_at_every_node(
     env = fixed_length_env(length=10, num_actions=3, action_mask=mask)
     logits = jnp.array([1.0, 5.0, 0.0])
     search = make_mcts(
-        logits=logits, selector=FirstAction(), prior_temperature=temperature
+        logits=logits,
+        selector=FirstAction(),
+        prior_temperature=temperature,
+        dirichlet_epsilon=0.0,
     )
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = evaluate_root(
