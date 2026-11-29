@@ -1,6 +1,6 @@
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -48,6 +48,7 @@ class MCTS(Evaluator):
         persist_tree: bool = True,
         dirichlet_alpha: float = 0.3,
         dirichlet_epsilon: float = 0.0,
+        dirichlet_sampler: Literal["approximate", "exact"] = "approximate",
         pcr_fast_prob: float = 0.0,
         pcr_fast_iterations: int | None = None,
         traversal_unroll: int = 8,
@@ -76,6 +77,12 @@ class MCTS(Evaluator):
                 0.03 in Go
             dirichlet_epsilon: the share of the root's prior that is the noise,
                 0 for none (AlphaZero: 0.25)
+            dirichlet_sampler: JAX's log-Gamma sampler the noise is drawn
+                with. "exact" is rejection sampling: a loop until every draw in
+                the batch is accepted, and on GPU each trip waits on the host.
+                "approximate" is loop-free, and its draws have been observed to
+                be as close to the exact sampler's as two sets of exact draws
+                (KS distance, alpha 0.03-2)
             pcr_fast_prob: KataGo's playout cap randomization
                 (https://arxiv.org/abs/1902.10565, section 3.1): the share of
                 searches that are fast ones, of `pcr_fast_iterations` rather
@@ -116,6 +123,7 @@ class MCTS(Evaluator):
         self.persist_tree = persist_tree
         self.dirichlet_alpha = dirichlet_alpha
         self.dirichlet_epsilon = dirichlet_epsilon
+        self.dirichlet_sampler = dirichlet_sampler
         self.pcr_fast_prob = pcr_fast_prob
         self.pcr_fast_iterations = pcr_fast_iterations
         self.traversal_unroll = traversal_unroll
@@ -133,6 +141,7 @@ class MCTS(Evaluator):
             "persist_tree": self.persist_tree,
             "dirichlet_alpha": self.dirichlet_alpha,
             "dirichlet_epsilon": self.dirichlet_epsilon,
+            "dirichlet_sampler": self.dirichlet_sampler,
             "pcr_fast_prob": self.pcr_fast_prob,
             "pcr_fast_iterations": self.pcr_fast_iterations,
             "traversal_unroll": self.traversal_unroll,
@@ -218,13 +227,8 @@ class MCTS(Evaluator):
         shape = state.root_noise.shape
         noise = jnp.zeros(shape, dtype=jnp.float32)
         if self.dirichlet_epsilon:
-            # JAX's exact sampler loops until every draw in the batch is
-            # accepted, and on GPU each trip waits on the host. The approximate
-            # one is a fixed computation, and its draws have been observed to be
-            # as close to the exact sampler's as two sets of exact draws (KS
-            # distance at alpha 0.03-2)
             noise = jax.random.loggamma(
-                noise_key, self.dirichlet_alpha, shape, method="approximate"
+                noise_key, self.dirichlet_alpha, shape, method=self.dirichlet_sampler
             )
         state = replace(state, root_noise=jnp.where(active, noise, state.root_noise))
         if self.pcr_fast_prob == 0:

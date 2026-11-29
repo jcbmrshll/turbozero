@@ -221,13 +221,14 @@ def test_the_roots_prior_takes_the_noise_its_search_drew(fixed_length_env):
     )
 
 
+@pytest.mark.parametrize("sampler", ["approximate", "exact"])
 @pytest.mark.parametrize(
     # a small alpha's Gamma draws underflow to 0 outside log space
     "alpha",
     [0.03, 0.3, 2.0],
 )
 def test_dirichlet_noise_is_mixed_into_the_root_prior_over_legal_moves_only(
-    fixed_length_env, alpha
+    fixed_length_env, alpha, sampler
 ):
     mask = np.array([True, True, False, True, False, True])
     env = fixed_length_env(length=10, num_actions=6, action_mask=mask)
@@ -238,6 +239,7 @@ def test_dirichlet_noise_is_mixed_into_the_root_prior_over_legal_moves_only(
         logits=logits,
         dirichlet_alpha=alpha,
         dirichlet_epsilon=epsilon,
+        dirichlet_sampler=sampler,
     )
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = search.init(template_embedding=state)
@@ -280,10 +282,15 @@ def test_dirichlet_noise_is_mixed_into_the_root_prior_over_legal_moves_only(
     )
 
 
-def test_drawing_the_root_noise_has_no_open_loops(env):
+@pytest.mark.parametrize(
+    "sampler, open_loops", [("approximate", False), ("exact", True)]
+)
+def test_only_the_exact_sampler_draws_the_root_noise_in_open_loops(
+    env, sampler, open_loops
+):
     # on GPU, each trip of a loop whose trip count XLA doesn't know waits on the host: self-play
     # starts searches (and draws their noise) for every environment at every check
-    search = make_mcts(**NOISE)
+    search = make_mcts(**NOISE, dirichlet_sampler=sampler)
     tree = search.init(template_embedding=env.init_fn(None)[0])
     keys = jax.random.split(jax.random.PRNGKey(0), 5)
 
@@ -297,7 +304,7 @@ def test_drawing_the_root_noise_has_no_open_loops(env):
     assert hlo is not None
     # (the random bits' hash rounds may stay a loop, of a known trip count)
     loops = [line for line in hlo.splitlines() if " while(" in line]
-    assert all("known_trip_count" in line for line in loops)
+    assert any("known_trip_count" not in line for line in loops) == open_loops
 
 
 @pytest.mark.parametrize("temperature", [0.5, 2.0])
