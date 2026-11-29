@@ -9,7 +9,7 @@ from turbozero.memory.replay_memory import BaseExperience
 from turbozero.networks.nn_utils import apply_nn
 
 
-def az_default_loss_fn(
+def alphazero_loss(
     nn: Any,
     nn_state: eqx.nn.State | None,
     experience: BaseExperience,

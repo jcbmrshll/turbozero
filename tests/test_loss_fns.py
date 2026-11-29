@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from turbozero.memory.replay_memory import BaseExperience
-from turbozero.training.loss_fns import az_default_loss_fn
+from turbozero.training.loss_fns import alphazero_loss
 
 
 class OutputAsParams(eqx.Module):
@@ -69,7 +69,7 @@ def test_masked_policy_loss_is_finite_and_ignores_illegal_logits():
 
     net = OutputAsParams(logits, jnp.zeros((2, 1)))
     (loss, (metrics, _)), grads = eqx.filter_jit(
-        eqx.filter_value_and_grad(az_default_loss_fn, has_aux=True)
+        eqx.filter_value_and_grad(alphazero_loss, has_aux=True)
     )(net, None, batch)
 
     assert jnp.isfinite(loss)
@@ -102,7 +102,7 @@ def test_value_target_is_outcome_for_player_to_move():
 
     def value_loss(predicted):
         net = OutputAsParams(logits, jnp.array(predicted)[:, None])
-        _, (metrics, _) = az_default_loss_fn(net, None, batch)
+        _, (metrics, _) = alphazero_loss(net, None, batch)
         return float(metrics["value_loss"])
 
     assert value_loss([1.0, -1.0]) == 0.0
@@ -124,7 +124,7 @@ def two_positions():
 def test_the_loss_is_the_policy_loss_plus_the_value_loss():
     batch, logits, value = two_positions()
 
-    loss, (metrics, _) = az_default_loss_fn(OutputAsParams(logits, value), None, batch)
+    loss, (metrics, _) = alphazero_loss(OutputAsParams(logits, value), None, batch)
 
     np.testing.assert_allclose(
         loss, metrics["policy_loss"] + metrics["value_loss"], rtol=1e-6
@@ -134,9 +134,9 @@ def test_the_loss_is_the_policy_loss_plus_the_value_loss():
 def test_value_weight_scales_the_value_loss():
     batch, logits, value = two_positions()
     net = OutputAsParams(logits, value)
-    _, (default, _) = az_default_loss_fn(net, None, batch)
+    _, (default, _) = alphazero_loss(net, None, batch)
 
-    loss, (metrics, _) = az_default_loss_fn(net, None, batch, value_weight=0.25)
+    loss, (metrics, _) = alphazero_loss(net, None, batch, value_weight=0.25)
 
     np.testing.assert_allclose(
         metrics["value_loss"], 0.5 * default["value_loss"], rtol=1e-6
@@ -151,7 +151,7 @@ def test_network_state_comes_back_updated():
     batch, logits, value = two_positions()
     net, nn_state = eqx.nn.make_with_state(CountingCalls)(logits, value)
 
-    _, (_, nn_state) = az_default_loss_fn(net, nn_state, batch)
+    _, (_, nn_state) = alphazero_loss(net, nn_state, batch)
 
     assert nn_state is not None
     assert int(nn_state.get(net.calls)) == 1
