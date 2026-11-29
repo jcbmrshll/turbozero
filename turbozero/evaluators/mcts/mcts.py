@@ -80,10 +80,10 @@ class MCTS(Evaluator):
             pcr_fast_playout_sims: the iterations of a fast search, by default
                 `num_iterations` // 4
             traversal_steps: the steps down the tree a traversal takes between
-                checks for its leaf. The search is the same whatever the number,
-                but on GPU each check waits on the host, and under vmap every
-                traversal steps until the deepest in the batch is done: more
-                steps a check wait less and compute more. The fastest needs
+                checks for its leaf. The search is bit-identical whatever the
+                number, but on GPU each check waits on the host, and under vmap
+                every traversal steps until the deepest in the batch is done:
+                more steps a check wait less and compute more. The fastest needs
                 tuning run to run
             prior_temperature: every node's prior is the softmax of
                 `leaf_eval_fn`'s policy logits divided by this (Leela Chess
