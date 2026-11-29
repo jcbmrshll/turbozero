@@ -1,7 +1,5 @@
 """Networks named by a short spec, e.g. on the command line (see `network_config`)."""
 
-import dataclasses
-import types
 import typing
 from typing import Any, Literal
 
@@ -10,86 +8,50 @@ import jax
 
 from turbozero.networks.azresnet import AZResnet, AZResnetConfig
 
-NetworkConfig = AZResnetConfig
-
-# each kind of network: its module, its configuration, and the fields a spec's DEPTHxWIDTH sets
-KINDS: dict[str, tuple[type[Any], type[Any], str, str]] = {
-    "resnet": (AZResnet, AZResnetConfig, "num_blocks", "num_channels"),
-}
-
-
-def _parse(name: str, annotation: Any, text: str) -> Any:
-    """`text` as a value of the configuration field `name`, whose type is `annotation`."""
-    if typing.get_origin(annotation) in (typing.Union, types.UnionType):
-        # optional fields, e.g. int | None
-        (annotation,) = [a for a in typing.get_args(annotation) if a is not type(None)]
-    if typing.get_origin(annotation) is Literal:
-        choices = typing.get_args(annotation)
-        if text not in choices:
-            raise ValueError(f"{name} is one of {', '.join(choices)}, not {text!r}")
-        return text
-    if annotation is bool:
-        if text not in ("true", "false"):
-            raise ValueError(f"{name} is true or false, not {text!r}")
-        return text == "true"
-    if annotation not in (int, float, str):
-        raise ValueError(f"{name} can't be set in a spec")
-    return annotation(text)
-
 
 def network_config(
     spec: str, policy_head_out_size: int, **options: Any
-) -> NetworkConfig:
-    """The configuration a spec names: KIND:DEPTHxWIDTH, then any of the configuration's fields as
-    ,FIELD=VALUE. For example
-    - "resnet:10x128": AlphaZero's ResNet (see `AZResnetConfig`), 10 blocks of 128 channels
-    - "resnet:10x128,pool_every=3,heads=pooled": with KataGo's global pooling
-
-    Args:
-        spec: the spec
-        policy_head_out_size: the number of actions
-        options: more fields, e.g. the dtypes, which the spec's override
+) -> AZResnetConfig:
+    """Parses a spec: "resnet:DEPTHxWIDTH" (`num_blocks` x `num_channels`),
+    then any of `AZResnetConfig`'s fields as ",FIELD=VALUE", e.g.
+    "resnet:6x128,pool_every=2,heads=pooled". `options` sets fields too, e.g.
+    the dtypes from flags of their own, and the spec overrides them.
 
     Raises:
-        ValueError: if the spec isn't one
+        ValueError: if the spec doesn't parse, or names a field or value the
+            config doesn't have
     """
     kind, _, rest = spec.partition(":")
-    if kind not in KINDS:
-        raise ValueError(
-            f"networks are one of {', '.join(KINDS)}, not {kind!r} ({spec})"
-        )
-    _, config_type, depth_field, width_field = KINDS[kind]
+    if kind != "resnet":
+        raise ValueError(f"networks are one of resnet, not {kind!r} ({spec})")
     size, *settings = rest.split(",")
     try:
-        depth, width = (int(n) for n in size.split("x"))
+        num_blocks, num_channels = (int(n) for n in size.split("x"))
     except ValueError:
         raise ValueError(f"{spec}: the size is DEPTHxWIDTH, e.g. 10x128") from None
-    fields = {
-        f.name: f
-        for f in dataclasses.fields(config_type)
-        if f.name not in ("policy_head_out_size", depth_field, width_field)
-    }
-    hints = typing.get_type_hints(config_type)
-    values = dict(options)
+    types = typing.get_type_hints(AZResnetConfig)
+    del types["policy_head_out_size"], types["num_blocks"], types["num_channels"]
     for setting in settings:
         name, _, text = setting.partition("=")
-        if name not in fields:
+        if name not in types:
             raise ValueError(
-                f"{spec}: {kind} networks have no {name!r}, but {', '.join(fields)}"
+                f"{spec}: resnet networks have no {name!r}, but {', '.join(types)}"
             )
-        values[name] = _parse(name, hints[name], text)
-    return config_type(
-        policy_head_out_size=policy_head_out_size,
-        **{depth_field: depth, width_field: width},
-        **values,
-    )
+        annotation = types[name]
+        if typing.get_origin(annotation) is Literal:
+            choices = typing.get_args(annotation)
+            if text not in choices:
+                raise ValueError(f"{name} is one of {', '.join(choices)}, not {text!r}")
+            options[name] = text
+        else:
+            options[name] = annotation(text)
+    return AZResnetConfig(policy_head_out_size, num_blocks, num_channels, **options)
 
 
 def make_network(
-    config: NetworkConfig, input_shape: tuple[int, int, int], key: jax.Array
-) -> tuple[eqx.Module, eqx.nn.State]:
-    """A network and its state (see `turbozero.networks.nn_utils.apply_nn`), from its configuration."""
-    for module, config_type, _, _ in KINDS.values():
-        if isinstance(config, config_type):
-            return eqx.nn.make_with_state(module)(config, input_shape, key=key)
-    raise TypeError(f"not a network configuration: {config!r}")
+    config: AZResnetConfig, input_shape: tuple[int, int, int], key: jax.Array
+) -> tuple[AZResnet, eqx.nn.State]:
+    """Makes the network `config` describes, with its state (see
+    `turbozero.networks.nn_utils.apply_nn`), for inputs of `input_shape`,
+    (height, width, channels)."""
+    return eqx.nn.make_with_state(AZResnet)(config, input_shape, key=key)
