@@ -23,13 +23,15 @@ def test_a_move_waits_for_the_next_advance(advance_every, cycles):
 
 
 def test_fixed_length_searches_advance_when_they_end():
-    costs = tune.Costs(envs=1024, cycle=3e-3, advance=1e-3, trip=2e-5)
+    costs = tune.Costs(
+        envs=1024, traversal_steps=8, cycle=3e-3, advance=1e-3, trip=2e-5
+    )
     assert tune.best_advance(costs, [(129, 1.0)], 32)[0] == 129
 
 
 def test_advance_every_falls_as_advances_get_cheaper():
     picks = [
-        tune.best_advance(tune.Costs(1024, 2.6e-3, advance, 0.0), PCR, 32)[0]
+        tune.best_advance(tune.Costs(1024, 8, 2.6e-3, advance, 0.0), PCR, 32)[0]
         for advance in (1e-2, 1e-3, 1e-5)
     ]
     assert picks[0] >= picks[1] >= picks[2]
@@ -86,3 +88,34 @@ def test_solve_mix_keeps_a_games_positions_together():
         both = solved_me[game == g] | solved_opp[game == g]
         left = 64 - np.bitwise_count(both).astype(int)
         assert left[0] == 20 and (np.diff(left) <= 0).all() and left[-1] > 0
+
+
+def test_traversal_steps_programs_share_one_state_and_fit_apart(monkeypatch):
+    # fake programs on a fake clock: a call takes its cycles at the program's cycle time, plus
+    # an advance and its trips at times all programs share
+    clock = [0.0]
+    monkeypatch.setattr(tune.time, "perf_counter", lambda: clock[0])
+    cycle = {4: 3e-3, 8: 2.5e-3, 16: 2.8e-3}
+    order = []
+
+    def program(steps):
+        def run(key, state, params, num, every, forced):
+            num, every = int(num), int(every)
+            trips = num * (1 + round(4 * float(forced)))
+            clock[0] += 1e-4 + num * every * cycle[steps] + num * 1e-3 + trips * 2e-5
+            order.append(steps)
+            return state + 1, trips
+
+        return run
+
+    costs = tune.time_chunks(
+        {steps: program(steps) for steps in cycle}, 0, None, PCR, 2.0, 2, 1024
+    )
+    for steps, c in costs.items():
+        assert (c.envs, c.traversal_steps) == (1024, steps)
+        assert c.cycle == pytest.approx(cycle[steps])
+        assert c.advance == pytest.approx(1e-3)
+        assert c.trip == pytest.approx(2e-5)
+    # after the warmup (the first program's) and a call of each, they take turns
+    assert order[1:4] == [4, 8, 16]
+    assert order[4:] == [4, 8, 16] * (len(order[4:]) // 3)
