@@ -83,6 +83,24 @@
         [
           {
             "type": "chart",
+            "title": "Optimizer noise",
+            "metrics": [
+              "raw_minus_avg_value_mse",
+              "raw_minus_avg_top1",
+              "raw_minus_avg_regret",
+              "long_minus_avg_value_mse",
+              "long_minus_avg_top1",
+              "long_minus_avg_regret",
+              "raw_engine_value_mse",
+              "long_avg_engine_value_mse",
+              "long_average_epochs"
+            ],
+            "split": true
+          }
+        ],
+        [
+          {
+            "type": "chart",
             "title": "Label headroom",
             "metrics": [
               "search_x*_minus_*_top1",

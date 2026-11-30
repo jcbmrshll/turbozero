@@ -424,6 +424,24 @@ def make_parser() -> argparse.ArgumentParser:
         "training micro-batches (--train-batch / --grad-accum) of the replay buffer through "
         "its weights (0: it uses the network's statistics, which fit only its own weights)",
     )
+    parser.add_argument(
+        "--long-average-epochs",
+        type=float,
+        default=None,
+        metavar="H",
+        help="horizon of a shadow longer weight average tracked alongside --average-epochs for "
+        "the optimizer noise-floor probe (default: 4x --average-epochs, e.g. 16 at avg4; 0 for "
+        "none)",
+    )
+    parser.add_argument(
+        "--noise-probe-every",
+        type=int,
+        default=5,
+        metavar="N",
+        help="epochs between scoring raw weights and --long-average-epochs against the weight "
+        "average on the engine-labelled set: logs raw_minus_avg_* (SGD jitter) and "
+        "long_minus_avg_* (residual noise vs lag). 0 for never",
+    )
     # memorization and validation
     parser.add_argument(
         "--holdout-envs",
@@ -679,6 +697,16 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
         )
     if args.average_epochs < 1:
         parser.error("--average-epochs must be at least 1")
+    if args.noise_probe_every < 0:
+        parser.error("--noise-probe-every can't be negative")
+    if args.long_average_epochs is None:
+        args.long_average_epochs = (
+            4.0 * args.average_epochs if args.noise_probe_every > 0 else None
+        )
+    elif args.long_average_epochs == 0:
+        args.long_average_epochs = None
+    elif args.long_average_epochs < 1:
+        parser.error("--long-average-epochs must be 0 or at least 1")
     micro = args.train_batch // args.grad_accum
     if args.holdout_envs < 0 or args.holdout_positions <= 0:
         parser.error("--holdout-envs is at least 0, --holdout-positions positive")
@@ -794,6 +822,11 @@ def make_trainer(
         grad_accum_steps=args.grad_accum,
         average_epochs=args.average_epochs,
         average_norm_batches=args.average_norm_batches,
+        long_average_epochs=args.long_average_epochs,
+        average_probe_validator=next(
+            (v for v in validators if isinstance(v, ScoredPositionsValidator)), None
+        ),
+        average_probe_every=args.noise_probe_every,
         holdout_envs=args.holdout_envs,
         holdout_positions=args.holdout_positions if args.holdout_envs else 0,
         validators=validators,
