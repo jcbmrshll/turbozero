@@ -30,7 +30,8 @@ from turbozero.evaluators.mcts.mcts import MCTS
 from turbozero.memory.replay_memory import BaseExperience, EpisodeReplayBuffer
 from turbozero.networks.nn_utils import BATCH_AXIS, apply_nn
 from turbozero.training.loss_fns import alphazero_loss
-from turbozero.training.train import CollectionStats, Trainer, describe_fn
+from turbozero.training.train import CollectionStats, Trainer
+from turbozero.types import TrainState
 
 # self-play cycles per epoch: of first-legal play, more than an episode of the test
 # environment's 3 moves, so that the first epoch finishes episodes to train on; whole chunks of the
@@ -911,6 +912,16 @@ def norm_trainer(env, **kwargs):
     )
 
 
+def initial_train_state(trainer):
+    """The train state `trainer.train_loop` starts from."""
+    params = eqx.filter(trainer.nn, eqx.is_inexact_array)
+    return TrainState(
+        params=params,
+        nn_state=trainer.nn_state,
+        opt_state=trainer.optimizer.init(params),
+    )
+
+
 def leaves_equal(a, b):
     return all(
         np.array_equal(x, y)
@@ -956,9 +967,9 @@ class FakeValidator:
 def fake_loop(monkeypatch):
     """`fake_loop(trainer)` replaces `trainer`'s self-play and training with fakes that return at
     once, so its training loop compiles nothing. Self-play counts an episode for every environment
-    and a move for each cycle it was asked for; training adds 1 to every param and reports a loss of 0. By
-    default the buffer can always train (`can_train`); with `can_train=None`, the trainer's own
-    check stands.
+    and a move for each cycle it was asked for; training adds 1 to every param and reports a loss of 0. Its
+    metrics count the episodes and report a buffer that can sample a batch, or with
+    `can_train=False`, an empty one.
 
     Returns the calls, in order, as namespaces: self-play's `kind="collect"`, with `key`, `state`,
     `params` and `num_cycles`; training's `kind="train"`, with `key`, `buffer_state`,
@@ -1005,11 +1016,10 @@ def fake_loop(monkeypatch):
             trainer,
             "collection_metrics",
             lambda before, after: {
-                "fake_episodes": (after.episodes - before.episodes).sum()
+                "fake_episodes": (after.episodes - before.episodes).sum(),
+                "buffer_samples": trainer.train_batch_size if can_train else 0,
             },
         )
-        if can_train is not None:
-            monkeypatch.setattr(trainer, "can_train", lambda buffer_state: can_train)
         return calls
 
     return install
@@ -1075,7 +1085,7 @@ def test_self_play_and_validation_use_the_networks_weights(env, fake_loop):
     for c, params in zip(collects, validator.calls, strict=True):
         assert params is c.params
     # each epoch plays the weights the last one trained
-    assert leaves_equal(collects[0].params[0], trainer.init_train_state().params)
+    assert leaves_equal(collects[0].params[0], initial_train_state(trainer).params)
     for c, t in zip(collects[1:], trains, strict=False):
         assert c.params[0] is t.result.params
     assert train_state is trains[-1].result
@@ -1088,7 +1098,7 @@ def test_an_epoch_whose_buffer_cant_sample_a_batch_doesnt_train(env, fake_loop, 
     _, train_state = trainer.train_loop(seed=0, num_epochs=2)
 
     assert [c.kind for c in calls] == ["collect", "collect"]
-    assert leaves_equal(train_state, trainer.init_train_state())
+    assert leaves_equal(train_state, initial_train_state(trainer))
     assert "epoch 0: the replay buffer can't sample a batch yet" in (
         capsys.readouterr().out
     )
@@ -1105,15 +1115,6 @@ def test_epoch_seconds_are_logged_each_epoch(env, fake_loop, capsys):
 
 
 # training
-
-
-@pytest.mark.parametrize("num_written, can", [(0, False), (3, False), (4, True)])
-def test_training_needs_a_batch_of_finished_entries(env, num_written, can):
-    # two environments' entries: a batch of 8 needs 4 each
-    trainer = make_trainer(env, train_batch_size=8)
-    state = trainer.init_collection_state(jax.random.PRNGKey(0))
-
-    assert trainer.can_train(written(state.buffer_state, num_written)) == can
 
 
 @pytest.mark.parametrize("transform_fns, swapped", [([], 0.0), ([swap_actions], 0.5)])
@@ -1139,7 +1140,7 @@ def test_training_maps_each_sample_through_a_random_transform(
     )
 
     _, metrics = trainer.train_epoch(
-        jax.random.PRNGKey(0), buffer_state, trainer.init_train_state(), 50
+        jax.random.PRNGKey(0), buffer_state, initial_train_state(trainer), 50
     )
 
     # 200 samples, each swapped with probability 1/2 (or never)
@@ -1167,7 +1168,7 @@ def train_steps_on(trainer, env, count=3):
     """The train state and metrics after a training step on each of `count` random batches,
     from the start."""
     train_step = jax.jit(trainer.train_step)
-    ts = trainer.init_train_state()
+    ts = initial_train_state(trainer)
     metrics = []
     for i in range(count):
         ts, step_metrics = train_step(ts, random_batch(env, jax.random.PRNGKey(i)))
@@ -1187,7 +1188,7 @@ def test_grad_accum_matches_one_batch_without_batch_norm(env):
     whole, whole_metrics = train_steps_on(make(), env)
     accumulated, accumulated_metrics = train_steps_on(make(grad_accum_steps=2), env)
 
-    assert not leaves_equal(whole.params, make().init_train_state().params)
+    assert not leaves_equal(whole.params, initial_train_state(make()).params)
     assert_trees_close(accumulated, whole)
     for a, w in zip(accumulated_metrics, whole_metrics, strict=True):
         assert (
@@ -1207,7 +1208,7 @@ def test_grad_accum_matches_one_batch_without_batch_norm(env):
 
 def test_grad_accum_updates_batch_norm_statistics_once_per_step(env):
     trainer = norm_trainer(env, train_batch_size=8, grad_accum_steps=2)
-    ts = trainer.init_train_state()
+    ts = initial_train_state(trainer)
     batch = random_batch(env, jax.random.PRNGKey(0))
 
     new_ts, _ = jax.jit(trainer.train_step)(ts, batch)
@@ -1272,7 +1273,7 @@ def real_norm(env):
 def test_a_real_run_trains_and_reports_its_metrics(real_norm, capsys):
     collection_state, train_state = real_norm.train_loop(seed=0, num_epochs=2)
 
-    initial = real_norm.init_train_state()
+    initial = initial_train_state(real_norm)
     assert not leaves_equal(train_state.params, initial.params)
     assert not leaves_equal(train_state.nn_state, initial.nn_state)
     assert all(np.isfinite(x).all() for x in jax.tree.leaves(train_state.params))
@@ -1334,17 +1335,10 @@ def test_train_loop_keeps_one_copy_of_the_replay_buffer(real_norm, monkeypatch):
         assert live == one
 
 
-def test_describe_fn():
+def test_config_records_the_loss_functions_keyword_arguments(env):
     def loss(nn, nn_state, experience, scale=1.0, weight=2.0):
         return alphazero_loss(nn, nn_state, experience)
 
-    assert describe_fn(partial(loss, weight=0.5)) == {
-        "name": "loss",
-        "scale": 1.0,
-        "weight": 0.5,
-    }
-    assert describe_fn(alphazero_loss) == {
-        "name": "alphazero_loss",
-        "value_weight": 0.5,
-    }
-    assert describe_fn(len) == {"name": "len"}
+    assert make_trainer(env, loss_fn=partial(loss, weight=0.5)).get_config()[
+        "loss_fn"
+    ] == {"name": "loss", "scale": 1.0, "weight": 0.5}

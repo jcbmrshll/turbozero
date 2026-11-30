@@ -88,43 +88,6 @@ class CollectionStats:
         )
 
 
-def reduce_step_metrics(metrics: dict) -> dict:
-    """An epoch's metrics from its training steps' (each array one value per step): their
-    means, and what a mean hides, the spikes that come before training blows up:
-    - `grad_norm_max`, `grad_norm_median`: the largest and the median of the steps' gradient
-      norms, and `grad_norm_spike`, their ratio
-    - `loss_spike`: the largest step's loss over the median step's
-    - `nonfinite_steps`: how many steps had a loss or gradient norm that wasn't finite"""
-    out = {name: jnp.mean(values) for name, values in metrics.items()}
-    grad_norm, loss = metrics["grad_norm"], metrics["loss"]
-    median = jnp.median(grad_norm)
-    out["grad_norm_max"] = jnp.max(grad_norm)
-    out["grad_norm_median"] = median
-    out["grad_norm_spike"] = jnp.max(grad_norm) / jnp.maximum(median, 1e-12)
-    out["loss_spike"] = jnp.max(loss) / jnp.maximum(jnp.median(loss), 1e-12)
-    out["nonfinite_steps"] = jnp.sum(
-        ~(jnp.isfinite(loss) & jnp.isfinite(grad_norm))
-    ).astype(jnp.float32)
-    return out
-
-
-def describe_fn(fn: Callable) -> dict:
-    """`fn`'s name and keyword arguments, with their defaults and any `functools.partial` sets.
-    Used for logging."""
-    keywords = {}
-    while isinstance(fn, partial):
-        keywords = {**fn.keywords, **keywords}
-        fn = fn.func
-    try:
-        params = inspect.signature(fn).parameters.values()
-    except (TypeError, ValueError):
-        params = []
-    defaults = {
-        p.name: p.default for p in params if p.default is not inspect.Parameter.empty
-    }
-    return {"name": getattr(fn, "__name__", str(fn)), **defaults, **keywords}
-
-
 class Trainer:
     """Trains a network by AlphaZero's loop: self-play with `evaluator` stores
     the positions it plays in a replay buffer, which training samples.
@@ -267,24 +230,25 @@ class Trainer:
                 f"{train_batch_size}, got {grad_accum_steps}"
             )
         self.grad_accum_steps = grad_accum_steps
-        self.micro_batch_size = train_batch_size // grad_accum_steps
         # validation
         self.validators = tuple(validators)
         if validate_every < 1:
             raise ValueError(f"validate_every must be positive, got {validate_every}")
         self.validate_every = validate_every
 
-    def init_train_state(self) -> TrainState:
-        """The training state from `nn` and `nn_state`, with a new optimizer state."""
-        params = eqx.filter(self.nn, eqx.is_inexact_array)
-        return TrainState(
-            params=params,
-            nn_state=self.nn_state,
-            opt_state=self.optimizer.init(params),
-        )
-
     def get_config(self) -> dict:
         """The trainer's configuration."""
+        # the loss function's name and keyword arguments, with their defaults and any a
+        # `functools.partial` sets
+        loss_fn, keywords = self.loss_fn, {}
+        while isinstance(loss_fn, partial):
+            keywords = {**loss_fn.keywords, **keywords}
+            loss_fn = loss_fn.func
+        defaults = {
+            p.name: p.default
+            for p in inspect.signature(loss_fn).parameters.values()
+            if p.default is not inspect.Parameter.empty
+        }
         return {
             "batch_size": self.batch_size,
             "train_batch_size": self.train_batch_size,
@@ -298,7 +262,11 @@ class Trainer:
                 x.size
                 for x in jax.tree.leaves(eqx.filter(self.nn, eqx.is_inexact_array))
             ),
-            "loss_fn": describe_fn(self.loss_fn),
+            "loss_fn": {
+                "name": getattr(loss_fn, "__name__", str(loss_fn)),
+                **defaults,
+                **keywords,
+            },
             "data_transforms": len(self.data_transform_fns),
             "evaluator": self.evaluator.__class__.__name__,
             "evaluator_config": self.evaluator.get_config(),
@@ -567,18 +535,42 @@ class Trainer:
     def train_step(
         self, ts: TrainState, batch: BaseExperience
     ) -> tuple[TrainState, dict]:
-        """One optimizer step on `batch`, in micro-batches of `micro_batch_size` samples (see
-        `grad_accum_steps`). Returns the new state, and the loss function's metrics with
+        """One optimizer step on `batch`, in `grad_accum_steps` micro-batches. Returns the new state, and the loss function's metrics with
         `loss` and `grad_norm`."""
         nn = eqx.combine(ts.params, self.nn_static)
         grad_fn = eqx.filter_value_and_grad(self.loss_fn, has_aux=True)
-        num_micro = jax.tree.leaves(batch)[0].shape[0] // self.micro_batch_size
-        if num_micro == 1:
+        n = self.grad_accum_steps
+        if n == 1:
             (loss, (metrics, nn_state)), grads = grad_fn(nn, ts.nn_state, batch)
         else:
-            loss, metrics, nn_state, grads = self.accumulate_grads(
-                grad_fn, nn, ts.params, ts.nn_state, batch, num_micro
+            # micro-batch i is samples i, i + n, i + 2n, ...
+            micro_batches = jax.tree.map(
+                lambda x: x.reshape(x.shape[0] // n, n, *x.shape[1:]).swapaxes(0, 1),
+                batch,
             )
+
+            def micro_step(
+                grads: Any, micro_batch: BaseExperience
+            ) -> tuple[Any, tuple]:
+                (loss, (metrics, new_state)), micro_grads = grad_fn(
+                    nn, ts.nn_state, micro_batch
+                )
+                grads = jax.tree.map(jnp.add, grads, micro_grads)
+                return grads, (loss, metrics, new_state)
+
+            grads, (losses, metrics, states) = jax.lax.scan(
+                micro_step, jax.tree.map(jnp.zeros_like, ts.params), micro_batches
+            )
+            loss = losses.mean()
+            metrics = jax.tree.map(jnp.mean, metrics)
+            # the last of non-float leaves, e.g. step counters
+            nn_state = jax.tree.map(
+                lambda x: (
+                    x.mean(axis=0) if jnp.issubdtype(x.dtype, jnp.inexact) else x[-1]
+                ),
+                states,
+            )
+            grads = jax.tree.map(lambda g: g / n, grads)
         updates, opt_state = self.optimizer.update(grads, ts.opt_state, ts.params)
         metrics = {
             **metrics,
@@ -593,45 +585,6 @@ class Trainer:
         )
         return ts, metrics
 
-    def accumulate_grads(
-        self,
-        grad_fn: Callable,
-        nn: eqx.Module,
-        params: Any,
-        nn_state: eqx.nn.State | None,
-        batch: BaseExperience,
-        n: int,
-    ) -> tuple[jax.Array, dict, eqx.nn.State | None, Any]:
-        """The loss and gradients of a batch in `n` micro-batches, one after another in a
-        `jax.lax.scan` (see `grad_accum_steps`): their mean loss, mean metrics, mean network
-        state (the last of non-float leaves, e.g. step counters) and mean gradients."""
-        # micro-batch i is samples i, i + n, i + 2n, ...
-        micro_batches = jax.tree.map(
-            lambda x: x.reshape(x.shape[0] // n, n, *x.shape[1:]).swapaxes(0, 1),
-            batch,
-        )
-
-        def micro_step(grads: Any, micro_batch: BaseExperience) -> tuple[Any, tuple]:
-            (loss, (metrics, new_state)), micro_grads = grad_fn(
-                nn, nn_state, micro_batch
-            )
-            grads = jax.tree.map(jnp.add, grads, micro_grads)
-            return grads, (loss, metrics, new_state)
-
-        grads, (losses, metrics, states) = jax.lax.scan(
-            micro_step, jax.tree.map(jnp.zeros_like, params), micro_batches
-        )
-        nn_state = jax.tree.map(
-            lambda x: x.mean(axis=0) if jnp.issubdtype(x.dtype, jnp.inexact) else x[-1],
-            states,
-        )
-        return (
-            losses.mean(),
-            jax.tree.map(jnp.mean, metrics),
-            nn_state,
-            jax.tree.map(lambda g: g / n, grads),
-        )
-
     @partial(jax.jit, static_argnums=(0, 4))
     def train_epoch(
         self,
@@ -641,11 +594,16 @@ class Trainer:
         num_steps: int,
     ) -> tuple[TrainState, dict]:
         """`num_steps` training steps in one `jax.lax.scan`, each on a batch sampled without
-        replacement from the positions training can sample (see `training_mask`), each sample
-        mapped through a random data transform (see `data_transform_fns`). Returns the new
-        state and the steps' metrics (see `reduce_step_metrics`)."""
+        replacement from the positions the buffer can sample, each sample mapped through a
+        random data transform (see `data_transform_fns`). Returns the new state and the
+        steps' metrics: their means, and what a mean hides, the spikes that come before
+        training blows up:
+        - `grad_norm_max`, `grad_norm_median`: the largest and the median of the steps'
+          gradient norms, and `grad_norm_spike`, their ratio
+        - `loss_spike`: the largest step's loss over the median step's
+        - `nonfinite_steps`: how many steps had a loss or gradient norm that wasn't finite"""
         # the buffer doesn't change while training, so find which entries can be sampled once
-        mask = self.training_mask(buffer_state)
+        mask = self.memory_buffer.sample_mask(buffer_state)
 
         def step(
             carry: tuple[jax.Array, TrainState], _
@@ -666,18 +624,18 @@ class Trainer:
         (_, train_state), metrics = jax.lax.scan(
             step, (key, train_state), length=num_steps
         )
-        return train_state, reduce_step_metrics(metrics)
-
-    def training_mask(self, buffer_state: ReplayBufferState) -> jax.Array:
-        """The replay buffer entries training samples: those the buffer can sample (see
-        `EpisodeReplayBuffer.sample_mask`)."""
-        return self.memory_buffer.sample_mask(buffer_state)
-
-    def can_train(self, buffer_state: ReplayBufferState) -> bool:
-        """Whether training can sample a batch (see `training_mask`), on the host."""
-        return int(self.training_mask(buffer_state).sum()) >= self.train_batch_size
-
-    # logging
+        grad_norm, loss = metrics["grad_norm"], metrics["loss"]
+        median = jnp.median(grad_norm)
+        return train_state, {
+            **{name: jnp.mean(values) for name, values in metrics.items()},
+            "grad_norm_max": jnp.max(grad_norm),
+            "grad_norm_median": median,
+            "grad_norm_spike": jnp.max(grad_norm) / jnp.maximum(median, 1e-12),
+            "loss_spike": jnp.max(loss) / jnp.maximum(jnp.median(loss), 1e-12),
+            "nonfinite_steps": jnp.sum(
+                ~(jnp.isfinite(loss) & jnp.isfinite(grad_norm))
+            ).astype(jnp.float32),
+        }
 
     def log_metrics(self, metrics: dict, epoch: int):
         """Logs metrics to the console."""
@@ -732,9 +690,7 @@ class Trainer:
     # the loop
 
     def train_loop(
-        self,
-        seed: int,
-        num_epochs: int,
+        self, seed: int, num_epochs: int
     ) -> tuple[CollectionState, TrainState]:
         """Runs the training loop for `num_epochs` epochs. Each epoch (see `Trainer`):
 
@@ -745,34 +701,19 @@ class Trainer:
         4. every `validate_every` epochs, the network's validation metrics are logged
         5. `epoch_seconds`, the epoch's wall time, is logged
 
-        Args:
-            seed: rng seed of the run
-            num_epochs: epochs to run
-
-        Returns:
-            the collection state and the train state
+        Returns the collection state and the train state.
         """
-        key = jax.random.PRNGKey(seed)
-        init_key, key = jax.random.split(key)
-        return self._train_loop(
-            self.init_collection_state(init_key),
-            self.init_train_state(),
-            key,
-            num_epochs,
+        init_key, key = jax.random.split(jax.random.PRNGKey(seed))
+        collection_state = self.init_collection_state(init_key)
+        params = eqx.filter(self.nn, eqx.is_inexact_array)
+        train_state = TrainState(
+            params=params,
+            nn_state=self.nn_state,
+            opt_state=self.optimizer.init(params),
         )
-
-    def _train_loop(
-        self,
-        collection_state: CollectionState,
-        train_state: TrainState,
-        key: jax.Array,
-        num_epochs: int,
-    ) -> tuple[CollectionState, TrainState]:
-        cur_epoch = 0
-        while cur_epoch < num_epochs:
+        for epoch in range(num_epochs):
             started = time.perf_counter()
             params = (train_state.params, train_state.nn_state)
-            # 1. self-play
             before = CollectionStats.of(collection_state)
             collect_key, key = jax.random.split(key)
             collection_state = self.collect(
@@ -781,40 +722,32 @@ class Trainer:
                 params,
                 self.collection_cycles_per_epoch,
             )
-            # 2. self-play's metrics
-            self.log_metrics(
-                self.collection_metrics(before, collection_state),
-                cur_epoch,
-            )
-            # 3. training
-            if self.train_steps_per_epoch and self.can_train(
-                collection_state.buffer_state
-            ):
+            metrics = self.collection_metrics(before, collection_state)
+            self.log_metrics(metrics, epoch)
+            if metrics["buffer_samples"] >= self.train_batch_size:
                 train_key, key = jax.random.split(key)
-                train_state, train_metrics = self.train_epoch(
+                train_state, metrics = self.train_epoch(
                     train_key,
                     collection_state.buffer_state,
                     train_state,
                     self.train_steps_per_epoch,
                 )
-                self.log_metrics(train_metrics, cur_epoch)
-            elif self.train_steps_per_epoch:
+                self.log_metrics(metrics, epoch)
+            else:
                 print(
-                    f"epoch {cur_epoch}: the replay buffer can't sample a batch yet, "
+                    f"epoch {epoch}: the replay buffer can't sample a batch yet, "
                     "no training",
                     flush=True,
                 )
-            # 4. validation
-            if self.validators and cur_epoch % self.validate_every == 0:
-                validation = {
-                    name: value
-                    for validator in self.validators
-                    for name, value in validator(params).items()
-                }
-                self.log_metrics(validation, cur_epoch)
-            cur_epoch += 1
+            if self.validators and epoch % self.validate_every == 0:
+                self.log_metrics(
+                    {
+                        name: value
+                        for validator in self.validators
+                        for name, value in validator(params).items()
+                    },
+                    epoch,
+                )
             # the epoch's wall time, self-play, training and validation
-            self.log_metrics(
-                {"epoch_seconds": time.perf_counter() - started}, cur_epoch - 1
-            )
+            self.log_metrics({"epoch_seconds": time.perf_counter() - started}, epoch)
         return collection_state, train_state
