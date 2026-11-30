@@ -38,8 +38,7 @@ class CollectionState:
         moves: moves played so far
         episode_metrics: sums of each metric `Trainer`'s `episode_metrics_fn`
             returns over the finished episodes (empty without it)
-        move_key: the key of the move in progress, set when its search starts;
-            `Trainer.move_keys` splits it into the search's and the move's
+        move_key: the key of the move in progress
         search_cycles: cycles the move's search has run so far (see
             `Evaluator.search_cycle`), 0 until the next move's search starts
     """
@@ -174,8 +173,6 @@ class Trainer:
         self.episode_metrics_fn = episode_metrics_fn
 
     def move_keys(self, key: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """Splits a move's key into its search's key and the key for choosing
-        and playing the move (and starting the next episode if it ends one)."""
         key, evaluate_key = jax.random.split(key)
         return evaluate_key, key
 
@@ -304,11 +301,10 @@ class Trainer:
         move, so they only write the evaluators' states, in place.
 
         An environment whose last move was played starts its next search here,
-        before the cycles, taking `keys[env, started[env]]` as the move's key;
-        `started` (the moves each environment has started so far) comes back
-        counting it. Moves start only after moves are played, so starting
-        searches before the cycles, rather than in each (where under vmap it
-        would be computed every cycle), loses nothing.
+        before the cycles; `started` (the moves each environment has started so
+        far) comes back counting it. Moves start only after moves are played,
+        so starting searches before the cycles, rather than in each (where
+        under vmap it would be computed every cycle), loses nothing.
         """
 
         def search_env(
@@ -358,8 +354,8 @@ class Trainer:
     ) -> CollectionState:
         """Runs self-play in every environment for as many cycles as
         `num_steps` full searches take (see `Evaluator.search_cycles`), with
-        the network's (parameters, network state) `params`. `key` has one key
-        per environment, and `state` is donated: its arrays are deleted.
+        the network's (parameters, network state) `params`. `state` is
+        donated: its arrays are deleted.
 
         Every environment runs its move's search a cycle at a time
         (`search_chunk`), and every `advance_every` cycles those whose searches
@@ -373,8 +369,6 @@ class Trainer:
             return state
         advance_every = self.advance_every
         batch = key.shape[0]
-        # in each environment, the i-th move to start in this call gets the
-        # i-th key
         keys = jax.vmap(lambda k: jax.random.split(k, num_cycles))(key)
 
         def chunk(
@@ -447,7 +441,7 @@ class Trainer:
     def init_collection_state(self, key: jax.Array) -> CollectionState:
         """Starts every environment's first episode, with an empty replay
         buffer. The first cycle of `collect_steps` starts each environment's
-        first search, and sets its move key."""
+        first search."""
         template_env_state, template = self.env_init_fn(jax.random.PRNGKey(0))
         buffer_state = self.memory_buffer.init(
             self.batch_size,
