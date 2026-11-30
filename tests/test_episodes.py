@@ -41,9 +41,10 @@ def tic_tac_toe(ttt, first_player):
 
 @pytest.mark.parametrize("first_player", [0, 1, None])
 @pytest.mark.parametrize("winner", [0, 1])
-def test_outcomes_are_by_player_id(ttt, scripted, winner, first_player):
-    # the winner wins whoever moves first: unlike in an episode decided by who
-    # moves first, the outcomes show which player they're credited to
+def test_outcomes_are_by_agent(ttt, scripted, winner, first_player):
+    # the winner wins from either seat, whichever player id moves first: unlike
+    # in an episode decided by who moves first, the outcomes show which agent
+    # they're credited to
     evaluators = [scripted.first_legal, scripted.first_legal]
     evaluators[winner] = scripted.beats_first_legal
 
@@ -51,6 +52,16 @@ def test_outcomes_are_by_player_id(ttt, scripted, winner, first_player):
 
     expected = np.where(np.arange(2) == winner, 1.0, -1.0)
     np.testing.assert_array_equal(outcomes, np.tile(expected, (len(outcomes), 1)))
+
+
+@pytest.mark.parametrize("first_player", [0, 1, None])
+def test_the_first_agent_moves_first(ttt, scripted, first_player):
+    # first_legal against itself: the first to move wins
+    outcomes = play(
+        tic_tac_toe(ttt, first_player), [scripted.first_legal] * 2, max_steps=9
+    )
+
+    np.testing.assert_array_equal(outcomes, np.tile([1.0, -1.0], (len(outcomes), 1)))
 
 
 @pytest.mark.parametrize("max_steps", [3, 4, 5])
@@ -93,17 +104,16 @@ class Follower(ScriptedEvaluator):
 
 
 @pytest.mark.parametrize("first_player", [0, 1, None])
-def test_every_evaluator_follows_every_move(ttt, scripted, first_player):
+@pytest.mark.parametrize("follower_seat", [0, 1])
+def test_every_evaluator_follows_every_move(ttt, scripted, first_player, follower_seat):
     # first_legal against itself plays 0, 1, 2, ... and the first to move wins
-    # with 2, 4 and 6; so does a follower that sees every move
-    env = tic_tac_toe(ttt, first_player)
-    first_wins = play(env, [scripted.first_legal] * 2, max_steps=9)
+    # with 2, 4 and 6; so does a follower that sees every move, from either seat
+    evaluators = [scripted.first_legal, scripted.first_legal]
+    evaluators[follower_seat] = Follower()
 
-    outcomes = play(env, [Follower(), scripted.first_legal], max_steps=9)
+    outcomes = play(tic_tac_toe(ttt, first_player), evaluators, max_steps=9)
 
-    np.testing.assert_array_equal(outcomes, first_wins)
-    if first_player is None:
-        assert len(np.unique(first_wins, axis=0)) == 2
+    np.testing.assert_array_equal(outcomes, np.tile([1.0, -1.0], (len(outcomes), 1)))
 
 
 def test_a_single_player_episode(fixed_length_env, scripted):

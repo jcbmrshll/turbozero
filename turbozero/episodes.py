@@ -19,20 +19,22 @@ def play_episodes(
     max_steps: int,
     batch_size: int | None = None,
 ) -> jax.Array:
-    """Plays `num_episodes` episodes, with `agents[i]` (an evaluator and its
-    network's params) as player `i`, and returns each episode's outcome (final
-    rewards) by player id, shaped (num_episodes, agents).
+    """Plays `num_episodes` episodes between `agents` (each an evaluator and
+    its network's params) and returns each agent's outcome (final reward) in
+    each episode, shaped (num_episodes, agents).
 
+    Agents are seated in turn order: `agents[0]` plays the player to move
+    first in each episode, `agents[1]` the next player id after it (cyclically),
+    and so on, whatever ids the environment gives its players; rotate `agents`
+    for other seatings. Each move is made by the agent of the episode's
+    `cur_player_id`. Each turn, every agent with an unfinished episode to move
+    in runs its evaluator on the whole batch and keeps the moves of those
+    episodes, so when the episodes move in lockstep only one agent's runs.
     Episodes run `batch_size` at a time (by default all at once), one batch
     after another, so a smaller batch fits more episodes in memory; each
-    episode's outcome is the same whatever the batch size. Each move is made by
-    the agent of the episode's `cur_player_id`: each turn, every agent with an
-    unfinished episode to move in runs its evaluator on the whole batch and
-    keeps the moves of those episodes, so when all episodes have the same
-    player to move (e.g. players alternate and the episodes start alike), only
-    that agent's runs. An episode still going after `max_steps` steps is
-    truncated: it's scored with the rewards of its last step (0 in environments
-    that only reward their end).
+    episode's outcome is the same whatever the batch size. An episode still
+    going after `max_steps` steps is truncated: it's scored with the rewards of
+    its last step (0 in environments that only reward their end).
     """
     batch_size = batch_size or num_episodes
     assert num_episodes % batch_size == 0, "batch_size must divide num_episodes"
@@ -44,7 +46,7 @@ def play_episodes(
         """Has agent `i` choose and play a move in the episodes not `waiting`;
         every agent's evaluator then steps with it, e.g. to reuse its search
         tree."""
-        keys, env_state, metadata, eval_states, outcomes, _ = episodes
+        keys, env_state, metadata, eval_states, outcomes, first, _ = episodes
         step_keys, keys = jnp.unstack(split(keys, 2), axis=1)
         _, evaluate_keys = jnp.unstack(split(step_keys, 2), axis=1)
         evaluator, params = agents[i]
@@ -61,11 +63,13 @@ def play_episodes(
         # `step` counts the steps taken so far
         ended = metadata.terminated | (metadata.step >= max_steps)
         outcomes = jnp.where(ended[:, None], metadata.rewards, outcomes)
-        moved = (keys, env_state, metadata, eval_states, outcomes, ended)
+        moved = (keys, env_state, metadata, eval_states, outcomes, first, ended)
         return select(waiting, episodes, moved)
 
     def turn(episodes: tuple, _: Any) -> tuple[tuple, None]:
-        to_move, completed = episodes[2].cur_player_id, episodes[-1]
+        first, completed = episodes[-2], episodes[-1]
+        # the agent to move: its seat after the episode's first player
+        to_move = (episodes[2].cur_player_id - first) % len(agents)
         for i in range(len(agents)):
             # agent i moves where it's to move; completed episodes keep their
             # final state
@@ -83,9 +87,12 @@ def play_episodes(
         )
         completed = jnp.zeros(batch_size, dtype=jnp.bool_)
         outcomes = jnp.zeros((batch_size, len(agents)), dtype=jnp.float32)
-        episodes = (keys, env_state, metadata, eval_states, outcomes, completed)
+        first = metadata.cur_player_id
+        episodes = (keys, env_state, metadata, eval_states, outcomes, first, completed)
         episodes, _ = jax.lax.scan(turn, episodes, None, length=max_steps)
-        return episodes[4]
+        # each agent's reward: that of the player in its seat
+        seats = (first[:, None] + jnp.arange(len(agents))) % len(agents)
+        return jnp.take_along_axis(episodes[4], seats, axis=1)
 
     keys = jax.random.split(key, num_episodes)
     batches = keys.reshape(-1, batch_size, *keys.shape[1:])
