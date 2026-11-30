@@ -118,6 +118,122 @@ class CollectionStats:
         )
 
 
+@dataclass(frozen=True)
+class RollingAnnealConfig:
+    """Rolling annealed data-gen actor alongside a cruising mainline network.
+
+    While the mainline `train_state` keeps training at cruising LR (high plasticity), a
+    challenger copy forks from mainline and cools down through `stage_epochs` at
+    `(stage_lrs, stage_wds)` on the shared replay buffer. Once the first challenger finishes its
+    cooldown it becomes the incumbent self-play actor; subsequent challengers replace the
+    incumbent once they complete cooldown and overtake it (or re-fork after `max_extra_epochs`).
+
+    Attributes:
+        stage_epochs: epochs spent in each cooldown stage (e.g. `(30, 30)`)
+        stage_lrs: learning rate for each cooldown stage (same length as `stage_epochs`)
+        stage_wds: weight decay for each cooldown stage (same length as `stage_epochs`)
+        average_epochs: EMA horizon for the annealed copies (`challenger` and `incumbent`)
+        average_warmup: EMA warmup for annealed copies (1.0 = plain mean over first epochs)
+        train_incumbent: if True (3-trainer mode), the incumbent keeps training at the final
+            stage's `(lr, wd)` on the shared buffer; if False (2-trainer mode), it stays frozen
+            once promoted until overtaken
+        max_extra_epochs: after finishing `sum(stage_epochs)`, keep training a challenger at
+            the final stage up to this many epochs waiting for overtake before re-forking
+        overtake_window: trailing epochs averaged when comparing challenger vs incumbent
+        vmse_margin: challenger overtakes incumbent if its rolling `value_mse` is lower, OR its
+            rolling `regret` is lower while its `value_mse` is within `vmse_margin` of incumbent
+    """
+
+    stage_epochs: tuple[int, ...]
+    stage_lrs: tuple[float, ...]
+    stage_wds: tuple[float, ...]
+    average_epochs: float = 8.0
+    average_warmup: float = 1.0
+    train_incumbent: bool = True
+    max_extra_epochs: int = 30
+    overtake_window: int = 5
+    vmse_margin: float = 0.002
+
+    def __post_init__(self) -> None:
+        if not self.stage_epochs:
+            raise ValueError("stage_epochs must be non-empty")
+        if not (len(self.stage_epochs) == len(self.stage_lrs) == len(self.stage_wds)):
+            raise ValueError(
+                "stage_epochs, stage_lrs and stage_wds must have the same length"
+            )
+        if any(e < 1 for e in self.stage_epochs):
+            raise ValueError(f"stage_epochs must be positive, got {self.stage_epochs}")
+        if any(lr <= 0 for lr in self.stage_lrs):
+            raise ValueError(f"stage_lrs must be positive, got {self.stage_lrs}")
+        if any(wd < 0 for wd in self.stage_wds):
+            raise ValueError(f"stage_wds must be non-negative, got {self.stage_wds}")
+        if self.average_epochs < 1:
+            raise ValueError(
+                f"average_epochs must be at least 1, got {self.average_epochs}"
+            )
+        if self.average_warmup <= 0:
+            raise ValueError(
+                f"average_warmup must be positive, got {self.average_warmup}"
+            )
+        if self.max_extra_epochs < 0:
+            raise ValueError(
+                f"max_extra_epochs must be non-negative, got {self.max_extra_epochs}"
+            )
+        if self.overtake_window < 1:
+            raise ValueError(
+                f"overtake_window must be positive, got {self.overtake_window}"
+            )
+
+    @property
+    def total_epochs(self) -> int:
+        return sum(self.stage_epochs)
+
+    def stage_hyperparams(self, age: int) -> dict[str, float]:
+        elapsed = 0
+        for epochs, lr, wd in zip(
+            self.stage_epochs, self.stage_lrs, self.stage_wds, strict=True
+        ):
+            elapsed += epochs
+            if age < elapsed:
+                return {"learning_rate": float(lr), "weight_decay": float(wd)}
+        return {
+            "learning_rate": float(self.stage_lrs[-1]),
+            "weight_decay": float(self.stage_wds[-1]),
+        }
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            "stage_epochs": list(self.stage_epochs),
+            "stage_lrs": list(self.stage_lrs),
+            "stage_wds": list(self.stage_wds),
+            "average_epochs": self.average_epochs,
+            "average_warmup": self.average_warmup,
+            "train_incumbent": self.train_incumbent,
+            "max_extra_epochs": self.max_extra_epochs,
+            "overtake_window": self.overtake_window,
+            "vmse_margin": self.vmse_margin,
+        }
+
+
+@dataclass(frozen=True)
+class RollingAnnealState:
+    """State of the rolling annealed copies carried across epochs and saved states."""
+
+    challenger_train_state: TrainState
+    challenger_average: Any
+    challenger_age: int = 0
+    challenger_averaged: int = 0
+    incumbent_train_state: TrainState | None = None
+    incumbent_average: Any = None
+    incumbent_nn_state: Any = None
+    incumbent_averaged: int = 0
+    promotions: int = 0
+    challenger_vmse_hist: tuple[float, ...] = ()
+    challenger_regret_hist: tuple[float, ...] = ()
+    incumbent_vmse_hist: tuple[float, ...] = ()
+    incumbent_regret_hist: tuple[float, ...] = ()
+
+
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class TrainLoopOutput:
@@ -135,6 +251,8 @@ class TrainLoopOutput:
             it hadn't stopped
         long_average: (optional) shadow longer-horizon weight average (see `Trainer`'s
             `long_average_epochs`), used by the optimizer noise-floor probe
+        rolling_state: (optional) rolling annealed actor/challenger state (see
+            `RollingAnnealConfig`)
     """
 
     collection_state: CollectionState
@@ -144,6 +262,9 @@ class TrainLoopOutput:
     averaged: int = field(default=0, metadata={"static": True})
     cur_epoch: int = field(default=0, metadata={"static": True})
     long_average: Any = None
+    rolling_state: RollingAnnealState | None = field(
+        default=None, metadata={"static": True}
+    )
 
 
 def average_name(horizon: float) -> str:
@@ -298,6 +419,10 @@ class SavedState:
 # `Trainer.average_norm_state`), so that the run's rng is the same with it as without
 AVERAGE_NORM_SALT = 0x61766E73
 LONG_AVERAGE_NORM_SALT = 0x6C6F6E67
+ROLLING_CHALLENGER_NORM_SALT = 0x72636E73
+ROLLING_INCUMBENT_NORM_SALT = 0x72696E73
+ROLLING_CHALLENGER_TRAIN_SALT = 0x72637472
+ROLLING_INCUMBENT_TRAIN_SALT = 0x72697472
 
 
 def _describe(tree: Any) -> list[tuple[str, tuple[int, ...], str]]:
@@ -548,6 +673,7 @@ class Trainer:
         long_average_epochs: float | None = None,
         average_probe_validator: Validator | None = None,
         average_probe_every: int = 0,
+        rolling_anneal: RollingAnnealConfig | None = None,
         holdout_envs: int = 0,
         holdout_positions: int = 0,
         validators: Sequence[Validator] = (),
@@ -757,6 +883,7 @@ class Trainer:
             )
         self.average_probe_validator = average_probe_validator
         self.average_probe_every = average_probe_every
+        self.rolling_anneal = rolling_anneal
         # memorization
         if not 0 <= holdout_envs < batch_size:
             raise ValueError(
@@ -806,6 +933,11 @@ class Trainer:
         """Where the network's own weights are saved (see `save_raw_every`)."""
         return os.path.join(self.ckpt_dir, "raw")
 
+    @property
+    def actor_dir(self) -> str:
+        """Where the active rolling-annealed actor's weights are saved (see `rolling_anneal`)."""
+        return os.path.join(self.ckpt_dir, "actor")
+
     def init_train_state(self) -> TrainState:
         """The training state from `nn` and `nn_state`, with a new optimizer state."""
         params = eqx.filter(self.nn, eqx.is_inexact_array)
@@ -854,6 +986,9 @@ class Trainer:
             "average_norm_batches": self.average_norm_batches,
             "long_average_epochs": self.long_average_epochs,
             "average_probe_every": self.average_probe_every,
+            "rolling_anneal": self.rolling_anneal.get_config()
+            if self.rolling_anneal is not None
+            else None,
             "holdout_envs": self.holdout_envs,
             "holdout_positions": self.holdout_positions,
             "evaluator": self.evaluator.__class__.__name__,
@@ -1763,6 +1898,27 @@ class Trainer:
         }
         if state.long_average is not None:
             parts["long_average"] = state.long_average
+        rolling_meta: dict[str, Any] | None = None
+        if state.rolling_state is not None:
+            rs = state.rolling_state
+            parts["rolling_challenger_train_state"] = rs.challenger_train_state
+            parts["rolling_challenger_average"] = rs.challenger_average
+            if rs.incumbent_train_state is not None:
+                parts["rolling_incumbent_train_state"] = rs.incumbent_train_state
+                parts["rolling_incumbent_average"] = rs.incumbent_average
+                if rs.incumbent_nn_state is not None:
+                    parts["rolling_incumbent_nn_state"] = rs.incumbent_nn_state
+            rolling_meta = {
+                "challenger_age": rs.challenger_age,
+                "challenger_averaged": rs.challenger_averaged,
+                "incumbent_averaged": rs.incumbent_averaged,
+                "has_incumbent": rs.incumbent_train_state is not None,
+                "promotions": rs.promotions,
+                "challenger_vmse_hist": list(rs.challenger_vmse_hist),
+                "challenger_regret_hist": list(rs.challenger_regret_hist),
+                "incumbent_vmse_hist": list(rs.incumbent_vmse_hist),
+                "incumbent_regret_hist": list(rs.incumbent_regret_hist),
+            }
         meta = {
             "format": STATE_FORMAT,
             "epoch": state.cur_epoch,
@@ -1773,6 +1929,7 @@ class Trainer:
             "parent": self.parent,
             "config": {**self.get_config(), **self.extra_config},
             "leaves": {part: _describe(tree) for part, tree in parts.items()},
+            **({"rolling": rolling_meta} if rolling_meta is not None else {}),
         }
         arrays = {
             "meta": np.array(json.dumps(meta, default=str)),
@@ -1947,6 +2104,57 @@ class Trainer:
         )
         return self.resize_replay_buffer(state, self.memory_buffer.capacity)
 
+    def _load_rolling_state(self, saved: Any, meta: dict) -> RollingAnnealState | None:
+        """Restores a saved `RollingAnnealState` when `rolling_anneal` is configured and the
+        saved state contains one; returns None otherwise (e.g. when branching from a plain run)."""
+        if self.rolling_anneal is None or "rolling" not in meta:
+            return None
+        rm = meta["rolling"]
+        template = jax.eval_shape(self.init_train_state)
+        chal_ts = self._load_part(
+            saved, meta, "rolling_challenger_train_state", template
+        )
+        chal_avg = self._load_part(
+            saved, meta, "rolling_challenger_average", template.params
+        )
+        inc_ts = None
+        inc_avg = None
+        inc_nn = None
+        if (
+            rm.get("has_incumbent")
+            and "rolling_incumbent_train_state" in meta["leaves"]
+        ):
+            inc_ts = self._load_part(
+                saved, meta, "rolling_incumbent_train_state", template
+            )
+            inc_avg = self._load_part(
+                saved, meta, "rolling_incumbent_average", template.params
+            )
+            if (
+                template.nn_state is not None
+                and "rolling_incumbent_nn_state" in meta["leaves"]
+            ):
+                inc_nn = self._load_part(
+                    saved, meta, "rolling_incumbent_nn_state", template.nn_state
+                )
+        return RollingAnnealState(
+            challenger_train_state=chal_ts,
+            challenger_average=chal_avg,
+            challenger_age=int(rm["challenger_age"]),
+            challenger_averaged=int(rm["challenger_averaged"]),
+            incumbent_train_state=inc_ts,
+            incumbent_average=inc_avg,
+            incumbent_nn_state=inc_nn,
+            incumbent_averaged=int(rm["incumbent_averaged"]),
+            promotions=int(rm["promotions"]),
+            challenger_vmse_hist=tuple(float(x) for x in rm["challenger_vmse_hist"]),
+            challenger_regret_hist=tuple(
+                float(x) for x in rm["challenger_regret_hist"]
+            ),
+            incumbent_vmse_hist=tuple(float(x) for x in rm["incumbent_vmse_hist"]),
+            incumbent_regret_hist=tuple(float(x) for x in rm["incumbent_regret_hist"]),
+        )
+
     def load_state(self, path: str) -> TrainLoopOutput:
         """Loads a state saved by `save_state`, to continue its run exactly (see `resume`). The
         trainer must be configured as the run's was, so that every array fits (`branch`
@@ -1955,6 +2163,7 @@ class Trainer:
         with SavedState(path) as saved:
             meta = self._read_state(path, saved)
             train_state, average, long_average = self._load_networks(saved, meta)
+            rolling_state = self._load_rolling_state(saved, meta)
             collection_state, _ = self._load_collection_state(
                 path, saved, meta, strict=True
             )
@@ -1967,6 +2176,7 @@ class Trainer:
             averaged=meta["averaged"],
             cur_epoch=meta["epoch"],
             long_average=long_average,
+            rolling_state=rolling_state,
         )
 
     def _check_config(self, path: str, meta: dict) -> None:
@@ -1992,7 +2202,7 @@ class Trainer:
         self.parent = meta["parent"]
         if self.monitor is not None and self.monitor.run_id is None:
             self.monitor.run_id = meta["monitor_run"]
-        for directory in (self.weights_dir, self.raw_dir):
+        for directory in (self.weights_dir, self.raw_dir, self.actor_dir):
             for epoch in checkpoint_epochs(directory):
                 if epoch >= state.cur_epoch:
                     os.remove(checkpoint_path(directory, epoch))
@@ -2302,6 +2512,164 @@ class Trainer:
             metrics["long_average_epochs"] = self.long_average_epochs
         return metrics
 
+    def _fork_challenger_from(
+        self, train_state: TrainState, cfg: RollingAnnealConfig
+    ) -> tuple[TrainState, Any]:
+        """Copies `train_state` into a fresh challenger at stage 0 of `cfg`."""
+        ts = jax.tree.map(jnp.copy, train_state)
+        ts = replace(
+            ts,
+            opt_state=with_hyperparams(ts.opt_state, cfg.stage_hyperparams(0)),
+        )
+        avg = jax.tree.map(jnp.copy, ts.params)
+        return ts, avg
+
+    def _init_rolling_state(
+        self, train_state: TrainState, cfg: RollingAnnealConfig
+    ) -> RollingAnnealState:
+        chal_ts, chal_avg = self._fork_challenger_from(train_state, cfg)
+        return RollingAnnealState(
+            challenger_train_state=chal_ts,
+            challenger_average=chal_avg,
+        )
+
+    @staticmethod
+    def _headline_validator_keys(
+        validator: Validator, out: Mapping[str, jax.Array]
+    ) -> list[str]:
+        group_suffixes = tuple(
+            f"_{g}" for g in getattr(validator, "group_names", ()) if g != "all"
+        )
+        return [
+            k for k in out if not any(k.endswith(suffix) for suffix in group_suffixes)
+        ]
+
+    @staticmethod
+    def _append_hist(
+        hist: tuple[float, ...], value: float | None, limit: int
+    ) -> tuple[float, ...]:
+        if value is None:
+            return hist
+        return (*hist, value)[-limit:]
+
+    @staticmethod
+    def _pick_metric(out: Mapping[str, Any], suffix: str) -> float | None:
+        for k, v in out.items():
+            if k == suffix or k.endswith(f"_{suffix}"):
+                return float(v)
+        return None
+
+    def _rolling_step_promotion(
+        self,
+        rs: RollingAnnealState,
+        cfg: RollingAnnealConfig,
+        mainline_train_state: TrainState,
+        challenger_params: Any,
+        actor_out: Mapping[str, jax.Array] | None,
+        challenger_out: Mapping[str, jax.Array] | None,
+    ) -> tuple[RollingAnnealState, dict[str, Any]]:
+        """Updates challenger/incumbent rolling metric histories and checks whether a cooled
+        challenger should be promoted to incumbent and a fresh challenger forked from mainline."""
+        w = cfg.overtake_window
+        chal_vmse = (
+            self._pick_metric(challenger_out, "value_mse")
+            if challenger_out is not None
+            else None
+        )
+        chal_reg = (
+            self._pick_metric(challenger_out, "regret")
+            if challenger_out is not None
+            else None
+        )
+        chal_vmse_hist = self._append_hist(rs.challenger_vmse_hist, chal_vmse, w)
+        chal_reg_hist = self._append_hist(rs.challenger_regret_hist, chal_reg, w)
+        if rs.incumbent_train_state is not None and actor_out is not None:
+            inc_vmse = self._pick_metric(actor_out, "value_mse")
+            inc_reg = self._pick_metric(actor_out, "regret")
+            inc_vmse_hist = self._append_hist(rs.incumbent_vmse_hist, inc_vmse, w)
+            inc_reg_hist = self._append_hist(rs.incumbent_regret_hist, inc_reg, w)
+        else:
+            inc_vmse_hist = rs.incumbent_vmse_hist
+            inc_reg_hist = rs.incumbent_regret_hist
+
+        rs = replace(
+            rs,
+            challenger_vmse_hist=chal_vmse_hist,
+            challenger_regret_hist=chal_reg_hist,
+            incumbent_vmse_hist=inc_vmse_hist,
+            incumbent_regret_hist=inc_reg_hist,
+        )
+        metrics: dict[str, Any] = {}
+        if rs.challenger_age < cfg.total_epochs:
+            return rs, metrics
+
+        promote = False
+        refork = False
+        if rs.incumbent_train_state is None:
+            promote = True
+            refork = True
+        elif not chal_vmse_hist or not inc_vmse_hist:
+            # no engine validator attached: rotate unconditionally at cooldown end
+            promote = True
+            refork = True
+        else:
+            c_vmse = sum(chal_vmse_hist) / len(chal_vmse_hist)
+            i_vmse = sum(inc_vmse_hist) / len(inc_vmse_hist)
+            c_reg = sum(chal_reg_hist) / len(chal_reg_hist) if chal_reg_hist else None
+            i_reg = sum(inc_reg_hist) / len(inc_reg_hist) if inc_reg_hist else None
+            if c_vmse < i_vmse or (
+                c_reg is not None
+                and i_reg is not None
+                and c_reg < i_reg
+                and c_vmse <= i_vmse + cfg.vmse_margin
+            ):
+                promote = True
+                refork = True
+            elif rs.challenger_age >= cfg.total_epochs + cfg.max_extra_epochs:
+                refork = True
+
+        if not refork:
+            return rs, metrics
+
+        metrics["rolling_promoted"] = 1.0 if promote else 0.0
+        new_chal_ts, new_chal_avg = self._fork_challenger_from(
+            mainline_train_state, cfg
+        )
+        if promote:
+            final_hp = cfg.stage_hyperparams(cfg.total_epochs)
+            promoted_ts = replace(
+                rs.challenger_train_state,
+                opt_state=with_hyperparams(
+                    rs.challenger_train_state.opt_state, final_hp
+                ),
+            )
+            rs = RollingAnnealState(
+                challenger_train_state=new_chal_ts,
+                challenger_average=new_chal_avg,
+                challenger_age=0,
+                challenger_averaged=0,
+                incumbent_train_state=promoted_ts,
+                incumbent_average=rs.challenger_average,
+                incumbent_nn_state=challenger_params[1],
+                incumbent_averaged=rs.challenger_averaged,
+                promotions=rs.promotions + 1,
+                challenger_vmse_hist=(),
+                challenger_regret_hist=(),
+                incumbent_vmse_hist=chal_vmse_hist,
+                incumbent_regret_hist=chal_reg_hist,
+            )
+        else:
+            rs = replace(
+                rs,
+                challenger_train_state=new_chal_ts,
+                challenger_average=new_chal_avg,
+                challenger_age=0,
+                challenger_averaged=0,
+                challenger_vmse_hist=(),
+                challenger_regret_hist=(),
+            )
+        return rs, metrics
+
     def _train_loop(self, state: TrainLoopOutput, num_epochs: int) -> TrainLoopOutput:
         collection_state = state.collection_state
         train_state = self.with_fixed_hyperparams(state.train_state)
@@ -2309,6 +2677,10 @@ class Trainer:
         long_average = state.long_average
         if self.long_average_epochs is not None and long_average is None:
             long_average = jax.tree.map(jnp.copy, average)
+        rolling_cfg = self.rolling_anneal
+        rolling_state = state.rolling_state
+        if rolling_cfg is not None and rolling_state is None:
+            rolling_state = self._init_rolling_state(train_state, rolling_cfg)
         key, cur_epoch = state.key, state.cur_epoch
         # exact endgame labels' solver, on a thread of its own, and the solve in progress: of
         # the positions waiting at the end of the last self-play, for after the next
@@ -2348,10 +2720,85 @@ class Trainer:
                     collection_state.buffer_state,
                     average,
                 )
-                params = (
+                mainline_params = (
                     average,
                     train_state.nn_state if average_state is None else average_state,
                 )
+                challenger_params = None
+                if rolling_cfg is not None and rolling_state is not None:
+                    c_share = average_share(
+                        rolling_state.challenger_averaged,
+                        rolling_cfg.average_epochs,
+                        rolling_cfg.average_warmup,
+                    )
+                    c_avg = _move_average(
+                        rolling_state.challenger_average,
+                        rolling_state.challenger_train_state.params,
+                        jnp.float32(c_share),
+                    )
+                    c_averaged = rolling_state.challenger_averaged + 1
+                    c_norm = self.average_norm_state(
+                        jax.random.fold_in(key, ROLLING_CHALLENGER_NORM_SALT),
+                        collection_state.buffer_state,
+                        c_avg,
+                    )
+                    challenger_params = (
+                        c_avg,
+                        rolling_state.challenger_train_state.nn_state
+                        if c_norm is None
+                        else c_norm,
+                    )
+                    if rolling_state.incumbent_train_state is not None:
+                        if rolling_cfg.train_incumbent:
+                            i_share = average_share(
+                                rolling_state.incumbent_averaged,
+                                rolling_cfg.average_epochs,
+                                rolling_cfg.average_warmup,
+                            )
+                            i_avg = _move_average(
+                                rolling_state.incumbent_average,
+                                rolling_state.incumbent_train_state.params,
+                                jnp.float32(i_share),
+                            )
+                            i_averaged = rolling_state.incumbent_averaged + 1
+                            i_norm = self.average_norm_state(
+                                jax.random.fold_in(key, ROLLING_INCUMBENT_NORM_SALT),
+                                collection_state.buffer_state,
+                                i_avg,
+                            )
+                            i_nn = (
+                                rolling_state.incumbent_train_state.nn_state
+                                if i_norm is None
+                                else i_norm
+                            )
+                            params = (i_avg, i_nn)
+                            rolling_state = replace(
+                                rolling_state,
+                                challenger_average=c_avg,
+                                challenger_averaged=c_averaged,
+                                incumbent_average=i_avg,
+                                incumbent_nn_state=i_nn,
+                                incumbent_averaged=i_averaged,
+                            )
+                        else:
+                            params = (
+                                rolling_state.incumbent_average,
+                                rolling_state.incumbent_nn_state,
+                            )
+                            rolling_state = replace(
+                                rolling_state,
+                                challenger_average=c_avg,
+                                challenger_averaged=c_averaged,
+                            )
+                    else:
+                        params = mainline_params
+                        rolling_state = replace(
+                            rolling_state,
+                            challenger_average=c_avg,
+                            challenger_averaged=c_averaged,
+                        )
+                else:
+                    params = mainline_params
                 probe_due = (
                     self.average_probe_validator is not None
                     and self.average_probe_every > 0
@@ -2368,7 +2815,7 @@ class Trainer:
                         long_average,
                         train_state.nn_state if long_state is None else long_state,
                     )
-                # 2. self-play, with the average
+                # 2. self-play, with the active actor (average, or rolling incumbent)
                 self.set_activity(f"epoch {cur_epoch}: self-play")
                 before = CollectionStats.of(collection_state)
                 collect_key, key = jax.random.split(key)
@@ -2428,6 +2875,47 @@ class Trainer:
                         self.train_steps_per_epoch,
                     )
                     self.log_metrics(train_metrics, cur_epoch)
+                    if rolling_cfg is not None and rolling_state is not None:
+                        c_hp = rolling_cfg.stage_hyperparams(
+                            rolling_state.challenger_age
+                        )
+                        c_ts_in = replace(
+                            rolling_state.challenger_train_state,
+                            opt_state=with_hyperparams(
+                                rolling_state.challenger_train_state.opt_state, c_hp
+                            ),
+                        )
+                        c_ts_out, _ = self.train_epoch(
+                            jax.random.fold_in(
+                                train_key, ROLLING_CHALLENGER_TRAIN_SALT
+                            ),
+                            collection_state.buffer_state,
+                            c_ts_in,
+                            self.train_steps_per_epoch,
+                        )
+                        inc_ts_out = rolling_state.incumbent_train_state
+                        if inc_ts_out is not None and rolling_cfg.train_incumbent:
+                            i_hp = rolling_cfg.stage_hyperparams(
+                                rolling_cfg.total_epochs
+                            )
+                            i_ts_in = replace(
+                                inc_ts_out,
+                                opt_state=with_hyperparams(inc_ts_out.opt_state, i_hp),
+                            )
+                            inc_ts_out, _ = self.train_epoch(
+                                jax.random.fold_in(
+                                    train_key, ROLLING_INCUMBENT_TRAIN_SALT
+                                ),
+                                collection_state.buffer_state,
+                                i_ts_in,
+                                self.train_steps_per_epoch,
+                            )
+                        rolling_state = replace(
+                            rolling_state,
+                            challenger_train_state=c_ts_out,
+                            challenger_age=rolling_state.challenger_age + 1,
+                            incumbent_train_state=inc_ts_out,
+                        )
                 elif self.train_steps_per_epoch:
                     print(
                         f"epoch {cur_epoch}: the replay buffer can't sample a batch yet, "
@@ -2442,13 +2930,14 @@ class Trainer:
                     )
                     if holdout:
                         self.log_metrics(holdout, cur_epoch)
-                # 7. validation, of the average (and optimizer noise-floor probe)
+                # 7. validation, of the active actor (plus noise-floor & rolling probes)
                 due = [
                     validator
                     for validator in self.validators
                     if cur_epoch % getattr(validator, "every", self.validate_every) == 0
                 ]
-                if due or probe_due:
+                rolling_active = rolling_cfg is not None and rolling_state is not None
+                if due or probe_due or rolling_active:
                     self.set_activity(f"epoch {cur_epoch}: validation")
                     validation: dict[str, Any] = {}
                     avg_probe_out: dict[str, jax.Array] | None = None
@@ -2458,10 +2947,64 @@ class Trainer:
                             avg_probe_out = out
                         validation.update(out)
                     if probe_due:
+                        mainline_out_for_probe = (
+                            avg_probe_out
+                            if not rolling_active
+                            or rolling_state.incumbent_train_state is None
+                            else None
+                        )
                         validation.update(
                             self._average_probe_metrics(
-                                raw_params, params, long_params, avg_probe_out
+                                raw_params,
+                                mainline_params,
+                                long_params,
+                                mainline_out_for_probe,
                             )
+                        )
+                    if rolling_active:
+                        assert rolling_cfg is not None and rolling_state is not None
+                        assert challenger_params is not None
+                        c_out: dict[str, jax.Array] | None = None
+                        if self.average_probe_validator is not None:
+                            v = self.average_probe_validator
+                            if avg_probe_out is None:
+                                avg_probe_out = v(params)
+                            c_out = v(challenger_params)
+                            for k in self._headline_validator_keys(v, c_out):
+                                validation[f"challenger_{k}"] = c_out[k]
+                            if rolling_state.incumbent_train_state is not None:
+                                m_out = v(mainline_params)
+                                for k in self._headline_validator_keys(v, m_out):
+                                    validation[f"mainline_{k}"] = m_out[k]
+                                a_vmse = self._pick_metric(avg_probe_out, "value_mse")
+                                m_vmse = self._pick_metric(m_out, "value_mse")
+                                if a_vmse is not None and m_vmse is not None:
+                                    validation[
+                                        "rolling_actor_minus_mainline_value_mse"
+                                    ] = a_vmse - m_vmse
+                        c_lr = rolling_cfg.stage_hyperparams(
+                            max(rolling_state.challenger_age - 1, 0)
+                        )["learning_rate"]
+                        validation["rolling_has_incumbent"] = (
+                            1.0
+                            if rolling_state.incumbent_train_state is not None
+                            else 0.0
+                        )
+                        validation["rolling_challenger_age"] = float(
+                            rolling_state.challenger_age
+                        )
+                        validation["rolling_challenger_lr"] = float(c_lr)
+                        rolling_state, promo_metrics = self._rolling_step_promotion(
+                            rolling_state,
+                            rolling_cfg,
+                            train_state,
+                            challenger_params,
+                            avg_probe_out,
+                            c_out,
+                        )
+                        validation.update(promo_metrics)
+                        validation["rolling_promotions"] = float(
+                            rolling_state.promotions
                         )
                     self.log_metrics(validation, cur_epoch)
                 # 8. saves
@@ -2470,7 +3013,9 @@ class Trainer:
                     and cur_epoch % self.save_weights_every == 0
                 ):
                     self.set_activity(f"epoch {cur_epoch}: saving weights")
-                    self.save_weights(params, cur_epoch)
+                    self.save_weights(mainline_params, cur_epoch)
+                    if rolling_active:
+                        self.save_weights(params, cur_epoch, self.actor_dir)
                 cur_epoch += 1
                 if self.should_save_state(cur_epoch):
                     self.set_activity(
@@ -2485,6 +3030,7 @@ class Trainer:
                             averaged=averaged,
                             cur_epoch=cur_epoch,
                             long_average=long_average,
+                            rolling_state=rolling_state,
                         )
                     )
                 # the epoch's wall time, self-play, solves, training, probes and saves
@@ -2502,4 +3048,5 @@ class Trainer:
             averaged=averaged,
             cur_epoch=cur_epoch,
             long_average=long_average,
+            rolling_state=rolling_state,
         )

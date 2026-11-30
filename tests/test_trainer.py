@@ -42,6 +42,7 @@ from core.training.endgame_solve import EndgameSolve, Solved
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import (
     CollectionStats,
+    RollingAnnealConfig,
     SavedState,
     Trainer,
     TrainLoopOutput,
@@ -2798,3 +2799,190 @@ def test_long_average_persists_across_resume_and_branches_from_old_states(
     branched = t_branch.branch(str(tmp_path / "old_trunk"))
     assert branched.long_average is not None
     assert leaves_equal(branched.long_average, old_out.average)
+
+
+def test_rolling_anneal_config_stages_and_validation():
+    cfg = RollingAnnealConfig(
+        stage_epochs=(2, 3),
+        stage_lrs=(3e-4, 1e-4),
+        stage_wds=(0.15, 0.05),
+    )
+    assert cfg.total_epochs == 5
+    assert cfg.stage_hyperparams(0) == {"learning_rate": 3e-4, "weight_decay": 0.15}
+    assert cfg.stage_hyperparams(1) == {"learning_rate": 3e-4, "weight_decay": 0.15}
+    assert cfg.stage_hyperparams(2) == {"learning_rate": 1e-4, "weight_decay": 0.05}
+    assert cfg.stage_hyperparams(99) == {"learning_rate": 1e-4, "weight_decay": 0.05}
+    with pytest.raises(ValueError):
+        RollingAnnealConfig(stage_epochs=(2,), stage_lrs=(3e-4, 1e-4), stage_wds=(0.1,))
+
+
+def test_rolling_anneal_promotes_saves_actor_and_trains_copies(env, tmp_path):
+    cfg = RollingAnnealConfig(
+        stage_epochs=(1, 1),
+        stage_lrs=(3e-4, 1e-4),
+        stage_wds=(0.15, 0.05),
+        average_epochs=2.0,
+        train_incumbent=True,
+        max_extra_epochs=1,
+        overtake_window=2,
+    )
+    validator = ParamSumValidator("engine")
+    monitor = FakeMonitor()
+    trainer = make_trainer(
+        env,
+        tmp_path / "rolling",
+        average_epochs=2,
+        average_warmup=1,
+        validators=[validator],
+        average_probe_validator=validator,
+        rolling_anneal=cfg,
+        save_weights_every=1,
+        monitor=monitor,
+    )
+    out = trainer.train_loop(seed=0, num_epochs=5)
+
+    assert out.rolling_state is not None
+    # First cooldown finishes after epoch 1 (challenger_age == 2) -> promoted to incumbent!
+    assert out.rolling_state.promotions >= 1
+    assert out.rolling_state.incumbent_train_state is not None
+    # Both mainline (avg2/) and actor (actor/) checkpoints saved for every epoch
+    assert os.path.exists(os.path.join(trainer.weights_dir, "4.eqx"))
+    assert os.path.exists(os.path.join(trainer.actor_dir, "4.eqx"))
+    # Logged rolling diagnostics + mainline & challenger engine metrics once incumbent active
+    assert logged(monitor, "rolling_has_incumbent")[0] == 0.0
+    assert logged(monitor, "rolling_has_incumbent")[2] == 1.0
+    assert logged(monitor, "rolling_promotions")[1] == 1.0
+    assert 0 in logged(monitor, "challenger_engine_value_mse")
+    assert 2 in logged(monitor, "mainline_engine_value_mse")
+
+
+def test_rolling_anneal_frozen_incumbent_and_overtake_gating(env, tmp_path, fake_loop):
+    class FixedScoreValidator:
+        name = "engine"
+
+        def __init__(self, scores_by_call: list[tuple[float, float]]):
+            self.scores = list(scores_by_call)
+            self.idx = 0
+
+        def get_config(self):
+            return {"type": "fixed"}
+
+        def __call__(self, params):
+            vmse, reg = self.scores[min(self.idx, len(self.scores) - 1)]
+            self.idx += 1
+            return {
+                "engine_value_mse": jnp.float32(vmse),
+                "engine_regret": jnp.float32(reg),
+            }
+
+    # Epoch 0: actor(main)=0.70, chal=0.69 -> age=1 (<2)
+    # Epoch 1: actor(main)=0.70, chal=0.65 -> age=2 -> FIRST PROMOTE (incumbent=0.65), refork
+    # Epoch 2: actor(inc)=0.65, chal=0.68, main=0.70 -> age=1
+    # Epoch 3: actor(inc)=0.65, chal=0.67, main=0.70 -> age=2 -> worse than inc (0.65), waits
+    # Epoch 4: actor(inc)=0.65, chal=0.66, main=0.70 -> age=3 (max_extra=1) -> timeout refork, promoted=0
+    # Epoch 5: actor(inc)=0.65, chal=0.64, main=0.70 -> age=1
+    # Epoch 6: actor(inc)=0.65, chal=0.62, main=0.70 -> age=2 -> overtakes (0.63 < 0.65), promoted=1!
+    scores = [
+        (0.70, 1.8),
+        (0.69, 1.8),
+        (0.70, 1.8),
+        (0.65, 1.7),
+        (0.65, 1.7),
+        (0.68, 1.8),
+        (0.70, 1.8),
+        (0.65, 1.7),
+        (0.67, 1.8),
+        (0.70, 1.8),
+        (0.65, 1.7),
+        (0.66, 1.8),
+        (0.70, 1.8),
+        (0.65, 1.7),
+        (0.64, 1.6),
+        (0.70, 1.8),
+        (0.65, 1.7),
+        (0.62, 1.6),
+        (0.70, 1.8),
+    ]
+    v = FixedScoreValidator(scores)
+    cfg = RollingAnnealConfig(
+        stage_epochs=(1, 1),
+        stage_lrs=(3e-4, 1e-4),
+        stage_wds=(0.15, 0.05),
+        average_epochs=2.0,
+        train_incumbent=False,
+        max_extra_epochs=1,
+        overtake_window=2,
+    )
+    monitor = FakeMonitor()
+    trainer = make_trainer(
+        env,
+        tmp_path / "gating",
+        average_epochs=2,
+        average_warmup=1,
+        validators=[v],
+        average_probe_validator=v,
+        rolling_anneal=cfg,
+        monitor=monitor,
+    )
+    fake_loop(trainer)
+    out = trainer.train_loop(seed=0, num_epochs=7)
+
+    assert logged(monitor, "rolling_promoted")[1] == 1.0
+    assert logged(monitor, "rolling_promoted")[4] == 0.0
+    assert logged(monitor, "rolling_promoted")[6] == 1.0
+    assert out.rolling_state is not None
+    assert out.rolling_state.promotions == 2
+
+
+def test_rolling_anneal_save_resume_and_branch_from_plain_state(env, tmp_path):
+    cfg = RollingAnnealConfig(
+        stage_epochs=(1, 1),
+        stage_lrs=(3e-4, 1e-4),
+        stage_wds=(0.15, 0.05),
+        average_epochs=2.0,
+        train_incumbent=True,
+    )
+    # 1. Plain trunk without rolling -> branch into rolling run works cleanly
+    t_plain = make_trainer(env, tmp_path / "plain", average_epochs=2, save_state_at=[2])
+    t_plain.train_loop(seed=0, num_epochs=2)
+
+    v1 = ParamSumValidator("engine")
+    t_roll = make_trainer(
+        env,
+        tmp_path / "roll",
+        average_epochs=2,
+        validators=[v1],
+        average_probe_validator=v1,
+        rolling_anneal=cfg,
+        save_state_at=[5],
+    )
+    branched = t_roll.branch(str(tmp_path / "plain"))
+    assert branched.rolling_state is None
+    out5 = t_roll.train_loop(seed=0, num_epochs=5, initial_state=branched)
+    assert out5.rolling_state is not None
+    assert out5.rolling_state.incumbent_train_state is not None
+
+    # 2. Resume rolling run from state-5.npz -> preserves rolling_state exactly
+    v2 = ParamSumValidator("engine")
+    t_res = make_trainer(
+        env,
+        tmp_path / "roll",
+        average_epochs=2,
+        validators=[v2],
+        average_probe_validator=v2,
+        rolling_anneal=cfg,
+    )
+    loaded = t_res.resume()
+    assert loaded.rolling_state is not None
+    assert loaded.rolling_state.promotions == out5.rolling_state.promotions
+    assert loaded.rolling_state.challenger_age == out5.rolling_state.challenger_age
+    assert leaves_equal(
+        loaded.rolling_state.challenger_train_state,
+        out5.rolling_state.challenger_train_state,
+    )
+    assert leaves_equal(
+        loaded.rolling_state.incumbent_train_state,
+        out5.rolling_state.incumbent_train_state,
+    )
+    out7 = t_res.train_loop(seed=0, num_epochs=7, initial_state=loaded)
+    assert out7.cur_epoch == 7

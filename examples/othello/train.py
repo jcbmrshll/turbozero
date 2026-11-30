@@ -72,7 +72,7 @@ from core.monitoring import DEFAULT_URL, Monitor
 from core.training.endgame_solve import EndgameSolve
 from core.training.exploration import Exploration
 from core.training.loss_fns import az_default_loss_fn
-from core.training.train import Trainer, Validator
+from core.training.train import RollingAnnealConfig, Trainer, Validator
 from core.training.validation import (
     ScoredPositionsValidator,
     SearchTargetValidator,
@@ -80,6 +80,16 @@ from core.training.validation import (
 
 # self-play moves' compute an epoch, in each environment (see --selfplay-cycles)
 COLLECTION_STEPS = 128
+
+
+def float_list(text: str) -> list[float]:
+    """Parses comma-separated floats, e.g. '3e-4,1e-4'."""
+    try:
+        return [float(x) for x in text.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected floats separated by commas, e.g. 3e-4,1e-4, got {text!r}"
+        ) from None
 
 
 def epoch_list(text: str) -> list[int]:
@@ -442,6 +452,52 @@ def make_parser() -> argparse.ArgumentParser:
         "average on the engine-labelled set: logs raw_minus_avg_* (SGD jitter) and "
         "long_minus_avg_* (residual noise vs lag). 0 for never",
     )
+    parser.add_argument(
+        "--rolling-anneal-epochs",
+        type=epoch_list,
+        default=None,
+        metavar="E1,E2,...",
+        help="enable rolling annealed data-gen actor: comma-separated epochs per cooldown stage "
+        "for each challenger fork from mainline (e.g. 30,30); requires --rolling-anneal-lrs "
+        "and --rolling-anneal-wds",
+    )
+    parser.add_argument(
+        "--rolling-anneal-lrs",
+        type=float_list,
+        default=None,
+        metavar="LR1,LR2,...",
+        help="learning rates for each stage of --rolling-anneal-epochs (e.g. 3e-4,1e-4)",
+    )
+    parser.add_argument(
+        "--rolling-anneal-wds",
+        type=float_list,
+        default=None,
+        metavar="WD1,WD2,...",
+        help="weight decays for each stage of --rolling-anneal-epochs (e.g. 0.15,0.05)",
+    )
+    parser.add_argument(
+        "--rolling-anneal-average-epochs",
+        type=float,
+        default=8.0,
+        metavar="H",
+        help="EMA horizon for rolling annealed challenger/incumbent copies (default 8)",
+    )
+    parser.add_argument(
+        "--rolling-anneal-max-extra",
+        type=int,
+        default=30,
+        metavar="N",
+        help="extra epochs to keep training a cooled challenger waiting for overtake before "
+        "re-forking from mainline (default 30)",
+    )
+    parser.add_argument(
+        "--rolling-anneal-train-incumbent",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="keep training the promoted incumbent actor at the final stage's (lr, wd) on the "
+        "shared buffer (3-trainer mode); pass --no-rolling-anneal-train-incumbent to freeze "
+        "the promoted actor (2-trainer mode)",
+    )
     # memorization and validation
     parser.add_argument(
         "--holdout-envs",
@@ -793,6 +849,21 @@ def make_trainer(
             solve_past=solve_past,
         )
 
+    rolling_anneal = None
+    if args.rolling_anneal_epochs is not None:
+        if args.rolling_anneal_lrs is None or args.rolling_anneal_wds is None:
+            raise ValueError(
+                "--rolling-anneal-epochs requires --rolling-anneal-lrs and --rolling-anneal-wds"
+            )
+        rolling_anneal = RollingAnnealConfig(
+            stage_epochs=tuple(args.rolling_anneal_epochs),
+            stage_lrs=tuple(args.rolling_anneal_lrs),
+            stage_wds=tuple(args.rolling_anneal_wds),
+            average_epochs=args.rolling_anneal_average_epochs,
+            train_incumbent=args.rolling_anneal_train_incumbent,
+            max_extra_epochs=args.rolling_anneal_max_extra,
+        )
+
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix="turbozero-othello-")
     return Trainer(
         batch_size=args.envs,
@@ -827,6 +898,7 @@ def make_trainer(
             (v for v in validators if isinstance(v, ScoredPositionsValidator)), None
         ),
         average_probe_every=args.noise_probe_every,
+        rolling_anneal=rolling_anneal,
         holdout_envs=args.holdout_envs,
         holdout_positions=args.holdout_positions if args.holdout_envs else 0,
         validators=validators,
