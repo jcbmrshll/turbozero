@@ -224,16 +224,11 @@ class Trainer:
         self.optimizer = optimizer
         self.train_batch_size = train_batch_size
         self.train_steps_per_epoch = train_steps_per_epoch
-        if grad_accum_steps < 1 or train_batch_size % grad_accum_steps:
-            raise ValueError(
-                f"grad_accum_steps must be positive and divide train_batch_size, "
-                f"{train_batch_size}, got {grad_accum_steps}"
-            )
+        assert grad_accum_steps >= 1 and train_batch_size % grad_accum_steps == 0
         self.grad_accum_steps = grad_accum_steps
         # validation
         self.validators = tuple(validators)
-        if validate_every < 1:
-            raise ValueError(f"validate_every must be positive, got {validate_every}")
+        assert validate_every >= 1
         self.validate_every = validate_every
 
     def get_config(self) -> dict:

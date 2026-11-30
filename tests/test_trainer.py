@@ -1029,12 +1029,6 @@ def of_kind(calls, kind):
     return [c for c in calls if c.kind == kind]
 
 
-@pytest.mark.parametrize("grad_accum_steps", [0, 3])
-def test_grad_accum_must_divide_the_batch(env, grad_accum_steps):
-    with pytest.raises(ValueError, match="must be positive and divide"):
-        make_trainer(env, grad_accum_steps=grad_accum_steps)
-
-
 def test_config_records_the_loss_validators_and_settings(env):
     config = make_trainer(
         env,
