@@ -139,3 +139,19 @@ def test_network_state_comes_back_updated():
 
     assert nn_state is not None
     assert int(nn_state.get(net.calls)) == 1
+
+
+def test_value_weight_scales_mse_term_without_rescaling_logged_value_loss():
+    batch, logits, value = two_positions()
+    net = OutputAsParams(logits, value)
+
+    loss_half, (m_half, _) = az_default_loss_fn(net, None, batch, value_weight=0.5)
+    loss_one, (m_one, _) = az_default_loss_fn(net, None, batch, value_weight=1.0)
+
+    # Logged value_loss stays unweighted optax.l2_loss (0.5 * MSE)
+    np.testing.assert_allclose(m_one["value_loss"], m_half["value_loss"], rtol=1e-6)
+    # Total loss at value_weight=1.0 adds 1.0 * MSE = 2.0 * value_loss
+    np.testing.assert_allclose(
+        loss_one, m_one["policy_loss"] + 2.0 * m_one["value_loss"], rtol=1e-6
+    )
+    assert float(loss_one - loss_half) > 0

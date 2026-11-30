@@ -37,6 +37,7 @@ import argparse
 import math
 import tempfile
 import warnings
+from functools import partial
 from pathlib import Path
 
 import jax
@@ -404,6 +405,13 @@ def make_parser() -> argparse.ArgumentParser:
         help="with --optimizer sgd, apply weight decay to the step after momentum, as AdamW "
         "does, instead of adding it to the gradient (L2)",
     )
+    parser.add_argument(
+        "--value-weight",
+        type=float,
+        default=0.5,
+        help="weight on MSE (v - z)^2 in total loss = policy_loss + value_weight * (v - z)^2 "
+        "(default 0.5 matches optax.l2_loss; 1.0 matches AlphaZero)",
+    )
     # the weight average
     parser.add_argument(
         "--average-epochs",
@@ -750,6 +758,8 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
         parser.error("--data-positions can't be negative")
     if args.save_raw_every is not None and args.save_raw_every < 1:
         parser.error("--save-raw-every must be positive")
+    if args.value_weight <= 0:
+        parser.error("--value-weight must be positive")
 
     return collection_steps
 
@@ -801,7 +811,11 @@ def make_trainer(
         train_steps_per_epoch=args.train_steps,
         nn=network,
         nn_state=network_state,
-        loss_fn=az_default_loss_fn,
+        loss_fn=(
+            az_default_loss_fn
+            if args.value_weight == 0.5
+            else partial(az_default_loss_fn, value_weight=args.value_weight)
+        ),
         optimizer=make_optimizer(
             args.lr,
             args.weight_decay,

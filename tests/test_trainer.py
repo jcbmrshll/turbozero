@@ -489,7 +489,7 @@ def test_config_records_the_loss_validators_and_injected_hyperparameters(env, tm
         "eps": 1e-8,
         "eps_root": 0.0,
     }
-    assert config["loss_fn"] == {"name": "az_default_loss_fn"}
+    assert config["loss_fn"] == {"name": "az_default_loss_fn", "value_weight": 0.5}
     assert config["validators"] == [{"name": "positions"}]
     assert (config["average_epochs"], config["grad_accum_steps"]) == (4.0, 2)
     assert (config["nn"], config["max_episode_steps"]) == ("MLP", 8)
