@@ -948,19 +948,15 @@ def printed(capsys):
     return logged
 
 
-class FakeValidator:
-    """Records the weights it scores, and scores them `top1` 1."""
+class FakeMeasure:
+    """Records the weights it measures, and measures them `top1` 1."""
 
-    def __init__(self, name="positions"):
-        self.name = name
+    def __init__(self):
         self.calls = []
 
     def __call__(self, params):
         self.calls.append(params)
         return {"top1": jnp.array(1.0)}
-
-    def get_config(self):
-        return {"name": self.name}
 
 
 @pytest.fixture
@@ -1029,17 +1025,17 @@ def of_kind(calls, kind):
     return [c for c in calls if c.kind == kind]
 
 
-def test_config_records_the_loss_validators_and_settings(env):
+def test_config_records_the_loss_and_settings(env):
     config = make_trainer(
         env,
-        validators=[FakeValidator()],
+        measure_every=3,
         grad_accum_steps=2,
         num_sampling_moves=4,
         random_move_prob=0.1,
     ).get_config()
 
     assert config["loss_fn"] == {"name": "alphazero_loss", "value_weight": 0.5}
-    assert config["validators"] == [{"name": "positions"}]
+    assert config["measure_every"] == 3
     assert config["grad_accum_steps"] == 2
     assert (config["nn"], config["max_episode_steps"]) == ("MLP", 8)
     assert config["memory_buffer_capacity"] == 8
@@ -1049,9 +1045,9 @@ def test_config_records_the_loss_validators_and_settings(env):
 # the training loop, with fake self-play and training
 
 
-def test_each_epoch_plays_trains_and_validates(env, fake_loop, capsys):
-    validator = FakeValidator()
-    trainer = make_trainer(env, validators=[validator], validate_every=2)
+def test_each_epoch_plays_trains_and_measures(env, fake_loop, capsys):
+    measure = FakeMeasure()
+    trainer = make_trainer(env, measure_fn=measure, measure_every=2)
     calls = fake_loop(trainer)
 
     trainer.train_loop(seed=0, num_epochs=3)
@@ -1061,22 +1057,22 @@ def test_each_epoch_plays_trains_and_validates(env, fake_loop, capsys):
         CYCLES,
         1,
     ] * 3
-    # validated every other epoch, logged by the names the validator returns
+    # measured every other epoch, logged by the names the measurement returns
     logged = printed(capsys)
     assert {e for e, m in logged.items() if "top1" in m} == {0, 2}
-    assert len(validator.calls) == 2
+    assert len(measure.calls) == 2
 
 
-def test_self_play_and_validation_use_the_networks_weights(env, fake_loop):
-    validator = FakeValidator()
-    trainer = make_trainer(env, validators=[validator])
+def test_self_play_and_the_measurement_use_the_networks_weights(env, fake_loop):
+    measure = FakeMeasure()
+    trainer = make_trainer(env, measure_fn=measure)
     calls = fake_loop(trainer)
 
     _, train_state = trainer.train_loop(seed=0, num_epochs=3)
 
     collects, trains = of_kind(calls, "collect"), of_kind(calls, "train")
-    # each epoch's validation scores the weights its self-play played
-    for c, params in zip(collects, validator.calls, strict=True):
+    # each epoch's measurement is of the weights its self-play played
+    for c, params in zip(collects, measure.calls, strict=True):
         assert params is c.params
     # each epoch plays the weights the last one trained
     assert leaves_equal(collects[0].params[0], initial_train_state(trainer).params)
@@ -1232,20 +1228,10 @@ def test_grad_accum_updates_batch_norm_statistics_once_per_step(env):
 # a real run
 
 
-class SumValidator:
-    """Scores weights by the sum of their first array."""
-
-    def __call__(self, params):
-        return {"weight_sum": jnp.sum(jax.tree.leaves(params)[0])}
-
-    def get_config(self):
-        return {"name": "sum"}
-
-
 @pytest.fixture(scope="module")
 def real_norm(env):
     """A Trainer with MCTS self-play on a network with BatchNorm, gradient accumulation, a data
-    transform and a validator."""
+    transform and a measurement: the sum of the first weight array."""
     network = eqx.nn.make_with_state(NormMLP)(
         2, env.num_actions, key=jax.random.PRNGKey(0)
     )
@@ -1260,7 +1246,7 @@ def real_norm(env):
         memory_buffer=EpisodeReplayBuffer(capacity=REAL_CAPACITY),
         data_transform_fns=[swap_actions],
         grad_accum_steps=2,
-        validators=[SumValidator()],
+        measure_fn=lambda params: {"weight_sum": jnp.sum(jax.tree.leaves(params)[0])},
     )
 
 

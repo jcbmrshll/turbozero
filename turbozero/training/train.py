@@ -3,7 +3,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any, Protocol
+from typing import Any
 
 import equinox as eqx
 import jax
@@ -26,16 +26,6 @@ from turbozero.types import (
     StepMetadata,
     TrainState,
 )
-
-
-class Validator(Protocol):
-    """Scores a network's weights on data training never sees (e.g.
-    `core.training.validation.ScoredPositionsValidator`): called with (parameters, network
-    state), it returns metrics by name. `get_config` describes it for the run's config."""
-
-    def __call__(self, params: Any) -> dict[str, jax.Array]: ...
-
-    def get_config(self) -> dict: ...
 
 
 @jax.tree_util.register_dataclass
@@ -120,8 +110,8 @@ class Trainer:
         moves_at_once: int = 32,
         nn_state: eqx.nn.State | None = None,
         grad_accum_steps: int = 1,
-        validators: Sequence[Validator] = (),
-        validate_every: int = 1,
+        measure_fn: Callable[[Any], dict[str, jax.Array]] | None = None,
+        measure_every: int = 1,
     ):
         """
         Args:
@@ -186,9 +176,11 @@ class Trainer:
                 activations at a time. It must divide `train_batch_size`. Micro-batch i takes
                 samples i, i + n, i + 2n, ... BatchNorm normalizes each micro-batch with its own
                 statistics, and its running statistics take the micro-batches' mean
-            validators: score the average each `validate_every` epochs, logged by the names
-                they return
-            validate_every: epochs between validations
+            measure_fn: (optional) measures the network every `measure_every` epochs, e.g.
+                by episodes against a fixed opponent: called with the (parameters, network
+                state) self-play played that epoch, it returns metrics by name, logged as
+                they're named
+            measure_every: epochs between measurements
         """
         self.env_step_fn = env_step_fn
         self.env_init_fn = env_init_fn
@@ -226,10 +218,9 @@ class Trainer:
         self.train_steps_per_epoch = train_steps_per_epoch
         assert grad_accum_steps >= 1 and train_batch_size % grad_accum_steps == 0
         self.grad_accum_steps = grad_accum_steps
-        # validation
-        self.validators = tuple(validators)
-        assert validate_every >= 1
-        self.validate_every = validate_every
+        self.measure_fn = measure_fn
+        assert measure_every >= 1
+        self.measure_every = measure_every
 
     def get_config(self) -> dict:
         """The trainer's configuration."""
@@ -268,8 +259,7 @@ class Trainer:
             "num_sampling_moves": self.num_sampling_moves,
             "random_move_prob": self.random_move_prob,
             "memory_buffer_capacity": self.memory_buffer.capacity,
-            "validators": [v.get_config() for v in self.validators],
-            "validate_every": self.validate_every,
+            "measure_every": self.measure_every,
         }
 
     # self-play
@@ -734,15 +724,8 @@ class Trainer:
                     "no training",
                     flush=True,
                 )
-            if self.validators and epoch % self.validate_every == 0:
-                self.log_metrics(
-                    {
-                        name: value
-                        for validator in self.validators
-                        for name, value in validator(params).items()
-                    },
-                    epoch,
-                )
-            # the epoch's wall time, self-play, training and validation
+            if self.measure_fn is not None and epoch % self.measure_every == 0:
+                self.log_metrics(self.measure_fn(params), epoch)
+            # the epoch's wall time, self-play, training and the measurement
             self.log_metrics({"epoch_seconds": time.perf_counter() - started}, epoch)
         return collection_state, train_state
