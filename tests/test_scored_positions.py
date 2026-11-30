@@ -254,13 +254,10 @@ class TableSearch(Evaluator):
         self.values = jnp.asarray(values, jnp.float32)
         self.noise = noise
 
-    def init(self, *args, **kwargs):
+    def init(self, template_embedding):
         return jnp.zeros((), jnp.float32)
 
-    def reset(self, state):
-        return state
-
-    def evaluate(self, key, eval_state, env_state, root_metadata, **kwargs):
+    def evaluate(self, key, eval_state, env_state, root_metadata, params, env_step_fn):
         target = self.targets[env_state] + self.noise * jax.random.uniform(
             key, self.targets.shape[1:]
         )
@@ -285,7 +282,7 @@ def search_positions(n, clusters=None):
     return ScoredPositions(observations, legal, scores, odd, clusters)
 
 
-def search_validator(evaluators, n=5, batch_size=2, clusters=None, constants=None):
+def search_validator(evaluators, n=5, batch_size=2, clusters=None):
     positions = search_positions(n, clusters)
     net, state = eqx.nn.make_with_state(Echo)()
     metadata = StepMetadata(
@@ -304,7 +301,6 @@ def search_validator(evaluators, n=5, batch_size=2, clusters=None, constants=Non
         nn=net,
         every=5,
         batch_size=batch_size,
-        constants=constants,
     )
     return validator, (eqx.filter(net, eqx.is_inexact_array), state)
 
@@ -314,9 +310,7 @@ def test_search_targets_are_scored_against_the_engine_and_each_other():
     # the small budget's target is all on the second action, the bigger one's on the best
     small = TableSearch(np.tile([0.0, 1.0, 0.0], (n, 1)), np.full(n, 0.5))
     big = TableSearch(np.tile([1.0, 0.0, 0.0], (n, 1)), np.full(n, 1.0))
-    validator, params = search_validator(
-        {"x1": small, "x2": big}, n=n, constants={"search_sims": 8}
-    )
+    validator, params = search_validator({"x1": small, "x2": big}, n=n)
 
     metrics = validator(params)
 
@@ -336,8 +330,6 @@ def test_search_targets_are_scored_against_the_engine_and_each_other():
     assert metrics["search_kl_x1_prior"] == pytest.approx(
         -np.log((1 - KL_FLOOR) / 3 + KL_FLOOR / 3), rel=1e-4
     )
-    # constants come back as they are
-    assert metrics["search_sims"] == 8
     assert validator.every == 5
     assert set(validator.get_config()["evaluators"]) == {"x1", "x2"}
 
