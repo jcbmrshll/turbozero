@@ -7,8 +7,6 @@ from scored_positions import (
     METRICS,
     ScoredPositions,
     ScoredPositionsValidator,
-    cluster_index,
-    clustered_means,
     scored_position_metrics,
 )
 
@@ -184,48 +182,3 @@ def test_the_validator_scores_weights_of_a_copy_computing_in_another_dtype():
 
     assert in_float32["engine_value_mse"] == exact["engine_value_mse"]
     assert in_bfloat16["engine_value_mse"] != exact["engine_value_mse"]
-
-
-def clustered_reference(d, clusters):
-    """The mean of `d` and its standard error, the positions of a cluster resampled together,
-    each negative id alone: sqrt(sum over clusters of (sum of d - mean)^2) / N."""
-    clusters = np.where(clusters < 0, clusters.max() + 1 + np.arange(len(d)), clusters)
-    _, clusters = np.unique(clusters, return_inverse=True)
-    sums = np.bincount(clusters, weights=d - d.mean())
-    return d.mean(), np.sqrt((sums**2).sum()) / len(d)
-
-
-def test_cluster_index_keeps_shared_ids_together_and_unknown_ones_apart():
-    ids = np.array([5, 5, -1, 7, -1, 5])
-    assert cluster_index(ids, 6).tolist() == [0, 0, 2, 1, 3, 0]
-    assert cluster_index(np.array([-1, -1]), 2).tolist() == [0, 1]
-    assert cluster_index(None, 3).tolist() == [0, 1, 2]
-
-
-def test_clustered_means_resample_whole_clusters():
-    rng = np.random.default_rng(0)
-    n = 40
-    values = rng.normal(size=(n, 2))
-    # clusters of unequal sizes, some positions alone, one column counting on only some
-    ids = rng.integers(-1, 6, size=n)
-    weights = np.ones((n, 2))
-    weights[:, 1] = rng.random(n) < 0.6
-    groups = np.stack([np.ones(n, bool), np.arange(n) % 3 == 0])
-
-    clusters = cluster_index(ids, n)
-    means, errors = clustered_means(
-        values, weights, groups, clusters, int(clusters.max()) + 1
-    )
-
-    for g, group in enumerate(groups):
-        for m in range(2):
-            keep = group & (weights[:, m] > 0)
-            mean, error = clustered_reference(values[keep, m], ids[keep])
-            assert means[g, m] == pytest.approx(mean, abs=1e-5)
-            assert errors[g, m] == pytest.approx(error, rel=1e-4)
-    # positions that move together widen the error past an independent-samples one
-    alike = np.repeat(np.arange(4), 10)
-    together = np.repeat(rng.normal(size=4), 10)[:, None]
-    _, clustered = clustered_means(together, np.ones((n, 1)), groups[:1], alike, 4)
-    _, alone = clustered_means(together, np.ones((n, 1)), groups[:1], np.arange(n), n)
-    assert clustered[0, 0] == pytest.approx(np.sqrt(10) * alone[0, 0], rel=1e-4)

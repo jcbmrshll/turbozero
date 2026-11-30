@@ -24,76 +24,12 @@ class ScoredPositions:
         scores: (N, A) each legal action's score from the engine for the player to move, higher
             better, e.g. the final margin it expects after the action; ignored where illegal
         groups: subsets to report metrics for besides all positions, by name: (N,) bool each
-        clusters: (optional) (N,) int, positions too alike to count as independent samples
-            (e.g. those of one game) share an id, and a standard error resamples them together
-            (see `clustered_means`); a negative id, or None for every position, puts a position
-            in a cluster of its own
     """
 
     observations: np.ndarray
     legal: np.ndarray
     scores: np.ndarray
     groups: dict[str, np.ndarray]
-    clusters: np.ndarray | None = None
-
-    def subset(self, keep: np.ndarray) -> "ScoredPositions":
-        """The positions `keep` (an index or a bool mask) selects."""
-        return ScoredPositions(
-            observations=self.observations[keep],
-            legal=self.legal[keep],
-            scores=self.scores[keep],
-            groups={name: group[keep] for name, group in self.groups.items()},
-            clusters=None if self.clusters is None else self.clusters[keep],
-        )
-
-
-def cluster_index(clusters: np.ndarray | None, n: int) -> np.ndarray:
-    """(n,) int32 each of `n` positions' cluster (see `ScoredPositions.clusters`) as 0..C-1,
-    C the number of clusters: positions sharing an id >= 0 together, every other alone."""
-    if clusters is None:
-        return np.arange(n, dtype=np.int32)
-    clusters = np.asarray(clusters)
-    known = clusters >= 0
-    index = np.empty(n, np.int32)
-    _, index[known] = np.unique(clusters[known], return_inverse=True)
-    start = index[known].max() + 1 if known.any() else 0
-    index[~known] = start + np.arange((~known).sum())
-    return index
-
-
-def clustered_means(
-    values: ArrayLike,
-    weights: ArrayLike,
-    groups: ArrayLike,
-    clusters: ArrayLike,
-    num_clusters: int,
-) -> tuple[jax.Array, jax.Array]:
-    """Each group's weighted mean of each column of `values`, and its standard error with the
-    positions of a cluster resampled together: sqrt(sum over clusters c of (sum over c's
-    positions of w (x - mean))^2) / sum of w. Positions of one cluster that move together widen
-    it, which an independent-samples error would miss. With `values` a per-position difference
-    (e.g. one search budget's metric minus another's on the same positions), the error of a
-    paired comparison.
-
-    Args:
-        values: (N, M) per-position values
-        weights: (N, M) each value's weight (0 leaves it out)
-        groups: (G, N) bool, which positions each group has
-        clusters: (N,) int, each position's cluster, 0..num_clusters-1 (see `cluster_index`)
-        num_clusters: how many clusters there are
-
-    Returns:
-        (means, standard errors), each (G, M); 0 for an empty group
-    """
-    values = jnp.asarray(values, jnp.float32)
-    w = jnp.asarray(groups, jnp.float32)[:, :, None] * jnp.asarray(weights, jnp.float32)
-    total = jnp.maximum(w.sum(1), 1e-9)
-    means = (w * values).sum(1) / total
-    deviations = w * (values - means[:, None])
-    sums = jax.ops.segment_sum(
-        jnp.moveaxis(deviations, 1, 0), jnp.asarray(clusters), num_clusters
-    )
-    return means, jnp.sqrt((sums**2).sum(0)) / total
 
 
 def scored_position_columns(
@@ -194,7 +130,7 @@ class ScoredPositionsValidator:
         """
         Args:
             positions: the positions and the engine's scores
-            nn: the network (an equinox module, see core.networks.utils.apply_nn); only its
+            nn: the network (an equinox module, see turbozero.networks.nn_utils.apply_nn); only its
                 structure is used, the weights it's scored with are passed in each call. They
                 may come from a copy of it that differs only in static settings, e.g. one
                 computing in bfloat16 where `nn` computes in float32: they're put in `nn`'s
