@@ -15,7 +15,6 @@ from turbozero.memory.replay_memory import (
 )
 from turbozero.memory.transform_utils import DataTransformFn
 from turbozero.pytree_utils import map_where, where_tree
-from turbozero.training.exploration import Exploration
 from turbozero.types import (
     EnvInitFn,
     EnvStepFn,
@@ -94,7 +93,8 @@ class Trainer:
         env_step_fn: EnvStepFn,
         env_init_fn: EnvInitFn,
         state_to_nn_input_fn: StateToNNInputFn,
-        exploration: Exploration | None = None,
+        num_sampling_moves: int | None = None,
+        random_move_prob: float = 0.0,
         episode_metrics_fn: Callable[[jax.Array], dict[str, jax.Array]] | None = None,
         data_transform_fns: Sequence[DataTransformFn] = (),
         advance_every: int | None = None,
@@ -114,9 +114,21 @@ class Trainer:
             env_init_fn: key -> (env_state, metadata)
             state_to_nn_input_fn: an environment state as the network's input,
                 stored in the replay buffer
-            exploration: (optional) chooses the move self-play plays from the
-                search's output (see `Exploration`). The search's policy stays
-                the training target
+            num_sampling_moves: (optional) play the evaluator's move for the
+                first `num_sampling_moves` moves of an episode, then the action
+                with the highest policy weight (ties broken at random). With
+                MCTS at temperature 1 this is AlphaZero's schedule (30 moves in
+                its pseudocode): sample in proportion to visit counts early,
+                play the most-visited move after. None (the default) plays the
+                evaluator's move throughout
+            random_move_prob: the probability of playing a uniformly random
+                legal move instead, on every move: epsilon-greedy exploration,
+                which AlphaZero doesn't use. It keeps self-play visiting
+                positions a sharpened policy never reaches on its own, at the
+                cost of value targets that partly reflect the random moves.
+                Neither setting changes the policy target, which stays the
+                evaluator's `policy_weights`: only the positions self-play
+                reaches
             episode_metrics_fn: (optional) metrics of an episode from its final
                 rewards (one per player), e.g. `lambda rewards: {"draw":
                 (rewards == 0).all()}`, logged each epoch as `episode_<name>`,
@@ -157,7 +169,8 @@ class Trainer:
         self.advance_every = advance_every
         assert moves_at_once >= 1
         self.moves_at_once = moves_at_once
-        self.exploration = exploration
+        self.num_sampling_moves = num_sampling_moves
+        self.random_move_prob = random_move_prob
         self.episode_metrics_fn = episode_metrics_fn
 
     def move_keys(self, key: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -197,14 +210,26 @@ class Trainer:
             self.env_step_fn,
         )
         search_value = evaluator.get_value(output.eval_state)
-        if self.exploration is not None:
+        if self.num_sampling_moves is not None or self.random_move_prob > 0:
             choose_key, key = jax.random.split(key)
-            output = replace(
-                output,
-                action=self.exploration.choose_action(
-                    choose_key, output, state.metadata
-                ),
-            )
+            greedy_key, random_key, explore_key = jax.random.split(choose_key, 3)
+            mask = state.metadata.action_mask
+            action = output.action
+            if self.num_sampling_moves is not None:
+                weights = jnp.where(mask, output.policy_weights, -jnp.inf)
+                best = mask & (weights == weights.max())
+                greedy = jax.random.choice(
+                    greedy_key, mask.shape[-1], p=best / best.sum()
+                )
+                sampling = state.metadata.step < self.num_sampling_moves
+                action = jnp.where(sampling, action, greedy)
+            if self.random_move_prob > 0:
+                random_action = jax.random.choice(
+                    random_key, mask.shape[-1], p=mask / mask.sum()
+                )
+                explore = jax.random.uniform(explore_key) < self.random_move_prob
+                action = jnp.where(explore, random_action, action)
+            output = replace(output, action=action)
         new_env_state, new_metadata = self.env_step_fn(state.env_state, output.action)
         terminated = new_metadata.terminated
         # `step` counts the steps taken so far: this is the episode's

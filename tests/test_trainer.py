@@ -22,7 +22,6 @@ from turbozero.evaluators.leaf_eval import make_nn_leaf_eval_fn
 from turbozero.evaluators.mcts.action_selection import PUCTSelector
 from turbozero.evaluators.mcts.mcts import MCTS
 from turbozero.memory.replay_memory import EpisodeReplayBuffer
-from turbozero.training.exploration import Exploration
 from turbozero.training.train import CollectionStats, Trainer
 
 # self-play steps per epoch: more than a game of the test environment's 3 moves, so that the
@@ -316,7 +315,7 @@ class MoveRecorder(Evaluator):
         return jnp.array(0.0)
 
 
-def test_self_play_plays_the_explorations_move_and_stores_the_evaluators_policy(
+def test_self_play_plays_the_random_move_and_stores_the_evaluators_policy(
     ttt,
 ):
     collect = Collector(
@@ -329,13 +328,13 @@ def test_self_play_plays_the_explorations_move_and_stores_the_evaluators_policy(
             env_step_fn=ttt.step_fn,
             env_init_fn=lambda key: ttt.init_fn(0),
             state_to_nn_input_fn=lambda state: state.board,
-            exploration=Exploration(random_move_prob=1.0),
+            random_move_prob=1.0,
         )
     )
 
     state = collect(num_steps=1)
 
-    # the move played is the exploration's, not the first legal one the evaluator played
+    # the move played is the random one, not the first legal one the evaluator played
     (played,) = np.flatnonzero(state.env_state.board[0])
     assert played != 0
     # the evaluator follows the move played (e.g. to its subtree), not its own
@@ -352,12 +351,118 @@ def test_self_play_stores_the_evaluators_policy_not_the_move_played(fixed_length
         env,
         TaggedEvaluator(0.0),
         max_episode_steps=4,
-        exploration=Exploration(random_move_prob=1.0),
+        random_move_prob=1.0,
     )
 
     buffer = collect(num_steps=4).buffer_state.buffer
 
     np.testing.assert_array_equal(buffer.policy_weights[0, :4], [[1, 0, 0]] * 4)
+
+
+class FixedOutput(Evaluator):
+    """Plays `action`, with policy weights `weights`, whatever the position."""
+
+    def __init__(self, action, weights):
+        super().__init__(discount=-1.0)
+        self.action = action
+        self.weights = weights
+
+    def init(self, template_embedding):
+        return jnp.zeros(())
+
+    def evaluate(self, key, eval_state, env_state, root_metadata, params, env_step_fn):
+        return EvalOutput(
+            eval_state=eval_state,
+            action=jnp.array(self.action),
+            policy_weights=jnp.asarray(self.weights, dtype=jnp.float32),
+        )
+
+    def get_value(self, state):
+        return jnp.array(0.0)
+
+
+def played(fixed_length_env, action, weights, mask, step=0, num_samples=4000, **kwargs):
+    """The moves self-play plays, across `num_samples` move keys, after an evaluator that
+    plays `action` with policy weights `weights`, in a position whose legal actions are
+    `mask` after `step` moves."""
+    env = fixed_length_env(length=100, num_actions=len(mask), action_mask=mask)
+    trainer = make_trainer(
+        env, evaluator=FixedOutput(action, weights), batch_size=1, **kwargs
+    )
+    state = jax.tree.map(
+        lambda x: x[0], trainer.init_collection_state(jax.random.PRNGKey(0))
+    )
+    state = replace(
+        state,
+        metadata=replace(state.metadata, step=jnp.array(step, dtype=jnp.int32)),
+        search_cycles=jnp.array(1, dtype=jnp.int32),
+    )
+
+    def play(key):
+        _, (_, action, _) = trainer.play_moves(replace(state, move_key=key), None)
+        return action
+
+    keys = jax.random.split(jax.random.PRNGKey(0), num_samples)
+    return np.asarray(jax.jit(jax.vmap(play))(keys))
+
+
+def test_self_play_plays_the_evaluators_move_by_default(fixed_length_env):
+    actions = played(fixed_length_env, 2, [0.1, 0.6, 0.3], [1, 1, 1], step=50)
+
+    assert (actions == 2).all()
+
+
+def test_random_move_prob_one_plays_uniformly_random_legal_moves(fixed_length_env):
+    mask = [True, False, True, False, False, True]
+
+    actions = played(
+        fixed_length_env, 0, [1.0, 0, 0, 0, 0, 0], mask, random_move_prob=1.0
+    )
+
+    counts = np.bincount(actions, minlength=len(mask))
+    assert (counts[~np.array(mask)] == 0).all()
+    np.testing.assert_allclose(counts[np.array(mask)] / len(actions), 1 / 3, atol=0.03)
+
+
+def test_random_move_prob_replaces_that_fraction_of_moves(fixed_length_env):
+    # 4 legal moves: a random move differs from the evaluator's 3/4 of the time
+    actions = played(
+        fixed_length_env, 1, [0.0, 1.0, 0.0, 0.0], [1, 1, 1, 1], random_move_prob=0.2
+    )
+
+    assert (actions != 1).mean() == pytest.approx(0.2 * 3 / 4, abs=0.03)
+
+
+@pytest.mark.parametrize("step, expected", [(0, 0), (2, 0), (3, 1), (10, 1)])
+def test_num_sampling_moves_plays_the_evaluators_move_then_the_best(
+    fixed_length_env, step, expected
+):
+    # the evaluator sampled move 0, but move 1 has the most weight
+    actions = played(
+        fixed_length_env,
+        0,
+        [0.2, 0.5, 0.3],
+        [1, 1, 1],
+        step=step,
+        num_sampling_moves=3,
+    )
+
+    assert (actions == expected).all()
+
+
+def test_greedy_moves_break_ties_at_random_among_legal_moves(fixed_length_env):
+    # move 3 has the most weight but is illegal; moves 0 and 2 tie
+    actions = played(
+        fixed_length_env,
+        1,
+        [0.4, 0.1, 0.4, 0.9],
+        [1, 1, 1, 0],
+        step=5,
+        num_sampling_moves=0,
+    )
+
+    assert set(actions.tolist()) == {0, 2}
+    assert (actions == 0).mean() == pytest.approx(0.5, abs=0.05)
 
 
 def sampleable(buffer_state):
