@@ -1,16 +1,14 @@
 import inspect
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import numpy as np
 import optax
-from seaglass.client import to_number
 
 from turbozero.evaluators.evaluator import Evaluator
 from turbozero.evaluators.mcts.mcts import MCTS
@@ -30,18 +28,10 @@ from turbozero.types import (
     TrainState,
 )
 
-if TYPE_CHECKING:
-    # only a type: the trainer logs to whatever it's given
-    from seaglass import Monitor
-
-
 class Validator(Protocol):
     """Scores a network's weights on data training never sees (e.g.
     `core.training.validation.ScoredPositionsValidator`): called with (parameters, network
-    state), it returns metrics by name. `get_config` describes it for the run's config.
-
-    One with an `every` attribute runs every that many epochs, rather than the `Trainer`'s
-    `validate_every` (e.g. a costly one, see `core.training.validation.SearchTargetValidator`)."""
+    state), it returns metrics by name. `get_config` describes it for the run's config."""
 
     def __call__(self, params: Any) -> dict[str, jax.Array]: ...
 
@@ -96,70 +86,6 @@ class CollectionStats:
             moves=jnp.copy(state.moves),
             episode_metrics={k: jnp.copy(v) for k, v in state.episode_metrics.items()},
         )
-
-
-@jax.tree_util.register_dataclass
-@dataclass(frozen=True)
-class TrainLoopOutput:
-    """The training loop's state, as `Trainer.train_loop` returns it and `Trainer.save_state`
-    saves it.
-
-    Attributes:
-        collection_state: self-play's state, with the replay buffer
-        train_state: the network's weights, network state and optimizer state
-        average: the network's weight average (see `Trainer`'s `average_epochs`), the weights
-            self-play played the last epoch with
-        averaged: the epochs in the average
-        cur_epoch: epochs done
-        key: the loop's rng, for the next epoch: a run continued from this state goes on as if
-            it hadn't stopped
-    """
-
-    collection_state: CollectionState
-    train_state: TrainState
-    average: Any
-    key: jax.Array
-    averaged: int = field(default=0, metadata={"static": True})
-    cur_epoch: int = field(default=0, metadata={"static": True})
-
-
-def _flatten(config: dict, prefix: str = "") -> dict:
-    """`config` with its nested dicts' entries in its own, named by their path, e.g. `args.lr`."""
-    flat = {}
-    for k, v in config.items():
-        if isinstance(v, dict) and v:
-            flat.update(_flatten(v, f"{prefix}{k}."))
-        else:
-            flat[f"{prefix}{k}"] = v
-    return flat
-
-
-def _to_config(x: Any) -> Any:
-    """Array `x` as a JSON value, its floats the shortest decimals that round-trip at their precision
-    (a float32 0.9 is 0.9, not 0.8999999761581421)."""
-    x = np.asarray(x)
-    if x.dtype.kind != "f":
-        return x.tolist()
-    shortest = [float(str(v)) for v in x.reshape(-1)]
-    return np.array(shortest).reshape(x.shape).tolist()
-
-
-def _to_host(x: Any) -> np.ndarray:
-    """`x` as a numpy array, through a temporary array on the CPU device if there is one: for an
-    accelerator's array, `np.asarray` would keep the host copy on it, for as long as it lives."""
-    if not isinstance(x, jax.Array):
-        return np.asarray(x)
-    try:
-        cpu = jax.devices("cpu")[0]
-    except RuntimeError:
-        return np.asarray(x)
-    return np.asarray(jax.device_put(x, cpu))
-
-
-def _to_device(x: Any) -> jax.Array:
-    """A new device array holding `x`, sharing memory with nothing else, so that it can be
-    donated (see `Trainer.collect_steps`)."""
-    return jnp.array(x, copy=True)
 
 
 def reduce_step_metrics(metrics: dict) -> dict:
@@ -233,8 +159,6 @@ class Trainer:
         grad_accum_steps: int = 1,
         validators: Sequence[Validator] = (),
         validate_every: int = 1,
-        monitor: "Monitor | None" = None,
-        extra_config: dict | None = None,
     ):
         """
         Args:
@@ -258,10 +182,7 @@ class Trainer:
             nn: the network (an equinox module, see core.networks.utils.apply_nn); training
                 starts from its parameters
             loss_fn: training's loss (see core.training.loss_fns)
-            optimizer: an optax optimizer. Wrapped in `optax.inject_hyperparams`, its
-                hyperparameters are recorded with the run, and a run continued, branched or
-                forked from a saved state trains with this trainer's, not the state's (see
-                `with_hyperparams`): e.g. a branch at a lower learning rate
+            optimizer: an optax optimizer
             num_sampling_moves: (optional) play the evaluator's move for the
                 first `num_sampling_moves` moves of an episode, then the action
                 with the highest policy weight (ties broken at random). With
@@ -305,10 +226,6 @@ class Trainer:
             validators: score the average each `validate_every` epochs, logged by the names
                 they return
             validate_every: epochs between validations
-            monitor: (optional) `seaglass.Monitor` to log metrics to, e.g.
-                `core.monitoring.Monitor`; a run is created on the first `train_loop`, and later
-                calls (e.g. continuing from `initial_state`) keep logging to it
-            extra_config: (optional) extra config to record with the monitor's run
         """
         self.env_step_fn = env_step_fn
         self.env_init_fn = env_init_fn
@@ -342,10 +259,6 @@ class Trainer:
         self.nn_state = nn_state
         self.loss_fn = loss_fn
         self.optimizer = optimizer
-        init_opt_state = jax.jit(optimizer.init)(eqx.filter(nn, eqx.is_inexact_array))
-        # the injected hyperparameters, which a run from a saved state takes (see
-        # `with_fixed_hyperparams`), and the config records
-        self.hyperparams = injected_hyperparams(init_opt_state)
         self.train_batch_size = train_batch_size
         self.train_steps_per_epoch = train_steps_per_epoch
         if grad_accum_steps < 1 or train_batch_size % grad_accum_steps:
@@ -360,9 +273,6 @@ class Trainer:
         if validate_every < 1:
             raise ValueError(f"validate_every must be positive, got {validate_every}")
         self.validate_every = validate_every
-        # monitor
-        self.monitor = monitor
-        self.extra_config = extra_config if extra_config is not None else {}
 
     def init_train_state(self) -> TrainState:
         """The training state from `nn` and `nn_state`, with a new optimizer state."""
@@ -375,7 +285,7 @@ class Trainer:
         )
 
     def get_config(self) -> dict:
-        """The trainer's configuration, recorded with the monitor's run and saved states."""
+        """The trainer's configuration."""
         return {
             "batch_size": self.batch_size,
             "train_batch_size": self.train_batch_size,
@@ -390,28 +300,15 @@ class Trainer:
                 for x in jax.tree.leaves(eqx.filter(self.nn, eqx.is_inexact_array))
             ),
             "loss_fn": describe_fn(self.loss_fn),
-            "optimizer": {k: _to_config(v) for k, v in self.hyperparams.items()}
-            or None,
             "data_transforms": len(self.transform_fns),
-            "average_epochs": self.average_epochs,
-            "average_warmup": self.average_warmup,
-            "average_norm_batches": self.average_norm_batches,
-            "holdout_envs": self.holdout_envs,
-            "holdout_positions": self.holdout_positions,
             "evaluator": self.evaluator.__class__.__name__,
             "evaluator_config": self.evaluator.get_config(),
             "exploration": self.exploration.get_config()
             if self.exploration is not None
             else None,
-            "endgame_solve": self.endgame_solve.get_config()
-            if self.endgame_solve is not None
-            else None,
             "memory_buffer": self.memory_buffer.get_config(),
             "validators": [v.get_config() for v in self.validators],
             "validate_every": self.validate_every,
-            "data_positions": self.data_positions,
-            "data_pairs": self.data_pairs,
-            "position_groups": list(self.position_groups),
         }
 
     # self-play
@@ -674,7 +571,7 @@ class Trainer:
     ) -> tuple[TrainState, dict]:
         """One optimizer step on `batch`, in micro-batches of `micro_batch_size` samples (see
         `grad_accum_steps`). Returns the new state, and the loss function's metrics with
-        `loss`, `grad_norm`, `weight_norm` and `update_ratio` (see `update_size_metrics`)."""
+        `loss` and `grad_norm`."""
         nn = eqx.combine(ts.params, self.nn_static)
         grad_fn = eqx.filter_value_and_grad(self.loss_fn, has_aux=True)
         num_micro = jax.tree.leaves(batch)[0].shape[0] // self.micro_batch_size
@@ -687,7 +584,6 @@ class Trainer:
         updates, opt_state = self.optimizer.update(grads, ts.opt_state, ts.params)
         metrics = {
             **metrics,
-            **update_size_metrics(ts.params, updates),
             "loss": loss,
             "grad_norm": optax.tree.norm(grads).astype(jnp.float32),
         }
@@ -777,64 +673,23 @@ class Trainer:
 
     def training_mask(self, buffer_state: ReplayBufferState) -> jax.Array:
         """The replay buffer entries training samples: those the buffer can sample (see
-        `EpisodeReplayBuffer.sample_mask`), of the environments whose games aren't held out (see
-        `holdout_envs`)."""
-        return self.memory_buffer.sample_mask(buffer_state) & self.trained_envs[:, None]
+        `EpisodeReplayBuffer.sample_mask`)."""
+        return self.memory_buffer.sample_mask(buffer_state)
 
     def can_train(self, buffer_state: ReplayBufferState) -> bool:
         """Whether training can sample a batch (see `training_mask`), on the host."""
         return int(self.training_mask(buffer_state).sum()) >= self.train_batch_size
 
-    def resize_replay_buffer(
-        self, state: CollectionState, capacity: int
-    ) -> CollectionState:
-        """A collection state's replay buffer at another capacity, between epochs: each
-        environment keeps its newest entries, as many as fit (see
-        `EpisodeReplayBuffer.resized`). Games in progress carry on, entries and all, and so do
-        games waiting for exact solves. Done on the host: it takes about the host memory of the
-        old buffer and the new one."""
-        if capacity < 1:
-            raise ValueError(f"capacity must be positive, got {capacity}")
-        # with exact endgame labels, which waiting game each entry is: + 1, for the places left
-        # empty to be none (-1)
-        entry_games = (
-            [_to_host(state.pending.entry_solve) + 1]
-            if state.pending is not None
-            else []
-        )
-        buffer_state, entry_games = EpisodeReplayBuffer(capacity).resized(
-            jax.tree.map(_to_host, state.buffer_state), *entry_games
-        )
-        resized = replace(state, buffer_state=jax.tree.map(_to_device, buffer_state))
-        if state.pending is not None:
-            resized = replace(
-                resized,
-                pending=replace(
-                    state.pending, entry_solve=_to_device(entry_games[0] - 1)
-                ),
-            )
-        return resized
-
     # logging
 
     def log_metrics(self, metrics: dict, epoch: int):
-        """Logs metrics to the console and the monitor."""
+        """Logs metrics to the console."""
         metrics_str = {
             k: f"{number:.4f}"
             for k, v in metrics.items()
             if (number := to_number(v)) is not None
         }
         print(f"Epoch {epoch}: {metrics_str}")
-        if self.monitor is not None:
-            self.monitor.log(epoch, metrics)
-
-    def set_activity(self, text: str | None, echo: bool = False) -> None:
-        """Tells the monitor what the training loop is doing now, so the run's page can show
-        what a slow step is busy with; with `echo`, prints it too."""
-        if echo and text is not None:
-            print(text, flush=True)
-        if self.monitor is not None:
-            self.monitor.activity(text)
 
     def init_collection_state(self, key: jax.Array) -> CollectionState:
         """Starts every environment's first episode, with an empty replay
@@ -887,255 +742,86 @@ class Trainer:
         self,
         seed: int,
         num_epochs: int,
-        initial_state: TrainLoopOutput | None = None,
-        fork_from: str | None = None,
-        fork_replay_buffer: bool = True,
-    ) -> TrainLoopOutput:
-        """Runs the training loop until `num_epochs` epochs are done, counting those of a run
-        continued from `initial_state`. Each epoch (see `Trainer`):
+    ) -> tuple[CollectionState, TrainState]:
+        """Runs the training loop for `num_epochs` epochs. Each epoch (see `Trainer`):
 
-        1. the weight average moves toward the network's weights, and gets its own network
-           state (see `average_norm_state`)
-        2. self-play plays with it (see `collect_steps`)
-        3. with `endgame_solve`, the solves of the positions waiting at the end of the last
-           epoch's self-play, which ran on a host thread meanwhile, are waited for and
-           labelled, and this epoch's start. While the buffer can't sample a batch (a new
-           run's first epoch, whose games nearly all stopped for solves), those are waited
-           for too
-        4. self-play's metrics are logged (see `collection_metrics`, `solve_summary`,
-           `data_metrics`)
-        5. the network trains `train_steps_per_epoch` steps, if the buffer can sample a batch,
+        1. self-play plays with the network (see `collect_steps`)
+        2. self-play's metrics are logged (see `collection_metrics`)
+        3. the network trains `train_steps_per_epoch` steps, if the buffer can sample a batch,
            and their metrics are logged
-        6. with `holdout_envs`, the average's memorization metrics are logged (see
-           `holdout_metrics`)
-        7. every `validate_every` epochs (or a validator's own `every`), the average's
-           validation metrics are logged
-        8. the average's weights are saved (see `save_weights_every`), then the whole state
-           (see `save_state_every`, `save_state_at`), and `epoch_seconds`, the epoch's wall
-           time, is logged. With `save_raw_every`, the network's own weights are saved as the
-           epoch starts
-
-        A network whose optimizer state comes from a saved state trains with this trainer's
-        injected hyperparameters (see `with_fixed_hyperparams`).
+        4. every `validate_every` epochs, the network's validation metrics are logged
+        5. `epoch_seconds`, the epoch's wall time, is logged
 
         Args:
-            seed: rng seed of a new run (unused with `initial_state`, whose rng goes on)
-            num_epochs: epochs to run to, counting those done before
-            initial_state: (optional) a state to continue, from `resume` or `branch`. Its
-                collection state is donated to self-play, so it can't be used afterwards
-            fork_from: (optional) a saved state, or a directory to take the newest from, to
-                fork a new run from (see `fork`). Not with `initial_state`
-            fork_replay_buffer: with `fork_from`, start with its replay buffer (default), or an
-                empty one
+            seed: rng seed of the run
+            num_epochs: epochs to run
 
         Returns:
-            TrainLoopOutput: the state, to continue the run from
+            the collection state and the train state
         """
-        if initial_state is not None and fork_from is not None:
-            raise ValueError("pass initial_state or fork_from, not both")
         key = jax.random.PRNGKey(seed)
-        if initial_state is not None:
-            state = initial_state
-        elif fork_from is not None:
-            fork_from = latest_state_path(fork_from)
-            self.set_activity(f"loading {fork_from}", echo=True)
-            state = self.fork(fork_from, key, fork_replay_buffer)
-        else:
-            self.parent = None
-            init_key, key = jax.random.split(key)
-            train_state = self.init_train_state()
-            state = TrainLoopOutput(
-                collection_state=self.init_collection_state(init_key),
-                train_state=train_state,
-                average=jax.tree.map(jnp.copy, train_state.params),
-                key=key,
-            )
-        if self.monitor is not None:
-            self.monitor.start(
-                config={
-                    **self.get_config(),
-                    "run": {"seed": seed, "num_epochs": num_epochs},
-                    **({"parent": self.parent} if self.parent is not None else {}),
-                    **self.extra_config,
-                },
-                # the last epoch
-                total=num_epochs - 1,
-            )
-        try:
-            output = self._train_loop(state, num_epochs)
-        except BaseException as e:
-            if self.monitor is not None:
-                self.monitor.finish(
-                    "stopped" if isinstance(e, KeyboardInterrupt) else "crashed"
-                )
-            raise
-        if self.monitor is not None:
-            self.monitor.finish()
-        return output
-
-    def _train_loop(self, state: TrainLoopOutput, num_epochs: int) -> TrainLoopOutput:
-        collection_state = state.collection_state
-        train_state = self.with_fixed_hyperparams(state.train_state)
-        average, averaged = state.average, state.averaged
-        key, cur_epoch = state.key, state.cur_epoch
-        # exact endgame labels' solver, on a thread of its own, and the solve in progress: of
-        # the positions waiting at the end of the last self-play, for after the next
-        solver = ThreadPoolExecutor(1) if self.endgame_solve is not None else None
-        solving = None
-        if solver is not None:
-            assert collection_state.pending is not None
-            solving = solver.submit(
-                self.solve_waiting, jax.tree.map(np.asarray, collection_state.pending)
-            )
-        try:
-            while cur_epoch < num_epochs:
-                started = time.perf_counter()
-                if (
-                    self.save_raw_every is not None
-                    and cur_epoch % self.save_raw_every == 0
-                ):
-                    self.save_weights(
-                        (train_state.params, train_state.nn_state),
-                        cur_epoch,
-                        self.raw_dir,
-                    )
-                # 1. the weight average, with its own network state
-                share = average_share(
-                    averaged, self.average_epochs, self.average_warmup
-                )
-                average = _move_average(average, train_state.params, jnp.float32(share))
-                averaged += 1
-                average_state = self.average_norm_state(
-                    jax.random.fold_in(key, AVERAGE_NORM_SALT),
-                    collection_state.buffer_state,
-                    average,
-                )
-                params = (
-                    average,
-                    train_state.nn_state if average_state is None else average_state,
-                )
-                # 2. self-play, with the average
-                self.set_activity(f"epoch {cur_epoch}: self-play")
-                before = CollectionStats.of(collection_state)
-                collect_key, key = jax.random.split(key)
-                collection_state = self.collect_steps(
-                    jax.random.split(collect_key, self.batch_size),
-                    collection_state,
-                    params,
-                    self.collection_steps_per_epoch,
-                )
-                # 3. the last epoch's exact solves
-                solve_metrics: dict[str, jax.Array] = {}
-                if solver is not None and solving is not None:
-                    self.set_activity(f"epoch {cur_epoch}: waiting for solves")
-                    solved = [solving.result()]
-                    collection_state = self.label_solved_games(
-                        collection_state, solved[0]
-                    )
-                    assert collection_state.pending is not None
-                    solving = solver.submit(
-                        self.solve_waiting,
-                        jax.tree.map(np.asarray, collection_state.pending),
-                    )
-                    if not self.can_train(collection_state.buffer_state):
-                        self.set_activity(f"epoch {cur_epoch}: solving")
-                        solved.append(solving.result())
-                        collection_state = self.label_solved_games(
-                            collection_state, solved[-1]
-                        )
-                        assert collection_state.pending is not None
-                        solving = solver.submit(
-                            self.solve_waiting,
-                            jax.tree.map(np.asarray, collection_state.pending),
-                        )
-                    solve_metrics = solve_summary(solved)
-                # 4. self-play's metrics
-                data_key, key = jax.random.split(key)
-                self.log_metrics(
-                    {
-                        **self.collection_metrics(before, collection_state),
-                        **solve_metrics,
-                        **self.data_metrics(
-                            data_key, before, collection_state.buffer_state, params
-                        ),
-                    },
-                    cur_epoch,
-                )
-                # 5. training
-                if self.train_steps_per_epoch and self.can_train(
-                    collection_state.buffer_state
-                ):
-                    self.set_activity(f"epoch {cur_epoch}: training")
-                    train_key, key = jax.random.split(key)
-                    train_state, train_metrics = self.train_epoch(
-                        train_key,
-                        collection_state.buffer_state,
-                        train_state,
-                        self.train_steps_per_epoch,
-                    )
-                    self.log_metrics(train_metrics, cur_epoch)
-                elif self.train_steps_per_epoch:
-                    print(
-                        f"epoch {cur_epoch}: the replay buffer can't sample a batch yet, "
-                        "no training",
-                        flush=True,
-                    )
-                # 6. memorization
-                if self.holdout_envs:
-                    holdout_key, key = jax.random.split(key)
-                    holdout = self.holdout_metrics(
-                        holdout_key, collection_state.buffer_state, params
-                    )
-                    if holdout:
-                        self.log_metrics(holdout, cur_epoch)
-                # 7. validation, of the average
-                due = [
-                    validator
-                    for validator in self.validators
-                    if cur_epoch % getattr(validator, "every", self.validate_every) == 0
-                ]
-                if due:
-                    self.set_activity(f"epoch {cur_epoch}: validation")
-                    validation = {
-                        name: value
-                        for validator in due
-                        for name, value in validator(params).items()
-                    }
-                    self.log_metrics(validation, cur_epoch)
-                # 8. saves
-                if (
-                    self.save_weights_every is not None
-                    and cur_epoch % self.save_weights_every == 0
-                ):
-                    self.set_activity(f"epoch {cur_epoch}: saving weights")
-                    self.save_weights(params, cur_epoch)
-                cur_epoch += 1
-                if self.should_save_state(cur_epoch):
-                    self.set_activity(
-                        f"epoch {cur_epoch - 1}: saving the training state"
-                    )
-                    self.save_state(
-                        TrainLoopOutput(
-                            collection_state=collection_state,
-                            train_state=train_state,
-                            average=average,
-                            key=key,
-                            averaged=averaged,
-                            cur_epoch=cur_epoch,
-                        )
-                    )
-                # the epoch's wall time, self-play, solves, training, probes and saves
-                self.log_metrics(
-                    {"epoch_seconds": time.perf_counter() - started}, cur_epoch - 1
-                )
-        finally:
-            if solver is not None:
-                solver.shutdown(wait=False, cancel_futures=True)
-        return TrainLoopOutput(
-            collection_state=collection_state,
-            train_state=train_state,
-            average=average,
-            key=key,
-            averaged=averaged,
-            cur_epoch=cur_epoch,
+        init_key, key = jax.random.split(key)
+        return self._train_loop(
+            self.init_collection_state(init_key),
+            self.init_train_state(),
+            key,
+            num_epochs,
         )
+
+    def _train_loop(
+        self,
+        collection_state: CollectionState,
+        train_state: TrainState,
+        key: jax.Array,
+        num_epochs: int,
+    ) -> tuple[CollectionState, TrainState]:
+        cur_epoch = 0
+        while cur_epoch < num_epochs:
+            started = time.perf_counter()
+            params = (train_state.params, train_state.nn_state)
+            # 1. self-play
+            before = CollectionStats.of(collection_state)
+            collect_key, key = jax.random.split(key)
+            collection_state = self.collect_steps(
+                jax.random.split(collect_key, self.batch_size),
+                collection_state,
+                params,
+                self.collection_steps_per_epoch,
+            )
+            # 2. self-play's metrics
+            self.log_metrics(
+                self.collection_metrics(before, collection_state),
+                cur_epoch,
+            )
+            # 3. training
+            if self.train_steps_per_epoch and self.can_train(
+                collection_state.buffer_state
+            ):
+                train_key, key = jax.random.split(key)
+                train_state, train_metrics = self.train_epoch(
+                    train_key,
+                    collection_state.buffer_state,
+                    train_state,
+                    self.train_steps_per_epoch,
+                )
+                self.log_metrics(train_metrics, cur_epoch)
+            elif self.train_steps_per_epoch:
+                print(
+                    f"epoch {cur_epoch}: the replay buffer can't sample a batch yet, "
+                    "no training",
+                    flush=True,
+                )
+            # 4. validation
+            if self.validators and cur_epoch % self.validate_every == 0:
+                validation = {
+                    name: value
+                    for validator in self.validators
+                    for name, value in validator(params).items()
+                }
+                self.log_metrics(validation, cur_epoch)
+            cur_epoch += 1
+            # the epoch's wall time, self-play, training and validation
+            self.log_metrics(
+                {"epoch_seconds": time.perf_counter() - started}, cur_epoch - 1
+            )
+        return collection_state, train_state

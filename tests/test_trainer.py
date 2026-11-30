@@ -1067,28 +1067,6 @@ def test_grad_accum_must_divide_the_batch(env, tmp_path, grad_accum_steps):
         make_trainer(env, tmp_path, grad_accum_steps=grad_accum_steps)
 
 
-@pytest.mark.parametrize(
-    "kwargs, match",
-    [
-        ({"average_epochs": 0.5}, "average_epochs"),
-        ({"average_warmup": 0}, "average_warmup"),
-        ({"average_norm_batches": -1}, "average_norm_batches"),
-        ({"validate_every": 0}, "validate_every"),
-        ({"save_weights_every": 0}, "save intervals"),
-        ({"save_state_every": 0}, "save intervals"),
-        ({"save_raw_every": 0}, "save intervals"),
-        ({"advance_every": 0}, "advance_every"),
-        ({"moves_at_once": 0}, "moves_at_once"),
-        ({"holdout_envs": 2, "holdout_positions": 4}, "holdout_envs"),
-        ({"holdout_envs": 1, "holdout_positions": 3}, "holdout_positions"),
-        ({"holdout_envs": 1, "holdout_positions": 0}, "holdout_positions"),
-    ],
-)
-def test_bad_settings_are_refused(env, tmp_path, kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        make_trainer(env, tmp_path, **kwargs)
-
-
 def test_config_records_the_loss_validators_and_injected_hyperparameters(env, tmp_path):
     config = make_trainer(
         env,
@@ -1439,19 +1417,6 @@ def test_a_real_run_trains_and_reports_its_metrics(real_run):
             "epoch_seconds",
         }
     assert real_run.weights == [0, 1, 2, 3] and real_run.states == [2]
-
-
-def test_runs_describe_every_metric_a_real_run_logs(real_run):
-    logged = {name for metrics in real_run.logged.values() for name in metrics}
-    undescribed = {
-        name
-        for name in logged
-        if not any(
-            fnmatch.fnmatchcase(name, p) and "description" in d
-            for p, d in DECLARED.items()
-        )
-    }
-    assert not undescribed
 
 
 def test_train_loop_keeps_one_copy_of_the_replay_buffer(real, tmp_path, monkeypatch):
