@@ -4,10 +4,18 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from scored_positions import (
+    KL_FLOOR,
     METRICS,
     ScoredPositions,
     ScoredPositionsValidator,
+    SearchTargetValidator,
+    cluster_index,
+    clustered_means,
+    floored_kl,
 )
+
+from turbozero.evaluators.evaluator import EvalOutput, Evaluator
+from turbozero.types import StepMetadata
 
 
 def softmax(x):
@@ -226,3 +234,219 @@ def test_the_validator_scores_weights_of_a_copy_computing_in_another_dtype():
 
     assert in_float32["engine_value_mse"] == exact["engine_value_mse"]
     assert in_bfloat16["engine_value_mse"] != exact["engine_value_mse"]
+
+
+def test_floored_kl_is_zero_for_equal_distributions_and_finite_off_support():
+    mask = jnp.array([[True, True, True]])
+    p = jnp.array([[0.2, 0.8, 0.0]])
+
+    assert float(floored_kl(p, p, mask)[0]) == pytest.approx(0, abs=1e-3)
+    assert np.isfinite(float(floored_kl(p, jnp.array([[1.0, 0.0, 0.0]]), mask)[0]))
+
+
+class TableSearch(Evaluator):
+    """A fake search: on the position whose state is index i, its target is `targets[i]`, with
+    `noise` times a random draw added, and its value `values[i]`."""
+
+    def __init__(self, targets, values, noise=0.0):
+        super().__init__(discount=-1.0)
+        self.targets = jnp.asarray(targets, jnp.float32)
+        self.values = jnp.asarray(values, jnp.float32)
+        self.noise = noise
+
+    def init(self, *args, **kwargs):
+        return jnp.zeros((), jnp.float32)
+
+    def reset(self, state):
+        return state
+
+    def evaluate(self, key, eval_state, env_state, root_metadata, **kwargs):
+        target = self.targets[env_state] + self.noise * jax.random.uniform(
+            key, self.targets.shape[1:]
+        )
+        return EvalOutput(
+            eval_state=self.values[env_state],
+            action=jnp.argmax(target),
+            policy_weights=target / target.sum(),
+        )
+
+    def get_value(self, state):
+        return state
+
+
+def search_positions(n, clusters=None):
+    """`n` positions of 3 legal actions, the first the engine's best (a win by 4), the others
+    giving up 2 and 6; observations whose logits are uniform (see `Echo`), every other one in
+    the group "odd"."""
+    observations = np.zeros((n, 4), np.float32)
+    scores = np.tile(np.array([4.0, 2.0, -2.0], np.float32), (n, 1))
+    legal = np.ones((n, 3), bool)
+    odd = {"odd": np.arange(n) % 2 == 1}
+    return ScoredPositions(observations, legal, scores, odd, clusters)
+
+
+def search_validator(evaluators, n=5, batch_size=2, clusters=None, constants=None):
+    positions = search_positions(n, clusters)
+    net, state = eqx.nn.make_with_state(Echo)()
+    metadata = StepMetadata(
+        rewards=jnp.zeros((n, 2)),
+        action_mask=jnp.asarray(positions.legal),
+        terminated=jnp.zeros(n, bool),
+        cur_player_id=jnp.zeros(n, jnp.int32),
+        step=jnp.zeros(n, jnp.int32),
+    )
+    validator = SearchTargetValidator(
+        positions,
+        jnp.arange(n),
+        metadata,
+        evaluators,
+        env_step_fn=lambda s, a: (s, metadata),
+        nn=net,
+        every=5,
+        batch_size=batch_size,
+        constants=constants,
+    )
+    return validator, (eqx.filter(net, eqx.is_inexact_array), state)
+
+
+def test_search_targets_are_scored_against_the_engine_and_each_other():
+    n = 5
+    # the small budget's target is all on the second action, the bigger one's on the best
+    small = TableSearch(np.tile([0.0, 1.0, 0.0], (n, 1)), np.full(n, 0.5))
+    big = TableSearch(np.tile([1.0, 0.0, 0.0], (n, 1)), np.full(n, 1.0))
+    validator, params = search_validator(
+        {"x1": small, "x2": big}, n=n, constants={"search_sims": 8}
+    )
+
+    metrics = validator(params)
+
+    assert metrics["search_x1_top1"] == pytest.approx(0.0)
+    assert metrics["search_x1_regret"] == pytest.approx(2.0)
+    assert metrics["search_x2_top1"] == pytest.approx(1.0)
+    assert metrics["search_x2_regret"] == pytest.approx(0.0)
+    assert metrics["search_x1_value_mse"] == pytest.approx(0.25)
+    assert metrics["search_x2_value_mse_odd"] == pytest.approx(0.0)
+    # all of the bigger budget's target is on an action the smaller gives only the floor
+    assert metrics["search_kl_x2_x1"] == pytest.approx(-np.log(KL_FLOOR / 3), rel=1e-4)
+    # a search without noise repeats itself exactly: only the floor's spread costs anything
+    assert metrics["search_kl_x1_repeat"] == pytest.approx(
+        -np.log(1 - KL_FLOOR + KL_FLOOR / 3), rel=1e-3
+    )
+    # the prior is uniform
+    assert metrics["search_kl_x1_prior"] == pytest.approx(
+        -np.log((1 - KL_FLOOR) / 3 + KL_FLOOR / 3), rel=1e-4
+    )
+    # constants come back as they are
+    assert metrics["search_sims"] == 8
+    assert validator.every == 5
+    assert set(validator.get_config()["evaluators"]) == {"x1", "x2"}
+
+
+def test_search_validator_searches_with_the_same_keys_every_call():
+    n = 5
+    noisy = TableSearch(np.ones((n, 3)), np.zeros(n), noise=1.0)
+    validator, params = search_validator({"x1": noisy}, n=n)
+
+    first, second = validator(params), validator(params)
+
+    for name in first:
+        assert float(first[name]) == pytest.approx(float(second[name]))
+    # the repeat search draws other noise
+    assert first["search_kl_x1_repeat"] > 0
+
+
+def clustered_reference(d, clusters):
+    """The mean of `d` and its standard error, the positions of a cluster resampled together,
+    each negative id alone: sqrt(sum over clusters of (sum of d - mean)^2) / N."""
+    clusters = np.where(clusters < 0, clusters.max() + 1 + np.arange(len(d)), clusters)
+    _, clusters = np.unique(clusters, return_inverse=True)
+    sums = np.bincount(clusters, weights=d - d.mean())
+    return d.mean(), np.sqrt((sums**2).sum()) / len(d)
+
+
+def test_a_subset_keeps_each_positions_groups_and_cluster():
+    positions = search_positions(4, clusters=np.array([2, 2, -1, 5]))
+
+    subset = positions.subset(np.array([1, 3]))
+
+    assert subset.groups["odd"].tolist() == [True, True]
+    assert subset.clusters is not None and subset.clusters.tolist() == [2, 5]
+    assert search_positions(4).subset(np.array([0])).clusters is None
+
+
+def test_cluster_index_keeps_shared_ids_together_and_unknown_ones_apart():
+    ids = np.array([5, 5, -1, 7, -1, 5])
+    assert cluster_index(ids, 6).tolist() == [0, 0, 2, 1, 3, 0]
+    assert cluster_index(np.array([-1, -1]), 2).tolist() == [0, 1]
+    assert cluster_index(None, 3).tolist() == [0, 1, 2]
+
+
+def test_clustered_means_resample_whole_clusters():
+    rng = np.random.default_rng(0)
+    n = 40
+    values = rng.normal(size=(n, 2))
+    # clusters of unequal sizes, some positions alone, one column counting on only some
+    ids = rng.integers(-1, 6, size=n)
+    weights = np.ones((n, 2))
+    weights[:, 1] = rng.random(n) < 0.6
+    groups = np.stack([np.ones(n, bool), np.arange(n) % 3 == 0])
+
+    clusters = cluster_index(ids, n)
+    means, errors = clustered_means(
+        values, weights, groups, clusters, int(clusters.max()) + 1
+    )
+
+    for g, group in enumerate(groups):
+        for m in range(2):
+            keep = group & (weights[:, m] > 0)
+            mean, error = clustered_reference(values[keep, m], ids[keep])
+            assert means[g, m] == pytest.approx(mean, abs=1e-5)
+            assert errors[g, m] == pytest.approx(error, rel=1e-4)
+    # positions that move together widen the error past an independent-samples one
+    alike = np.repeat(np.arange(4), 10)
+    together = np.repeat(rng.normal(size=4), 10)[:, None]
+    _, clustered = clustered_means(together, np.ones((n, 1)), groups[:1], alike, 4)
+    _, alone = clustered_means(together, np.ones((n, 1)), groups[:1], np.arange(n), n)
+    assert clustered[0, 0] == pytest.approx(np.sqrt(10) * alone[0, 0], rel=1e-4)
+
+
+def test_search_budgets_are_compared_position_by_position_with_clustered_errors():
+    n = 7
+    # the small budget finds the engine's best on some positions, the big one on all
+    small_found = np.array([1, 0, 0, 1, 0, 1, 0], bool)
+    small = TableSearch(
+        np.where(small_found[:, None], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        np.linspace(-0.5, 0.9, n),
+    )
+    big_values = np.linspace(0.2, 1.0, n)
+    big = TableSearch(np.tile([1.0, 0.0, 0.0], (n, 1)), big_values)
+    # clusters of 2 and 3 positions, two positions alone
+    clusters = np.array([3, 3, -1, 8, 8, 8, -1])
+    validator, params = search_validator(
+        {"x1": small, "x2": big}, n=n, batch_size=2, clusters=clusters
+    )
+
+    metrics = validator(params)
+
+    odd = np.arange(n) % 2 == 1
+    differences = {
+        "top1": 1.0 - small_found,
+        "regret": -2.0 * ~small_found,
+        "value_mse": (big_values - 1) ** 2 - (np.linspace(-0.5, 0.9, n) - 1) ** 2,
+    }
+    for metric, d in differences.items():
+        for suffix, keep in (("", np.ones(n, bool)), ("_odd", odd)):
+            mean, error = clustered_reference(d[keep], clusters[keep])
+            name = f"search_x2_minus_x1_{metric}{suffix}"
+            assert metrics[name] == pytest.approx(mean, abs=1e-5)
+            assert metrics[f"{name}_se"] == pytest.approx(error, rel=1e-4)
+    # the KL's per-position values: the floor alone where the budgets agree
+    kl = np.where(
+        small_found, -np.log(1 - KL_FLOOR + KL_FLOOR / 3), -np.log(KL_FLOOR / 3)
+    )
+    mean, error = clustered_reference(kl, clusters)
+    assert metrics["search_kl_x2_x1"] == pytest.approx(mean, rel=1e-4)
+    assert metrics["search_kl_x2_x1_se"] == pytest.approx(error, rel=1e-4)
+    # a search without noise repeats itself: every position's KL is the same
+    assert metrics["search_kl_x1_repeat_se"] == pytest.approx(0.0, abs=1e-5)
+    assert validator.get_config()["clusters"] == 4
