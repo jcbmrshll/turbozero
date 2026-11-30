@@ -33,7 +33,7 @@ def play_episodes(
     wait within rounds.
 
     Episodes run `batch_size` at a time (by default all at once), one batch
-    after another, so a smaller batch fits more episodes in memory; each
+    after another, so only one batch's states are in memory at once; each
     episode is the same whatever the batch size. An episode still going after
     `max_steps` steps is truncated: it's scored with the rewards of its last
     step (0 in environments that only reward their end).
