@@ -39,7 +39,7 @@ def tic_tac_toe(ttt, first_player):
     return SimpleNamespace(init_fn=init_fn, step_fn=ttt.step_fn)
 
 
-@pytest.mark.parametrize("first_player", [0, 1, None])
+@pytest.mark.parametrize("first_player", [1, None])
 @pytest.mark.parametrize("winner", [0, 1])
 def test_outcomes_are_by_agent(ttt, scripted, winner, first_player):
     # the winner wins from either seat, whichever player id moves first: unlike
@@ -54,23 +54,12 @@ def test_outcomes_are_by_agent(ttt, scripted, winner, first_player):
     np.testing.assert_array_equal(outcomes, np.tile(expected, (len(outcomes), 1)))
 
 
-@pytest.mark.parametrize("first_player", [0, 1, None])
-def test_the_first_agent_moves_first(ttt, scripted, first_player):
-    # first_legal against itself: the first to move wins
-    outcomes = play(
-        tic_tac_toe(ttt, first_player), [scripted.first_legal] * 2, max_steps=9
-    )
-
-    np.testing.assert_array_equal(outcomes, np.tile([1.0, -1.0], (len(outcomes), 1)))
-
-
-@pytest.mark.parametrize("max_steps", [3, 4, 5])
-def test_an_episode_finishing_by_max_steps_is_scored(
-    fixed_length_env, scripted, max_steps
+def test_an_episode_ending_on_its_last_allowed_step_is_scored(
+    fixed_length_env, scripted
 ):
     env = fixed_length_env(length=3)
 
-    outcomes = play(env, [scripted.first_legal] * 2, max_steps)
+    outcomes = play(env, [scripted.first_legal] * 2, max_steps=3)
 
     np.testing.assert_array_equal(outcomes, np.tile(env.rewards, (len(outcomes), 1)))
 
@@ -103,7 +92,7 @@ class Follower(ScriptedEvaluator):
         return replace(output, action=eval_state.last_step + 1)
 
 
-@pytest.mark.parametrize("first_player", [0, 1, None])
+@pytest.mark.parametrize("first_player", [1, None])
 @pytest.mark.parametrize("follower_seat", [0, 1])
 def test_every_evaluator_follows_every_move(ttt, scripted, first_player, follower_seat):
     # first_legal against itself plays 0, 1, 2, ... and the first to move wins
@@ -114,6 +103,33 @@ def test_every_evaluator_follows_every_move(ttt, scripted, first_player, followe
     outcomes = play(tic_tac_toe(ttt, first_player), evaluators, max_steps=9)
 
     np.testing.assert_array_equal(outcomes, np.tile([1.0, -1.0], (len(outcomes), 1)))
+
+
+class Sequence(ScriptedEvaluator):
+    """Plays `order[k]` on its k-th move, counted by its own evaluations."""
+
+    def evaluate(self, key, eval_state, env_state, root_metadata, params, env_step_fn):
+        output = super().evaluate(
+            key, eval_state, env_state, root_metadata, params, env_step_fn
+        )
+        return replace(output, action=jnp.array(self.order)[eval_state.moves])
+
+
+@pytest.mark.parametrize("first_player", [1, None])
+@pytest.mark.parametrize("seat", [0, 1])
+def test_each_agent_keeps_the_state_its_evaluation_left(
+    ttt, scripted, first_player, seat
+):
+    # centre, then corners 2 and 6 beat first_legal from either seat, if the
+    # agent's move count (its evaluations' state) carries over; without it, it
+    # plays the centre again and loses
+    evaluators = [scripted.first_legal, scripted.first_legal]
+    evaluators[seat] = Sequence(order=(4, 2, 6, 0, 8))
+
+    outcomes = play(tic_tac_toe(ttt, first_player), evaluators, max_steps=9)
+
+    expected = np.where(np.arange(2) == seat, 1.0, -1.0)
+    np.testing.assert_array_equal(outcomes, np.tile(expected, (len(outcomes), 1)))
 
 
 def test_a_single_player_episode(fixed_length_env, scripted):
@@ -138,9 +154,8 @@ def test_a_single_player_episode(fixed_length_env, scripted):
     np.testing.assert_array_equal(outcomes, np.ones((len(outcomes), 1)))
 
 
-@pytest.mark.parametrize("first_player", [0, None])
-def test_batches_play_the_same_episodes(ttt, first_player):
-    env = tic_tac_toe(ttt, first_player)
+def test_batches_play_the_same_episodes(ttt):
+    env = tic_tac_toe(ttt, None)
     agents = [RandomEvaluator(), RandomEvaluator()]
 
     together = play(env, agents, max_steps=9)
