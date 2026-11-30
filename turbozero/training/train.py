@@ -38,7 +38,7 @@ class CollectionState:
         moves: moves played so far
         episode_metrics: sums of each metric `Trainer`'s `episode_metrics_fn`
             returns over the finished episodes (empty without it)
-        move_key: the key of the move in progress
+        move_key: rng key
         search_cycles: cycles the move's search has run so far (see
             `Evaluator.search_cycle`), 0 until the next move's search starts
     """

@@ -36,9 +36,9 @@ def fixed_length_input(state):
 
 def collect_cycle(trainer: Trainer, keys, state, started, params=None):
     """A self-play cycle in every environment, as `Trainer.collect_steps` runs them with an
-    `advance_every` of 1, but moving the evaluators' states on under vmap: a move's search
-    starts if none is in progress (the i-th in an environment taking its `keys[i]`), runs a
-    cycle, and the move is played if its search is done."""
+    `advance_every` of 1, but moving the evaluators' states on under vmap: a search starts
+    if the last move was played, runs a cycle, and the move is played if its search is
+    done."""
     state, started = trainer.search_chunk(keys, state, started, params, 1)
     state, (done, action, ended) = jax.vmap(lambda s: trainer.play_moves(s, params))(
         state
@@ -51,7 +51,7 @@ def collect_cycle(trainer: Trainer, keys, state, started, params=None):
 
 class Collector:
     """`make_collector`'s `collect`, with its `trainer`, and `step`, a jitted cycle of its one
-    environment (see `collect_cycle`), whose move key is the one given."""
+    environment (see `collect_cycle`) with the rng key given."""
 
     def __init__(self, trainer: Trainer):
         self.trainer = trainer
@@ -382,7 +382,7 @@ class FixedOutput(Evaluator):
 
 
 def played(fixed_length_env, action, weights, mask, step=0, num_samples=4000, **kwargs):
-    """The moves self-play plays, across `num_samples` move keys, after an evaluator that
+    """The moves self-play plays, across `num_samples` rng keys, after an evaluator that
     plays `action` with policy weights `weights`, in a position whose legal actions are
     `mask` after `step` moves."""
     env = fixed_length_env(length=100, num_actions=len(mask), action_mask=mask)
