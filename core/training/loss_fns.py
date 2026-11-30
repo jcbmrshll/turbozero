@@ -13,12 +13,17 @@ def az_default_loss_fn(
     nn: Any,
     nn_state: eqx.nn.State | None,
     experience: BaseExperience,
+    *,
+    value_weight: float = 0.5,
 ) -> tuple[jax.Array, tuple[dict, eqx.nn.State | None]]:
     """Implements the default AlphaZero loss function.
 
-    = Policy Loss + Value Loss
+    = Policy Loss + value_weight * MSE(pred_value, target_value)
     Policy Loss: Cross-entropy loss between predicted policy and target policy
-    Value Loss: L2 loss between predicted value and target value
+    Value Loss: MSE between predicted value and target value (default `value_weight=0.5`
+        matches `optax.l2_loss`, i.e. `0.5 * (v - z)^2`; `value_weight=1.0` matches AlphaZero's
+        `1.0 * (v - z)^2`). `aux_metrics["value_loss"]` always logs the unweighted
+        `optax.l2_loss` (`0.5 * MSE`) so metrics stay comparable across weights.
 
     The target value is the episode's outcome for the player to move.
 
@@ -65,8 +70,8 @@ def az_default_loss_fn(
         -jnp.where(targets > 0, targets * jnp.log(targets), 0.0).sum(-1).mean()
     )
 
-    # total loss
-    loss = policy_loss + value_loss
+    # total loss (value_loss is 0.5 * MSE, so 2 * value_weight weights MSE by value_weight)
+    loss = policy_loss + (2.0 * value_weight) * value_loss
     aux_metrics = {
         "policy_loss": policy_loss,
         "value_loss": value_loss,
