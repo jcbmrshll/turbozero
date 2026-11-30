@@ -142,6 +142,11 @@ class RollingAnnealConfig:
         overtake_window: trailing epochs averaged when comparing challenger vs incumbent
         vmse_margin: challenger overtakes incumbent if its rolling `value_mse` is lower, OR its
             rolling `regret` is lower while its `value_mse` is within `vmse_margin` of incumbent
+            (when `early_overtake` is False)
+        early_overtake: if True, promote the challenger as soon as its `overtake_window` rolling
+            mean beats the active leader on BOTH `top1` and `value_mse` (without waiting for
+            `sum(stage_epochs)`), and have the promoted incumbent continue the challenger's
+            remaining anneal schedule from its age at promotion
     """
 
     stage_epochs: tuple[int, ...]
@@ -153,6 +158,7 @@ class RollingAnnealConfig:
     max_extra_epochs: int = 30
     overtake_window: int = 5
     vmse_margin: float = 0.002
+    early_overtake: bool = False
 
     def __post_init__(self) -> None:
         if not self.stage_epochs:
@@ -212,6 +218,7 @@ class RollingAnnealConfig:
             "max_extra_epochs": self.max_extra_epochs,
             "overtake_window": self.overtake_window,
             "vmse_margin": self.vmse_margin,
+            "early_overtake": self.early_overtake,
         }
 
 
@@ -226,12 +233,15 @@ class RollingAnnealState:
     incumbent_train_state: TrainState | None = None
     incumbent_average: Any = None
     incumbent_nn_state: Any = None
+    incumbent_age: int = 0
     incumbent_averaged: int = 0
     promotions: int = 0
     challenger_vmse_hist: tuple[float, ...] = ()
     challenger_regret_hist: tuple[float, ...] = ()
+    challenger_top1_hist: tuple[float, ...] = ()
     incumbent_vmse_hist: tuple[float, ...] = ()
     incumbent_regret_hist: tuple[float, ...] = ()
+    incumbent_top1_hist: tuple[float, ...] = ()
 
 
 @jax.tree_util.register_dataclass
@@ -1911,13 +1921,16 @@ class Trainer:
             rolling_meta = {
                 "challenger_age": rs.challenger_age,
                 "challenger_averaged": rs.challenger_averaged,
+                "incumbent_age": rs.incumbent_age,
                 "incumbent_averaged": rs.incumbent_averaged,
                 "has_incumbent": rs.incumbent_train_state is not None,
                 "promotions": rs.promotions,
                 "challenger_vmse_hist": list(rs.challenger_vmse_hist),
                 "challenger_regret_hist": list(rs.challenger_regret_hist),
+                "challenger_top1_hist": list(rs.challenger_top1_hist),
                 "incumbent_vmse_hist": list(rs.incumbent_vmse_hist),
                 "incumbent_regret_hist": list(rs.incumbent_regret_hist),
+                "incumbent_top1_hist": list(rs.incumbent_top1_hist),
             }
         meta = {
             "format": STATE_FORMAT,
@@ -2145,14 +2158,26 @@ class Trainer:
             incumbent_train_state=inc_ts,
             incumbent_average=inc_avg,
             incumbent_nn_state=inc_nn,
+            incumbent_age=int(
+                rm.get(
+                    "incumbent_age",
+                    self.rolling_anneal.total_epochs if inc_ts is not None else 0,
+                )
+            ),
             incumbent_averaged=int(rm["incumbent_averaged"]),
             promotions=int(rm["promotions"]),
             challenger_vmse_hist=tuple(float(x) for x in rm["challenger_vmse_hist"]),
             challenger_regret_hist=tuple(
                 float(x) for x in rm["challenger_regret_hist"]
             ),
+            challenger_top1_hist=tuple(
+                float(x) for x in rm.get("challenger_top1_hist", ())
+            ),
             incumbent_vmse_hist=tuple(float(x) for x in rm["incumbent_vmse_hist"]),
             incumbent_regret_hist=tuple(float(x) for x in rm["incumbent_regret_hist"]),
+            incumbent_top1_hist=tuple(
+                float(x) for x in rm.get("incumbent_top1_hist", ())
+            ),
         )
 
     def load_state(self, path: str) -> TrainLoopOutput:
@@ -2581,52 +2606,91 @@ class Trainer:
             if challenger_out is not None
             else None
         )
+        chal_top1 = (
+            self._pick_metric(challenger_out, "top1")
+            if challenger_out is not None
+            else None
+        )
         chal_vmse_hist = self._append_hist(rs.challenger_vmse_hist, chal_vmse, w)
         chal_reg_hist = self._append_hist(rs.challenger_regret_hist, chal_reg, w)
-        if rs.incumbent_train_state is not None and actor_out is not None:
+        chal_top1_hist = self._append_hist(rs.challenger_top1_hist, chal_top1, w)
+        if (
+            rs.incumbent_train_state is not None or cfg.early_overtake
+        ) and actor_out is not None:
             inc_vmse = self._pick_metric(actor_out, "value_mse")
             inc_reg = self._pick_metric(actor_out, "regret")
+            inc_top1 = self._pick_metric(actor_out, "top1")
             inc_vmse_hist = self._append_hist(rs.incumbent_vmse_hist, inc_vmse, w)
             inc_reg_hist = self._append_hist(rs.incumbent_regret_hist, inc_reg, w)
+            inc_top1_hist = self._append_hist(rs.incumbent_top1_hist, inc_top1, w)
         else:
             inc_vmse_hist = rs.incumbent_vmse_hist
             inc_reg_hist = rs.incumbent_regret_hist
+            inc_top1_hist = rs.incumbent_top1_hist
 
         rs = replace(
             rs,
             challenger_vmse_hist=chal_vmse_hist,
             challenger_regret_hist=chal_reg_hist,
+            challenger_top1_hist=chal_top1_hist,
             incumbent_vmse_hist=inc_vmse_hist,
             incumbent_regret_hist=inc_reg_hist,
+            incumbent_top1_hist=inc_top1_hist,
         )
         metrics: dict[str, Any] = {}
-        if rs.challenger_age < cfg.total_epochs:
-            return rs, metrics
-
         promote = False
         refork = False
-        if rs.incumbent_train_state is None:
-            promote = True
-            refork = True
-        elif not chal_vmse_hist or not inc_vmse_hist:
-            # no engine validator attached: rotate unconditionally at cooldown end
-            promote = True
-            refork = True
-        else:
-            c_vmse = sum(chal_vmse_hist) / len(chal_vmse_hist)
-            i_vmse = sum(inc_vmse_hist) / len(inc_vmse_hist)
-            c_reg = sum(chal_reg_hist) / len(chal_reg_hist) if chal_reg_hist else None
-            i_reg = sum(inc_reg_hist) / len(inc_reg_hist) if inc_reg_hist else None
-            if c_vmse < i_vmse or (
-                c_reg is not None
-                and i_reg is not None
-                and c_reg < i_reg
-                and c_vmse <= i_vmse + cfg.vmse_margin
-            ):
+        if cfg.early_overtake:
+            if chal_vmse_hist and inc_vmse_hist and chal_top1_hist and inc_top1_hist:
+                if (
+                    len(chal_vmse_hist) >= w
+                    and len(inc_vmse_hist) >= w
+                    and len(chal_top1_hist) >= w
+                    and len(inc_top1_hist) >= w
+                ):
+                    c_vmse = sum(chal_vmse_hist) / len(chal_vmse_hist)
+                    i_vmse = sum(inc_vmse_hist) / len(inc_vmse_hist)
+                    c_top1 = sum(chal_top1_hist) / len(chal_top1_hist)
+                    i_top1 = sum(inc_top1_hist) / len(inc_top1_hist)
+                    if c_vmse < i_vmse and c_top1 > i_top1:
+                        promote = True
+                        refork = True
+                if (
+                    not promote
+                    and rs.challenger_age >= cfg.total_epochs + cfg.max_extra_epochs
+                ):
+                    refork = True
+            elif rs.challenger_age >= cfg.total_epochs:
+                # no engine validator attached: rotate unconditionally at cooldown end
                 promote = True
                 refork = True
-            elif rs.challenger_age >= cfg.total_epochs + cfg.max_extra_epochs:
+        else:
+            if rs.challenger_age < cfg.total_epochs:
+                return rs, metrics
+            if rs.incumbent_train_state is None:
+                promote = True
                 refork = True
+            elif not chal_vmse_hist or not inc_vmse_hist:
+                # no engine validator attached: rotate unconditionally at cooldown end
+                promote = True
+                refork = True
+            else:
+                c_vmse = sum(chal_vmse_hist) / len(chal_vmse_hist)
+                i_vmse = sum(inc_vmse_hist) / len(inc_vmse_hist)
+                c_reg = (
+                    sum(chal_reg_hist) / len(chal_reg_hist) if chal_reg_hist else None
+                )
+                i_reg = sum(inc_reg_hist) / len(inc_reg_hist) if inc_reg_hist else None
+                if c_vmse < i_vmse or (
+                    c_reg is not None
+                    and i_reg is not None
+                    and c_reg < i_reg
+                    and c_vmse <= i_vmse + cfg.vmse_margin
+                ):
+                    promote = True
+                    refork = True
+                elif rs.challenger_age >= cfg.total_epochs + cfg.max_extra_epochs:
+                    refork = True
 
         if not refork:
             return rs, metrics
@@ -2636,11 +2700,12 @@ class Trainer:
             mainline_train_state, cfg
         )
         if promote:
-            final_hp = cfg.stage_hyperparams(cfg.total_epochs)
+            next_inc_age = rs.challenger_age if cfg.early_overtake else cfg.total_epochs
+            promoted_hp = cfg.stage_hyperparams(next_inc_age)
             promoted_ts = replace(
                 rs.challenger_train_state,
                 opt_state=with_hyperparams(
-                    rs.challenger_train_state.opt_state, final_hp
+                    rs.challenger_train_state.opt_state, promoted_hp
                 ),
             )
             rs = RollingAnnealState(
@@ -2651,12 +2716,15 @@ class Trainer:
                 incumbent_train_state=promoted_ts,
                 incumbent_average=rs.challenger_average,
                 incumbent_nn_state=challenger_params[1],
+                incumbent_age=next_inc_age,
                 incumbent_averaged=rs.challenger_averaged,
                 promotions=rs.promotions + 1,
                 challenger_vmse_hist=(),
                 challenger_regret_hist=(),
+                challenger_top1_hist=(),
                 incumbent_vmse_hist=chal_vmse_hist,
                 incumbent_regret_hist=chal_reg_hist,
+                incumbent_top1_hist=chal_top1_hist,
             )
         else:
             rs = replace(
@@ -2667,6 +2735,7 @@ class Trainer:
                 challenger_averaged=0,
                 challenger_vmse_hist=(),
                 challenger_regret_hist=(),
+                challenger_top1_hist=(),
             )
         return rs, metrics
 
@@ -2894,10 +2963,9 @@ class Trainer:
                             self.train_steps_per_epoch,
                         )
                         inc_ts_out = rolling_state.incumbent_train_state
+                        inc_age_out = rolling_state.incumbent_age
                         if inc_ts_out is not None and rolling_cfg.train_incumbent:
-                            i_hp = rolling_cfg.stage_hyperparams(
-                                rolling_cfg.total_epochs
-                            )
+                            i_hp = rolling_cfg.stage_hyperparams(inc_age_out)
                             i_ts_in = replace(
                                 inc_ts_out,
                                 opt_state=with_hyperparams(inc_ts_out.opt_state, i_hp),
@@ -2910,11 +2978,13 @@ class Trainer:
                                 i_ts_in,
                                 self.train_steps_per_epoch,
                             )
+                            inc_age_out += 1
                         rolling_state = replace(
                             rolling_state,
                             challenger_train_state=c_ts_out,
                             challenger_age=rolling_state.challenger_age + 1,
                             incumbent_train_state=inc_ts_out,
+                            incumbent_age=inc_age_out,
                         )
                 elif self.train_steps_per_epoch:
                     print(
@@ -2994,6 +3064,14 @@ class Trainer:
                             rolling_state.challenger_age
                         )
                         validation["rolling_challenger_lr"] = float(c_lr)
+                        if rolling_state.incumbent_train_state is not None:
+                            i_lr = rolling_cfg.stage_hyperparams(
+                                max(rolling_state.incumbent_age - 1, 0)
+                            )["learning_rate"]
+                            validation["rolling_incumbent_age"] = float(
+                                rolling_state.incumbent_age
+                            )
+                            validation["rolling_incumbent_lr"] = float(i_lr)
                         rolling_state, promo_metrics = self._rolling_step_promotion(
                             rolling_state,
                             rolling_cfg,

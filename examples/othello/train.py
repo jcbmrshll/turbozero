@@ -498,6 +498,21 @@ def make_parser() -> argparse.ArgumentParser:
         "shared buffer (3-trainer mode); pass --no-rolling-anneal-train-incumbent to freeze "
         "the promoted actor (2-trainer mode)",
     )
+    parser.add_argument(
+        "--rolling-anneal-early-overtake",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="promote a challenger to leader as soon as its rolling top1 and value_mse both "
+        "surpass the active leader (without waiting for the full stage schedule), continuing its "
+        "remaining anneal schedule as leader",
+    )
+    parser.add_argument(
+        "--rolling-anneal-overtake-window",
+        type=int,
+        default=5,
+        metavar="N",
+        help="trailing epochs averaged when checking challenger-vs-leader overtake (default 5)",
+    )
     # memorization and validation
     parser.add_argument(
         "--holdout-envs",
@@ -862,6 +877,8 @@ def make_trainer(
             average_epochs=args.rolling_anneal_average_epochs,
             train_incumbent=args.rolling_anneal_train_incumbent,
             max_extra_epochs=args.rolling_anneal_max_extra,
+            overtake_window=args.rolling_anneal_overtake_window,
+            early_overtake=args.rolling_anneal_early_overtake,
         )
 
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix="turbozero-othello-")

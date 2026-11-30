@@ -80,6 +80,8 @@
   "rolling_has_incumbent": {"description": "Rolling annealed actor: 1 once the first annealed challenger has been promoted to self-play actor, 0 during the initial cooldown."},
   "rolling_challenger_age": {"description": "Rolling annealed actor: epochs trained by the current challenger since forking from mainline."},
   "rolling_challenger_lr": {"description": "Rolling annealed actor: current stage learning rate applied to the cooling challenger."},
+  "rolling_incumbent_age": {"description": "Rolling annealed actor: total epochs trained by the active promoted leader since it originally forked from mainline."},
+  "rolling_incumbent_lr": {"description": "Rolling annealed actor: current stage learning rate applied to the active promoted leader."},
   "rolling_promotions": {"description": "Rolling annealed actor: cumulative number of times a cooled challenger was promoted to active self-play actor."},
   "rolling_promoted": {"description": "Rolling annealed actor: logged on challenger completion/timeout epochs (1 if promoted to incumbent, 0 if re-forked without overtaking)."},
   "rolling_actor_minus_mainline_value_mse": {"description": "Rolling annealed actor: active annealed actor's engine_value_mse minus cruising mainline's engine_value_mse (negative means the annealed actor is stronger than mainline).", "better": "lower"},

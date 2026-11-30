@@ -2986,3 +2986,80 @@ def test_rolling_anneal_save_resume_and_branch_from_plain_state(env, tmp_path):
     )
     out7 = t_res.train_loop(seed=0, num_epochs=7, initial_state=loaded)
     assert out7.cur_epoch == 7
+
+
+def test_rolling_anneal_early_overtake_continues_schedule(env, tmp_path, fake_loop):
+    class FixedTop1VmseValidator:
+        name = "engine"
+
+        def __init__(self, scores_by_call: list[tuple[float, float]]):
+            self.scores = list(scores_by_call)
+            self.idx = 0
+
+        def get_config(self):
+            return {"type": "fixed_top1"}
+
+        def __call__(self, params):
+            vmse, top1 = self.scores[min(self.idx, len(self.scores) - 1)]
+            self.idx += 1
+            return {
+                "engine_value_mse": jnp.float32(vmse),
+                "engine_top1": jnp.float32(top1),
+                "engine_regret": jnp.float32(1.8),
+            }
+
+    # stage_epochs=(4, 4) -> total=8, overtake_window=2, early_overtake=True.
+    # Epoch 0: actor(main)=(0.70, 0.55), chal=(0.68, 0.56) -> len=1 (<2), no promote
+    # Epoch 1: actor(main)=(0.70, 0.55), chal=(0.68, 0.54) -> vmse better, top1 WORSE -> no promote!
+    # Epoch 2: actor(main)=(0.70, 0.55), chal=(0.67, 0.57) -> mean chal=(0.675, 0.555) beats main -> EARLY PROMOTE at age=3!
+    #   Promoted incumbent gets incumbent_age=3 -> still in stage 0 (lr=3e-4) for epoch 3, then stage 1 (lr=1e-4) at epoch 4+!
+    # Epoch 3: actor(inc)=(0.67, 0.57), chal=(0.69, 0.55), main=(0.70, 0.55) -> inc trains at age 3 (lr=3e-4) -> inc_age=4
+    # Epoch 4: actor(inc)=(0.66, 0.58), chal=(0.68, 0.56), main=(0.70, 0.55) -> inc trains at age 4 (lr=1e-4) -> inc_age=5
+    scores = [
+        (0.70, 0.55),
+        (0.68, 0.56),
+        (0.70, 0.55),
+        (0.68, 0.54),
+        (0.70, 0.55),
+        (0.67, 0.57),
+        (0.67, 0.57),
+        (0.69, 0.55),
+        (0.70, 0.55),
+        (0.66, 0.58),
+        (0.68, 0.56),
+        (0.70, 0.55),
+    ]
+    v = FixedTop1VmseValidator(scores)
+    cfg = RollingAnnealConfig(
+        stage_epochs=(4, 4),
+        stage_lrs=(3e-4, 1e-4),
+        stage_wds=(0.15, 0.05),
+        average_epochs=2.0,
+        train_incumbent=True,
+        max_extra_epochs=2,
+        overtake_window=2,
+        early_overtake=True,
+    )
+    monitor = FakeMonitor()
+    trainer = make_trainer(
+        env,
+        tmp_path / "early_overtake",
+        average_epochs=2,
+        average_warmup=1,
+        validators=[v],
+        average_probe_validator=v,
+        rolling_anneal=cfg,
+        monitor=monitor,
+    )
+    fake_loop(trainer)
+    out = trainer.train_loop(seed=0, num_epochs=5)
+
+    assert logged(monitor, "rolling_promoted") == {2: 1.0}
+    assert logged(monitor, "rolling_has_incumbent")[2] == 0.0
+    assert logged(monitor, "rolling_has_incumbent")[3] == 1.0
+    # Incumbent continues remaining stage-0 epoch at 3e-4 (ep 3), then transitions to 1e-4 (ep 4)
+    assert logged(monitor, "rolling_incumbent_lr")[3] == pytest.approx(3e-4)
+    assert logged(monitor, "rolling_incumbent_lr")[4] == pytest.approx(1e-4)
+    assert out.rolling_state is not None
+    assert out.rolling_state.incumbent_age == 5
+    assert out.rolling_state.promotions == 1
