@@ -24,7 +24,9 @@ build-backend = "hatchling.build"
 packages = ["turbozero"]
 
 [tool.pyright]
-include = ["turbozero", "tests"]
+include = ["turbozero", "tests", "examples"]
+# the examples' modules import each other by name, as tests import them
+extraPaths = ["examples"]
 # for editors that run pyright outside `uv run`
 venvPath = "."
 venv = ".venv"
@@ -40,6 +42,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["examples"]
 # -ra summarises xfails and skips; -n0 runs in one process, e.g. for --pdb
 addopts = "-ra -n auto --maxprocesses 8 --dist worksteal"
 xfail_strict = true
