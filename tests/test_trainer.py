@@ -929,12 +929,6 @@ def leaves_equal(a, b):
     )
 
 
-def snapshot(tree):
-    """A host copy of `tree`'s arrays, which outlives their donation to self-play (and doesn't
-    keep them alive: on the CPU, `np.asarray` would be a view of a jax array's memory)."""
-    return jax.tree.map(np.array, tree)
-
-
 def printed(capsys):
     """The metrics the training loop printed (see `Trainer.log_metrics`), merged by epoch."""
     logged = {}

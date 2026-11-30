@@ -84,7 +84,9 @@ class Trainer:
 
     Self-play runs `batch_size` environments at once, a search cycle at a time
     (see `collect`), so that environments at different points of their
-    searches evaluate the network together.
+    searches evaluate the network together. Each epoch of `train_loop` runs
+    self-play, then training, then (every `measure_every` epochs) the example's
+    own measurement of the network.
     """
 
     def __init__(
@@ -130,12 +132,15 @@ class Trainer:
             state_to_nn_input_fn: an environment state as the network's input,
                 stored in the replay buffer
             train_batch_size: samples per training step
-            train_steps_per_epoch: training steps each epoch. An epoch whose buffer can't yet
-                sample a batch doesn't train
-            nn: the network (an equinox module, see `apply_nn`); training
-                starts from its parameters
-            loss_fn: training's loss (see `alphazero_loss`)
-            optimizer: an optax optimizer
+            train_steps_per_epoch: training steps each epoch. An epoch whose
+                replay buffer can't yet sample a batch (e.g. the first, if few
+                episodes finish in it) doesn't train
+            nn: the network, an equinox module (see `apply_nn`); training
+                starts from its floating point arrays
+            loss_fn: (nn, nn_state, batch) -> (loss, (metrics, nn_state)), e.g.
+                `alphazero_loss`; its metrics are logged each epoch, their
+                means over the epoch's steps
+            optimizer: an optax optimizer of the network's floating point arrays
             num_sampling_moves: (optional) play the evaluator's move for the
                 first `num_sampling_moves` moves of an episode, then the action
                 with the highest policy weight (ties broken at random). With
@@ -169,17 +174,20 @@ class Trainer:
             moves_at_once: when self-play plays moves, the evaluators' states of
                 the environments that played move on this many at a time (see
                 `map_where`). It doesn't change the results
-            nn_state: (optional) `nn`'s state for stateful networks (e.g. with BatchNorm), from
-                `eqx.nn.make_with_state`
-            grad_accum_steps: split each training batch into this many micro-batches and apply
-                one update with their gradients' mean: training holds one micro-batch's
-                activations at a time. It must divide `train_batch_size`. Micro-batch i takes
-                samples i, i + n, i + 2n, ... BatchNorm normalizes each micro-batch with its own
-                statistics, and its running statistics take the micro-batches' mean
-            measure_fn: (optional) measures the network every `measure_every` epochs, e.g.
-                by episodes against a fixed opponent: called with the (parameters, network
-                state) self-play played that epoch, it returns metrics by name, logged as
-                they're named
+            nn_state: (optional) `nn`'s state for stateful networks (e.g. with
+                BatchNorm), from `eqx.nn.make_with_state`
+            grad_accum_steps: training splits each batch into this many
+                micro-batches, run one after another, and takes one step with
+                their gradients' mean, so that it holds one micro-batch's
+                activations at a time. Must divide `train_batch_size`.
+                Micro-batch i takes samples i, i + n, i + 2n, ... BatchNorm
+                normalizes each micro-batch with its own statistics, and its
+                running statistics take the micro-batches' mean
+            measure_fn: (optional) measures the network, e.g. by its episodes
+                against a fixed opponent: called every `measure_every` epochs,
+                from the first, with the (parameters, network state) self-play
+                played that epoch, before the epoch's training, it returns
+                metrics by name, which are logged as they're named
             measure_every: epochs between measurements
         """
         self.env_step_fn = env_step_fn
@@ -208,7 +216,6 @@ class Trainer:
         self.num_sampling_moves = num_sampling_moves
         self.random_move_prob = random_move_prob
         self.episode_metrics_fn = episode_metrics_fn
-        # network and training
         self.nn = nn
         self.nn_static = eqx.filter(nn, eqx.is_inexact_array, inverse=True)
         self.nn_state = nn_state
@@ -223,9 +230,10 @@ class Trainer:
         self.measure_every = measure_every
 
     def get_config(self) -> dict:
-        """The trainer's configuration."""
-        # the loss function's name and keyword arguments, with their defaults and any a
-        # `functools.partial` sets
+        """Describes the trainer's settings, e.g. for a run's records. The loss
+        function is described by its name and keyword arguments, with their
+        defaults and any a `functools.partial` sets, and the evaluator by its
+        own `get_config`."""
         loss_fn, keywords = self.loss_fn, {}
         while isinstance(loss_fn, partial):
             keywords = {**loss_fn.keywords, **keywords}
@@ -261,8 +269,6 @@ class Trainer:
             "memory_buffer_capacity": self.memory_buffer.capacity,
             "measure_every": self.measure_every,
         }
-
-    # self-play
 
     def play_move(
         self, state: CollectionState, params: Any
@@ -515,13 +521,13 @@ class Trainer:
                 metrics[f"episode_{name}"] = change / episodes
         return metrics
 
-    # training
-
     def train_step(
         self, ts: TrainState, batch: BaseExperience
     ) -> tuple[TrainState, dict]:
-        """One optimizer step on `batch`, in `grad_accum_steps` micro-batches. Returns the new state, and the loss function's metrics with
-        `loss` and `grad_norm`."""
+        """Takes one optimizer step on `batch`, with the mean gradients of its
+        `grad_accum_steps` micro-batches (see `Trainer`). The metrics are the
+        loss function's, with `loss` and `grad_norm`, the gradients' global
+        norm before the optimizer."""
         nn = eqx.combine(ts.params, self.nn_static)
         grad_fn = eqx.filter_value_and_grad(self.loss_fn, has_aux=True)
         n = self.grad_accum_steps
@@ -578,16 +584,19 @@ class Trainer:
         train_state: TrainState,
         num_steps: int,
     ) -> tuple[TrainState, dict]:
-        """`num_steps` training steps in one `jax.lax.scan`, each on a batch sampled without
-        replacement from the positions the buffer can sample, each sample mapped through a
-        random data transform (see `data_transform_fns`). Returns the new state and the
-        steps' metrics: their means, and what a mean hides, the spikes that come before
-        training blows up:
-        - `grad_norm_max`, `grad_norm_median`: the largest and the median of the steps'
-          gradient norms, and `grad_norm_spike`, their ratio
+        """Runs `num_steps` training steps (`train_step`) in one `jax.lax.scan`,
+        each on a batch drawn without replacement from the entries the buffer
+        can sample, which must be at least a batch, each sample mapped through a
+        random data transform (see `data_transform_fns`).
+
+        The metrics are the steps' means, and what a mean hides, spikes that
+        can come before training diverges:
+        - `grad_norm_max`, `grad_norm_median`: the largest and the median of
+          the steps' gradient norms, and `grad_norm_spike`, their ratio
         - `loss_spike`: the largest step's loss over the median step's
-        - `nonfinite_steps`: how many steps had a loss or gradient norm that wasn't finite"""
-        # the buffer doesn't change while training, so find which entries can be sampled once
+        - `nonfinite_steps`: the steps whose loss or gradient norm wasn't finite
+        """
+        # the buffer doesn't change while training: its sampleable entries once
         mask = self.memory_buffer.sample_mask(buffer_state)
 
         def step(
@@ -622,8 +631,8 @@ class Trainer:
             ).astype(jnp.float32),
         }
 
-    def log_metrics(self, metrics: dict, epoch: int):
-        """Logs metrics to the console."""
+    def log_metrics(self, metrics: dict, epoch: int) -> None:
+        """Prints an epoch's metrics, scalars, to 4 decimals."""
         metrics_str = {k: f"{float(v):.4f}" for k, v in metrics.items()}
         print(f"Epoch {epoch}: {metrics_str}")
 
@@ -672,21 +681,22 @@ class Trainer:
             cycles=jnp.zeros((self.batch_size,), dtype=jnp.int32),
         )
 
-    # the loop
-
     def train_loop(
         self, seed: int, num_epochs: int
     ) -> tuple[CollectionState, TrainState]:
-        """Runs the training loop for `num_epochs` epochs. Each epoch (see `Trainer`):
+        """Trains `nn` for `num_epochs` epochs from its parameters, with a new
+        optimizer state and an empty replay buffer, and returns the last
+        collection state (with the replay buffer) and train state. Each epoch:
 
-        1. self-play plays with the network (see `collect`)
-        2. self-play's metrics are logged (see `collection_metrics`)
-        3. the network trains `train_steps_per_epoch` steps, if the buffer can sample a batch,
-           and their metrics are logged
-        4. every `validate_every` epochs, the network's validation metrics are logged
-        5. `epoch_seconds`, the epoch's wall time, is logged
-
-        Returns the collection state and the train state.
+        1. self-play runs `collection_cycles_per_epoch` cycles (`collect`) with
+           the network's weights, and its metrics are logged (see
+           `collection_metrics`)
+        2. if the buffer can sample a batch, the network trains
+           `train_steps_per_epoch` steps (`train_epoch`), and their metrics
+           are logged
+        3. every `measure_every` epochs, `measure_fn`'s metrics of the weights
+           self-play played are logged
+        4. `epoch_seconds`, the epoch's wall time, is logged
         """
         init_key, key = jax.random.split(jax.random.PRNGKey(seed))
         collection_state = self.init_collection_state(init_key)
@@ -726,6 +736,5 @@ class Trainer:
                 )
             if self.measure_fn is not None and epoch % self.measure_every == 0:
                 self.log_metrics(self.measure_fn(params), epoch)
-            # the epoch's wall time, self-play, training and the measurement
             self.log_metrics({"epoch_seconds": time.perf_counter() - started}, epoch)
         return collection_state, train_state
