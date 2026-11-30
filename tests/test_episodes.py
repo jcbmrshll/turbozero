@@ -12,6 +12,7 @@ from conftest import ScriptedEvaluator
 
 from turbozero.episodes import play_episodes
 from turbozero.evaluators.random_evaluator import RandomEvaluator
+from turbozero.types import StepMetadata
 
 
 def play(env, evaluators, max_steps, num_episodes=16, batch_size=None):
@@ -43,7 +44,7 @@ def tic_tac_toe(ttt, first_player):
 @pytest.mark.parametrize("winner", [0, 1])
 def test_outcomes_are_by_agent(ttt, scripted, winner, first_player):
     # the winner wins from either seat, whichever player id moves first: unlike
-    # in an episode decided by who moves first, the outcomes show which agent
+    # in episodes decided by who moves first, the outcomes show which agent
     # they're credited to
     evaluators = [scripted.first_legal, scripted.first_legal]
     evaluators[winner] = scripted.beats_first_legal
@@ -54,6 +55,14 @@ def test_outcomes_are_by_agent(ttt, scripted, winner, first_player):
     np.testing.assert_array_equal(outcomes, np.tile(expected, (len(outcomes), 1)))
 
 
+def test_turn_order_is_random_per_episode(ttt, scripted):
+    # first_legal against itself: the first to move wins
+    outcomes = play(tic_tac_toe(ttt, None), [scripted.first_legal] * 2, max_steps=9)
+
+    np.testing.assert_array_equal(np.sort(outcomes, axis=1), [[-1.0, 1.0]] * 16)
+    assert (outcomes[:, 0] == 1).any() and (outcomes[:, 1] == 1).any()
+
+
 def test_an_episode_ending_on_its_last_allowed_step_is_scored(
     fixed_length_env, scripted
 ):
@@ -61,7 +70,8 @@ def test_an_episode_ending_on_its_last_allowed_step_is_scored(
 
     outcomes = play(env, [scripted.first_legal] * 2, max_steps=3)
 
-    np.testing.assert_array_equal(outcomes, np.tile(env.rewards, (len(outcomes), 1)))
+    # each agent has either player's reward, by its seat
+    np.testing.assert_array_equal(np.sort(outcomes, axis=1), [[-1.0, 1.0]] * 16)
 
 
 def test_a_truncated_episode_is_scored_with_its_last_rewards(
@@ -79,7 +89,7 @@ def test_a_truncated_episode_is_scored_with_its_last_rewards(
 
     outcomes = play(env, [scripted.first_legal] * 2, max_steps=4)
 
-    np.testing.assert_array_equal(outcomes, np.tile([4.0, -4.0], (len(outcomes), 1)))
+    np.testing.assert_array_equal(np.sort(outcomes, axis=1), [[-4.0, 4.0]] * 16)
 
 
 class Follower(ScriptedEvaluator):
@@ -96,13 +106,16 @@ class Follower(ScriptedEvaluator):
 @pytest.mark.parametrize("follower_seat", [0, 1])
 def test_every_evaluator_follows_every_move(ttt, scripted, first_player, follower_seat):
     # first_legal against itself plays 0, 1, 2, ... and the first to move wins
-    # with 2, 4 and 6; so does a follower that sees every move, from either seat
+    # with 2, 4 and 6; so does a follower that sees every move, in the same
+    # turn orders (the same key)
+    env = tic_tac_toe(ttt, first_player)
+    first_wins = play(env, [scripted.first_legal] * 2, max_steps=9)
     evaluators = [scripted.first_legal, scripted.first_legal]
     evaluators[follower_seat] = Follower()
 
-    outcomes = play(tic_tac_toe(ttt, first_player), evaluators, max_steps=9)
+    outcomes = play(env, evaluators, max_steps=9)
 
-    np.testing.assert_array_equal(outcomes, np.tile([1.0, -1.0], (len(outcomes), 1)))
+    np.testing.assert_array_equal(outcomes, first_wins)
 
 
 class Sequence(ScriptedEvaluator):
@@ -164,3 +177,39 @@ def test_batches_play_the_same_episodes(ttt):
     np.testing.assert_array_equal(batched, together)
     # random play, so the episodes differ
     assert len(np.unique(together, axis=0)) > 1
+
+
+def test_three_agents_take_every_seat():
+    # three players move once each; each player's reward is the action it
+    # played plus 10 times its player id
+    def metadata(actions, step):
+        return StepMetadata(
+            rewards=jnp.where(step >= 3, actions + 10.0 * jnp.arange(3), 0.0),
+            action_mask=jnp.ones(3, dtype=jnp.bool_),
+            terminated=step >= 3,
+            cur_player_id=step % 3,
+            step=step,
+        )
+
+    def init_fn(key):
+        state = (jnp.zeros(3), jnp.array(0))
+        return state, metadata(*state)
+
+    def step_fn(state, action):
+        actions, step = state
+        state = (actions.at[step % 3].set(action), step + 1)
+        return state, metadata(*state)
+
+    env = SimpleNamespace(init_fn=init_fn, step_fn=step_fn)
+    # agent j always plays action j
+    agents = [ScriptedEvaluator(order=(j,)) for j in range(3)]
+
+    outcomes = play(env, agents, max_steps=3, num_episodes=48)
+
+    # each agent's outcome is its own, from whichever seat it took
+    np.testing.assert_array_equal(outcomes % 10, [[0.0, 1.0, 2.0]] * 48)
+    seats = outcomes // 10
+    np.testing.assert_array_equal(np.sort(seats, axis=1), [[0.0, 1.0, 2.0]] * 48)
+    # every agent takes every seat in some episode
+    for seat in range(3):
+        assert (seats == seat).any(axis=0).all()
