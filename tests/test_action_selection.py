@@ -9,6 +9,8 @@ from core.evaluators.mcts.action_selection import (
     PUCTSelector,
     bounded_q_values,
     normalize_q_values,
+    random_argmax,
+    tie_noise,
 )
 from core.evaluators.mcts.mcts import MCTS
 from core.evaluators.mcts.state import init_mcts_tree
@@ -165,6 +167,32 @@ def test_tie_breaking_never_overturns_a_strict_preference(selector):
     select = jax.jit(lambda key: selector(key, tree, tree.ROOT_INDEX, -1.0))
 
     assert {int(select(jax.random.PRNGKey(seed))) for seed in range(32)} == {2}
+
+
+def test_random_argmax_picks_the_highest_noise_of_the_highest_scores():
+    # scores from a few levels, so most rows tie; the reference is a max, then an argmax of the
+    # same noise among the tied
+    keys = jax.random.split(KEY, 256)
+    scores = jax.random.randint(KEY, (256, 65), 0, 4).astype(jnp.float32) / 3
+
+    def reference(key, row):
+        noise = tie_noise(key, row.shape)
+        return jnp.where(row == row.max(), noise, -1.0).argmax()
+
+    assert np.array_equal(
+        jax.vmap(random_argmax)(keys, scores), jax.vmap(reference)(keys, scores)
+    )
+
+
+def test_ties_are_broken_evenly():
+    # 4 tied of 6, over 4000 keys as a traversal makes them (folded in): each about a quarter
+    scores = jnp.array([1.0, 0.5, 1.0, 1.0, 0.0, 1.0])
+    keys = jax.vmap(lambda i: jax.random.fold_in(KEY, i))(jnp.arange(4000))
+    picks = np.asarray(jax.vmap(random_argmax, (0, None))(keys, scores))
+
+    counts = np.bincount(picks, minlength=6)
+    assert counts[1] == counts[4] == 0
+    assert np.all(np.abs(counts[[0, 2, 3, 5]] - 1000) < 100)
 
 
 @pytest.mark.parametrize(

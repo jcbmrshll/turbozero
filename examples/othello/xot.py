@@ -74,24 +74,39 @@ def balanced_openings(
 def make_xot_init_fn(openings: np.ndarray, standard_start_fraction: float):
     """An env init fn (see game.init_fn) that starts most episodes from a random one of
     `openings`, already played, and the rest (`standard_start_fraction` of them) from the
-    standard start, so that the network still learns the first moves too."""
+    standard start, so that the network still learns the first moves too.
+
+    Each opening is played once here, from either player moving first, into a table of starts:
+    a new game looks its start up rather than playing the opening's moves, which in self-play
+    ran for every game at every advance (under vmap, whether or not a game had ended)."""
     moves = jnp.asarray(openings)
+    standard = env.init(jax.random.PRNGKey(0))
+
+    def played(first_player: jax.Array, opening: jax.Array):
+        state = standard.replace(current_player=first_player)  # type: ignore[attr-defined]
+        return jax.lax.fori_loop(
+            0, moves.shape[1], lambda ply, s: env.step(s, opening[ply]), state
+        )
+
+    # (first player, opening, ...) starts
+    starts = jax.tree.map(
+        np.asarray,
+        jax.jit(
+            jax.vmap(jax.vmap(played, (None, 0)), (0, None)),
+        )(jnp.arange(2, dtype=jnp.int32), moves),
+    )
 
     def init_fn(key):
         init_key, pick_key, standard_key = jax.random.split(key, 3)
         state = env.init(init_key)
-        opening = moves[jax.random.randint(pick_key, (), 0, len(moves))]
+        opening = jax.random.randint(pick_key, (), 0, len(moves))
         from_opening = jax.random.uniform(standard_key) >= standard_start_fraction
-
-        def play(ply, state):
-            # play the opening's moves, or leave the standard start as it is
-            return jax.tree.map(
-                lambda new, old: jnp.where(from_opening, new, old),
-                env.step(state, opening[ply]),
-                state,
-            )
-
-        state = jax.lax.fori_loop(0, moves.shape[1], play, state)
+        start = jax.tree.map(
+            lambda x: jnp.asarray(x)[state.current_player, opening], starts
+        )
+        state = jax.tree.map(
+            lambda new, old: jnp.where(from_opening, new, old), start, state
+        )
         return state, metadata(state)
 
     return init_fn
