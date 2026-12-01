@@ -93,8 +93,8 @@ def test_playout_cap_and_selfplay_cycles_reach_self_play(monkeypatch):
     evaluator = built.value.kwargs["evaluator"]
     assert evaluator.playout_cap == train.PlayoutCap(0.25, 21)
     assert evaluator.num_iterations == 63
-    # 8320 cycles: 130 full searches' worth
-    assert built.value.kwargs["collection_steps_per_epoch"] == 130
+    # 130 full searches' worth, 1664 chunks of 5 cycles
+    assert built.value.kwargs["collection_cycles_per_epoch"] == 8320
     # searches of varying lengths: played every few cycles rather than every full search's
     assert built.value.kwargs["advance_every"] == 5
     assert built.value.kwargs["extra_config"]["args"]["playout_cap"] == {
@@ -110,7 +110,8 @@ def test_without_playout_cap_every_search_is_full(monkeypatch):
     evaluator = built.value.kwargs["evaluator"]
     assert evaluator.playout_cap is None
     assert evaluator.max_nodes == 4 * 64
-    assert built.value.kwargs["collection_steps_per_epoch"] == 128
+    # 128 full searches, a move played at the end of each
+    assert built.value.kwargs["collection_cycles_per_epoch"] == 128 * 65
     assert built.value.kwargs["advance_every"] is None
 
 
@@ -127,6 +128,70 @@ def test_without_playout_cap_every_search_is_full(monkeypatch):
 def test_bad_playout_cap_options_are_refused(monkeypatch, options):
     with pytest.raises(SystemExit):
         run_main(monkeypatch, *options)
+
+
+# 128/32 playout cap randomization, its moves played every 33 cycles (a fast search's)
+PCR_128 = ("--sims", "128", "--playout-cap", "0.25:32", "--advance-every", "33")
+
+
+def test_selfplay_cycles_are_whole_chunks_of_cycles_between_advances(monkeypatch):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch, *PCR_128, "--selfplay-cycles", "8250")
+    # 250 chunks of 33 cycles: every epoch ends as moves are played
+    assert built.value.kwargs["collection_cycles_per_epoch"] == 8250
+    assert built.value.kwargs["advance_every"] == 33
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        # 64 full searches' worth, 250 chunks of 33 and 6 cycles over
+        (*PCR_128, "--selfplay-cycles", "8256"),
+        ("--sims", "128", "--playout-cap", "0.25:32", "--selfplay-cycles", "8256"),
+        ("--sims", "64", "--advance-every", "7", "--selfplay-cycles", "8320"),
+        ("--sims", "64", "--selfplay-cycles", "0"),
+        ("--advance-every", "0"),
+    ],
+)
+def test_selfplay_cycles_with_a_partial_chunk_are_refused(monkeypatch, options):
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, *options)
+
+
+@pytest.mark.parametrize(
+    "options, cycles",
+    [
+        # 128 full searches' 16512 cycles, rounded down to a multiple of the cycles between
+        # advances: 5 by default with a playout cap, 33 given, a whole search's without
+        (PCR_128[:4], 16510),
+        (PCR_128, 16500),
+        (("--sims", "128"), 16512),
+    ],
+)
+def test_default_selfplay_cycles_are_whole_chunks(monkeypatch, options, cycles):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch, *options)
+    assert built.value.kwargs["collection_cycles_per_epoch"] == cycles
+
+
+def test_solve_slots_count_the_epochs_cycles_as_given(monkeypatch):
+    given, solve_slots = [], train.solve_slots
+
+    def spy(*args, **kwargs):
+        given.append(args)
+        return solve_slots(*args, **kwargs)
+
+    monkeypatch.setattr(train, "solve_slots", spy)
+    with pytest.raises(BuiltTrainer):
+        run_main(
+            monkeypatch,
+            *PCR_128,
+            "--selfplay-cycles",
+            "8250",
+            "--solve-empties",
+            "20",
+        )
+    assert given == [(8250, 33)]
 
 
 def test_a_buffer_window_reaches_the_replay_buffer(monkeypatch):

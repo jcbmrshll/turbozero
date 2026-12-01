@@ -63,10 +63,14 @@ Only the full searches' positions are stored for training; the fast ones are pla
 count towards their game's outcome. At the same compute, that plays more moves and so more
 games (KataGo: P 0.25, 600 and 100 playouts). `--selfplay-cycles` holds an epoch's
 self-play compute fixed across settings, in cycles per environment (by default 128 full
-searches, 128 × (`--sims` + 1)); size `--buffer` by the share of moves stored, for the
-same span of self-play, and pass a small `--advance-every` whose multiples the searches'
-cycles (iterations + 1) are, so that no search waits for its move to be played. For
-example, 25% of moves at 127 iterations and 75% at 43, at the compute of uniform 64:
+searches, 128 × (`--sims` + 1), rounded down to a multiple of `--advance-every`); size
+`--buffer` by the share of moves stored, for the same span of self-play, and pass a small
+`--advance-every` whose multiples the searches' cycles (iterations + 1) are, so that no
+search waits for its move to be played. `--selfplay-cycles` must be a multiple of
+`--advance-every`: a remainder would end every epoch with a shorter chunk of cycles, whose
+searches the next epoch's first advance plays late and finishes with the next epoch's
+weights. For example, 25% of moves at 127 iterations and 75% at 43, at the compute of
+uniform 64:
 `--sims 127 --playout-cap 0.25:43 --selfplay-cycles 8320 --advance-every 4 --buffer 281`.
 
 `--traversal-steps` sets how many steps down the tree a search's traversal takes between
@@ -224,8 +228,9 @@ Counts are then compared over whole epochs of the run: self-play's time, then tr
 step, timed), or with `--solve-empties` the exact solver's if that's longer, since it solves an
 epoch's games while the next epoch plays and trains, and self-play waits for it. The solver is
 timed on games like self-play's, from the engine-labelled set's positions nearest the solve
-point. Other counts keep the run's epoch: as many positions (`--selfplay-cycles` scaled down),
-replay buffer positions and held-out share, so training's steps, reuse and weight average are
+point. Other counts keep the run's epoch: as many positions (`--selfplay-cycles` scaled down,
+to a multiple of the advance_every picked, which train.py requires), replay buffer positions
+and held-out share, so training's steps, reuse and weight average are
 the same; games then take more epochs each. A saved state forks into another count only with
 `--init-without-buffers`, so it's for new runs.
 

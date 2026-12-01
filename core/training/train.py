@@ -34,6 +34,7 @@ from core.pytree import map_where, where_tree
 from core.training import selfplay_data
 from core.training.endgame_solve import EndgameSolve, PendingSolves, Solved
 from core.training.exploration import Exploration
+from core.training.validation import clustered_means
 from core.types import (
     EnvInitFn,
     EnvStepFn,
@@ -97,7 +98,7 @@ class CollectionState:
 @dataclass(frozen=True)
 class CollectionStats:
     """The counters of a collection state that `Trainer.collection_metrics` compares across an
-    epoch's self-play: copies, which outlive the state donated to `Trainer.collect_steps`."""
+    epoch's self-play: copies, which outlive the state donated to `Trainer.collect_cycles`."""
 
     episodes: jax.Array
     moves: jax.Array
@@ -348,7 +349,7 @@ def _to_host(x: Any) -> np.ndarray:
 
 def _to_device(x: Any) -> jax.Array:
     """A new device array holding `x`, sharing memory with nothing else, so that it can be
-    donated (see `Trainer.collect_steps`)."""
+    donated (see `Trainer.collect_cycles`)."""
     return jnp.array(x, copy=True)
 
 
@@ -493,6 +494,26 @@ def solve_summary(solved: Sequence[Solved]) -> dict[str, jax.Array]:
     }
 
 
+def env_clustered_means(
+    values: jax.Array, valid: jax.Array, envs: jax.Array, num_envs: int
+) -> tuple[jax.Array, jax.Array]:
+    """The means of the columns of `values` (N, M) over the positions `valid` (N,) marks, and
+    their standard errors with each environment's positions (`envs` (N,), 0..num_envs-1)
+    resampled together (see `core.training.validation.clustered_means`), times sqrt(C / (C - 1))
+    for the C environments with positions: with as many positions in each, the textbook
+    standard error of the mean of the environments' means, std(ddof=1) / sqrt(C). NaN with one
+    environment, whose spread can't be told from its positions'."""
+    # padding may hold anything, NaN included, and weighs nothing
+    values = jnp.where(valid[:, None], values, 0.0)
+    weights = jnp.broadcast_to(valid[:, None], values.shape)
+    means, errors = clustered_means(
+        values, weights, jnp.ones((1, len(valid)), bool), envs, num_envs
+    )
+    clusters = jnp.sum(jax.ops.segment_sum(valid.astype(jnp.int32), envs, num_envs) > 0)
+    correction = jnp.sqrt(clusters / jnp.maximum(clusters - 1, 1))
+    return means[0], jnp.where(clusters > 1, errors[0] * correction, jnp.nan)
+
+
 def describe_fn(fn: Callable) -> dict:
     """`fn`'s name and keyword arguments, with their defaults and any `functools.partial` sets.
     Used for logging."""
@@ -534,7 +555,6 @@ class Trainer:
         self,
         batch_size: int,
         train_batch_size: int,
-        collection_steps_per_epoch: int,
         train_steps_per_epoch: int,
         nn: eqx.Module,
         loss_fn: LossFn,
@@ -545,6 +565,8 @@ class Trainer:
         env_step_fn: EnvStepFn,
         env_init_fn: EnvInitFn,
         state_to_nn_input_fn: StateToNNInputFn,
+        collection_steps_per_epoch: int | None = None,
+        collection_cycles_per_epoch: int | None = None,
         nn_state: eqx.nn.State | None = None,
         grad_accum_steps: int = 1,
         average_epochs: float = 1.0,
@@ -579,8 +601,6 @@ class Trainer:
         Args:
             batch_size: self-play environments
             train_batch_size: samples per training step
-            collection_steps_per_epoch: self-play moves' compute per environment each epoch
-                (see `collect_steps`)
             train_steps_per_epoch: training steps each epoch. An epoch whose buffer can't yet
                 sample a batch doesn't train
             nn: the network (an equinox module, see core.networks.utils.apply_nn); training
@@ -597,6 +617,14 @@ class Trainer:
             env_step_fn: (env_state, action) -> (new_env_state, metadata)
             env_init_fn: (key) -> (env_state, metadata)
             state_to_nn_input_fn: an environment state as the network takes it
+            collection_steps_per_epoch: self-play's compute per environment each epoch, in
+                moves: as many search cycles as this many moves' searches take at most (see
+                `collect_steps`). Give this or `collection_cycles_per_epoch`
+            collection_cycles_per_epoch: self-play's compute per environment each epoch, in
+                search cycles (see `collect_cycles`). A multiple of `advance_every` keeps
+                every epoch's searches in step: otherwise each epoch ends with a shorter
+                chunk of cycles, whose searches the next epoch's first advance plays late, and
+                with the next epoch's weights
             nn_state: (optional) `nn`'s state for stateful networks (e.g. with BatchNorm), from
                 `eqx.nn.make_with_state`
             grad_accum_steps: split each training batch into this many micro-batches and apply
@@ -620,13 +648,14 @@ class Trainer:
                 own its engine value error varied about 8x less from epoch to epoch. 0 for none
             holdout_envs: hold out the games of this many self-play environments (the last
                 ones): stored like the others but never trained on, so that each epoch the
-                network is scored on `holdout_positions` of their positions and as many of the
+                network is scored on up to `holdout_positions` of their positions and of the
                 trained-on games' of the same ages (see `holdout_metrics`): memorization of the
                 replay buffer. A saved state keeps their positions across a resume, branch or
                 fork whose run held out the same environments; any it trained on are dropped
                 (see `without_holdout_positions`)
-            holdout_positions: with `holdout_envs`, the positions sampled from each side, with
-                replacement. A multiple of the micro-batch
+            holdout_positions: with `holdout_envs`, the positions sampled from each side,
+                without replacement (all of a side's when it has fewer): the forward passes
+                each side costs. A multiple of the micro-batch
             validators: score the average each `validate_every` epochs, logged by the names
                 they return
             validate_every: epochs between validations
@@ -657,7 +686,7 @@ class Trainer:
                 to whether it's in the group, e.g. a game's phases. Must be compatible with
                 `jax.jit`
             advance_every: (optional) self-play plays the moves whose searches are done every
-                this many cycles (see `collect_steps`); by default the evaluator's
+                this many cycles (see `collect_cycles`); by default the evaluator's
                 `search_cycles`. With searches of varying lengths, a few cycles balance the
                 cost of a check against a search waiting for it: about sqrt(2 * mean search
                 cycles * cost of a check / cost of a cycle)
@@ -721,9 +750,25 @@ class Trainer:
         self.position_groups = dict(position_groups or {})
         # self-play
         self.batch_size = batch_size
-        self.collection_steps_per_epoch = collection_steps_per_epoch
         self.memory_buffer = memory_buffer
         self.evaluator = evaluator
+        if (collection_steps_per_epoch is None) == (
+            collection_cycles_per_epoch is None
+        ):
+            raise ValueError(
+                "give one of collection_steps_per_epoch and collection_cycles_per_epoch"
+            )
+        if collection_cycles_per_epoch is None:
+            assert collection_steps_per_epoch is not None
+            collection_cycles_per_epoch = (
+                collection_steps_per_epoch * evaluator.search_cycles()
+            )
+        if collection_cycles_per_epoch < 0:
+            raise ValueError(
+                f"self-play's compute can't be negative, got "
+                f"{collection_cycles_per_epoch} cycles"
+            )
+        self.collection_cycles_per_epoch = collection_cycles_per_epoch
         if advance_every is not None and advance_every < 1:
             raise ValueError(f"advance_every must be positive, got {advance_every}")
         self.advance_every = advance_every
@@ -842,7 +887,7 @@ class Trainer:
         return {
             "batch_size": self.batch_size,
             "train_batch_size": self.train_batch_size,
-            "collection_steps_per_epoch": self.collection_steps_per_epoch,
+            "collection_cycles_per_epoch": self.collection_cycles_per_epoch,
             "advance_every": self.advance_every,
             "train_steps_per_epoch": self.train_steps_per_epoch,
             "grad_accum_steps": self.grad_accum_steps,
@@ -924,7 +969,7 @@ class Trainer:
         self, state: CollectionState, params: Any
     ) -> tuple[CollectionState, tuple[jax.Array, jax.Array, jax.Array]]:
         """Plays the move whose search is done, if it is (see `Evaluator.search_done`), all but
-        moving the evaluator's state on (see `collect_steps`): stores its position in the
+        moving the evaluator's state on (see `collect_cycles`): stores its position in the
         replay buffer if the evaluator `trains_on` the search, and starts a new game once one
         ends.
 
@@ -1068,8 +1113,8 @@ class Trainer:
     ) -> tuple[CollectionState, jax.Array]:
         """Runs `num` cycles of search in every environment, without playing any move: they
         only write the trees, in place. Moves start only in the first (after moves are played,
-        or at the start of `collect_steps`), so their searches start before it, rather than in
-        every cycle. One of `collect_steps`' two parts, with `advance`.
+        or at the start of `collect_cycles`), so their searches start before it, rather than in
+        every cycle. One of `collect_cycles`' two parts, with `advance`.
 
         Args:
             keys: (environments, keys) each environment's keys for the moves it starts, the
@@ -1098,7 +1143,7 @@ class Trainer:
     def advance(self, state: CollectionState, params: Any) -> CollectionState:
         """Plays the moves whose searches are done (`play_moves`, in every environment), then
         moves the evaluator's states on for the moves played, `moves_at_once` at a time. One of
-        `collect_steps`' two parts, with `search_chunk`: its cost is a fixed part, and a part
+        `collect_cycles`' two parts, with `search_chunk`: its cost is a fixed part, and a part
         for each `moves_at_once` moves played."""
         state, (done, action, ended) = jax.vmap(lambda s: self.play_moves(s, params))(
             state
@@ -1122,9 +1167,6 @@ class Trainer:
         )
         return replace(state, eval_state=eval_state)
 
-    # `self` is static, hashing by identity. `state` is donated: it holds the replay buffer, so
-    # self-play updates it in place rather than in a second copy
-    @partial(jax.jit, static_argnums=(0, 4), donate_argnames=("state",))
     def collect_steps(
         self,
         key: jax.Array,
@@ -1132,24 +1174,42 @@ class Trainer:
         params: Any,
         num_steps: int,
     ) -> CollectionState:
-        """Self-play for the compute of `num_steps` moves in every environment: as many cycles
-        as `num_steps` moves' searches take at most (see `Evaluator.search_cycles`).
+        """Self-play for the compute of `num_steps` moves in every environment: `collect_cycles`
+        for as many cycles as `num_steps` moves' searches take at most (see
+        `Evaluator.search_cycles`). With searches that all take the same cycles, from
+        environments that start together, and the default `advance_every`, that's `num_steps`
+        moves in each."""
+        return self.collect_cycles(
+            key, state, params, num_steps * self.evaluator.search_cycles()
+        )
+
+    # `self` is static, hashing by identity. `state` is donated: it holds the replay buffer, so
+    # self-play updates it in place rather than in a second copy
+    @partial(jax.jit, static_argnums=(0, 4), donate_argnames=("state",))
+    def collect_cycles(
+        self,
+        key: jax.Array,
+        state: CollectionState,
+        params: Any,
+        num_cycles: int,
+    ) -> CollectionState:
+        """Self-play for `num_cycles` search cycles in every environment.
 
         Each cycle, every environment runs a cycle of its move's search (`search_chunk`); every
         `advance_every` cycles, those whose search is done play their moves (`advance`, the
-        evaluator's states moved on only for the moves played, `moves_at_once` at a time). With
-        searches that all take the same cycles, from environments that start together, and the
-        default `advance_every`, that's `num_steps` moves in each.
+        evaluator's states moved on only for the moves played, `moves_at_once` at a time). Past
+        the last multiple of `advance_every`, the remaining cycles search without an advance:
+        their searches' moves wait for the next call's first, and the remainder compiles a
+        second chunk of cycles.
 
         Args:
             key: rng, one key per environment
             state: collection state, donated: its arrays are deleted, and can't be used after
                 the call
             params: the network's (parameters, network state) to play with
-            num_steps: number of moves' compute
+            num_cycles: search cycles
         """
         evaluator = self.evaluator
-        num_cycles = num_steps * evaluator.search_cycles()
         if num_cycles == 0:
             return state
         advance_every = (
@@ -1194,7 +1254,7 @@ class Trainer:
         They count as episodes that terminated, in `episode_metrics_fn`'s metrics too.
 
         Args:
-            state: collection state, donated (see `collect_steps`)
+            state: collection state, donated (see `collect_cycles`)
             results: (environments, slots, players) the results, by slot, from
                 `EndgameSolve.solve`
             counts: (environments,) how many of each environment's oldest waiting games to label
@@ -1648,22 +1708,6 @@ class Trainer:
 
     # memorization
 
-    @partial(jax.jit, static_argnums=(0, 4))
-    def _gather_masked(
-        self, key: jax.Array, buffer_state: ReplayBufferState, mask: jax.Array, n: int
-    ) -> BaseExperience:
-        """`n` micro-batches sampled with replacement from the entries `mask` marks, stacked."""
-        indices = jnp.unravel_index(
-            self.memory_buffer.sample_indices(
-                key, mask, n * self.micro_batch_size, replace=True
-            ),
-            mask.shape,
-        )
-        return jax.tree.map(
-            lambda x: x[indices].reshape(n, self.micro_batch_size, *x.shape[2:]),
-            buffer_state.buffer,
-        )
-
     def holdout_metrics(
         self,
         key: jax.Array,
@@ -1672,16 +1716,20 @@ class Trainer:
     ) -> dict[str, jax.Array]:
         """Scores the network with `params` (the weight average's (parameters, network state)
         after the epoch's training, those validation scores) on positions of the held-out
-        games (see `holdout_envs`) and on as many of the trained-on games' positions of the
-        same ages, `holdout_positions` each, sampled with replacement. In inference mode, so
-        a BatchNorm network uses its running statistics. Empty until a held-out game has
-        finished and a trained-on game's position is no older than its oldest.
+        games (see `holdout_envs`) and on the trained-on games' positions of the same ages,
+        up to `holdout_positions` of each side sampled without replacement: all of a side's
+        when it has fewer. In inference mode, so a BatchNorm network uses its running
+        statistics. Empty until a held-out game has finished and a trained-on game's position
+        is no older than its oldest.
 
         Logs the policy KL and value loss on both (`heldout_policy_kl`, `heldout_value_loss`,
         `seen_policy_kl`, `seen_value_loss`), and the excess on the held-out positions,
         `memorized_policy` and `memorized_value`: what training has fit in the positions it
         trains on that doesn't carry over to new games of the same kind. Each excess has a
-        standard error (`*_se`), from the spread of its micro-batches' means. Also
+        standard error (`*_se`) clustered by environment (see `env_clustered_means`): each
+        environment plays its own games, so its positions, which share games and their
+        outcomes, are resampled together, and the error counts the held-out games' outcomes
+        as well as the sampling of positions. With one held-out environment it is NaN. Also
         `heldout_stored`, the held-out positions stored."""
         stored = self.memory_buffer.sample_mask(buffer_state)
         held = stored & ~self.trained_envs[:, None]
@@ -1696,47 +1744,60 @@ class Trainer:
         seen = stored & self.trained_envs[:, None] & (age <= oldest)
         if not bool(seen.any()):
             return {}
-        n = self.holdout_positions // self.micro_batch_size
         held_key, seen_key = jax.random.split(key)
-        held_batches = self._gather_masked(held_key, buffer_state, held, n)
-        seen_batches = self._gather_masked(seen_key, buffer_state, seen, n)
-
-        def se(x: jax.Array) -> jax.Array:
-            return jnp.sqrt(jnp.var(x, ddof=1) / n) if n > 1 else jnp.array(jnp.nan)
-
+        held_means, held_se = self._probe_side(held_key, buffer_state, held, params)
+        seen_means, seen_se = self._probe_side(seen_key, buffer_state, seen, params)
         out: dict[str, jax.Array] = {"heldout_stored": held.sum()}
-        held_losses = self._probe_losses(params, held_batches)
-        seen_losses = self._probe_losses(params, seen_batches)
-        for short, metric, h, t in zip(
-            ("policy", "value"),
-            ("policy_kl", "value_loss"),
-            held_losses,
-            seen_losses,
-            strict=True,
+        for i, (short, metric) in enumerate(
+            (("policy", "policy_kl"), ("value", "value_loss"))
         ):
-            out[f"heldout_{metric}"] = h.mean()
-            out[f"seen_{metric}"] = t.mean()
-            out[f"memorized_{short}"] = h.mean() - t.mean()
+            out[f"heldout_{metric}"] = held_means[i]
+            out[f"seen_{metric}"] = seen_means[i]
+            out[f"memorized_{short}"] = held_means[i] - seen_means[i]
+            # the sides are different environments, so their errors are independent
             out[f"memorized_{short}_se"] = jnp.sqrt(
-                jnp.square(se(h)) + jnp.square(se(t))
+                jnp.square(held_se[i]) + jnp.square(seen_se[i])
             )
         return out
 
     @partial(jax.jit, static_argnums=(0,))
-    def _probe_losses(
-        self, params: Any, batches: BaseExperience
+    def _probe_side(
+        self,
+        key: jax.Array,
+        buffer_state: ReplayBufferState,
+        mask: jax.Array,
+        params: Any,
     ) -> tuple[jax.Array, jax.Array]:
-        """Each micro-batch's mean policy KL and value loss, for the network with `params`
-        ((parameters, network state)) in inference mode."""
+        """The mean policy KL and value loss, and their standard errors clustered by
+        environment (see `env_clustered_means`), each (2,), of the network with `params`
+        ((parameters, network state)) in inference mode on `holdout_positions` of the entries
+        `mask` marks, without replacement. When it marks fewer, all of them, and the rest of
+        the fixed-size sample is padding left out of the means."""
+        indices = self.memory_buffer.sample_indices(key, mask, self.holdout_positions)
+        valid = mask.reshape(-1)[indices]
+        envs, places = jnp.unravel_index(indices, mask.shape)
+        n = self.holdout_positions // self.micro_batch_size
+        batches = jax.tree.map(
+            lambda x: x[envs, places].reshape(n, self.micro_batch_size, *x.shape[2:]),
+            buffer_state.buffer,
+        )
         nn_params, nn_state = params
         nn = eqx.nn.inference_mode(eqx.combine(nn_params, self.nn_static))
 
-        def one(_, batch: BaseExperience) -> tuple[None, tuple[jax.Array, jax.Array]]:
-            _, (metrics, _) = self.loss_fn(nn, nn_state, batch)
-            return None, (metrics["policy_kl"], metrics["value_loss"])
+        def position_metrics(position: BaseExperience) -> jax.Array:
+            # the loss's metrics of a batch of one: in inference mode a position's outputs
+            # don't depend on the rest of its batch
+            single = jax.tree.map(lambda x: x[None], position)
+            _, (metrics, _) = self.loss_fn(nn, nn_state, single)
+            return jnp.stack([metrics["policy_kl"], metrics["value_loss"]])
 
-        _, (kl, value) = jax.lax.scan(one, None, batches)
-        return kl, value
+        def one(_, batch: BaseExperience) -> tuple[None, jax.Array]:
+            return None, jax.vmap(position_metrics)(batch)
+
+        _, values = jax.lax.scan(one, None, batches)
+        return env_clustered_means(
+            values.reshape(-1, 2).astype(jnp.float32), valid, envs, mask.shape[0]
+        )
 
     def without_holdout_positions(
         self, buffer_state: ReplayBufferState, saved_holdout_envs: int = 0
@@ -2213,7 +2274,7 @@ class Trainer:
         env_init_key, _ = jax.random.split(key)
         # compiled, so that no two of the state's arrays are one array, as an environment's eager
         # init can return (e.g. its current player, in both the state and the metadata):
-        # `collect_steps` can't be donated the same array twice
+        # `collect_cycles` can't be donated the same array twice
         env_state, metadata = jax.jit(jax.vmap(self.env_init_fn))(
             jax.random.split(env_init_key, self.batch_size)
         )
@@ -2253,7 +2314,7 @@ class Trainer:
         continued from `initial_state`. Each epoch (see `Trainer`):
 
         1. self-play plays with the weight average and its own network state (see
-           `collect_steps`, `average_params`): the initial weights in a new run's first
+           `collect_cycles`, `average_params`): the initial weights in a new run's first
            epoch, then the average the last epoch's training was taken into
         2. with `endgame_solve`, the solves of the positions waiting at the end of the last
            epoch's self-play, which ran on a host thread meanwhile, are waited for and
@@ -2412,11 +2473,11 @@ class Trainer:
                 self.set_activity(f"epoch {cur_epoch}: self-play")
                 before = CollectionStats.of(collection_state)
                 collect_key, key = jax.random.split(key)
-                collection_state = self.collect_steps(
+                collection_state = self.collect_cycles(
                     jax.random.split(collect_key, self.batch_size),
                     collection_state,
                     params,
-                    self.collection_steps_per_epoch,
+                    self.collection_cycles_per_epoch,
                 )
                 # 2. the last epoch's exact solves
                 solve_metrics: dict[str, jax.Array] = {}
