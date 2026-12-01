@@ -81,6 +81,7 @@ class MCTS(Evaluator):
         traversal_steps: int = 1,
         playout_cap: PlayoutCap | None = None,
         prior_temperature: float = 1.0,
+        max_depth: int | None = None,
     ):
         """Initializes an MCTS evaluator.
 
@@ -124,7 +125,16 @@ class MCTS(Evaluator):
                 policy itself). Above 1 flattens the prior, so the search tries more of the moves
                 the network rates low (Leela Chess Zero's policy softmax temperature). The root's
                 noise is mixed into the flattened prior; `root_logits` stay the network's
+            max_depth: (optional) the deepest a node can be below the root, e.g. the most moves
+                a game has left from any position (default: None, any depth the tree has room
+                for). Backpropagation then works over paths of at most `max_depth` nodes rather
+                than `max_nodes` (see `Tree.path_to_root`), which on GPU is most of its cost: 1%
+                of a scan 9x64 Othello search cycle at 512 nodes, 5% of a 2x32's. It doesn't change
+                the search, as long as no node is deeper; one that is would back its value up to
+                only some of its ancestors, the root not among them
         """
+        if max_depth is not None and max_depth < 1:
+            raise ValueError(f"max_depth must be at least 1, got {max_depth}")
         if prior_temperature <= 0:
             raise ValueError(
                 f"prior_temperature must be positive, got {prior_temperature}"
@@ -160,6 +170,7 @@ class MCTS(Evaluator):
         self.policy_target = policy_target or VisitCounts()
         self.traversal_steps = traversal_steps
         self.prior_temperature = prior_temperature
+        self.max_depth = max_depth
 
     def get_config(self) -> dict:
         """Returns a config object for checkpoints."""
@@ -180,6 +191,7 @@ class MCTS(Evaluator):
             if self.playout_cap is not None
             else None,
             "prior_temperature": self.prior_temperature,
+            "max_depth": self.max_depth,
         }
 
     def evaluate(
@@ -217,19 +229,16 @@ class MCTS(Evaluator):
         # perform 'num_iterations' iterations of MCTS
         iterate = partial(self.iterate, params=params, env_step_fn=env_step_fn)
 
-        iterate_keys = jax.random.split(iterate_key, self.num_iterations)
-
-        def iteration(
-            state: MCTSTree, i_key: tuple[jax.Array, jax.Array]
-        ) -> tuple[MCTSTree, None]:
-            i, k = i_key
+        def iteration(state: MCTSTree, i: jax.Array) -> tuple[MCTSTree, None]:
+            # the i-th iteration's key, as `search_cycle` makes it
+            k = jax.random.fold_in(iterate_key, i)
             if not self.count_reused_visits and self.playout_cap is None:
                 return iterate(k, state), None
             # after the root's evaluation and `i` iterations, as `search_cycle` counts them
             return iterate(k, state, write=~self.search_done(state, i + 1)), None
 
         eval_state, _ = jax.lax.scan(
-            iteration, eval_state, (jnp.arange(self.num_iterations), iterate_keys)
+            iteration, eval_state, jnp.arange(self.num_iterations)
         )
         # sample action based on root visit counts
         # (also get normalized policy weights for training purposes)
@@ -335,16 +344,10 @@ class MCTS(Evaluator):
             MCTSTree: updated MCTSTree
         """
         root_key, iterate_key, _ = jax.random.split(key, 3)
-        # the iteration's key, as `evaluate` splits it off (the split's i-th key doesn't depend on
-        # how many it makes); past `num_iterations`, folded in
-        iteration = jnp.maximum(cycle - 1, 0)
-        iteration_key = jnp.where(
-            iteration < self.num_iterations,
-            jax.random.split(iterate_key, self.num_iterations)[
-                jnp.minimum(iteration, self.num_iterations - 1)
-            ],
-            jax.random.fold_in(iterate_key, iteration),
-        )
+        # the iteration's key, as `evaluate` makes it: folded in rather than split off, so that
+        # a cycle derives only its own (under vmap, indexing a split by each tree's iteration
+        # would compute all `num_iterations` keys in every tree, every cycle)
+        iteration_key = jax.random.fold_in(iterate_key, jnp.maximum(cycle - 1, 0))
         traverse_key, leaf_eval_key, expand_key = jax.random.split(iteration_key, 3)
         root_eval_key, _ = jax.random.split(root_key)
         at_root = cycle == 0
@@ -747,12 +750,13 @@ class MCTS(Evaluator):
 
         # every node from `parent` up to the root is visited once, all at the same time (rather than
         # in a loop up the path, see `Tree.path_to_root`)
-        path = tree.path_to_root(parent)
+        # `parent` is at most `max_depth - 1` deep, below a new leaf
+        path = tree.path_to_root(parent, self.max_depth)
         # the value is discounted once more at each level up
         if abs(self.discount) == 1:
             # flip signs rather than multiply: exactly the values a loop up the path computes, and
             # without a product XLA could fuse into the update below (an FMA rounds differently)
-            levels = jnp.arange(1, tree.capacity + 1)
+            levels = jnp.arange(1, path.shape[0] + 1)
             values = jnp.where(
                 (self.discount == -1) & (levels % 2 == 1), jnp.negative(value), value
             )

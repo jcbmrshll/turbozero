@@ -48,6 +48,7 @@ from engine_set import EngineSet
 from exact_labels import SOLVERS, default_threads, make_solve_fn, solve_slots, stops_at
 from game import (
     DEFAULT_NET,
+    MAX_DEPTH,
     PLAY_PRIOR_TEMPERATURE,
     SGD_WEIGHT_DECAY,
     SYMMETRY_TRANSFORM_FNS,
@@ -683,6 +684,7 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
         "dirichlet_alpha": args.dirichlet_alpha,
         "dirichlet_epsilon": args.dirichlet_epsilon,
         "traversal_steps": args.traversal_steps,
+        "max_depth": MAX_DEPTH,
     }
 
 
