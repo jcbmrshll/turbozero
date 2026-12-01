@@ -278,18 +278,32 @@ self-play waited under 0.25 s an epoch for them (`--solve-threads`, default ever
 may use; on Modal, `--cpu 16`). `solve_positions` counts every solve, and `solve_draw`
 is the fraction of solved games drawn.
 
-`--solve-play-past MEAN` ends games early instead: each game stops past N before each further
-move with probability 1 / (1 + MEAN), MEAN moves on average, a geometric number, and skips those
-moves' searches to play more games in the same compute. Positions up to N keep the solved result
-at N; each position stored past N is solved on its own (or labelled with the played game outcome
-with `--solve-past-labels outcome`, though exact labels train faster). With 0, games stop at N and
-never produce positions below it, though searches from just above N still reach them and the
-network values their leaves there. The default, `end`, plays every game to its end.
+`--solve-stop-empties HIGH:LOW` (default 12:6) ends games early, and skips the searches of what is
+left of them to play more games in the same compute: each game stops past N at a depth drawn uniformly
+from LOW + 1 to HIGH empty squares, so the share of games still playing falls linearly from all
+at HIGH to none at LOW (an even HIGH − LOW stops as many games at even depths as at odd ones). A
+single number stops every game there: N or more at its solve point, where games never produce
+positions below it, though searches from just above N still reach them and the network values
+their leaves there; `end` (0) plays every game to its end.
 
-`--solve-balance-parity` (on by default; `--no-solve-balance-parity` to disable) defers half of
-games' solve points by one move (splitting evenly between N and N−1 empties) so the solver's
-perfect-play advantage at the solve point lands evenly on Black and White instead of always on the
-even-ply mover.
+`--solve-past-labels` says how the positions stored from N on are labelled. `exact` solves each one, labelling it with its own result: the minimax value of a position that is often
+one move after a fast search's mistake. `outcome` (the default) labels them all with the game's outcome: its
+stop position's exact result, or its played result if it ends before its stop. Like the labels of
+the positions before N, these include the game's own mistakes from there; they take two solves a
+game at most.
+
+On the 2x32 bench (rapid_experiments.md, N = 18, 120 epochs, one seed each, 2026-12-01), against
+playing to the end with exact labels: 12:6 played 21% more games an epoch in the same compute and,
+with outcome labels, solved 55% fewer positions. Exact labels from N on sat about +0.035 above the
+labels before N for the player to move; outcome labels matched them at every depth. Engine-set
+value MSE was 0.004-0.012 lower with every annealed setting; top-1 and regret moved by less than
+the runs' seed-to-seed spread.
+
+`--solve-balance-parity` (on by default; `--no-solve-balance-parity` to disable) solves half of
+games at the position after the one reaching N, so that the positions before N are as often an
+odd number of moves from the solved position as an even number, and Black and White are as often
+to move at it. Positions from N on are labelled as `--solve-past-labels` says either way, so N and
+N − 1 are labelled alike.
 
 ### Policy target from the search
 

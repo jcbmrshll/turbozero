@@ -355,13 +355,15 @@ def solve_mix(
     opp: np.ndarray,
     empties: int,
     stored: float,
-    play_past: float,
+    stop_empties: tuple[int, int],
+    past_labels: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Makes the positions self-play's games have solved, from positions with at least
     `empties` empty squares: each game plays random moves to its solve point at `empties`
-    (solved), then on, ending before each move with probability 1 / (1 + `play_past`), each
-    position it reaches solved with probability `stored` (a full search's). Returns their
-    discs and games (numbered from 0, those that reached a solve point)."""
+    (solved), then on to a stop drawn as `EndgameSolve.stop_depths` draws it, each position it
+    reaches from there solved with probability `stored` (a full search's) with exact labels,
+    its stop solved with outcome labels. Returns their discs and games (numbered from 0, those
+    that reached a solve point)."""
 
     def step(me, opp, playing):
         moves = legal_moves(me, opp)
@@ -384,15 +386,22 @@ def solve_mix(
     me, opp = me[reached], opp[reached]
     game = np.arange(len(me))
     solved = [(me, opp, game)]
-    playing = np.ones(len(me), dtype=bool)
+    high, low = stop_empties
+    stop = high - rng.integers(0, max(high - low, 1), len(me))
+    # a game stopping at its solve point plays no further
+    playing = stop < empties
     while playing.any():
-        if math.isfinite(play_past):
-            playing &= rng.random(len(me)) >= 1 / (1 + play_past)
         me, opp, playing = step(me, opp, playing)
         # a finished game's last position isn't searched
         moves = legal_moves(me, opp) | legal_moves(opp, me)
-        keep = playing & (moves != 0) & (rng.random(len(me)) < stored)
+        playing &= moves != 0
+        stops = playing & (64 - np.bitwise_count(me | opp) <= stop)
+        if past_labels == "exact":
+            keep = playing & (rng.random(len(me)) < stored)
+        else:
+            keep = stops
         solved.append((me[keep], opp[keep], game[keep]))
+        playing &= ~stops
     solved_me, solved_opp, games = (np.concatenate(x) for x in zip(*solved))
     # a game's positions together, as self-play's solves take them
     order = np.argsort(games, kind="stable")
@@ -475,15 +484,14 @@ def time_epoch_solver(
         opp,
         args.solve_empties,
         cap.full_probability if cap else 1.0,
-        args.solve_play_past,
+        args.solve_stop_empties,
+        args.solve_past_labels,
     )
     threads = args.solve_threads or default_threads()
     start = 60 if args.standard_starts >= 1 else 52
-    past = (
-        args.solve_empties
-        if math.isinf(args.solve_play_past)
-        else min(args.solve_play_past, args.solve_empties)
-    )
+    high, low = args.solve_stop_empties
+    mean_stop = (high + low + 1) / 2 if high > low else high
+    past = args.solve_empties - min(mean_stop, args.solve_empties)
     return SolverSpeed(
         games_per_second=time_solver(me, opp, game, threads, seconds),
         moves_per_game=start - args.solve_empties + past,

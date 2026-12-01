@@ -1030,10 +1030,19 @@ class Trainer:
             step_evaluator=False,
         )
         terminated, truncated = done & terminated, done & truncated
+        ended = terminated | truncated | stopped
 
-        written = state.buffer_state.next_idx
+        buffer_state = state.buffer_state
+        before = jnp.zeros_like(buffer_state.populated)
+        if solve_move is not None:
+            # a game reaching its solve point with a solve of its own sets aside the positions
+            # it stored before, without this one
+            buffer_state, before = self.memory_buffer.set_aside(
+                buffer_state, solve_move.split
+            )
+        written = buffer_state.next_idx
         buffer_state = self.memory_buffer.add_experience(
-            state=state.buffer_state,
+            state=buffer_state,
             experience=BaseExperience(
                 observation_nn=self.state_to_nn_input_fn(state.env_state),
                 policy_mask=state.metadata.action_mask,
@@ -1047,12 +1056,12 @@ class Trainer:
             valid=stored,
         )
         pending = state.pending
-        # the games that count as episodes now: with exact endgame labels, a game past its solve
-        # point counted when that was labelled
+        # the games that count as episodes now: with exact endgame labels, a game with a solve
+        # point counts when that is labelled (one reaching it with this move included)
         counted = terminated
         if pending is not None and solve_move is not None:
             assert self.endgame_solve is not None
-            counted = terminated & ~pending.past
+            counted = terminated & ~(pending.past | solve_move.first)
             # an entry written over is no longer a waiting solve's
             pending = replace(
                 pending,
@@ -1068,12 +1077,15 @@ class Trainer:
             buffer_state = where_tree(
                 solve_move.drop, self.memory_buffer.truncate(buffer_state), buffer_state
             )
+            # a deferred solve point is the position after the move, unless the game ended
+            # with it
+            solve_point = where_tree(
+                solve_move.defer & ~ended, new_env_state, state.env_state
+            )
             pending = self.endgame_solve.add(
-                pending, state.env_state, entries, solve_move
+                pending, solve_move, solve_point, before, state.env_state, entries
             )
-            pending = self.endgame_solve.next_game(
-                pending, terminated | truncated | stopped
-            )
+            pending = self.endgame_solve.next_game(pending, ended)
         buffer_state = where_tree(
             terminated,
             self.memory_buffer.assign_rewards(buffer_state, rewards),
@@ -1101,7 +1113,7 @@ class Trainer:
             search_cycles=jnp.where(done, 0, state.search_cycles),
             pending=pending,
         )
-        return state, (done, eval_output.action, terminated | truncated | stopped)
+        return state, (done, eval_output.action, ended)
 
     def search_chunk(
         self,

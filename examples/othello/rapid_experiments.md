@@ -11,7 +11,7 @@ uv run --extra cuda examples/othello/train.py \
   --envs 4096 --holdout-envs 128 --advance-every 33 --traversal-steps 8 --selfplay-cycles 4125 \
   --sims 128 --playout-cap 0.25:32 --tree-factor 4 \
   --sampling-moves 20 --dirichlet-alpha 0.3 --dirichlet-epsilon 0.25 --standard-starts 0 \
-  --solve-empties 18 --solve-threads 20 --solve-play-past end --solve-balance-parity --solve-past-labels exact \
+  --solve-empties 18 --solve-threads 20 --solve-stop-empties 12:6 --solve-balance-parity --solve-past-labels outcome \
   --train-batch 4096 --train-steps 128 --buffer 2250 --buffer-window 540 \
   --optimizer adamw --lr 1e-3 --weight-decay 0.5 --average-epochs 4 \
   --epochs 120 --monitor --ckpt-dir RUN_DIR
@@ -38,7 +38,9 @@ first run of a configuration compiles.
 - **`--solve-empties 18`.** The deepest the solver can go at no cost. Its solves run while the
   next epoch plays and trains. On 20 threads an epoch's solves take 3.6 s at 18 empties, but
   9.3 s at 19, more than 2x32's 8.8 s epoch. Re-tune it if the net, `--sims` or the thread count
-  changes.
+  changes. Those times are for playing every game to its end with exact labels; with the
+  12:6 stop and outcome labels used here an epoch solves about 13.4k positions instead of
+  29.5k, so 18 has room to spare (19 not re-timed).
 - **`--envs 4096 --advance-every 33 --traversal-steps 8`.** `tune_selfplay.py`'s pick for 2x32
   at `--solve-empties 18`: 33.1k moves/s over the run. 2048 and 8192 envs were about 10% slower.
   Traversal steps 4 and 16 were within 2%. `--selfplay-cycles 4125` is 125 advances of 33, the

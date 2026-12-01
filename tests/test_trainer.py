@@ -2102,9 +2102,11 @@ def solving_trainer(env, ckpt_dir, **kwargs):
         env,
         ckpt_dir,
         endgame_solve=EndgameSolve(
-            stop_fn=lambda state: state.step >= 2,
+            depth_fn=lambda state: 10 - state.step,
+            solve_depth=8,
             solve_fn=lambda positions: np.zeros((len(positions.step), 2)),
             slots=2,
+            stop_depths=(8, 8),
         ),
         **kwargs,
     )
