@@ -169,7 +169,7 @@ def run_chunks(
         state, trips = carry
         search_key, force_key = jax.random.split(jax.random.fold_in(key, i))
         state, _ = trainer.search_chunk(
-            jax.random.split(search_key, envs)[:, None],
+            jax.random.split(search_key, envs),
             state,
             jnp.zeros(envs, dtype=jnp.int32),
             params,

@@ -480,6 +480,17 @@ def test_path_to_root_of_deep_chain(max_nodes):
     )
 
 
+@pytest.mark.parametrize("length", [1, 2, 5, 33, 64])
+def test_path_to_root_of_a_length_is_the_paths_first_entries(length):
+    # a chain of 33 nodes, then a short branch: paths up to 33 entries, cut at `length`
+    parents = [Tree.NULL_INDEX] + list(range(32)) + [3, 33]
+    edge_map = [[Tree.NULL_INDEX] * BRANCHING for _ in parents]
+    tree = build_tree(len(parents), parents, edge_map, [0.0] * len(parents))
+    for index in range(len(parents)):
+        expected = reference_path(parents, index)[:length]
+        np.testing.assert_array_equal(tree.path_to_root(index, length), expected)
+
+
 def test_path_to_root_of_null_index_is_empty():
     tree = build_tree(*random_tree(random.Random(0), num_nodes=MAX_NODES))
     np.testing.assert_array_equal(
