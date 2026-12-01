@@ -127,9 +127,9 @@ class TrainLoopOutput:
     Attributes:
         collection_state: self-play's state, with the replay buffer
         train_state: the network's weights, network state and optimizer state
-        average: the network's weight average (see `Trainer`'s `average_epochs`), the weights
-            self-play played the last epoch with
-        averaged: the epochs in the average
+        average: the network's weight average (see `Trainer`'s `average_epochs`), with the
+            last epoch's trained weights in it: the weights self-play plays the next epoch with
+        averaged: the epochs whose trained weights are in the average
         cur_epoch: epochs done
         key: the loop's rng, for the next epoch: a run continued from this state goes on as if
             it hadn't stopped
@@ -240,9 +240,11 @@ def read_state_meta(path: str) -> dict:
 
 
 # saved states' format, recorded in their metadata
-STATE_FORMAT = 4
-# those this version loads: format 3 is format 4 with its arrays uncompressed
-READABLE_STATE_FORMATS = (3, 4)
+STATE_FORMAT = 5
+# those this version loads. Formats 3 and 4 moved the average toward the trained weights as the
+# next epoch started, so their average lacks the last epoch's weights: loading one moves it
+# (see `Trainer._load_networks`). Format 3's arrays are uncompressed
+READABLE_STATE_FORMATS = (3, 4, 5)
 # zstd level and threads of a saved state's arrays: about 10x smaller than raw for Othello's
 # (most of a state is the replay buffer and the games waiting for solves, mostly zeros and
 # small integers), at about 1 GB/s
@@ -513,16 +515,19 @@ class Trainer:
     the replay buffer, and validation of the average.
 
     Each epoch (see `train_loop`):
-    1. the weight average moves toward the network's weights (see `average_epochs`)
-    2. self-play plays with the average, storing its positions in the replay buffer
-    3. with `endgame_solve`, the last epoch's exact solves are waited for and labelled
-    4. self-play's metrics: what the epoch played and what the buffer holds (see
+    1. self-play plays with the weight average, storing its positions in the replay buffer
+    2. with `endgame_solve`, the last epoch's exact solves are waited for and labelled
+    3. self-play's metrics: what the epoch played and what the buffer holds (see
        `collection_metrics`), and with `data_positions`, what its data is like (see
        `data_metrics`)
-    5. training: `train_steps_per_epoch` steps on the buffer, and their metrics
+    4. training: `train_steps_per_epoch` steps on the buffer, and their metrics
+    5. the weight average moves toward the trained weights (see `average_epochs`)
     6. with `holdout_envs`, memorization metrics (see `holdout_metrics`)
     7. with `validators`, the average's validation metrics
     8. the average's weights and the whole training state, saved if configured
+
+    So an epoch's metrics and checkpoints after training are all of the weights it trained,
+    and the next epoch's self-play plays the average they were taken into.
     """
 
     def __init__(
@@ -600,9 +605,10 @@ class Trainer:
                 samples i, i + n, i + 2n, ... BatchNorm normalizes each micro-batch with its own
                 statistics, and its running statistics take the micro-batches' mean
             average_epochs: horizon, in epochs, of the weight average self-play plays with and
-                validation scores (as KataGo plays and rates averaged weights): each epoch it
-                moves toward the network's weights by `average_share`. 1 is the network's
-                weights. Training itself is unchanged
+                validation scores (as KataGo plays and rates averaged weights): after each
+                epoch's training it moves toward the trained weights by `average_share`. A new
+                run's first epoch plays the initial weights. 1 is the network's weights.
+                Training itself is unchanged
             average_warmup: the epochs the average takes in for each epoch its horizon grows
                 by, from 1 to `average_epochs` (see `average_share`)
             average_norm_batches: for a network with state (e.g. BatchNorm's statistics), the
@@ -664,9 +670,10 @@ class Trainer:
             ckpt_dir: directory to save to
             save_weights_every: (optional) save the average's weights and network state, all
                 a player needs, every this many epochs, to `<ckpt_dir>/avg<horizon>/<epoch>.eqx`
-                (see `save_weights`). Kept
-            save_raw_every: (optional) save the network's own weights and network state at the
-                start of every this many epochs, those the average took in that epoch, to
+                (see `save_weights`): the average after that epoch's training, which the next
+                epoch plays and that epoch's validation scored. Kept
+            save_raw_every: (optional) save the network's own weights and network state after
+                every this many epochs' training, those the average took in, to
                 `<ckpt_dir>/raw/<epoch>.eqx`: `avg<horizon>/<epoch>.eqx`'s raw counterpart, e.g.
                 to measure what the steps' noise costs against it. Kept
             save_state_every: (optional) save the whole training state after every this many
@@ -1553,6 +1560,49 @@ class Trainer:
 
     # the weight average
 
+    def move_averages(
+        self, average: Any, long_average: Any, averaged: int, params: Any
+    ) -> tuple[Any, Any, int]:
+        """Moves the weight average, and the shadow longer one if configured, toward `params`,
+        an epoch's trained weights, by their shares once `averaged` epochs are in them (see
+        `average_share`). Returns them and the epochs now averaged."""
+        average = _move_average(
+            average,
+            params,
+            jnp.float32(
+                average_share(averaged, self.average_epochs, self.average_warmup)
+            ),
+        )
+        if self.long_average_epochs is not None:
+            long_average = _move_average(
+                long_average,
+                params,
+                jnp.float32(
+                    average_share(
+                        averaged, self.long_average_epochs, self.average_warmup
+                    )
+                ),
+            )
+        return average, long_average, averaged + 1
+
+    def average_params(
+        self,
+        key: jax.Array,
+        buffer_state: ReplayBufferState,
+        average: Any,
+        nn_state: Any,
+        salt: int = AVERAGE_NORM_SALT,
+    ) -> tuple[Any, Any]:
+        """Pairs a weight average with its own network state (see `average_norm_state`), or
+        with `nn_state`, the network's, when it has none: the (parameters, network state)
+        self-play plays, validation scores and `save_weights` saves. `key` is the loop's rng
+        between epochs, `salt` folded in: a run continued from a saved state, whose rng, buffer
+        and average are these, gets the same."""
+        state = self.average_norm_state(
+            jax.random.fold_in(key, salt), buffer_state, average
+        )
+        return average, nn_state if state is None else state
+
     def average_norm_state(
         self, key: jax.Array, buffer_state: ReplayBufferState, average: Any
     ) -> Any:
@@ -1620,9 +1670,10 @@ class Trainer:
         buffer_state: ReplayBufferState,
         params: Any,
     ) -> dict[str, jax.Array]:
-        """Scores the network with `params` (the weight average's (parameters, network state),
-        those self-play plays and validation scores) on positions of the held-out games (see `holdout_envs`) and on as many of the trained-on games' positions of
-        the same ages, `holdout_positions` each, sampled with replacement. In inference mode, so
+        """Scores the network with `params` (the weight average's (parameters, network state)
+        after the epoch's training, those validation scores) on positions of the held-out
+        games (see `holdout_envs`) and on as many of the trained-on games' positions of the
+        same ages, `holdout_positions` each, sampled with replacement. In inference mode, so
         a BatchNorm network uses its running statistics. Empty until a held-out game has
         finished and a trained-on game's position is no older than its oldest.
 
@@ -1921,19 +1972,37 @@ class Trainer:
             )
         return state, kept.get(".eval_state", True)
 
-    def _load_networks(self, saved: Any, meta: dict) -> tuple[TrainState, Any, Any]:
-        """A saved state's train state, weight average, and (if configured) shadow longer
-        weight average. A state saved without `long_average` starts it from `average`."""
+    def _load_networks(
+        self, path: str, saved: Any, meta: dict
+    ) -> tuple[TrainState, Any, Any, int]:
+        """Loads a saved state's train state, weight average, (if configured) shadow longer
+        weight average, and the epochs averaged. A state saved without `long_average` starts it
+        from `average`.
+
+        Formats 3 and 4 saved the average before it took in the last epoch's trained weights
+        (their loop moved it as the next epoch started), so here it takes them in, with this
+        trainer's horizons, as that loop would have: the next epoch plays the same average
+        either way."""
         template = jax.eval_shape(self.init_train_state)
         train_state = self._load_part(saved, meta, "train_state", template)
         average = self._load_part(saved, meta, "average", template.params)
+        averaged = meta["averaged"]
         if self.long_average_epochs is None:
             long_average = None
         elif "long_average" in meta["leaves"]:
             long_average = self._load_part(saved, meta, "long_average", template.params)
         else:
             long_average = jax.tree.map(jnp.copy, average)
-        return train_state, average, long_average
+        if meta["format"] < 5:
+            print(
+                f"{path} is a format-{meta['format']} state, whose weight average lacks its "
+                "last epoch's weights: it takes them in now",
+                flush=True,
+            )
+            average, long_average, averaged = self.move_averages(
+                average, long_average, averaged, train_state.params
+            )
+        return train_state, average, long_average, averaged
 
     def _fit_buffer(self, state: CollectionState, what: str) -> CollectionState:
         """`state`'s replay buffer at this trainer's capacity, resized if it differs."""
@@ -1954,7 +2023,9 @@ class Trainer:
         with."""
         with SavedState(path) as saved:
             meta = self._read_state(path, saved)
-            train_state, average, long_average = self._load_networks(saved, meta)
+            train_state, average, long_average, averaged = self._load_networks(
+                path, saved, meta
+            )
             collection_state, _ = self._load_collection_state(
                 path, saved, meta, strict=True
             )
@@ -1964,7 +2035,7 @@ class Trainer:
             train_state=train_state,
             average=average,
             key=key,
-            averaged=meta["averaged"],
+            averaged=averaged,
             cur_epoch=meta["epoch"],
             long_average=long_average,
         )
@@ -2010,7 +2081,9 @@ class Trainer:
         path = latest_state_path(path)
         with SavedState(path) as saved:
             meta = self._read_state(path, saved)
-            train_state, average, long_average = self._load_networks(saved, meta)
+            train_state, average, long_average, averaged = self._load_networks(
+                path, saved, meta
+            )
             collection_state, kept_search = self._load_collection_state(
                 path, saved, meta
             )
@@ -2032,7 +2105,7 @@ class Trainer:
             train_state=train_state,
             average=average,
             key=key,
-            averaged=meta["averaged"],
+            averaged=averaged,
             cur_epoch=meta["epoch"],
             long_average=long_average,
         )
@@ -2049,7 +2122,9 @@ class Trainer:
         buffer."""
         with SavedState(path) as saved:
             meta = self._read_state(path, saved)
-            train_state, average, long_average = self._load_networks(saved, meta)
+            train_state, average, long_average, averaged = self._load_networks(
+                path, saved, meta
+            )
             if replay_buffer:
                 collection_state, kept_search = self._load_collection_state(
                     path, saved, meta
@@ -2077,7 +2152,7 @@ class Trainer:
             train_state=train_state,
             average=average,
             key=key,
-            averaged=meta["averaged"],
+            averaged=averaged,
             long_average=long_average,
         )
 
@@ -2177,26 +2252,31 @@ class Trainer:
         """Runs the training loop until `num_epochs` epochs are done, counting those of a run
         continued from `initial_state`. Each epoch (see `Trainer`):
 
-        1. the weight average moves toward the network's weights, and gets its own network
-           state (see `average_norm_state`)
-        2. self-play plays with it (see `collect_steps`)
-        3. with `endgame_solve`, the solves of the positions waiting at the end of the last
+        1. self-play plays with the weight average and its own network state (see
+           `collect_steps`, `average_params`): the initial weights in a new run's first
+           epoch, then the average the last epoch's training was taken into
+        2. with `endgame_solve`, the solves of the positions waiting at the end of the last
            epoch's self-play, which ran on a host thread meanwhile, are waited for and
            labelled, and this epoch's start. While the buffer can't sample a batch (a new
            run's first epoch, whose games nearly all stopped for solves), those are waited
            for too
-        4. self-play's metrics are logged (see `collection_metrics`, `solve_summary`,
-           `data_metrics`)
-        5. the network trains `train_steps_per_epoch` steps, if the buffer can sample a batch,
+        3. self-play's metrics are logged (see `collection_metrics`, `solve_summary`,
+           `data_metrics`), with the weights that played
+        4. the network trains `train_steps_per_epoch` steps, if the buffer can sample a batch,
            and their metrics are logged
+        5. if it trained, the weight average moves toward its weights (see `move_averages`);
+           either way the average gets its own network state again, on the buffer as it now
+           is (see `average_norm_state`)
         6. with `holdout_envs`, the average's memorization metrics are logged (see
            `holdout_metrics`)
         7. every `validate_every` epochs (or a validator's own `every`), the average's
            validation metrics are logged
-        8. the average's weights are saved (see `save_weights_every`), then the whole state
-           (see `save_state_every`, `save_state_at`), and `epoch_seconds`, the epoch's wall
-           time, is logged. With `save_raw_every`, the network's own weights are saved as the
-           epoch starts
+        8. the average's weights are saved (see `save_weights_every`) and with
+           `save_raw_every` the network's own, then the whole state (see `save_state_every`,
+           `save_state_at`), and `epoch_seconds`, the epoch's wall time, is logged
+
+        Steps 5-8 are all of the weights the epoch trained and the average they went into,
+        which the next epoch plays.
 
         A network whose optimizer state comes from a saved state trains with this trainer's
         injected hyperparameters (see `with_fixed_hyperparams`).
@@ -2311,6 +2391,11 @@ class Trainer:
         if self.long_average_epochs is not None and long_average is None:
             long_average = jax.tree.map(jnp.copy, average)
         key, cur_epoch = state.key, state.cur_epoch
+        # what self-play plays the next epoch with: the average, which already has the last
+        # epoch's trained weights in it. Each epoch ends by computing it again the same way
+        params = self.average_params(
+            key, collection_state.buffer_state, average, train_state.nn_state
+        )
         # exact endgame labels' solver, on a thread of its own, and the solve in progress: of
         # the positions waiting at the end of the last self-play, for after the next
         solver = ThreadPoolExecutor(1) if self.endgame_solve is not None else None
@@ -2323,53 +2408,7 @@ class Trainer:
         try:
             while cur_epoch < num_epochs:
                 started = time.perf_counter()
-                # the raw weights entering this epoch (same epoch as `average` and
-                # `long_average` below, before step 5 updates `train_state`)
-                raw_params = (train_state.params, train_state.nn_state)
-                if (
-                    self.save_raw_every is not None
-                    and cur_epoch % self.save_raw_every == 0
-                ):
-                    self.save_weights(raw_params, cur_epoch, self.raw_dir)
-                # 1. the weight average, with its own network state
-                share = average_share(
-                    averaged, self.average_epochs, self.average_warmup
-                )
-                average = _move_average(average, train_state.params, jnp.float32(share))
-                if self.long_average_epochs is not None and long_average is not None:
-                    long_share = average_share(
-                        averaged, self.long_average_epochs, self.average_warmup
-                    )
-                    long_average = _move_average(
-                        long_average, train_state.params, jnp.float32(long_share)
-                    )
-                averaged += 1
-                average_state = self.average_norm_state(
-                    jax.random.fold_in(key, AVERAGE_NORM_SALT),
-                    collection_state.buffer_state,
-                    average,
-                )
-                params = (
-                    average,
-                    train_state.nn_state if average_state is None else average_state,
-                )
-                probe_due = (
-                    self.average_probe_validator is not None
-                    and self.average_probe_every > 0
-                    and cur_epoch % self.average_probe_every == 0
-                )
-                long_params = None
-                if probe_due and long_average is not None:
-                    long_state = self.average_norm_state(
-                        jax.random.fold_in(key, LONG_AVERAGE_NORM_SALT),
-                        collection_state.buffer_state,
-                        long_average,
-                    )
-                    long_params = (
-                        long_average,
-                        train_state.nn_state if long_state is None else long_state,
-                    )
-                # 2. self-play, with the average
+                # 1. self-play, with the average
                 self.set_activity(f"epoch {cur_epoch}: self-play")
                 before = CollectionStats.of(collection_state)
                 collect_key, key = jax.random.split(key)
@@ -2379,7 +2418,7 @@ class Trainer:
                     params,
                     self.collection_steps_per_epoch,
                 )
-                # 3. the last epoch's exact solves
+                # 2. the last epoch's exact solves
                 solve_metrics: dict[str, jax.Array] = {}
                 if solver is not None and solving is not None:
                     self.set_activity(f"epoch {cur_epoch}: waiting for solves")
@@ -2404,7 +2443,7 @@ class Trainer:
                             jax.tree.map(np.asarray, collection_state.pending),
                         )
                     solve_metrics = solve_summary(solved)
-                # 4. self-play's metrics
+                # 3. self-play's metrics, with the weights that played
                 data_key, key = jax.random.split(key)
                 self.log_metrics(
                     {
@@ -2416,7 +2455,8 @@ class Trainer:
                     },
                     cur_epoch,
                 )
-                # 5. training
+                # 4. training
+                trained = False
                 if self.train_steps_per_epoch and self.can_train(
                     collection_state.buffer_state
                 ):
@@ -2429,15 +2469,43 @@ class Trainer:
                         self.train_steps_per_epoch,
                     )
                     self.log_metrics(train_metrics, cur_epoch)
+                    trained = True
                 elif self.train_steps_per_epoch:
                     print(
                         f"epoch {cur_epoch}: the replay buffer can't sample a batch yet, "
                         "no training",
                         flush=True,
                     )
-                # 6. memorization
+                # 5. the average takes in the trained weights, if they changed, and gets
+                # its own network state on the buffer they trained on. Its rng is the next
+                # epoch's, after every split of this one, as a continued run's would be
+                if trained:
+                    average, long_average, averaged = self.move_averages(
+                        average, long_average, averaged, train_state.params
+                    )
+                holdout_key = None
                 if self.holdout_envs:
                     holdout_key, key = jax.random.split(key)
+                params = self.average_params(
+                    key, collection_state.buffer_state, average, train_state.nn_state
+                )
+                raw_params = (train_state.params, train_state.nn_state)
+                probe_due = (
+                    self.average_probe_validator is not None
+                    and self.average_probe_every > 0
+                    and cur_epoch % self.average_probe_every == 0
+                )
+                long_params = None
+                if probe_due and long_average is not None:
+                    long_params = self.average_params(
+                        key,
+                        collection_state.buffer_state,
+                        long_average,
+                        train_state.nn_state,
+                        LONG_AVERAGE_NORM_SALT,
+                    )
+                # 6. memorization
+                if holdout_key is not None:
                     holdout = self.holdout_metrics(
                         holdout_key, collection_state.buffer_state, params
                     )
@@ -2472,6 +2540,11 @@ class Trainer:
                 ):
                     self.set_activity(f"epoch {cur_epoch}: saving weights")
                     self.save_weights(params, cur_epoch)
+                if (
+                    self.save_raw_every is not None
+                    and cur_epoch % self.save_raw_every == 0
+                ):
+                    self.save_weights(raw_params, cur_epoch, self.raw_dir)
                 cur_epoch += 1
                 if self.should_save_state(cur_epoch):
                     self.set_activity(
