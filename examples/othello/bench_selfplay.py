@@ -21,6 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from game import (
     DEFAULT_NET,
+    MAX_DEPTH,
     SYMMETRY_TRANSFORM_FNS,
     TRAVERSAL_STEPS,
     env,
@@ -58,6 +59,7 @@ def make_trainer(args) -> tuple[Trainer, tuple]:
         action_selector=PUCTSelector(fpu=args.fpu, root_fpu=args.root_fpu),
         temperature=1.0,
         traversal_steps=args.traversal_steps,
+        max_depth=MAX_DEPTH,
         playout_cap=PlayoutCap(*args.playout_cap) if args.playout_cap else None,
     )
     trainer = Trainer(

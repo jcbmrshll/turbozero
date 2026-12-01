@@ -630,6 +630,30 @@ def test_evaluate_gives_every_consumer_an_independent_key(env):
         assert not children & set(keys)
 
 
+@pytest.mark.parametrize("max_depth, same", [(4, True), (3, False)])
+def test_a_search_capped_at_its_games_depth_is_the_same(
+    fixed_length_env, max_depth, same
+):
+    # games of 4 moves: no node is deeper than 4, and with room for 30 iterations some are
+    short = fixed_length_env(length=4, num_actions=3)
+    state, meta = short.init_fn(jax.random.PRNGKey(0))
+
+    def search(**kwargs):
+        mcts = make_mcts(
+            max_nodes=32, eval_fn=state_eval_fn, num_iterations=30, **kwargs
+        )
+        tree = mcts.init(template_embedding=state)
+        return jax.jit(mcts.evaluate, static_argnames="env_step_fn")(
+            jax.random.PRNGKey(0), tree, state, meta, None, env_step_fn=short.step_fn
+        ).eval_state
+
+    capped, uncapped = search(max_depth=max_depth), search()
+
+    assert int(uncapped.next_free_idx) > 4
+    equal = jax.tree.map(lambda a, b: bool((a == b).all()), capped, uncapped)
+    assert all(jax.tree.leaves(equal)) == same
+
+
 def test_search_record_matches_the_tree(env):
     # room for nodes the search didn't use
     search = make_mcts(max_nodes=8)

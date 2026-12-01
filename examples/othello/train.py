@@ -52,6 +52,7 @@ from exact_labels import (
 )
 from game import (
     DEFAULT_NET,
+    MAX_DEPTH,
     PLAY_PRIOR_TEMPERATURE,
     SGD_WEIGHT_DECAY,
     SYMMETRY_TRANSFORM_FNS,
@@ -666,6 +667,7 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
         "dirichlet_alpha": args.dirichlet_alpha,
         "dirichlet_epsilon": args.dirichlet_epsilon,
         "traversal_steps": args.traversal_steps,
+        "max_depth": MAX_DEPTH,
     }
 
 
