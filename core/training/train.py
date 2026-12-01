@@ -1072,8 +1072,8 @@ class Trainer:
         every cycle. One of `collect_steps`' two parts, with `advance`.
 
         Args:
-            keys: (environments, keys) each environment's keys for the moves it starts, the
-                i-th move to start taking the i-th
+            keys: (environments,) each environment's key: the i-th move it starts takes it with
+                i folded in
             state: collection state
             started: (environments,) the moves each environment has started so far
             params: the network's (parameters, network state) to play with
@@ -1084,10 +1084,10 @@ class Trainer:
         """
 
         def search_env(
-            keys: jax.Array, state: CollectionState, started: jax.Array
+            key: jax.Array, state: CollectionState, started: jax.Array
         ) -> tuple[CollectionState, jax.Array]:
             starting = state.search_cycles == 0
-            state = self.start_searches(keys[started], state)
+            state = self.start_searches(jax.random.fold_in(key, started), state)
             state = jax.lax.fori_loop(
                 0, num, lambda _, s: self.search(s, params), state
             )
@@ -1158,15 +1158,13 @@ class Trainer:
             else self.advance_every
         )
         batch = key.shape[0]
-        # in each environment, the i-th move to start in this call gets the i-th key
-        keys = jax.vmap(lambda k: jax.random.split(k, num_cycles))(key)
 
         def chunk(
             _: jax.Array, carry: tuple[CollectionState, jax.Array]
         ) -> tuple[CollectionState, jax.Array]:
             state, started = carry
             state, started = self.search_chunk(
-                keys, state, started, params, advance_every
+                key, state, started, params, advance_every
             )
             return self.advance(state, params), started
 
@@ -1181,7 +1179,7 @@ class Trainer:
         )
         if num_cycles % advance_every:
             state, started = self.search_chunk(
-                keys, state, started, params, num_cycles % advance_every
+                key, state, started, params, num_cycles % advance_every
             )
         return state
 

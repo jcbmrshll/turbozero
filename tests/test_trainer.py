@@ -1549,15 +1549,15 @@ def test_playing_moves_leaves_an_environment_whose_search_is_not_done_as_it_is(
     jax.tree.map(np.testing.assert_array_equal, advanced, state)
 
 
-def test_each_move_starting_in_a_call_takes_the_calls_next_key(env, tmp_path):
+def test_each_move_starting_in_a_call_folds_in_its_count(env, tmp_path):
     trainer, state = budget_collection(env, tmp_path, [1, 3], advance_every=1)
     keys = jax.random.split(jax.random.PRNGKey(1), trainer.batch_size)
 
     state = trainer.collect_steps(keys, state, None, 2)
 
-    # of the 6 cycles' keys, the first's 6th move took the 6th, and the second's 2nd the 2nd
-    np.testing.assert_array_equal(state.move_key[0], jax.random.split(keys[0], 6)[5])
-    np.testing.assert_array_equal(state.move_key[1], jax.random.split(keys[1], 6)[1])
+    # the first's 6th move took its key with 5 folded in, and the second's 2nd with 1
+    np.testing.assert_array_equal(state.move_key[0], jax.random.fold_in(keys[0], 5))
+    np.testing.assert_array_equal(state.move_key[1], jax.random.fold_in(keys[1], 1))
 
 
 def uneven_search_collection(env, tmp_path, advance_every=1, **kwargs):
@@ -1593,12 +1593,11 @@ def test_self_play_moves_on_only_the_trees_of_the_moves_played(
     collected = trainer.collect_steps(keys, jax.tree.map(jnp.copy, state), None, 3)
 
     cycles = 3 * trainer.evaluator.search_cycles()
-    move_keys = jax.vmap(lambda k: jax.random.split(k, cycles))(keys)
     collect = jax.jit(jax.vmap(lambda k, s: collect_cycle(trainer, k, s)))
     started = np.zeros(5, dtype=int)
     for _ in range(cycles):
         starting = np.asarray(state.search_cycles == 0)
-        state = collect(move_keys[np.arange(5), started], state)
+        state = collect(jax.vmap(jax.random.fold_in)(keys, started), state)
         started += starting
     assert 0 < int(collected.moves.sum()) and int(collected.episodes.sum()) > 0
     jax.tree.map(np.testing.assert_array_equal, collected, state)

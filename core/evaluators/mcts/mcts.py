@@ -217,19 +217,16 @@ class MCTS(Evaluator):
         # perform 'num_iterations' iterations of MCTS
         iterate = partial(self.iterate, params=params, env_step_fn=env_step_fn)
 
-        iterate_keys = jax.random.split(iterate_key, self.num_iterations)
-
-        def iteration(
-            state: MCTSTree, i_key: tuple[jax.Array, jax.Array]
-        ) -> tuple[MCTSTree, None]:
-            i, k = i_key
+        def iteration(state: MCTSTree, i: jax.Array) -> tuple[MCTSTree, None]:
+            # the i-th iteration's key, as `search_cycle` makes it
+            k = jax.random.fold_in(iterate_key, i)
             if not self.count_reused_visits and self.playout_cap is None:
                 return iterate(k, state), None
             # after the root's evaluation and `i` iterations, as `search_cycle` counts them
             return iterate(k, state, write=~self.search_done(state, i + 1)), None
 
         eval_state, _ = jax.lax.scan(
-            iteration, eval_state, (jnp.arange(self.num_iterations), iterate_keys)
+            iteration, eval_state, jnp.arange(self.num_iterations)
         )
         # sample action based on root visit counts
         # (also get normalized policy weights for training purposes)
@@ -335,16 +332,10 @@ class MCTS(Evaluator):
             MCTSTree: updated MCTSTree
         """
         root_key, iterate_key, _ = jax.random.split(key, 3)
-        # the iteration's key, as `evaluate` splits it off (the split's i-th key doesn't depend on
-        # how many it makes); past `num_iterations`, folded in
-        iteration = jnp.maximum(cycle - 1, 0)
-        iteration_key = jnp.where(
-            iteration < self.num_iterations,
-            jax.random.split(iterate_key, self.num_iterations)[
-                jnp.minimum(iteration, self.num_iterations - 1)
-            ],
-            jax.random.fold_in(iterate_key, iteration),
-        )
+        # the iteration's key, as `evaluate` makes it: folded in rather than split off, so that
+        # a cycle derives only its own (under vmap, indexing a split by each tree's iteration
+        # would compute all `num_iterations` keys in every tree, every cycle)
+        iteration_key = jax.random.fold_in(iterate_key, jnp.maximum(cycle - 1, 0))
         traverse_key, leaf_eval_key, expand_key = jax.random.split(iteration_key, 3)
         root_eval_key, _ = jax.random.split(root_key)
         at_root = cycle == 0
