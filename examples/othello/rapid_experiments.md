@@ -11,7 +11,7 @@ uv run --extra cuda examples/othello/train.py \
   --envs 4096 --holdout-envs 128 --advance-every 33 --traversal-steps 8 --selfplay-cycles 4128 \
   --sims 128 --playout-cap 0.25:32 --tree-factor 4 \
   --sampling-moves 20 --dirichlet-alpha 0.3 --dirichlet-epsilon 0.25 --standard-starts 0 \
-  --solve-empties 18 --solve-threads 20 --solve-play-past end --solve-balance-parity --solve-past-labels exact \
+  --solve-empties 18 --solve-threads 20 --solve-stop-empties end --solve-balance-parity --solve-past-labels exact \
   --train-batch 4096 --train-steps 128 --buffer 2250 --buffer-window 540 \
   --optimizer adamw --lr 1e-3 --weight-decay 0.5 --average-epochs 4 \
   --epochs 120 --monitor --ckpt-dir RUN_DIR

@@ -1,8 +1,6 @@
 """tune_selfplay.py: its cost model (cycles a move takes, the advance_every it picks) and the
 self-play-like games it times the exact solver on."""
 
-import math
-
 import numpy as np
 import pytest
 from example_modules import load_example
@@ -70,7 +68,7 @@ def test_solve_mix_stops_at_the_solve_point():
     rng = np.random.default_rng(1)
     me = np.full(64, 0x0000000810000000, np.uint64)
     opp = np.full(64, 0x0000001008000000, np.uint64)
-    solved_me, solved_opp, game = tune.solve_mix(rng, me, opp, 20, 0.0, math.inf)
+    solved_me, solved_opp, game = tune.solve_mix(rng, me, opp, 20, 0.0, (0, 0), "exact")
     # one position a game, at its solve point, without stored positions past it
     assert len(solved_me) > 0 and (game == np.arange(len(game))).all()
     assert (64 - np.bitwise_count(solved_me | solved_opp) == 20).all()
@@ -80,7 +78,7 @@ def test_solve_mix_keeps_a_games_positions_together():
     rng = np.random.default_rng(2)
     me = np.full(32, 0x0000000810000000, np.uint64)
     opp = np.full(32, 0x0000001008000000, np.uint64)
-    solved_me, solved_opp, game = tune.solve_mix(rng, me, opp, 20, 1.0, math.inf)
+    solved_me, solved_opp, game = tune.solve_mix(rng, me, opp, 20, 1.0, (0, 0), "exact")
     assert (np.diff(game) >= 0).all()
     # each game's solve point first, then the positions past it, filling squares, but not
     # the finished board
@@ -88,6 +86,21 @@ def test_solve_mix_keeps_a_games_positions_together():
         both = solved_me[game == g] | solved_opp[game == g]
         left = 64 - np.bitwise_count(both).astype(int)
         assert left[0] == 20 and (np.diff(left) <= 0).all() and left[-1] > 0
+
+
+@pytest.mark.parametrize("labels", ["exact", "outcome"])
+def test_solve_mix_stops_games_at_their_stop_depths(labels):
+    rng = np.random.default_rng(3)
+    me = np.full(256, 0x0000000810000000, np.uint64)
+    opp = np.full(256, 0x0000001008000000, np.uint64)
+    solved_me, solved_opp, game = tune.solve_mix(rng, me, opp, 20, 1.0, (12, 6), labels)
+    left = 64 - np.bitwise_count(solved_me | solved_opp).astype(int)
+    # nothing past the deepest stop; with outcome labels, the solve point and the stop only
+    assert left.min() >= 7
+    if labels == "outcome":
+        assert (np.bincount(game) <= 2).all()
+        past = left < 20
+        assert set(left[past]) <= set(range(7, 13))
 
 
 def test_traversal_steps_programs_share_one_state_and_fit_apart(monkeypatch):

@@ -2,7 +2,6 @@
 
 import bisect
 import functools
-import math
 import sys
 from types import SimpleNamespace
 
@@ -436,12 +435,12 @@ def test_every_position_at_20_empties_or_fewer_is_solved_by_default(monkeypatch)
     with pytest.raises(BuiltTrainer) as built:
         run_main(monkeypatch)
     solve = built.value.kwargs["endgame_solve"]
-    assert solve.play_past == math.inf
-    assert solve.get_config()["play_past"] == "end"
-    # the cut is at 20 empty squares: 44 discs on the board
-    for discs, stops in ((43, False), (44, True)):
-        observation = jnp.zeros(128).at[:discs].set(1).reshape(8, 8, 2)
-        assert bool(solve.stop_fn(SimpleNamespace(observation=observation))) is stops
+    assert solve.solve_depth == 20
+    assert solve.stop_depths == (0, 0)
+    assert solve.past_labels == "exact" and solve.balance_parity is True
+    # depth is empty squares: 44 discs on the board is 20
+    observation = jnp.zeros(128).at[:44].set(1).reshape(8, 8, 2)
+    assert int(solve.depth_fn(SimpleNamespace(observation=observation))) == 20
 
 
 def test_solve_empties_off_plays_games_out(monkeypatch):
@@ -456,22 +455,20 @@ def test_bad_solve_empties_is_refused(monkeypatch, value):
         run_main(monkeypatch, "--solve-empties", value)
 
 
-@pytest.mark.parametrize("value", ["end", "inf"])
-def test_play_past_end_plays_every_game_to_its_end_with_room_for_its_solves(
-    monkeypatch, value
-):
+@pytest.mark.parametrize(
+    "value, depths",
+    [("end", (0, 0)), ("0", (0, 0)), ("20", (20, 20)), ("12:6", (12, 6))],
+)
+def test_stop_empties_are_high_and_low(monkeypatch, value, depths):
     with pytest.raises(BuiltTrainer) as built:
-        run_main(monkeypatch, "--solve-empties", "20", "--solve-play-past", value)
-    solve = built.value.kwargs["endgame_solve"]
-    assert solve.play_past == math.inf
-    # a solve each move, two epochs of the default 128
-    assert solve.slots == 2 * 128
+        run_main(monkeypatch, "--solve-stop-empties", value)
+    assert built.value.kwargs["endgame_solve"].stop_depths == depths
 
 
-@pytest.mark.parametrize("value", ["-1", "nan", "forever"])
-def test_bad_play_past_is_refused(monkeypatch, value):
+@pytest.mark.parametrize("value", ["-1", "6:12", "12:-1", "60", "forever", "1.5"])
+def test_bad_stop_empties_are_refused(monkeypatch, value):
     with pytest.raises(SystemExit):
-        run_main(monkeypatch, "--solve-empties", "20", "--solve-play-past", value)
+        run_main(monkeypatch, "--solve-stop-empties", value)
 
 
 # self-play at 256 sims with --playout-cap 0.25:32, the default budget and --advance-every
@@ -485,42 +482,47 @@ PCR_256 = {
 
 def test_solve_slots_count_games_and_stored_searches():
     # 6579 advances an epoch; a full search takes 52 of them, a fast one 7, and a game from an
-    # XOT opening reaches its solve point in its 33rd move, 231 advances at the least
+    # XOT opening reaches its solve point in its 33rd move, 231 advances at the least: 1 +
+    # 6578 // 231 = 29 games an epoch, and 1 + 6578 // 52 = 127 full searches
     xot = {**PCR_256, "empties": 20, "start_empties": 52}
-    # every game stops at its solve point: 1 + 6578 // 231 games an epoch
-    assert train.solve_slots(**xot) == 2 * 29
-    # a solve each full search, a full search sooner than a game: 1 + 6578 // 52 an epoch
-    assert train.solve_slots(**xot, play_past=math.inf) == 2 * 127
-    # games play on to their end at random: any of them may
-    assert train.solve_slots(**xot, play_past=4.0) == 2 * 127
+    # exact labels to the end: a solve point a game and a solve a full search
+    assert train.solve_slots(**xot) == 2 * (29 + 127)
+    # stopping at the solve point: its solve, and at most 2 more of the next 30 games
+    assert train.solve_slots(**xot, stop_empties=(20, 20)) == 2 * (29 + 2 * 30)
+    # outcome labels: a solve point a game, and a stop
+    assert train.solve_slots(**xot, past_labels="outcome") == 2 * 29
+    outcome = {"past_labels": "outcome", "stop_empties": (12, 6)}
+    assert train.solve_slots(**xot, **outcome) == 2 * (2 * 29 + 1)
     # from the standard start, a game's 41st move: 287 advances
-    assert train.solve_slots(**{**xot, "start_empties": 60}) == 2 * 23
+    assert train.solve_slots(**{**xot, "start_empties": 60}, **outcome) == 2 * 47
 
 
 def test_solve_slots_without_a_playout_cap_store_every_move():
     # 128 moves an epoch, a move an advance
     every = {"cycles": 128 * 129, "advance_every": 129, "cheapest_move": 129}
     every |= {"stored_move": 129, "start_empties": 52}
-    assert train.solve_slots(**every, empties=20, play_past=math.inf) == 2 * 128
-    # 1 + 127 // 33 games an epoch
-    assert train.solve_slots(**every, empties=20) == 2 * 4
-    # at 2, 1 + 127 // 51 games an epoch, each with a solve at its solve point and at most 5
-    # past it, and 5 more of the game in progress as the epoch starts
-    assert train.solve_slots(**every, empties=2, play_past=1.0) == 2 * (3 * 6 + 5)
+    # 1 + 127 // 33 = 4 games an epoch
+    assert train.solve_slots(**every, empties=20) == 2 * (4 + 128)
+    # at 2, 1 + 127 // 51 = 3 games, each with at most 6 positions from its solve depth to its
+    # end, and those of the game in progress as the epoch starts
+    assert train.solve_slots(**every, empties=2) == 2 * (3 + 4 * 6)
+    # stopping at 1: 4 positions
+    assert train.solve_slots(**every, empties=2, stop_empties=(1, 1)) == 2 * (3 + 4 * 4)
 
 
-def test_solve_slots_follow_the_playout_cap_and_starts(monkeypatch):
+def test_solve_slots_follow_the_flags(monkeypatch):
     def slots(*args):
         with pytest.raises(BuiltTrainer) as built:
             run_main(monkeypatch, "--sims", "256", "--solve-empties", "20", *args)
         return built.value.kwargs["endgame_solve"].slots
 
     cap = ("--playout-cap", "0.25:32")
-    assert slots(*cap) == 2 * 127
-    assert slots(*cap, "--solve-play-past", "0") == 2 * 29
-    assert slots(*cap, "--solve-play-past", "0", "--standard-starts", "1") == 2 * 23
-    # --solve-past-labels outcome queues only one solve per game, sizing slots like play_past=0
+    assert slots(*cap) == 2 * (29 + 127)
+    assert slots(*cap, "--solve-stop-empties", "20") == 2 * (29 + 2 * 30)
     assert slots(*cap, "--solve-past-labels", "outcome") == 2 * 29
+    outcome = ("--solve-past-labels", "outcome", "--solve-stop-empties", "12:6")
+    assert slots(*cap, *outcome) == 2 * (2 * 29 + 1)
+    assert slots(*cap, *outcome, "--standard-starts", "1") == 2 * 47
 
 
 def test_solve_parity_and_past_label_flags(monkeypatch):
@@ -532,12 +534,6 @@ def test_solve_parity_and_past_label_flags(monkeypatch):
     assert isinstance(default_cfg, AZResnetConfig) and default_cfg.parity is True
 
     with pytest.raises(BuiltTrainer) as built:
-        run_main(monkeypatch, "--sims", "16", "--solve-empties", "20")
-    es = built.value.kwargs["endgame_solve"]
-    assert es.balance_parity is True
-    assert es.solve_past is True
-
-    with pytest.raises(BuiltTrainer) as built:
         run_main(
             monkeypatch,
             "--sims",
@@ -547,83 +543,78 @@ def test_solve_parity_and_past_label_flags(monkeypatch):
             "--no-solve-balance-parity",
             "--solve-past-labels",
             "outcome",
+            "--solve-stop-empties",
+            "12:6",
         )
     es = built.value.kwargs["endgame_solve"]
     assert es.balance_parity is False
-    assert es.solve_past is False
-    assert math.isinf(es.play_past)
-
-    with pytest.raises(BuiltTrainer) as built:
-        run_main(
-            monkeypatch,
-            "--sims",
-            "16",
-            "--solve-empties",
-            "20",
-            "--solve-balance-parity",
-        )
-    assert built.value.kwargs["endgame_solve"].balance_parity is True
-
-    with pytest.raises(SystemExit):
-        run_main(
-            monkeypatch,
-            "--sims",
-            "16",
-            "--solve-empties",
-            "20",
-            "--solve-play-past",
-            "4",
-            "--solve-past-labels",
-            "outcome",
-        )
+    assert es.past_labels == "outcome"
+    assert es.stop_depths == (12, 6)
 
 
-def most_solves(cycles, advance_every, searches, empties, start_empties, play_past):
+def most_solves(cycles, advance_every, searches, empties, start_empties, stop, labels):
     """Brute force: the most solves an environment can add in two epochs of `cycles` cycles,
     playing the moves whose searches are done every `advance_every` cycles, each move's search
     any of `searches`, (cycles, stored) pairs, and its games starting at `start_empties` empty
-    squares, as `EndgameSolve.move` adds them (with free slots). As the first epoch starts, a
-    game can be in any state, and its move's search anywhere."""
+    squares, as `EndgameSolve.move` adds them (with free slots, balancing parity, any stop
+    depth `stop` allows). As the first epoch starts, a game can be in any state, and its move's
+    search anywhere."""
     advances = [
         epoch * cycles + advance_every * k
         for epoch in range(2)
         for k in range(1, cycles // advance_every + 1)
     ]
-    new_game = (start_empties, False, False)
+    high, low = stop
+    depths = range(low + 1, high + 1) if high > low else [high]
+    new_game = (start_empties, False, False, 0)
 
     @functools.cache
-    def after(t, empty, past, passed):
+    def after(t, empty, past, passed, depth):
         """The most solves of the moves after one played at cycle `t`."""
         best = 0
         for cost, stored in searches:
             i = bisect.bisect_left(advances, t + cost)
             if i < len(advances):
-                best = max(best, play(advances[i], empty, past, passed, stored))
+                best = max(best, play(advances[i], empty, past, passed, depth, stored))
         return best
 
-    @functools.cache
-    def play(t, empty, past, passed, stored):
-        """The most solves of the move played at cycle `t`, and of those after it."""
-        solves = int(past and stored)
-        if empty <= empties and not past:
-            if play_past == 0:
-                return 1 + after(t, *new_game)
-            solves, past = 1, True
-        # the game ends (early, or past its solve point at random), fills a square, or passes
-        moves: list[tuple[int, bool, bool]] = [new_game]
-        if empty > 0:
-            moves.append((empty - 1, past, False))
+    def on(t, empty, past, passed, depth):
+        """The most solves after a move that doesn't stop the game: it ends early, fills a
+        square (the last one ends it), or passes."""
+        moves: list[tuple[int, bool, bool, int]] = [new_game]
+        if empty > 1:
+            moves.append((empty - 1, past, False, depth))
         if not passed:
-            moves.append((empty, past, True))
-        return solves + max(after(t, *move) for move in moves)
+            moves.append((empty, past, True, depth))
+        return max(after(t, *move) for move in moves)
+
+    @functools.cache
+    def play(t, empty, past, passed, depth, stored):
+        """The most solves of the move played at cycle `t`, and of those after it."""
+        if not past and empty > empties:
+            return on(t, empty, past, passed, depth)
+        best = 0
+        for stop_depth in [depth] if past else depths:
+            for defer in [False] if past else [False, True]:
+                stops = not defer and empty <= stop_depth
+                own = stored if labels == "exact" else stops
+                solves = int(own) if past else 1 + int(own and (defer or not own))
+                rest = (
+                    after(t, *new_game)
+                    if stops
+                    else on(t, empty, True, passed, stop_depth)
+                )
+                best = max(best, solves + rest)
+        return best
 
     return max(
-        play(t, empty, past, passed, stored)
+        play(t, empty, past, passed, depth, stored)
         for t in advances
-        for empty in range(start_empties + 1)
+        for empty in range(1, start_empties + 1)
         for past in (False, True)
-        if not past or (empty <= empties and play_past > 0)
+        if not past or empty <= empties
         for passed in (False, True)
+        for depth in depths
         for _, stored in searches
     )
 
@@ -643,17 +634,24 @@ def most_solves(cycles, advance_every, searches, empties, start_empties, play_pa
         (50, 5, 5, 5, 2, 6),
     ],
 )
-@pytest.mark.parametrize("play_past", [0.0, 2.0, math.inf])
+@pytest.mark.parametrize("stop", ["solve point", "taper", "end"])
+@pytest.mark.parametrize("labels", ["exact", "outcome"])
 def test_solve_slots_hold_the_most_solves_two_epochs_add(
-    cycles, advance_every, cheapest, stored, empties, start_empties, play_past
+    cycles, advance_every, cheapest, stored, empties, start_empties, stop, labels
 ):
+    stop_empties = {
+        "solve point": (empties, empties),
+        "taper": (empties, 0),
+        "end": (0, 0),
+    }[stop]
     searches = [(stored, True)]
     if cheapest < stored:
         searches.append((cheapest, False))
     most = most_solves(
-        cycles, advance_every, searches, empties, start_empties, play_past
+        cycles, advance_every, searches, empties, start_empties, stop_empties, labels
     )
     slots = train.solve_slots(
-        cycles, advance_every, cheapest, stored, empties, start_empties, play_past
-    )
+        cycles, advance_every, cheapest, stored, empties, start_empties,
+        stop_empties, labels,
+    )  # fmt: skip
     assert most <= slots
