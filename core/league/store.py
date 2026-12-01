@@ -164,8 +164,9 @@ DEFAULT_PRIOR_TEMPERATURE = 1.0
 # a network's search explores with PUCT's c_init (see `PUCTSelector`), unless its settings say
 DEFAULT_C_INIT = 1.25
 # settings recorded that can't change a move: a traversal's checks only say when to stop looking
-# (see `MCTS`), and a policy target is for training
-NOT_PLAY_SETTINGS = frozenset({"traversal_steps", "policy_target_config"})
+# and a game's depth only how far backpropagation looks (see `MCTS`), and a policy target is for
+# training
+NOT_PLAY_SETTINGS = frozenset({"traversal_steps", "max_depth", "policy_target_config"})
 
 
 @dataclass(frozen=True)
