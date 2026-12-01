@@ -496,8 +496,9 @@ def make_parser() -> argparse.ArgumentParser:
         type=int,
         default=32768,
         metavar="N",
-        help="with --holdout-envs, the positions scored from each side every epoch, rounded up "
-        "to whole micro-batches: 32768 adds about 5%% to training at the defaults",
+        help="with --holdout-envs, the positions scored from each side every epoch, without "
+        "replacement (all of a side's when it has fewer), rounded up to whole micro-batches: "
+        "32768 adds about 5%% to training at the defaults",
     )
     parser.add_argument(
         "--engine-set",

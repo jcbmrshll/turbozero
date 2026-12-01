@@ -34,6 +34,7 @@ from core.pytree import map_where, where_tree
 from core.training import selfplay_data
 from core.training.endgame_solve import EndgameSolve, PendingSolves, Solved
 from core.training.exploration import Exploration
+from core.training.validation import clustered_means
 from core.types import (
     EnvInitFn,
     EnvStepFn,
@@ -493,6 +494,26 @@ def solve_summary(solved: Sequence[Solved]) -> dict[str, jax.Array]:
     }
 
 
+def env_clustered_means(
+    values: jax.Array, valid: jax.Array, envs: jax.Array, num_envs: int
+) -> tuple[jax.Array, jax.Array]:
+    """The means of the columns of `values` (N, M) over the positions `valid` (N,) marks, and
+    their standard errors with each environment's positions (`envs` (N,), 0..num_envs-1)
+    resampled together (see `core.training.validation.clustered_means`), times sqrt(C / (C - 1))
+    for the C environments with positions: with as many positions in each, the textbook
+    standard error of the mean of the environments' means, std(ddof=1) / sqrt(C). NaN with one
+    environment, whose spread can't be told from its positions'."""
+    # padding may hold anything, NaN included, and weighs nothing
+    values = jnp.where(valid[:, None], values, 0.0)
+    weights = jnp.broadcast_to(valid[:, None], values.shape)
+    means, errors = clustered_means(
+        values, weights, jnp.ones((1, len(valid)), bool), envs, num_envs
+    )
+    clusters = jnp.sum(jax.ops.segment_sum(valid.astype(jnp.int32), envs, num_envs) > 0)
+    correction = jnp.sqrt(clusters / jnp.maximum(clusters - 1, 1))
+    return means[0], jnp.where(clusters > 1, errors[0] * correction, jnp.nan)
+
+
 def describe_fn(fn: Callable) -> dict:
     """`fn`'s name and keyword arguments, with their defaults and any `functools.partial` sets.
     Used for logging."""
@@ -620,13 +641,14 @@ class Trainer:
                 own its engine value error varied about 8x less from epoch to epoch. 0 for none
             holdout_envs: hold out the games of this many self-play environments (the last
                 ones): stored like the others but never trained on, so that each epoch the
-                network is scored on `holdout_positions` of their positions and as many of the
+                network is scored on up to `holdout_positions` of their positions and of the
                 trained-on games' of the same ages (see `holdout_metrics`): memorization of the
                 replay buffer. A saved state keeps their positions across a resume, branch or
                 fork whose run held out the same environments; any it trained on are dropped
                 (see `without_holdout_positions`)
-            holdout_positions: with `holdout_envs`, the positions sampled from each side, with
-                replacement. A multiple of the micro-batch
+            holdout_positions: with `holdout_envs`, the positions sampled from each side,
+                without replacement (all of a side's when it has fewer): the forward passes
+                each side costs. A multiple of the micro-batch
             validators: score the average each `validate_every` epochs, logged by the names
                 they return
             validate_every: epochs between validations
@@ -1648,22 +1670,6 @@ class Trainer:
 
     # memorization
 
-    @partial(jax.jit, static_argnums=(0, 4))
-    def _gather_masked(
-        self, key: jax.Array, buffer_state: ReplayBufferState, mask: jax.Array, n: int
-    ) -> BaseExperience:
-        """`n` micro-batches sampled with replacement from the entries `mask` marks, stacked."""
-        indices = jnp.unravel_index(
-            self.memory_buffer.sample_indices(
-                key, mask, n * self.micro_batch_size, replace=True
-            ),
-            mask.shape,
-        )
-        return jax.tree.map(
-            lambda x: x[indices].reshape(n, self.micro_batch_size, *x.shape[2:]),
-            buffer_state.buffer,
-        )
-
     def holdout_metrics(
         self,
         key: jax.Array,
@@ -1672,16 +1678,20 @@ class Trainer:
     ) -> dict[str, jax.Array]:
         """Scores the network with `params` (the weight average's (parameters, network state)
         after the epoch's training, those validation scores) on positions of the held-out
-        games (see `holdout_envs`) and on as many of the trained-on games' positions of the
-        same ages, `holdout_positions` each, sampled with replacement. In inference mode, so
-        a BatchNorm network uses its running statistics. Empty until a held-out game has
-        finished and a trained-on game's position is no older than its oldest.
+        games (see `holdout_envs`) and on the trained-on games' positions of the same ages,
+        up to `holdout_positions` of each side sampled without replacement: all of a side's
+        when it has fewer. In inference mode, so a BatchNorm network uses its running
+        statistics. Empty until a held-out game has finished and a trained-on game's position
+        is no older than its oldest.
 
         Logs the policy KL and value loss on both (`heldout_policy_kl`, `heldout_value_loss`,
         `seen_policy_kl`, `seen_value_loss`), and the excess on the held-out positions,
         `memorized_policy` and `memorized_value`: what training has fit in the positions it
         trains on that doesn't carry over to new games of the same kind. Each excess has a
-        standard error (`*_se`), from the spread of its micro-batches' means. Also
+        standard error (`*_se`) clustered by environment (see `env_clustered_means`): each
+        environment plays its own games, so its positions, which share games and their
+        outcomes, are resampled together, and the error counts the held-out games' outcomes
+        as well as the sampling of positions. With one held-out environment it is NaN. Also
         `heldout_stored`, the held-out positions stored."""
         stored = self.memory_buffer.sample_mask(buffer_state)
         held = stored & ~self.trained_envs[:, None]
@@ -1696,47 +1706,60 @@ class Trainer:
         seen = stored & self.trained_envs[:, None] & (age <= oldest)
         if not bool(seen.any()):
             return {}
-        n = self.holdout_positions // self.micro_batch_size
         held_key, seen_key = jax.random.split(key)
-        held_batches = self._gather_masked(held_key, buffer_state, held, n)
-        seen_batches = self._gather_masked(seen_key, buffer_state, seen, n)
-
-        def se(x: jax.Array) -> jax.Array:
-            return jnp.sqrt(jnp.var(x, ddof=1) / n) if n > 1 else jnp.array(jnp.nan)
-
+        held_means, held_se = self._probe_side(held_key, buffer_state, held, params)
+        seen_means, seen_se = self._probe_side(seen_key, buffer_state, seen, params)
         out: dict[str, jax.Array] = {"heldout_stored": held.sum()}
-        held_losses = self._probe_losses(params, held_batches)
-        seen_losses = self._probe_losses(params, seen_batches)
-        for short, metric, h, t in zip(
-            ("policy", "value"),
-            ("policy_kl", "value_loss"),
-            held_losses,
-            seen_losses,
-            strict=True,
+        for i, (short, metric) in enumerate(
+            (("policy", "policy_kl"), ("value", "value_loss"))
         ):
-            out[f"heldout_{metric}"] = h.mean()
-            out[f"seen_{metric}"] = t.mean()
-            out[f"memorized_{short}"] = h.mean() - t.mean()
+            out[f"heldout_{metric}"] = held_means[i]
+            out[f"seen_{metric}"] = seen_means[i]
+            out[f"memorized_{short}"] = held_means[i] - seen_means[i]
+            # the sides are different environments, so their errors are independent
             out[f"memorized_{short}_se"] = jnp.sqrt(
-                jnp.square(se(h)) + jnp.square(se(t))
+                jnp.square(held_se[i]) + jnp.square(seen_se[i])
             )
         return out
 
     @partial(jax.jit, static_argnums=(0,))
-    def _probe_losses(
-        self, params: Any, batches: BaseExperience
+    def _probe_side(
+        self,
+        key: jax.Array,
+        buffer_state: ReplayBufferState,
+        mask: jax.Array,
+        params: Any,
     ) -> tuple[jax.Array, jax.Array]:
-        """Each micro-batch's mean policy KL and value loss, for the network with `params`
-        ((parameters, network state)) in inference mode."""
+        """The mean policy KL and value loss, and their standard errors clustered by
+        environment (see `env_clustered_means`), each (2,), of the network with `params`
+        ((parameters, network state)) in inference mode on `holdout_positions` of the entries
+        `mask` marks, without replacement. When it marks fewer, all of them, and the rest of
+        the fixed-size sample is padding left out of the means."""
+        indices = self.memory_buffer.sample_indices(key, mask, self.holdout_positions)
+        valid = mask.reshape(-1)[indices]
+        envs, places = jnp.unravel_index(indices, mask.shape)
+        n = self.holdout_positions // self.micro_batch_size
+        batches = jax.tree.map(
+            lambda x: x[envs, places].reshape(n, self.micro_batch_size, *x.shape[2:]),
+            buffer_state.buffer,
+        )
         nn_params, nn_state = params
         nn = eqx.nn.inference_mode(eqx.combine(nn_params, self.nn_static))
 
-        def one(_, batch: BaseExperience) -> tuple[None, tuple[jax.Array, jax.Array]]:
-            _, (metrics, _) = self.loss_fn(nn, nn_state, batch)
-            return None, (metrics["policy_kl"], metrics["value_loss"])
+        def position_metrics(position: BaseExperience) -> jax.Array:
+            # the loss's metrics of a batch of one: in inference mode a position's outputs
+            # don't depend on the rest of its batch
+            single = jax.tree.map(lambda x: x[None], position)
+            _, (metrics, _) = self.loss_fn(nn, nn_state, single)
+            return jnp.stack([metrics["policy_kl"], metrics["value_loss"]])
 
-        _, (kl, value) = jax.lax.scan(one, None, batches)
-        return kl, value
+        def one(_, batch: BaseExperience) -> tuple[None, jax.Array]:
+            return None, jax.vmap(position_metrics)(batch)
+
+        _, values = jax.lax.scan(one, None, batches)
+        return env_clustered_means(
+            values.reshape(-1, 2).astype(jnp.float32), valid, envs, mask.shape[0]
+        )
 
     def without_holdout_positions(
         self, buffer_state: ReplayBufferState, saved_holdout_envs: int = 0

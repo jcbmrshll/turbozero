@@ -2314,7 +2314,8 @@ def test_held_out_positions_are_compared_with_trained_on_ones_of_their_ages(
         assert metrics[f"heldout_{metric}"] == pytest.approx(metrics[f"seen_{metric}"])
     for short in ("policy", "value"):
         assert metrics[f"memorized_{short}"] == pytest.approx(0.0, abs=1e-6)
-        assert metrics[f"memorized_{short}_se"] == pytest.approx(0.0, abs=1e-6)
+        # one environment a side: no spread between environments to measure
+        assert np.isnan(metrics[f"memorized_{short}_se"])
     assert int(metrics["heldout_stored"]) == 3
     # held-out positions newer than every trained-on one score nothing
     populated = np.zeros((2, 8), bool)
@@ -2322,6 +2323,197 @@ def test_held_out_positions_are_compared_with_trained_on_ones_of_their_ages(
     populated[1, 7] = True
     newer = buffer_of(trainer, new, populated)
     assert trainer.holdout_metrics(jax.random.PRNGKey(0), newer, (params, None)) == {}
+
+
+def env_buffer(trainer, env, populated, rewards, key=0, alike=False):
+    """A replay buffer of `populated.shape[0]` environments holding random positions (see
+    `random_batch`) in the places `populated` (environments, capacity) marks, finished games
+    written up to place 0 (the newest is the last place). Every position of environment e is
+    player 0's to move with value target `rewards[e]`, as if all from one game; with `alike`,
+    all of an environment's places hold the same position."""
+    num_envs, capacity = populated.shape
+    positions = random_batch(
+        env, jax.random.PRNGKey(key), size=num_envs if alike else num_envs * capacity
+    )
+    if alike:
+        positions = jax.tree.map(lambda x: jnp.repeat(x, capacity, 0), positions)
+    z = jnp.repeat(jnp.asarray(rewards, jnp.float32), capacity)
+    positions = replace(
+        positions,
+        reward=jnp.stack([z, -z], -1),
+        cur_player_id=jnp.zeros(num_envs * capacity, jnp.int32),
+    )
+    state = trainer.memory_buffer.init(num_envs, one_position(env))
+    return replace(
+        state,
+        next_idx=jnp.zeros(num_envs, jnp.int32),
+        buffer=jax.tree.map(
+            lambda x, b: x.reshape(b.shape).astype(b.dtype), positions, state.buffer
+        ),
+        populated=jnp.asarray(populated),
+        has_reward=jnp.ones((num_envs, capacity), bool),
+    )
+
+
+def position_losses(trainer, state, mask):
+    """The policy KL and value loss (N, 2) of each of the N positions `mask` marks, from the
+    network's outputs as `az_default_loss_fn` computes them, and their environments (N,)."""
+    envs, places = np.nonzero(np.asarray(mask))
+    batch = jax.tree.map(lambda x: x[envs, places], state.buffer)
+    (logits, value), _ = apply_nn(trainer.nn, None, batch.observation_nn)
+    log_policy = jax.nn.log_softmax(
+        jnp.where(batch.policy_mask, logits, jnp.finfo(jnp.float32).min)
+    )
+    t = batch.policy_weights
+    kl = jnp.where(t > 0, t * (jnp.log(jnp.where(t > 0, t, 1)) - log_policy), 0).sum(-1)
+    z = batch.reward[jnp.arange(len(envs)), batch.cur_player_id]
+    value_loss = 0.5 * (value.reshape(-1) - z) ** 2
+    return np.stack([kl, value_loss], 1), envs
+
+
+def env_level_se(values, envs):
+    """The standard error of the mean of the environments' mean values, with as many
+    positions in each: std(ddof=1) / sqrt(environments)."""
+    means = np.stack([values[envs == e].mean(0) for e in np.unique(envs)])
+    return means.std(0, ddof=1) / np.sqrt(len(means))
+
+
+def holdout_masks(trainer, state):
+    """The held-out entries and the trained-on ones, all of one age as the held-out ones."""
+    stored = np.asarray(trainer.memory_buffer.sample_mask(state))
+    trained = np.asarray(trainer.trained_envs)[:, None]
+    return stored & ~trained, stored & trained
+
+
+def test_few_held_out_positions_are_each_scored_once_and_their_errors_are_calibrated(
+    env, tmp_path
+):
+    # 8 of 16 environments held out, each with 2 finished positions, against 64 positions a
+    # side: sampling with replacement would score each about 4 times
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        batch_size=16,
+        holdout_envs=8,
+        holdout_positions=64,
+        memory_buffer=EpisodeReplayBuffer(capacity=4),
+    )
+    params = (eqx.filter(trainer.nn, eqx.is_inexact_array), None)
+    populated = np.zeros((16, 4), bool)
+    populated[:, 2:] = True
+    z_scores = []
+    for trial in range(200):
+        # each environment's positions share their game's outcome: an untrained network's
+        # value loss moves with it, environment by environment, the same on both sides
+        rewards = jax.random.uniform(
+            jax.random.PRNGKey(10_000 + trial), (16,), minval=-1
+        )
+        state = env_buffer(trainer, env, populated, rewards, key=trial)
+        metrics = trainer.holdout_metrics(jax.random.PRNGKey(trial), state, params)
+        if trial < 3:
+            held, seen = holdout_masks(trainer, state)
+            for side, mask in (("heldout", held), ("seen", seen)):
+                losses, _ = position_losses(trainer, state, mask)
+                np.testing.assert_allclose(
+                    [metrics[f"{side}_policy_kl"], metrics[f"{side}_value_loss"]],
+                    losses.mean(0),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+        z_scores.append(
+            [
+                metrics[f"memorized_{k}"] / metrics[f"memorized_{k}_se"]
+                for k in ("policy", "value")
+            ]
+        )
+    z_scores = np.asarray(z_scores)
+
+    # an untrained network memorizes nothing: its z-scores spread about as N(0, 1)'s (a t
+    # distribution's, from 8 environments a side)
+    np.testing.assert_allclose(np.mean(z_scores**2, 0), 1.0, rtol=0.5)
+    assert np.all(np.abs(z_scores.mean(0)) < 0.3)
+
+
+@pytest.mark.parametrize("positions_per_env", [1, 2, 4])
+def test_errors_count_environments_not_positions(env, tmp_path, positions_per_env):
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        batch_size=12,
+        holdout_envs=6,
+        holdout_positions=24,
+        memory_buffer=EpisodeReplayBuffer(capacity=4),
+    )
+    params = (eqx.filter(trainer.nn, eqx.is_inexact_array), None)
+    populated = np.zeros((12, 4), bool)
+    populated[:, 4 - positions_per_env :] = True
+    rewards = jax.random.uniform(jax.random.PRNGKey(1), (12,), minval=-1)
+    # every position of an environment is the same, so has the same loss
+    state = env_buffer(trainer, env, populated, rewards, alike=True)
+
+    metrics = trainer.holdout_metrics(jax.random.PRNGKey(0), state, params)
+
+    # repeats of a position are no more information: the error is the environments' alone,
+    # however many positions each has
+    held, seen = holdout_masks(trainer, state)
+    expected = np.sqrt(
+        sum(
+            env_level_se(*position_losses(trainer, state, m)) ** 2 for m in (held, seen)
+        )
+    )
+    for i, short in enumerate(("policy", "value")):
+        assert metrics[f"memorized_{short}_se"] == pytest.approx(expected[i], rel=1e-4)
+    if positions_per_env > 1:
+        # where positions taken as independent would give a smaller one
+        naive = np.sqrt(
+            sum(
+                np.var(losses, 0, ddof=1) / len(losses)
+                for losses, _ in (
+                    position_losses(trainer, state, m) for m in (held, seen)
+                )
+            )
+        )
+        assert np.all(expected > 1.3 * naive)
+
+
+@pytest.mark.parametrize("holdout_envs", [1, 2, 3])
+def test_errors_match_the_environment_level_calculation(env, tmp_path, holdout_envs):
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        batch_size=6,
+        holdout_envs=holdout_envs,
+        holdout_positions=24,
+        memory_buffer=EpisodeReplayBuffer(capacity=4),
+    )
+    params = (eqx.filter(trainer.nn, eqx.is_inexact_array), None)
+    populated = np.ones((6, 4), bool)
+    rewards = jax.random.uniform(jax.random.PRNGKey(2), (6,), minval=-1)
+    state = env_buffer(trainer, env, populated, rewards)
+
+    metrics = trainer.holdout_metrics(jax.random.PRNGKey(0), state, params)
+
+    held, seen = holdout_masks(trainer, state)
+    held_losses, held_envs = position_losses(trainer, state, held)
+    seen_losses, seen_envs = position_losses(trainer, state, seen)
+    for i, (short, metric) in enumerate(
+        (("policy", "policy_kl"), ("value", "value_loss"))
+    ):
+        assert metrics[f"heldout_{metric}"] == pytest.approx(
+            held_losses[:, i].mean(), rel=1e-5
+        )
+        assert metrics[f"seen_{metric}"] == pytest.approx(
+            seen_losses[:, i].mean(), rel=1e-5
+        )
+        if holdout_envs == 1:
+            # one held-out environment: its games' outcomes can't be told apart from chance
+            assert np.isnan(metrics[f"memorized_{short}_se"])
+        else:
+            expected = np.hypot(
+                env_level_se(held_losses, held_envs)[i],
+                env_level_se(seen_losses, seen_envs)[i],
+            )
+            assert metrics[f"memorized_{short}_se"] == pytest.approx(expected, rel=1e-4)
 
 
 def test_the_average_is_scored_on_held_out_games(env, tmp_path, monkeypatch):
