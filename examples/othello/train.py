@@ -564,7 +564,8 @@ def make_parser() -> argparse.ArgumentParser:
         default=1,
         metavar="N",
         help="save the weight average (its weights and BatchNorm statistics, what a player "
-        "loads) to --ckpt-dir/avg<H>/<epoch>.eqx every N epochs, keeping them all",
+        "loads) to --ckpt-dir/avg<H>/<epoch>.eqx after every N-th epoch's training, keeping "
+        "them all",
     )
     parser.add_argument(
         "--save-raw-every",
@@ -572,7 +573,7 @@ def make_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help="also save the network's own weights (its raw weights, which the average takes "
-        "in) to --ckpt-dir/raw/<epoch>.eqx at the start of every N epochs, all kept: "
+        "in) to --ckpt-dir/raw/<epoch>.eqx after every N-th epoch's training, all kept: "
         "avg<H>/<epoch>.eqx's raw counterpart",
     )
     parser.add_argument(

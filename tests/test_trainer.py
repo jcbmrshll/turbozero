@@ -539,9 +539,10 @@ def test_each_epoch_averages_plays_trains_validates_and_saves(env, tmp_path, fak
 
 @pytest.mark.parametrize(
     "average_epochs, offsets",
-    # with a warmup of 1, a 2-epoch average is the mean of the last 2 epochs' weights (training
-    # adds 1 an epoch); an average over 1 epoch is the network's weights
-    [(2, [0.0, 0.5, 1.25, 2.125]), (1, [0.0, 1.0, 2.0, 3.0])],
+    # the averages after each epoch's training (which adds 1): with a warmup of 1, a 2-epoch
+    # average is the mean of the last 2 epochs' weights; an average over 1 epoch is the
+    # network's weights
+    [(2, [1.0, 1.5, 2.25, 3.125]), (1, [1.0, 2.0, 3.0, 4.0])],
 )
 def test_self_play_and_validation_use_the_average(
     env, tmp_path, fake_loop, average_epochs, offsets
@@ -560,33 +561,50 @@ def test_self_play_and_validation_use_the_average(
 
     initial = trainer.init_train_state().params
     collects = of_kind(calls, "collect")
-    assert [offset_from(c.params[0], initial) for c in collects] == pytest.approx(
+    # each epoch's validation scores the average after its training, the last epoch's too
+    assert [offset_from(p[0], initial) for p in validator.calls] == pytest.approx(
         offsets
     )
-    # each epoch's validation scores the weights its self-play played
-    for c, params in zip(collects, validator.calls, strict=True):
+    # which the next epoch's self-play plays; the first plays the initial weights
+    assert [offset_from(c.params[0], initial) for c in collects] == pytest.approx(
+        [0.0, *offsets[:-1]]
+    )
+    for c, params in zip(collects[1:], validator.calls, strict=False):
         assert params is c.params
+    # an average over 1 epoch is the weights each epoch trained
     if average_epochs == 1:
-        for c, t in zip(collects[1:], of_kind(calls, "train"), strict=False):
-            assert leaves_equal(c.params[0], t.result.params)
+        for params, t in zip(validator.calls, of_kind(calls, "train"), strict=True):
+            assert leaves_equal(params[0], t.result.params)
     # the network's own weights trained on, every epoch
     assert offset_from(output.train_state.params, initial) == pytest.approx(4.0)
     assert offset_from(output.average, initial) == pytest.approx(offsets[-1])
     assert output.averaged == 4
 
 
-def test_an_epoch_whose_buffer_cant_sample_a_batch_doesnt_train(
-    env, tmp_path, fake_loop, capsys
+@pytest.mark.parametrize("why", ["no batch", "no steps"])
+def test_an_epoch_that_doesnt_train_leaves_the_average_as_it_is(
+    env, tmp_path, fake_loop, capsys, why
 ):
-    trainer = make_trainer(env, tmp_path)
-    calls = fake_loop(trainer, can_train=False)
+    validator = FakeValidator()
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        validators=[validator],
+        train_steps_per_epoch=0 if why == "no steps" else 1,
+    )
+    calls = fake_loop(trainer, can_train=why == "no steps")
 
     output = trainer.train_loop(seed=0, num_epochs=2)
 
     assert [c.kind for c in calls] == ["collect", "collect"]
     assert leaves_equal(output.train_state, trainer.init_train_state())
-    assert "epoch 0: the replay buffer can't sample a batch yet" in (
-        capsys.readouterr().out
+    # nothing new to take in: the average stays the initial weights, with no epochs in it
+    initial = trainer.init_train_state().params
+    assert output.averaged == 0 and leaves_equal(output.average, initial)
+    assert all(leaves_equal(p[0], initial) for p in validator.calls)
+    said = capsys.readouterr().out
+    assert ("epoch 0: the replay buffer can't sample a batch yet" in said) == (
+        why == "no batch"
     )
 
 
@@ -700,16 +718,24 @@ def test_saved_weights_are_the_averages_with_its_own_statistics(
 
     monkeypatch.setattr(trainer, "average_norm_state", marked)
 
-    trainer.train_loop(seed=0, num_epochs=3)
+    output = trainer.train_loop(seed=0, num_epochs=3)
 
     template = (trainer.init_train_state().params, trainer.nn_state)
     assert checkpoint_epochs(str(tmp_path / "avg2")) == [0, 1, 2]
-    for epoch, c in enumerate(of_kind(calls, "collect")):
+    collects = of_kind(calls, "collect")
+    saved = []
+    for epoch in range(3):
         with open(checkpoint_path(str(tmp_path / "avg2"), epoch), "rb") as f:
-            saved = eqx.tree_deserialise_leaves(f, template)
-        assert leaves_equal(saved, c.params)
-        assert validator.calls[epoch] is c.params
-        assert leaves_equal(c.params[1], marked(None, None, None))
+            saved.append(eqx.tree_deserialise_leaves(f, template))
+        # the average its epoch validated, which the next epoch plays
+        assert leaves_equal(saved[epoch], validator.calls[epoch])
+        if epoch < 2:
+            assert validator.calls[epoch] is collects[epoch + 1].params
+        assert leaves_equal(saved[epoch][1], marked(None, None, None))
+    # the first epoch's is its training's own weights (an average's first share is 1), and
+    # the last epoch's the average the run ends with
+    assert leaves_equal(saved[0][0], of_kind(calls, "train")[0].result.params)
+    assert leaves_equal(saved[-1][0], output.average)
 
 
 def test_raw_weights_are_saved_as_the_average_takes_them_in(env, tmp_path, fake_loop):
@@ -718,17 +744,44 @@ def test_raw_weights_are_saved_as_the_average_takes_them_in(env, tmp_path, fake_
 
     trainer.train_loop(seed=0, num_epochs=4)
 
-    # at the start of every 2nd epoch, the network's weights its training starts from
+    # after every 2nd epoch's training, the weights it trained
     assert checkpoint_epochs(trainer.raw_dir) == [0, 2]
     assert trainer.raw_dir == str(tmp_path / "raw")
     template = (trainer.init_train_state().params, trainer.nn_state)
     for epoch in (0, 2):
         with open(checkpoint_path(trainer.raw_dir, epoch), "rb") as f:
             saved = eqx.tree_deserialise_leaves(f, template)
-        trained = of_kind(calls, "train")[epoch].train_state
+        trained = of_kind(calls, "train")[epoch].result
         assert leaves_equal(saved, (trained.params, trained.nn_state))
     # and no average's weights unless asked for
     assert checkpoint_epochs(trainer.weights_dir) == []
+
+
+def test_raw_and_average_weights_of_an_epoch_are_counterparts(env, tmp_path, fake_loop):
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        average_epochs=2,
+        average_warmup=1,
+        save_raw_every=1,
+        save_weights_every=1,
+    )
+    fake_loop(trainer)
+
+    trainer.train_loop(seed=0, num_epochs=3)
+
+    template = (trainer.init_train_state().params, trainer.nn_state)
+    initial = template[0]
+
+    def offset(directory, epoch):
+        with open(checkpoint_path(directory, epoch), "rb") as f:
+            return offset_from(eqx.tree_deserialise_leaves(f, template)[0], initial)
+
+    # raw/<epoch> is the weights avg2/<epoch> just took in (halfway, after the first)
+    assert [offset(trainer.raw_dir, e) for e in range(3)] == pytest.approx([1, 2, 3])
+    assert [offset(trainer.weights_dir, e) for e in range(3)] == pytest.approx(
+        [1, 1.5, 2.25]
+    )
 
 
 def test_epoch_seconds_are_logged_each_epoch(env, tmp_path, fake_loop):
@@ -807,30 +860,87 @@ def test_a_state_of_another_format_is_refused(env, tmp_path, monkeypatch):
     _, path = save_a_state(trainer)
     monkeypatch.setattr(train_module, "STATE_FORMAT", current)
 
-    with pytest.raises(ValueError, match="format 2, this version reads formats 3, 4"):
+    with pytest.raises(
+        ValueError, match="format 2, this version reads formats 3, 4, 5"
+    ):
         trainer.resume(path)
 
 
-def test_a_format_3_state_with_uncompressed_arrays_loads(env, tmp_path):
+def test_a_format_3_state_with_uncompressed_arrays_loads_as_format_4(env, tmp_path):
     trainer = make_trainer(env, tmp_path)
-    saved, path = save_a_state(trainer)
-    # rewritten as format 3 saved it: the same arrays, as plain .npy entries
+    _, path = save_a_state(trainer)
     with SavedState(path) as state:
         arrays = {name.removesuffix(".npy.zst"): None for name in state.names}
         arrays = {name: state[name] for name in arrays}
     meta = json.loads(str(arrays["meta"]))
+    # as format 4 saved it, and as format 3 did: the same arrays, as plain .npy entries
+    path4, path3 = str(tmp_path / "state-4.npz"), str(tmp_path / "state-3.npz")
+    write_state_arrays(
+        path4, {**arrays, "meta": np.array(json.dumps({**meta, "format": 4}))}
+    )
     arrays["meta"] = np.array(json.dumps({**meta, "format": 3}))
-    with zipfile.ZipFile(path, "w", allowZip64=True) as f:
+    with zipfile.ZipFile(path3, "w", allowZip64=True) as f:
         for name, x in arrays.items():
             with f.open(f"{name}.npy", "w", force_zip64=True) as entry:
                 np.lib.format.write_array(entry, x, allow_pickle=False)
 
-    loaded = trainer.load_state(path)
+    format3, format4 = trainer.load_state(path3), trainer.load_state(path4)
 
+    assert format3.averaged == format4.averaged
     for x, y in zip(
-        jax.tree.leaves(snapshot(loaded)), jax.tree.leaves(saved), strict=True
+        jax.tree.leaves(snapshot(format3)),
+        jax.tree.leaves(snapshot(format4)),
+        strict=True,
     ):
         np.testing.assert_array_equal(x, y)
+
+
+@pytest.mark.parametrize("method", ["resume", "branch", "fork"])
+def test_a_format_4_states_average_takes_in_its_last_epochs_weights(
+    env, tmp_path, monkeypatch, capsys, method
+):
+    # format 4's loop moved the average as the next epoch started: its states' average lacks
+    # the weights their last epoch trained, so loading one moves it as that loop would have,
+    # exactly once
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        average_epochs=4,
+        average_warmup=1,
+        long_average_epochs=16,
+    )
+    with monkeypatch.context() as m:
+        m.setattr(train_module, "STATE_FORMAT", 4)
+        saved, path = save_a_state(
+            trainer,
+            long_average=jax.tree.map(
+                lambda x: x + 0.25, trained_state(trainer).params
+            ),
+        )
+
+    loaded = {
+        "resume": lambda: trainer.resume(path),
+        "branch": lambda: trainer.branch(path),
+        "fork": lambda: trainer.fork(path, jax.random.PRNGKey(0)),
+    }[method]()
+
+    # 3 epochs in it: shares of 1/4, and of 1/4 for the 16-epoch one too
+    params = saved.train_state.params
+    assert loaded.averaged == 4
+    assert leaves_equal(
+        loaded.average, _move_average(saved.average, params, jnp.float32(0.25))
+    )
+    assert leaves_equal(
+        loaded.long_average,
+        _move_average(saved.long_average, params, jnp.float32(0.25)),
+    )
+    assert leaves_equal(loaded.train_state, saved.train_state)
+    assert "is a format-4 state" in capsys.readouterr().out
+    # saved again, it's a format-5 state, which loads as saved
+    trainer.save_state(replace(loaded, cur_epoch=3))
+    again = trainer.load_state(state_path(str(tmp_path), 3))
+    assert again.averaged == 4 and leaves_equal(again.average, loaded.average)
+    assert read_state_meta(state_path(str(tmp_path), 3))["format"] == 5
 
 
 def test_saved_state_arrays_read_back_as_written(tmp_path):
@@ -2228,15 +2338,30 @@ def test_the_average_is_scored_on_held_out_games(env, tmp_path, monkeypatch):
         scored.append(jax.tree.map(np.asarray, params))
         return holdout_metrics(key, buffer_state, params)
 
+    trained, train_epoch = [], trainer.train_epoch
+
+    def recording_train(*args):
+        train_state, metrics = train_epoch(*args)
+        trained.append(snapshot(train_state.params))
+        return train_state, metrics
+
     monkeypatch.setattr(trainer, "collect_steps", recording_collect)
     monkeypatch.setattr(trainer, "holdout_metrics", recording_holdout)
+    monkeypatch.setattr(trainer, "train_epoch", recording_train)
 
-    trainer.train_loop(seed=0, num_epochs=3)
+    output = trainer.train_loop(seed=0, num_epochs=3)
 
-    # the weights scored are the average self-play played with, not the network's
+    # the weights scored are the average after the epoch's training, with its statistics on
+    # the buffer it trained on, not the network's: what the next epoch plays
     assert len(scored) == len(played) == 3
-    for p, s in zip(played, scored, strict=True):
+    for p, s in zip(played[1:], scored, strict=False):
         jax.tree.map(np.testing.assert_array_equal, p, s)
+    jax.tree.map(np.testing.assert_array_equal, scored[-1][0], snapshot(output.average))
+    # epoch 0 doesn't train: it scores the initial weights. Epoch 1's first training is the
+    # average's first share, all of it
+    assert leaves_equal(scored[0][0], trainer.init_train_state().params)
+    assert leaves_equal(scored[1][0], trained[0])
+    assert not leaves_equal(scored[2][0], scored[1][0])
     for name, short in (("policy_kl", "policy"), ("value_loss", "value")):
         held = logged(monitor, f"heldout_{name}")
         seen = logged(monitor, f"seen_{name}")
@@ -2359,12 +2484,26 @@ def test_a_run_resumed_from_its_saved_state_is_bit_identical(
     monitor = FakeMonitor()
     monkeypatch.setattr(real, "monitor", monitor)
     monkeypatch.setattr(real, "ckpt_dir", str(tmp_path))
+    played, collect_steps = [], real.collect_steps
+
+    def spy_collect_steps(key, state, params, num_steps):
+        played.append(snapshot(params))
+        return collect_steps(key, state, params, num_steps)
+
+    monkeypatch.setattr(real, "collect_steps", spy_collect_steps)
 
     # the seed is the saved run's rng's, whatever is passed
     output = real.train_loop(
         seed=123, num_epochs=4, initial_state=real.resume(real_run.path)
     )
 
+    # its first self-play plays what the run's would have: the average epoch 1 saved, with the
+    # statistics it got then
+    saved_dir = os.path.join(os.path.dirname(real_run.path), "avg2")
+    with open(checkpoint_path(saved_dir, 1), "rb") as f:
+        expected = eqx.tree_deserialise_leaves(f, played[0])
+    assert leaves_equal(played[0], expected)
+    assert not leaves_equal(played[0][1], real.nn_state)
     # train state, weight average, replay buffer, games, search trees, rng
     assert jax.tree.all(jax.tree.map(np.array_equal, snapshot(output), real_run.output))
     logged = monitor.by_epoch()
@@ -2381,12 +2520,7 @@ def test_a_run_resumed_from_its_saved_state_is_bit_identical(
     for epoch in (2, 3):
         with (
             open(checkpoint_path(real.weights_dir, epoch), "rb") as f,
-            open(
-                checkpoint_path(
-                    os.path.join(os.path.dirname(real_run.path), "avg2"), epoch
-                ),
-                "rb",
-            ) as g,
+            open(checkpoint_path(saved_dir, epoch), "rb") as g,
         ):
             assert f.read() == g.read()
 
@@ -2700,7 +2834,7 @@ def test_average_probe_logs_raw_avg_and_long_avg_gaps(env, tmp_path, fake_loop):
         average_probe_every=2,
         monitor=monitor,
     )
-    fake_loop(trainer)
+    calls = fake_loop(trainer)
 
     trainer.train_loop(seed=0, num_epochs=5)
 
@@ -2715,7 +2849,13 @@ def test_average_probe_logs_raw_avg_and_long_avg_gaps(env, tmp_path, fake_loop):
     # 5 regular avg calls + 3 probe epochs * 2 extra calls (raw + long) = 11 total
     assert validator.calls == 11
 
-    # at epoch 0, averaged=0 so share=1 for both averages: raw == avg == long_avg
+    # raw is the weights the epoch trained, as the averages took them in
+    trains = of_kind(calls, "train")
+    for epoch in (0, 2, 4):
+        assert float(logged(monitor, "raw_engine_value_mse")[epoch]) == pytest.approx(
+            float(jnp.sum(jax.tree.leaves(trains[epoch].result.params)[0]))
+        )
+    # epoch 0's training is the first in both averages, share 1: raw == avg == long_avg
     assert float(logged(monitor, "raw_minus_avg_value_mse")[0]) == pytest.approx(0.0)
     assert float(logged(monitor, "long_minus_avg_value_mse")[0]) == pytest.approx(0.0)
 
@@ -2730,7 +2870,6 @@ def test_average_probe_logs_raw_avg_and_long_avg_gaps(env, tmp_path, fake_loop):
     assert float(logged(monitor, "long_minus_avg_value_mse")[4]) == pytest.approx(
         long4 - avg4, abs=1e-4
     )
-    # verify raw was captured before step 5's update (not 1 epoch ahead)
     assert float(logged(monitor, "long_average_epochs")[4]) == pytest.approx(16.0)
 
 
