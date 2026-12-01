@@ -133,6 +133,8 @@ class TrainLoopOutput:
         cur_epoch: epochs done
         key: the loop's rng, for the next epoch: a run continued from this state goes on as if
             it hadn't stopped
+        long_average: (optional) shadow longer-horizon weight average (see `Trainer`'s
+            `long_average_epochs`), used by the optimizer noise-floor probe
     """
 
     collection_state: CollectionState
@@ -141,6 +143,7 @@ class TrainLoopOutput:
     key: jax.Array
     averaged: int = field(default=0, metadata={"static": True})
     cur_epoch: int = field(default=0, metadata={"static": True})
+    long_average: Any = None
 
 
 def average_name(horizon: float) -> str:
@@ -294,6 +297,7 @@ class SavedState:
 # folded into the run's key for the average's own network state (see
 # `Trainer.average_norm_state`), so that the run's rng is the same with it as without
 AVERAGE_NORM_SALT = 0x61766E73
+LONG_AVERAGE_NORM_SALT = 0x6C6F6E67
 
 
 def _describe(tree: Any) -> list[tuple[str, tuple[int, ...], str]]:
@@ -541,6 +545,9 @@ class Trainer:
         average_epochs: float = 1.0,
         average_warmup: float = 10.0,
         average_norm_batches: int = 32,
+        long_average_epochs: float | None = None,
+        average_probe_validator: Validator | None = None,
+        average_probe_every: int = 0,
         holdout_envs: int = 0,
         holdout_positions: int = 0,
         validators: Sequence[Validator] = (),
@@ -737,6 +744,19 @@ class Trainer:
                 f"average_norm_batches can't be negative, got {average_norm_batches}"
             )
         self.average_norm_batches = average_norm_batches
+        if long_average_epochs is not None and long_average_epochs < 1:
+            raise ValueError(
+                f"long_average_epochs must be at least 1, got {long_average_epochs}"
+            )
+        self.long_average_epochs = (
+            float(long_average_epochs) if long_average_epochs is not None else None
+        )
+        if average_probe_every < 0:
+            raise ValueError(
+                f"average_probe_every can't be negative, got {average_probe_every}"
+            )
+        self.average_probe_validator = average_probe_validator
+        self.average_probe_every = average_probe_every
         # memorization
         if not 0 <= holdout_envs < batch_size:
             raise ValueError(
@@ -832,6 +852,8 @@ class Trainer:
             "average_epochs": self.average_epochs,
             "average_warmup": self.average_warmup,
             "average_norm_batches": self.average_norm_batches,
+            "long_average_epochs": self.long_average_epochs,
+            "average_probe_every": self.average_probe_every,
             "holdout_envs": self.holdout_envs,
             "holdout_positions": self.holdout_positions,
             "evaluator": self.evaluator.__class__.__name__,
@@ -1739,6 +1761,8 @@ class Trainer:
             "average": state.average,
             "collection_state": state.collection_state,
         }
+        if state.long_average is not None:
+            parts["long_average"] = state.long_average
         meta = {
             "format": STATE_FORMAT,
             "epoch": state.cur_epoch,
@@ -1897,12 +1921,19 @@ class Trainer:
             )
         return state, kept.get(".eval_state", True)
 
-    def _load_networks(self, saved: Any, meta: dict) -> tuple[TrainState, Any]:
-        """A saved state's train state and weight average."""
+    def _load_networks(self, saved: Any, meta: dict) -> tuple[TrainState, Any, Any]:
+        """A saved state's train state, weight average, and (if configured) shadow longer
+        weight average. A state saved without `long_average` starts it from `average`."""
         template = jax.eval_shape(self.init_train_state)
         train_state = self._load_part(saved, meta, "train_state", template)
         average = self._load_part(saved, meta, "average", template.params)
-        return train_state, average
+        if self.long_average_epochs is None:
+            long_average = None
+        elif "long_average" in meta["leaves"]:
+            long_average = self._load_part(saved, meta, "long_average", template.params)
+        else:
+            long_average = jax.tree.map(jnp.copy, average)
+        return train_state, average, long_average
 
     def _fit_buffer(self, state: CollectionState, what: str) -> CollectionState:
         """`state`'s replay buffer at this trainer's capacity, resized if it differs."""
@@ -1923,7 +1954,7 @@ class Trainer:
         with."""
         with SavedState(path) as saved:
             meta = self._read_state(path, saved)
-            train_state, average = self._load_networks(saved, meta)
+            train_state, average, long_average = self._load_networks(saved, meta)
             collection_state, _ = self._load_collection_state(
                 path, saved, meta, strict=True
             )
@@ -1935,6 +1966,7 @@ class Trainer:
             key=key,
             averaged=meta["averaged"],
             cur_epoch=meta["epoch"],
+            long_average=long_average,
         )
 
     def _check_config(self, path: str, meta: dict) -> None:
@@ -1978,7 +2010,7 @@ class Trainer:
         path = latest_state_path(path)
         with SavedState(path) as saved:
             meta = self._read_state(path, saved)
-            train_state, average = self._load_networks(saved, meta)
+            train_state, average, long_average = self._load_networks(saved, meta)
             collection_state, kept_search = self._load_collection_state(
                 path, saved, meta
             )
@@ -2002,6 +2034,7 @@ class Trainer:
             key=key,
             averaged=meta["averaged"],
             cur_epoch=meta["epoch"],
+            long_average=long_average,
         )
 
     def fork(
@@ -2016,7 +2049,7 @@ class Trainer:
         buffer."""
         with SavedState(path) as saved:
             meta = self._read_state(path, saved)
-            train_state, average = self._load_networks(saved, meta)
+            train_state, average, long_average = self._load_networks(saved, meta)
             if replay_buffer:
                 collection_state, kept_search = self._load_collection_state(
                     path, saved, meta
@@ -2045,6 +2078,7 @@ class Trainer:
             average=average,
             key=key,
             averaged=meta["averaged"],
+            long_average=long_average,
         )
 
     # initial states
@@ -2198,6 +2232,11 @@ class Trainer:
                 train_state=train_state,
                 average=jax.tree.map(jnp.copy, train_state.params),
                 key=key,
+                long_average=(
+                    jax.tree.map(jnp.copy, train_state.params)
+                    if self.long_average_epochs is not None
+                    else None
+                ),
             )
         if self.monitor is not None:
             self.monitor.start(
@@ -2222,10 +2261,55 @@ class Trainer:
             self.monitor.finish()
         return output
 
+    def _average_probe_metrics(
+        self,
+        raw_params: Any,
+        avg_params: Any,
+        long_params: Any | None,
+        avg_out: dict[str, jax.Array] | None,
+    ) -> dict[str, Any]:
+        """Scores the raw weights and (if configured) the shadow longer weight average against
+        `average` on `average_probe_validator`, logging their headline metrics and signed
+        differences relative to `average`:
+        - `raw_<k>`, `raw_minus_avg_<metric>` (raw - avg: how much SGD jitter `avg` cancels)
+        - `long_avg_<k>`, `long_minus_avg_<metric>` (long_avg - avg: negative MSE / positive
+          top1 means a longer average still beats `avg`, indicating optimizer noise; opposite
+          sign means `long_avg` lags active progress)."""
+        v = self.average_probe_validator
+        assert v is not None
+        if avg_out is None:
+            avg_out = v(avg_params)
+        raw_out = v(raw_params)
+        long_out = v(long_params) if long_params is not None else None
+        name = getattr(v, "name", None)
+        prefix = f"{name}_" if name else ""
+        group_suffixes = tuple(
+            f"_{g}" for g in getattr(v, "group_names", ()) if g != "all"
+        )
+        keys = [
+            k
+            for k in avg_out
+            if not any(k.endswith(suffix) for suffix in group_suffixes)
+        ]
+        metrics: dict[str, Any] = {}
+        for k in keys:
+            short = k.removeprefix(prefix) if prefix and k.startswith(prefix) else k
+            metrics[f"raw_{k}"] = raw_out[k]
+            metrics[f"raw_minus_avg_{short}"] = raw_out[k] - avg_out[k]
+            if long_out is not None:
+                metrics[f"long_avg_{k}"] = long_out[k]
+                metrics[f"long_minus_avg_{short}"] = long_out[k] - avg_out[k]
+        if long_out is not None and self.long_average_epochs is not None:
+            metrics["long_average_epochs"] = self.long_average_epochs
+        return metrics
+
     def _train_loop(self, state: TrainLoopOutput, num_epochs: int) -> TrainLoopOutput:
         collection_state = state.collection_state
         train_state = self.with_fixed_hyperparams(state.train_state)
         average, averaged = state.average, state.averaged
+        long_average = state.long_average
+        if self.long_average_epochs is not None and long_average is None:
+            long_average = jax.tree.map(jnp.copy, average)
         key, cur_epoch = state.key, state.cur_epoch
         # exact endgame labels' solver, on a thread of its own, and the solve in progress: of
         # the positions waiting at the end of the last self-play, for after the next
@@ -2239,20 +2323,26 @@ class Trainer:
         try:
             while cur_epoch < num_epochs:
                 started = time.perf_counter()
+                # the raw weights entering this epoch (same epoch as `average` and
+                # `long_average` below, before step 5 updates `train_state`)
+                raw_params = (train_state.params, train_state.nn_state)
                 if (
                     self.save_raw_every is not None
                     and cur_epoch % self.save_raw_every == 0
                 ):
-                    self.save_weights(
-                        (train_state.params, train_state.nn_state),
-                        cur_epoch,
-                        self.raw_dir,
-                    )
+                    self.save_weights(raw_params, cur_epoch, self.raw_dir)
                 # 1. the weight average, with its own network state
                 share = average_share(
                     averaged, self.average_epochs, self.average_warmup
                 )
                 average = _move_average(average, train_state.params, jnp.float32(share))
+                if self.long_average_epochs is not None and long_average is not None:
+                    long_share = average_share(
+                        averaged, self.long_average_epochs, self.average_warmup
+                    )
+                    long_average = _move_average(
+                        long_average, train_state.params, jnp.float32(long_share)
+                    )
                 averaged += 1
                 average_state = self.average_norm_state(
                     jax.random.fold_in(key, AVERAGE_NORM_SALT),
@@ -2263,6 +2353,22 @@ class Trainer:
                     average,
                     train_state.nn_state if average_state is None else average_state,
                 )
+                probe_due = (
+                    self.average_probe_validator is not None
+                    and self.average_probe_every > 0
+                    and cur_epoch % self.average_probe_every == 0
+                )
+                long_params = None
+                if probe_due and long_average is not None:
+                    long_state = self.average_norm_state(
+                        jax.random.fold_in(key, LONG_AVERAGE_NORM_SALT),
+                        collection_state.buffer_state,
+                        long_average,
+                    )
+                    long_params = (
+                        long_average,
+                        train_state.nn_state if long_state is None else long_state,
+                    )
                 # 2. self-play, with the average
                 self.set_activity(f"epoch {cur_epoch}: self-play")
                 before = CollectionStats.of(collection_state)
@@ -2337,19 +2443,27 @@ class Trainer:
                     )
                     if holdout:
                         self.log_metrics(holdout, cur_epoch)
-                # 7. validation, of the average
+                # 7. validation, of the average (and optimizer noise-floor probe)
                 due = [
                     validator
                     for validator in self.validators
                     if cur_epoch % getattr(validator, "every", self.validate_every) == 0
                 ]
-                if due:
+                if due or probe_due:
                     self.set_activity(f"epoch {cur_epoch}: validation")
-                    validation = {
-                        name: value
-                        for validator in due
-                        for name, value in validator(params).items()
-                    }
+                    validation: dict[str, Any] = {}
+                    avg_probe_out: dict[str, jax.Array] | None = None
+                    for validator in due:
+                        out = validator(params)
+                        if validator is self.average_probe_validator:
+                            avg_probe_out = out
+                        validation.update(out)
+                    if probe_due:
+                        validation.update(
+                            self._average_probe_metrics(
+                                raw_params, params, long_params, avg_probe_out
+                            )
+                        )
                     self.log_metrics(validation, cur_epoch)
                 # 8. saves
                 if (
@@ -2371,6 +2485,7 @@ class Trainer:
                             key=key,
                             averaged=averaged,
                             cur_epoch=cur_epoch,
+                            long_average=long_average,
                         )
                     )
                 # the epoch's wall time, self-play, solves, training, probes and saves
@@ -2387,4 +2502,5 @@ class Trainer:
             key=key,
             averaged=averaged,
             cur_epoch=cur_epoch,
+            long_average=long_average,
         )

@@ -489,7 +489,7 @@ def test_config_records_the_loss_validators_and_injected_hyperparameters(env, tm
         "eps": 1e-8,
         "eps_root": 0.0,
     }
-    assert config["loss_fn"] == {"name": "az_default_loss_fn"}
+    assert config["loss_fn"] == {"name": "az_default_loss_fn", "value_weight": 0.5}
     assert config["validators"] == [{"name": "positions"}]
     assert (config["average_epochs"], config["grad_accum_steps"]) == (4.0, 2)
     assert (config["nn"], config["max_episode_steps"]) == ("MLP", 8)
@@ -2662,3 +2662,139 @@ def test_a_validator_with_its_own_interval_runs_on_it(env, tmp_path, fake_loop):
 
     assert len(every_epoch.calls) == 4
     assert len(every_third.calls) == 2
+
+
+class ParamSumValidator:
+    """Scores a network by the sum of its first parameter leaf (plus a grouped key to verify
+    the noise-floor probe logs only ungrouped headline keys)."""
+
+    def __init__(self, name="engine"):
+        self.name = name
+        self.group_names = ["all", "opening"]
+        self.calls = 0
+
+    def __call__(self, params):
+        self.calls += 1
+        nn_params, _ = params
+        val = jnp.sum(jax.tree.leaves(nn_params)[0]).astype(jnp.float32)
+        return {
+            f"{self.name}_value_mse": val,
+            f"{self.name}_value_mse_opening": val * 2.0,
+        }
+
+    def get_config(self):
+        return {"name": self.name}
+
+
+def test_average_probe_logs_raw_avg_and_long_avg_gaps(env, tmp_path, fake_loop):
+    monitor = FakeMonitor()
+    validator = ParamSumValidator("engine")
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        average_epochs=4,
+        average_warmup=1,
+        long_average_epochs=16,
+        validators=[validator],
+        average_probe_validator=validator,
+        average_probe_every=2,
+        monitor=monitor,
+    )
+    fake_loop(trainer)
+
+    trainer.train_loop(seed=0, num_epochs=5)
+
+    # probe runs on epochs 0, 2, 4 (reusing avg validation call rather than re-running it)
+    assert set(logged(monitor, "raw_engine_value_mse")) == {0, 2, 4}
+    assert set(logged(monitor, "raw_minus_avg_value_mse")) == {0, 2, 4}
+    assert set(logged(monitor, "long_avg_engine_value_mse")) == {0, 2, 4}
+    assert set(logged(monitor, "long_minus_avg_value_mse")) == {0, 2, 4}
+    assert set(logged(monitor, "long_average_epochs")) == {0, 2, 4}
+    # grouped suffixes are excluded from the probe
+    assert logged(monitor, "raw_engine_value_mse_opening") == {}
+    # 5 regular avg calls + 3 probe epochs * 2 extra calls (raw + long) = 11 total
+    assert validator.calls == 11
+
+    # at epoch 0, averaged=0 so share=1 for both averages: raw == avg == long_avg
+    assert float(logged(monitor, "raw_minus_avg_value_mse")[0]) == pytest.approx(0.0)
+    assert float(logged(monitor, "long_minus_avg_value_mse")[0]) == pytest.approx(0.0)
+
+    # at epoch 4, fake_loop adds +1 to every param each epoch, so raw > avg > long_avg
+    # (and raw_minus_avg / long_minus_avg match the exact logged differences)
+    avg4 = float(logged(monitor, "engine_value_mse")[4])
+    raw4 = float(logged(monitor, "raw_engine_value_mse")[4])
+    long4 = float(logged(monitor, "long_avg_engine_value_mse")[4])
+    assert float(logged(monitor, "raw_minus_avg_value_mse")[4]) == pytest.approx(
+        raw4 - avg4, abs=1e-4
+    )
+    assert float(logged(monitor, "long_minus_avg_value_mse")[4]) == pytest.approx(
+        long4 - avg4, abs=1e-4
+    )
+    # verify raw was captured before step 5's update (not 1 epoch ahead)
+    assert float(logged(monitor, "long_average_epochs")[4]) == pytest.approx(16.0)
+
+
+def test_average_probe_does_not_alter_training_or_rng(env, tmp_path):
+    v1, v2 = ParamSumValidator("engine"), ParamSumValidator("engine")
+    base = make_trainer(
+        env, tmp_path / "base", average_epochs=4, validators=[v1]
+    ).train_loop(seed=3, num_epochs=3)
+    probed = make_trainer(
+        env,
+        tmp_path / "probed",
+        average_epochs=4,
+        long_average_epochs=16,
+        validators=[v2],
+        average_probe_validator=v2,
+        average_probe_every=1,
+    ).train_loop(seed=3, num_epochs=3)
+
+    assert leaves_equal(base.train_state, probed.train_state)
+    assert leaves_equal(base.average, probed.average)
+    np.testing.assert_array_equal(base.key, probed.key)
+
+
+def test_long_average_persists_across_resume_and_branches_from_old_states(
+    env, tmp_path, fake_loop
+):
+    # 1. Save with long_average -> resume keeps it exactly
+    t1 = make_trainer(
+        env,
+        tmp_path / "with_long",
+        average_epochs=4,
+        average_warmup=1,
+        long_average_epochs=16,
+        save_state_at=[3],
+    )
+    fake_loop(t1)
+    out = t1.train_loop(seed=0, num_epochs=3)
+    assert out.long_average is not None
+
+    t1_resumed = make_trainer(
+        env,
+        tmp_path / "with_long",
+        average_epochs=4,
+        average_warmup=1,
+        long_average_epochs=16,
+    )
+    loaded = t1_resumed.resume()
+    assert loaded.long_average is not None
+    assert leaves_equal(loaded.long_average, out.long_average)
+
+    # 2. Branch from a state saved WITHOUT long_average -> initializes it from average
+    t_old = make_trainer(
+        env, tmp_path / "old_trunk", average_epochs=4, save_state_at=[2]
+    )
+    fake_loop(t_old)
+    old_out = t_old.train_loop(seed=0, num_epochs=2)
+    assert old_out.long_average is None
+
+    t_branch = make_trainer(
+        env,
+        tmp_path / "branch_with_long",
+        average_epochs=4,
+        long_average_epochs=16,
+    )
+    branched = t_branch.branch(str(tmp_path / "old_trunk"))
+    assert branched.long_average is not None
+    assert leaves_equal(branched.long_average, old_out.average)
