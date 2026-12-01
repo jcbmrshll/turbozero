@@ -135,6 +135,10 @@ def load_library() -> ctypes.CDLL:
         "search_descended": (ctypes.c_long, [Search]),
         "search_descended_deeper": (ctypes.c_long, [Search]),
         "search_set_solved_from": (None, [Search, ctypes.c_int]),
+        "search_set_fpu": (
+            None,
+            [Search, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_int],
+        ),
         "search_symmetric_bits": (ctypes.c_uint64, [ctypes.c_uint64, ctypes.c_int]),
         "search_symmetric_action": (ctypes.c_int, [ctypes.c_int, ctypes.c_int]),
         "engine_new": (
@@ -209,6 +213,21 @@ def load_library() -> ctypes.CDLL:
 LIB = load_library()
 
 
+def parse_fpu(text: str) -> tuple[float, bool]:
+    """A first-play urgency as core's `FPU.parse` reads it, as (value, relative): "-1", a loss;
+    "0", a draw; "parent", the node's own value; "parent-0.2", that less 0.2 x sqrt(the prior on
+    its visited moves)."""
+    text = text.strip()
+    if not text.startswith("parent"):
+        return float(text), False
+    rest = text[len("parent") :]
+    if not rest:
+        return 0.0, True
+    if rest[0] not in "+-":
+        raise ValueError(f"fpu {text!r}: parent, parent-R or parent+R")
+    return -float(rest), True
+
+
 @dataclass(frozen=True)
 class SearchSettings:
     """How a player searches.
@@ -230,6 +249,9 @@ class SearchSettings:
             cache of evaluations, here the tree itself): about 14-17% of leaves at 1000-4000
             visits, more near the end. Without `random_symmetry` the search is the same, only
             cheaper.
+        fpu: first-play urgency, an unvisited move's value on [-1, 1] below the root (see
+            `parse_fpu` and core's `FPU`): "-1", a loss, as core's default
+        root_fpu: the root's, if not `fpu`'s
         descend: with a fixed number of visits a move: 1, once the move is decided (its visits
             more than any other's could reach with the visits left), spend the rest under it:
             the next search keeps them, where visits to moves that can't be played are lost.
@@ -252,8 +274,13 @@ class SearchSettings:
     random_symmetry: bool = False
     reuse: bool = True
     descend: int = 0
+    fpu: str = "-1"
+    root_fpu: str | None = None
 
     def __post_init__(self) -> None:
+        parse_fpu(self.fpu)
+        if self.root_fpu is not None:
+            parse_fpu(self.root_fpu)
         if self.descend not in (0, 1, 2):
             raise ValueError(f"descend must be 0, 1 or 2, got {self.descend}")
         if self.prior_temperature <= 0:
@@ -281,6 +308,9 @@ class Search:
             settings.descend,
             seed,
         )
+        fpu = parse_fpu(settings.fpu)
+        root_fpu = fpu if settings.root_fpu is None else parse_fpu(settings.root_fpu)
+        LIB.search_set_fpu(self.handle, *fpu, *root_fpu)
         LIB.search_reset(self.handle)
 
     def __del__(self) -> None:

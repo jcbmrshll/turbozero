@@ -472,6 +472,8 @@ class MCTS(Evaluator):
             # a cycle at a time, rounding the prior differently
             noiseless = tree.fast if self.playout_cap.noisy == "full" else ~tree.fast
             prior = jnp.where(noiseless, policy, jax.lax.optimization_barrier(prior))
+        # every legal action's positive, where the softmax or the noise underflowed too
+        prior = self.legal_prior(prior, root_metadata.action_mask)
         policy_logits = jnp.where(
             root_metadata.action_mask, policy_logits, jnp.finfo(policy_logits).min
         )
@@ -506,6 +508,16 @@ class MCTS(Evaluator):
                 jnp.finfo(policy_logits).min,
             )
         )
+
+    @staticmethod
+    def legal_prior(prior: jax.Array, action_mask: jax.Array) -> jax.Array:
+        """`prior` with every legal action's at least the dtype's smallest normal number and every
+        illegal one's 0: positive exactly where the action is legal, so the prior a node keeps is
+        its legal-action mask too (see `PUCTSelector`). A softmax underflows to 0 for a legal
+        action whose logit is about 87 below the highest (float32's range; GPUs flush
+        subnormals to 0); the floor changes the prior by less than 1e-36."""
+        tiny = jnp.finfo(prior.dtype).tiny
+        return jnp.where(action_mask, jnp.maximum(prior, tiny), 0.0).astype(prior.dtype)
 
     def root_prior(
         self, noise: jax.Array, policy: jax.Array, action_mask: jax.Array
@@ -595,7 +607,9 @@ class MCTS(Evaluator):
         parent, action = leaf.parent, leaf.action
         new_embedding, metadata = leaf.embedding, leaf.metadata
         player_reward = metadata.rewards[metadata.cur_player_id]
-        policy = self.prior(policy_logits, metadata.action_mask)
+        policy = self.legal_prior(
+            self.prior(policy_logits, metadata.action_mask), metadata.action_mask
+        )
         value = jnp.where(metadata.terminated, player_reward, value)
         # add leaf node to tree, or update it if it's already there (e.g. a terminal node)
         node_exists = tree.is_edge(parent, action)

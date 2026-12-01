@@ -514,10 +514,20 @@ struct Halt {
     Halt& operator=(const Halt&) { return *this; }
 };
 
+// First-play urgency (core's `FPU`): an unvisited edge's q on [-1, 1], from the side of the player
+// choosing: `value`, or if `relative` the node's own q less `value` x sqrt(the prior on its visited edges).
+struct Fpu {
+    float value = -1;
+    bool relative = false;
+};
+
 struct Search {
     int mode;
     float weight;
     float c_init;
+    // an unvisited edge's q below the root, and at it
+    Fpu fpu;
+    Fpu root_fpu;
     // 1 / the prior's softmax temperature (see core's `MCTS`): logits are scaled by it
     float inverse_temperature;
     int max_collisions;
@@ -555,17 +565,19 @@ struct Search {
     Halt halted;
 };
 
-// q in [-1, 1] mapped to [0, 1], as core's `bounded_q_values`; unvisited edges are 0, a loss. Of an
-// edge's counters as one traversal read them.
+// Whether an edge counts as visited, of its counters as one traversal read them: a traversal in flight
+// counts unless it only lowers the exploration term (`VL_VISIT`)
+inline bool edge_visited(const Search& s, int32_t n, int32_t in_flight) {
+    return s.mode == VL_VISIT ? n > 0 : n + s.weight * in_flight > 0;
+}
+
+// q in [-1, 1] mapped to [0, 1], as core's `bounded_q_values`, of a visited edge's counters as one
+// traversal read them (an unvisited one's is the FPU's, see `select`)
 inline float edge_q(const Search& s, float w, int32_t n, int32_t in_flight) {
-    if (s.mode == VL_VISIT) {
-        return n > 0 ? (w / n + 1) / 2 : 0;
-    }
+    if (s.mode == VL_VISIT) return (w / n + 1) / 2;
     float flying = s.weight * in_flight;
-    float visits = n + flying;
-    if (visits <= 0) return 0;
     float wins = s.mode == VL_LOSS ? w - flying : w;
-    return (wins / visits + 1) / 2;
+    return (wins / (n + flying) + 1) / 2;
 }
 
 // PUCT's edge of an evaluated node, of its `count` edges, reached by edge `from` (-1 for the root):
@@ -575,13 +587,29 @@ inline int select(const Search& s, const Node& node, int count, int32_t from) {
                             : relaxed(s.edges[from].n) + s.weight * (relaxed(s.edges[from].in_flight) - 1);
     float c = s.c_init + std::log((visits + C_BASE + 1) / C_BASE);
     float scale = c * std::sqrt(visits);
+    const Edge* edges = &s.edges[node.first_edge];
+    // an unvisited edge's q, mapped to [0, 1] as the others'
+    const Fpu& fpu = from < 0 ? s.root_fpu : s.fpu;
+    float unvisited = fpu.value;
+    if (fpu.relative) {
+        // the node's q from its own side, of its finished visits (its edge's are from the other side)
+        float w = from < 0 ? relaxed(node.w) : -relaxed(s.edges[from].w);
+        int32_t n = from < 0 ? relaxed(node.n) : relaxed(s.edges[from].n);
+        float q = n > 0 ? w / n : node.value;
+        float visited_prior = 0;
+        for (int i = 0; i < count; i++) {
+            if (edge_visited(s, relaxed(edges[i].n), relaxed(edges[i].in_flight))) visited_prior += edges[i].prior;
+        }
+        unvisited = q - fpu.value * std::sqrt(visited_prior);
+    }
+    unvisited = (unvisited + 1) / 2;
     int best = node.first_edge;
     float best_score = -1e30f;
-    const Edge* edges = &s.edges[node.first_edge];
     for (int i = 0; i < count; i++) {
         const Edge& e = edges[i];
         int32_t n = relaxed(e.n), in_flight = relaxed(e.in_flight);
-        float score = edge_q(s, relaxed(e.w), n, in_flight) + scale * e.prior / (n + s.weight * in_flight + 1);
+        float q = edge_visited(s, n, in_flight) ? edge_q(s, relaxed(e.w), n, in_flight) : unvisited;
+        float score = q + scale * e.prior / (n + s.weight * in_flight + 1);
         if (score > best_score) {
             best_score = score;
             best = node.first_edge + i;
@@ -918,6 +946,12 @@ Search* search_clone(const Search* s, int descend) {
     Search* copy = new Search(*s);
     if (descend >= 0) copy->descend = descend;
     return copy;
+}
+
+// First-play urgency below the root and at it (see `Fpu`); by default -1, a loss, at both.
+void search_set_fpu(Search* s, float value, int relative, float root_value, int root_relative) {
+    s->fpu = Fpu{value, relative != 0};
+    s->root_fpu = Fpu{root_value, root_relative != 0};
 }
 
 // Positions with `empties` or fewer the player solves rather than searches (see `Search::solved_from`).
