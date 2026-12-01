@@ -18,7 +18,8 @@ uv run --extra cuda examples/othello/train.py \
 ```
 
 About 8.8 s an epoch (7.7 s self-play, 1.1 s training), so about 120 epochs fit in 20 minutes
-after compiling.
+after compiling; the compiled programs are kept (`--compile-cache`), so only an experiment's
+first run of a configuration compiles.
 
 ## Why these settings
 

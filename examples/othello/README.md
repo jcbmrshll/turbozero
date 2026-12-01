@@ -328,6 +328,14 @@ uv run examples/othello/train.py --epochs 200 --save-state-every 10 --ckpt-dir r
 uv run examples/othello/train.py --epochs 200 --save-state-every 10 --ckpt-dir runs/long --resume
 ```
 
+Compiled programs are kept on disk, in `--compile-cache` (`$JAX_COMPILATION_CACHE_DIR` if
+set, else `~/.cache/turbozero/jax-train`; `off` for none), so a resumed, branched or repeated
+run with the same shapes and code loads its programs instead of compiling them again: a run
+in chunks of 100 epochs (scan 9x64) spent 131 s on each chunk's first epoch against 45 s on
+the next. The cache grows with every new configuration and is never pruned; delete the
+directory to clear it. On Modal it is in the job's container: a job's later steps load it, a
+new attempt compiles again.
+
 The learning rate is constant, `--lr`. `--branch-from` continues a run from a state in a new
 `--ckpt-dir` with other settings: a branch of the run rather than a new one, and the way to drop
 the learning rate. It goes on at the state's epoch (`--epochs` counts the epochs before it too),

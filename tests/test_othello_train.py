@@ -6,6 +6,7 @@ import math
 import sys
 from types import SimpleNamespace
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -28,6 +29,20 @@ def fake_trainer(**kwargs):
 
 def fake_solve_fn(solver, threads):
     return lambda positions: np.zeros((len(positions.current_player), 2), np.float32)
+
+
+@pytest.fixture(autouse=True)
+def keep_compile_cache_config():
+    """main sets JAX's compilation cache for the process; the suite's own (conftest) comes back
+    after each test."""
+    settings = (
+        "jax_compilation_cache_dir",
+        "jax_persistent_cache_min_compile_time_secs",
+    )
+    before = {name: getattr(jax.config, name) for name in settings}
+    yield
+    for name, value in before.items():
+        jax.config.update(name, value)
 
 
 def run_main(monkeypatch, *args):
@@ -248,6 +263,39 @@ def test_average_and_save_options_reach_the_trainer(monkeypatch):
 def test_bad_options_are_refused(monkeypatch, options):
     with pytest.raises(SystemExit):
         run_main(monkeypatch, *options)
+
+
+def test_compiled_programs_go_where_jax_was_told_already(monkeypatch):
+    # JAX reads $JAX_COMPILATION_CACHE_DIR into this setting as it's imported
+    jax.config.update("jax_compilation_cache_dir", "/elsewhere/compiled")
+    with pytest.raises(BuiltTrainer):
+        run_main(monkeypatch)
+    assert jax.config.jax_compilation_cache_dir == "/elsewhere/compiled"
+    assert jax.config.jax_persistent_cache_min_compile_time_secs == 0.5
+
+
+def test_without_a_cache_set_compiled_programs_go_to_the_default(monkeypatch):
+    jax.config.update("jax_compilation_cache_dir", None)
+    with pytest.raises(BuiltTrainer):
+        run_main(monkeypatch)
+    assert jax.config.jax_compilation_cache_dir == str(train.DEFAULT_COMPILE_CACHE)
+
+
+def test_compile_cache_names_the_directory(monkeypatch, tmp_path):
+    jax.config.update("jax_compilation_cache_dir", "/elsewhere/compiled")
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch, "--compile-cache", str(tmp_path))
+    assert jax.config.jax_compilation_cache_dir == str(tmp_path)
+    # where programs are kept isn't one of the run's settings
+    assert "compile_cache" not in built.value.kwargs["extra_config"]["args"]
+
+
+@pytest.mark.parametrize("off", ["", "off"])
+def test_compile_cache_off_keeps_nothing(monkeypatch, off):
+    jax.config.update("jax_compilation_cache_dir", "/elsewhere/compiled")
+    with pytest.raises(BuiltTrainer):
+        run_main(monkeypatch, "--compile-cache", off)
+    assert jax.config.jax_compilation_cache_dir is None
 
 
 def test_held_out_positions_are_whole_micro_batches(monkeypatch):

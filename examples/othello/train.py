@@ -18,7 +18,8 @@ With --monitor the run logs to slick's seaglass server ($SEAGLASS_URL, set in a 
 The run's page shows the metrics.
 
 The first epoch is slow: nearly all of the training loop is JIT-compiled the first time it
-runs.
+runs. The compiled programs are kept on disk (see --compile-cache), so a run's next start
+with the same shapes and code loads them instead.
 
 The average's weights go to --ckpt-dir/avg4/<epoch>.eqx every --save-weights-every epochs;
 `evaluate.py` evaluates them (see README.md). With --save-state-at or --save-state-every, the
@@ -82,6 +83,8 @@ from core.training.validation import (
 
 # self-play moves' compute an epoch, in each environment (see --selfplay-cycles)
 COLLECTION_STEPS = 128
+# compiled programs, kept between runs (see --compile-cache)
+DEFAULT_COMPILE_CACHE = Path.home() / ".cache" / "turbozero" / "jax-train"
 
 
 def epoch_list(text: str) -> list[int]:
@@ -644,7 +647,30 @@ def make_parser() -> argparse.ArgumentParser:
         metavar="URL",
         help=f"log to a seaglass server (default {DEFAULT_URL}: $SEAGLASS_URL, else slick's)",
     )
+    parser.add_argument(
+        "--compile-cache",
+        default=None,
+        metavar="DIR",
+        help="keep compiled XLA programs in DIR, so a run continued, branched or repeated "
+        "skips most of its first epoch's compiling (default $JAX_COMPILATION_CACHE_DIR, else "
+        f"{DEFAULT_COMPILE_CACHE}); '' or off for none",
+    )
     return parser
+
+
+def use_compile_cache(path: str | None) -> None:
+    """Points JAX's persistent compilation cache at `path` (None: $JAX_COMPILATION_CACHE_DIR
+    if set, else `DEFAULT_COMPILE_CACHE`; '' or "off": no cache). Before anything compiles: JAX
+    reads the setting once, at its first compile."""
+    if path is None:
+        path = jax.config.jax_compilation_cache_dir or str(DEFAULT_COMPILE_CACHE)
+    if path in ("", "off"):
+        jax.config.update("jax_compilation_cache_dir", None)
+        return
+    jax.config.update("jax_compilation_cache_dir", path)
+    # the self-play and training programs take seconds to tens of seconds; the many small
+    # ones under half a second aren't worth the disk
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.5)
 
 
 def evaluator_settings(args: argparse.Namespace, network) -> dict:
@@ -897,7 +923,8 @@ def make_trainer(
         save_raw_every=args.save_raw_every,
         save_state_every=args.save_state_every,
         save_state_at=args.save_state_at,
-        # every argument but how the run starts (a fork or branch records its parent)
+        # every argument but how the run starts (a fork or branch records its parent) and
+        # where compiled programs are kept
         extra_config={
             "args": {
                 k: v.get_config()
@@ -913,6 +940,7 @@ def make_trainer(
                     "init_without_buffers",
                     "branch_from",
                     "notes",
+                    "compile_cache",
                 )
             }
         },
@@ -922,6 +950,7 @@ def make_trainer(
 def main():
     parser = make_parser()
     args = parser.parse_args()
+    use_compile_cache(args.compile_cache)
     check_args(parser, args)
     network, network_state = make_network(
         args.net,
