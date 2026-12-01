@@ -37,6 +37,10 @@ def random_argmax(key: jax.Array, scores: jax.Array) -> jax.Array:
     """Index of the highest score, exact ties broken at random rather than to the lowest index
     (as mctx does, though its tiny noise is only a few float32 ulps at scores near 1).
 
+    Of the highest scores, the one with the highest uniform noise, in a single reduce over
+    (score, noise, index) taken in that order: on a GPU one kernel, where a max and then an argmax
+    among the tied are two, run at every step of every traversal.
+
     Args:
         key: rng
         scores: scores to maximize over the last axis
@@ -45,9 +49,28 @@ def random_argmax(key: jax.Array, scores: jax.Array) -> jax.Array:
         jax.Array: index of a highest score
     """
     noise = jax.random.uniform(key, scores.shape)
-    return jnp.where(scores == scores.max(axis=-1, keepdims=True), noise, -1.0).argmax(
-        axis=-1
+    axis = scores.ndim - 1
+    index = jax.lax.broadcasted_iota(jnp.int32, scores.shape, axis)
+
+    def higher(a, b):
+        (score_a, noise_a, index_a), (score_b, noise_b, index_b) = a, b
+        # equal noise (never, in practice) goes to the lower index, as argmax's ties do
+        take_a = (score_a > score_b) | (
+            (score_a == score_b)
+            & ((noise_a > noise_b) | ((noise_a == noise_b) & (index_a < index_b)))
+        )
+        return (
+            jnp.where(take_a, score_a, score_b),
+            jnp.where(take_a, noise_a, noise_b),
+            jnp.where(take_a, index_a, index_b),
+        )
+
+    lowest = (
+        jnp.array(-jnp.inf, scores.dtype),
+        jnp.array(-jnp.inf, noise.dtype),
+        jnp.array(jnp.iinfo(jnp.int32).max, jnp.int32),
     )
+    return jax.lax.reduce((scores, noise, index), lowest, higher, (axis,))[2]
 
 
 def bounded_q_values(

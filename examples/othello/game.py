@@ -10,8 +10,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-import pgx
 from gated_scan import DIRECTIONS, scan_mixer
+from othello_env import Othello
 
 from core.evaluators.alphazero import AlphaZero
 from core.evaluators.mcts.action_selection import PUCTSelector
@@ -23,8 +23,9 @@ from core.training.train import sgdw, weight_decay_mask
 from core.types import StepMetadata
 
 # vectorized environments pair well with batched AlphaZero; pgx has many more:
-# https://sotets.uk/pgx/othello/
-env = pgx.make("othello")
+# https://sotets.uk/pgx/othello/ (its Othello, with a move that runs in fewer GPU kernels, see
+# othello_env.py)
+env = Othello()
 
 # actions 0-63 are the squares, row by row from a1 to h8 (a-h are columns, 1-8 rows);
 # action 64 is a pass, legal only when there is no other move

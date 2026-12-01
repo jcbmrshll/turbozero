@@ -9,6 +9,7 @@ from core.evaluators.mcts.action_selection import (
     PUCTSelector,
     bounded_q_values,
     normalize_q_values,
+    random_argmax,
 )
 from core.evaluators.mcts.mcts import MCTS
 from core.evaluators.mcts.state import init_mcts_tree
@@ -165,6 +166,21 @@ def test_tie_breaking_never_overturns_a_strict_preference(selector):
     select = jax.jit(lambda key: selector(key, tree, tree.ROOT_INDEX, -1.0))
 
     assert {int(select(jax.random.PRNGKey(seed))) for seed in range(32)} == {2}
+
+
+def test_random_argmax_picks_the_highest_noise_of_the_highest_scores():
+    # scores from a few levels, so most rows tie; the reference is a max, then an argmax of the
+    # same noise among the tied
+    keys = jax.random.split(KEY, 256)
+    scores = jax.random.randint(KEY, (256, 65), 0, 4).astype(jnp.float32) / 3
+
+    def reference(key, row):
+        noise = jax.random.uniform(key, row.shape)
+        return jnp.where(row == row.max(), noise, -1.0).argmax()
+
+    assert np.array_equal(
+        jax.vmap(random_argmax)(keys, scores), jax.vmap(reference)(keys, scores)
+    )
 
 
 @pytest.mark.parametrize(
