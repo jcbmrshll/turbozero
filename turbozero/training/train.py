@@ -38,9 +38,9 @@ class CollectionState:
         moves: moves played so far
         episode_metrics: sums of each metric `Trainer`'s `episode_metrics_fn`
             returns over the finished episodes (empty without it)
-        move_key: rng key
-        search_cycles: cycles the move's search has run so far (see
-            `Evaluator.search_cycle`), 0 until the next move's search starts
+        key: rng key
+        cycles: cycles the current search has run (see
+            `Evaluator.search_cycle`), 0 until the next search starts
     """
 
     eval_state: Any
@@ -50,15 +50,15 @@ class CollectionState:
     episodes: jax.Array
     moves: jax.Array
     episode_metrics: dict[str, jax.Array]
-    move_key: jax.Array
-    search_cycles: jax.Array
+    key: jax.Array
+    cycles: jax.Array
 
 
 @dataclass(frozen=True)
 class CollectionStats:
     """Copies of the counters `Trainer.collection_metrics` compares across an
     epoch's self-play, taken before it: the state itself is donated to
-    `Trainer.collect_steps`, which deletes its arrays."""
+    `Trainer.collect`, which deletes its arrays."""
 
     episodes: jax.Array
     moves: jax.Array
@@ -78,14 +78,14 @@ class Trainer:
     the positions it plays in a replay buffer, which training samples.
 
     Self-play runs `batch_size` environments at once, a search cycle at a time
-    (see `collect_steps`), so that environments at different points of their
+    (see `collect`), so that environments at different points of their
     searches evaluate the network together.
     """
 
     def __init__(
         self,
         batch_size: int,
-        collection_steps_per_epoch: int,
+        collection_cycles_per_epoch: int,
         evaluator: Evaluator,
         memory_buffer: EpisodeReplayBuffer,
         max_episode_steps: int,
@@ -96,14 +96,15 @@ class Trainer:
         random_move_prob: float = 0.0,
         episode_metrics_fn: Callable[[jax.Array], dict[str, jax.Array]] | None = None,
         data_transform_fns: Sequence[DataTransformFn] = (),
-        advance_every: int | None = None,
+        play_every: int | None = None,
         moves_at_once: int = 32,
     ):
         """
         Args:
             batch_size: self-play's environments
-            collection_steps_per_epoch: each epoch's self-play, in moves' compute
-                per environment (see `collect_steps`)
+            collection_cycles_per_epoch: each epoch's self-play, in search
+                cycles per environment (see `collect`), e.g. 100 full searches
+                are 100 * `evaluator.search_cycles()`
             evaluator: self-play's search
             memory_buffer: the replay buffer
             max_episode_steps: episodes still running after this many steps are
@@ -136,9 +137,9 @@ class Trainer:
             data_transform_fns: (optional) data transforms besides the identity
                 (see `DataTransformFn`): training maps each sample through one
                 drawn uniformly at random. Self-play stores positions as played
-            advance_every: (optional) self-play plays the moves whose searches
-                are done every this many cycles (see `collect_steps`). By
-                default a full search's cycles (`Evaluator.search_cycles`), or
+            play_every: (optional) self-play plays the moves whose searches are
+                done every this many cycles (see `collect`). By default a full
+                search's cycles (`Evaluator.search_cycles`), or
                 with MCTS's playout cap randomization a fast search's, so that
                 fast searches don't wait the full search's length for their
                 moves. That has been observed 7-11% faster than every 5 cycles,
@@ -153,30 +154,26 @@ class Trainer:
         self.state_to_nn_input_fn = state_to_nn_input_fn
         self.data_transform_fns = data_transform_fns
         self.batch_size = batch_size
-        self.collection_steps_per_epoch = collection_steps_per_epoch
+        self.collection_cycles_per_epoch = collection_cycles_per_epoch
         self.memory_buffer = memory_buffer
         self.evaluator = evaluator
         if (
-            advance_every is None
+            play_every is None
             and isinstance(evaluator, MCTS)
             and evaluator.pcr_fast_prob
         ):
-            advance_every = evaluator.pcr_fast_iterations + 1
-        elif advance_every is None:
-            advance_every = evaluator.search_cycles()
-        assert advance_every >= 1
-        self.advance_every = advance_every
+            play_every = evaluator.pcr_fast_iterations + 1
+        elif play_every is None:
+            play_every = evaluator.search_cycles()
+        assert play_every >= 1
+        self.play_every = play_every
         assert moves_at_once >= 1
         self.moves_at_once = moves_at_once
         self.num_sampling_moves = num_sampling_moves
         self.random_move_prob = random_move_prob
         self.episode_metrics_fn = episode_metrics_fn
 
-    def move_keys(self, key: jax.Array) -> tuple[jax.Array, jax.Array]:
-        key, evaluate_key = jax.random.split(key)
-        return evaluate_key, key
-
-    def play_moves(
+    def play_move(
         self, state: CollectionState, params: Any
     ) -> tuple[CollectionState, tuple[jax.Array, jax.Array, jax.Array]]:
         """Plays one environment's move if its search is done (see
@@ -185,7 +182,7 @@ class Trainer:
         positions when it terminates, and starts the next episode when it ends.
         If the search isn't done, the state is left as it is.
 
-        It doesn't move the evaluator's state on: `collect_steps` does that
+        It doesn't move the evaluator's state on: `collect` does that
         for the environments that played, from the returned (played, action,
         ended), and the state returned is as the search left it. Under vmap
         both cases are computed in every environment, but the replay buffer is
@@ -193,11 +190,11 @@ class Trainer:
         whole buffers.
         """
         evaluator = self.evaluator
-        done = evaluator.search_done(state.eval_state, state.search_cycles)
+        done = evaluator.search_done(state.eval_state, state.cycles)
         # the others are played, and count towards their episode's length and
         # outcome, without being stored
         stored = done & evaluator.trains_on(state.eval_state)
-        evaluate_key, key = self.move_keys(state.move_key)
+        key, evaluate_key = jax.random.split(state.key)
         output = evaluator.search_output(
             evaluate_key,
             state.eval_state,
@@ -285,34 +282,34 @@ class Trainer:
             episodes=state.episodes + terminated,
             moves=state.moves + done,
             episode_metrics=episode_metrics,
-            search_cycles=jnp.where(done, 0, state.search_cycles),
+            cycles=jnp.where(done, 0, state.cycles),
         )
         return state, (done, output.action, terminated | truncated)
 
-    def search_chunk(
+    def search(
         self,
         keys: jax.Array,
         state: CollectionState,
         started: jax.Array,
         params: Any,
-        num: int,
+        num_cycles: int,
     ) -> tuple[CollectionState, jax.Array]:
-        """Runs `num` search cycles in every environment, without playing any
-        move, so they only write the evaluators' states, in place.
+        """Runs `num_cycles` search cycles in every environment, without
+        playing any move, so they only write the evaluators' states, in place.
 
         An environment whose last move was played starts its next search here,
-        before the cycles; `started` (the moves each environment has started so
-        far) comes back counting it. Moves start only after moves are played,
-        so starting searches before the cycles, rather than in each (where
+        before the cycles; `started` (the searches each environment has started
+        so far) comes back counting it. Searches start only after moves are
+        played, so starting them before the cycles, rather than in each (where
         under vmap it would be computed every cycle), loses nothing.
         """
 
         def search_env(
             keys: jax.Array, state: CollectionState, started: jax.Array
         ) -> tuple[CollectionState, jax.Array]:
-            starting = state.search_cycles == 0
-            move_key = jnp.where(starting, keys[started], state.move_key)
-            evaluate_key, _ = self.move_keys(move_key)
+            starting = state.cycles == 0
+            key = jnp.where(starting, keys[started], state.key)
+            evaluate_key = jax.random.split(key)[1]
             eval_state = self.evaluator.start_search(
                 evaluate_key, state.eval_state, active=starting
             )
@@ -320,11 +317,11 @@ class Trainer:
             # vmap, its cycle is computed anyway
             eval_state = jax.lax.fori_loop(
                 0,
-                num,
+                num_cycles,
                 lambda i, eval_state: self.evaluator.search_cycle(
                     evaluate_key,
                     eval_state,
-                    state.search_cycles + i,
+                    state.cycles + i,
                     state.env_state,
                     state.metadata,
                     params,
@@ -335,8 +332,8 @@ class Trainer:
             state = replace(
                 state,
                 eval_state=eval_state,
-                move_key=move_key,
-                search_cycles=state.search_cycles + num,
+                key=key,
+                cycles=state.cycles + num_cycles,
             )
             return state, started + starting
 
@@ -345,41 +342,37 @@ class Trainer:
     # `self` is static, hashing by identity. `state` is donated: it holds the
     # replay buffer, so self-play updates it in place rather than in a copy
     @partial(jax.jit, static_argnums=(0, 4), donate_argnames=("state",))
-    def collect_steps(
+    def collect(
         self,
         key: jax.Array,
         state: CollectionState,
         params: Any,
-        num_steps: int,
+        num_cycles: int,
     ) -> CollectionState:
-        """Runs self-play in every environment for as many cycles as
-        `num_steps` full searches take (see `Evaluator.search_cycles`), with
-        the network's (parameters, network state) `params`. `state` is
-        donated: its arrays are deleted.
+        """Runs `num_cycles` cycles of self-play in every environment, with the
+        network's (parameters, network state) `params`. `state` is donated:
+        its arrays are deleted.
 
-        Every environment runs its move's search a cycle at a time
-        (`search_chunk`), and every `advance_every` cycles those whose searches
-        are done play their moves (`play_moves`); then the evaluators' states
-        of the environments that played move on, `moves_at_once` at a time.
-        With searches that all take a full search's cycles and the default
-        `advance_every`, every environment plays `num_steps` moves.
+        Every environment runs its search a cycle at a time (`search`), and
+        every `play_every` cycles those whose searches are done play their
+        moves (`play_move`); then the evaluators' states of the environments
+        that played move on, `moves_at_once` at a time. With searches that all
+        take a full search's cycles (`Evaluator.search_cycles`) and the default
+        `play_every`, every environment plays a move per full search's cycles.
         """
-        num_cycles = num_steps * self.evaluator.search_cycles()
         if num_cycles == 0:
             return state
-        advance_every = self.advance_every
+        play_every = self.play_every
         batch = key.shape[0]
         keys = jax.vmap(lambda k: jax.random.split(k, num_cycles))(key)
 
-        def chunk(
+        def search_and_play(
             _: jax.Array, carry: tuple[CollectionState, jax.Array]
         ) -> tuple[CollectionState, jax.Array]:
             state, started = carry
-            state, started = self.search_chunk(
-                keys, state, started, params, advance_every
-            )
+            state, started = self.search(keys, state, started, params, play_every)
             state, (done, action, ended) = jax.vmap(
-                lambda s: self.play_moves(s, params)
+                lambda s: self.play_move(s, params)
             )(state)
             # everything read from the evaluators' states (to play the moves),
             # then they move on in place: the barrier makes the loop that
@@ -405,13 +398,13 @@ class Trainer:
         # XLA would copy the whole state (the trees and the replay buffer)
         state, started = jax.lax.fori_loop(
             0,
-            num_cycles // advance_every,
-            chunk,
+            num_cycles // play_every,
+            search_and_play,
             (state, jnp.zeros(batch, dtype=jnp.int32)),
         )
-        if num_cycles % advance_every:
-            state, started = self.search_chunk(
-                keys, state, started, params, num_cycles % advance_every
+        if num_cycles % play_every:
+            state, started = self.search(
+                keys, state, started, params, num_cycles % play_every
             )
         return state
 
@@ -440,7 +433,7 @@ class Trainer:
 
     def init_collection_state(self, key: jax.Array) -> CollectionState:
         """Starts every environment's first episode, with an empty replay
-        buffer. The first cycle of `collect_steps` starts each environment's
+        buffer. The first cycle of `collect` starts each environment's
         first search."""
         template_env_state, template = self.env_init_fn(jax.random.PRNGKey(0))
         buffer_state = self.memory_buffer.init(
@@ -464,7 +457,7 @@ class Trainer:
         env_init_key, _ = jax.random.split(key)
         # compiled, so that no two of the state's arrays are one array, as an
         # environment's eager init can return (e.g. its current player, in both
-        # the state and the metadata): `collect_steps` can't be donated the same
+        # the state and the metadata): `collect` can't be donated the same
         # array twice
         env_state, metadata = jax.jit(jax.vmap(self.env_init_fn))(
             jax.random.split(env_init_key, self.batch_size)
@@ -479,6 +472,6 @@ class Trainer:
             episodes=jnp.zeros((self.batch_size,), dtype=jnp.int32),
             moves=jnp.zeros((self.batch_size,), dtype=jnp.int32),
             episode_metrics=episode_metrics,
-            move_key=jnp.zeros_like(jax.random.split(key, self.batch_size)),
-            search_cycles=jnp.zeros((self.batch_size,), dtype=jnp.int32),
+            key=jnp.zeros_like(jax.random.split(key, self.batch_size)),
+            cycles=jnp.zeros((self.batch_size,), dtype=jnp.int32),
         )
