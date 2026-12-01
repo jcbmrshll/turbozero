@@ -1,8 +1,10 @@
+from dataclasses import dataclass
+
 import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
-from core.evaluators.mcts.state import MCTSTree
+from core.evaluators.mcts.state import MCTSNode, MCTSTree
 
 
 def normalize_q_values(
@@ -105,7 +107,8 @@ def bounded_q_values(
     parent_q_value: ArrayLike,
     epsilon: ArrayLike,
 ) -> jax.Array:
-    """Map Q-values from the fixed range [-1, 1] to [0, 1], unvisited children to 0.
+    """Map Q-values from the fixed range [-1, 1] to [0, 1], unvisited children's included: they
+    hold `PUCTSelector`'s first-play urgency (see `FPU`).
 
     AlphaZero's and MuZero's board-game normalization (MuZero's `KnownBounds(-1, 1)`):
     unlike `normalize_q_values`, how far apart the children's values are matters, so
@@ -113,15 +116,83 @@ def bounded_q_values(
 
     Args:
         q_values: Q-values to normalize, in [-1, 1]
-        child_n_values: visit counts of child nodes
+        child_n_values: unused, for the `q_transform` signature
         parent_q_value: unused, for the `q_transform` signature
         epsilon: unused, for the `q_transform` signature
 
     Returns:
         jax.Array: normalized Q-values
     """
-    del parent_q_value, epsilon
-    return jnp.where(child_n_values > 0, (q_values + 1) / 2, 0.0)
+    del child_n_values, parent_q_value, epsilon
+    return (q_values + 1) / 2
+
+
+@dataclass(frozen=True)
+class FPU:
+    """First-play urgency: the Q, on [-1, 1] from the side of the player choosing, that PUCT
+    gives a child it hasn't visited yet.
+
+    - Absolute (`relative` False): `value` itself. -1, a loss, is the published AlphaZero and
+      MuZero pseudocode's (an unvisited child's value is 0 on their [0, 1] scale): the search
+      widens where the position is bad and narrows where it's good, since there the visited
+      children's values are far above an unvisited one's. 0, a draw.
+    - Relative (`relative` True): the parent's Q less `value * sqrt(visited prior)`, where
+      visited prior is the prior's mass on the children visited so far: Leela Zero's, Leela
+      Chess Zero's and KataGo's (their defaults are a few tenths on this scale). Before
+      any child is visited it's the parent's Q; the more of the prior the search has tried,
+      the further below. A negative `value` puts it above.
+
+    `value` is on the Q scale, [-1, 1]: a reduction of 0.2 is 0.1 of a win probability.
+
+    `str` gives the form `parse` takes: "-1", "0", "parent", "parent-0.2", "parent+0.1".
+
+    Attributes:
+        value: the Q, or with `relative` how far below the parent's
+        relative: whether `value` is a reduction from the parent's Q
+    """
+
+    value: float = -1.0
+    relative: bool = False
+
+    @classmethod
+    def parse(cls, text: str) -> "FPU":
+        """An FPU from its `str`: a number, absolute; "parent", or "parent" then a signed
+        number, relative (e.g. "parent-0.2" for a reduction of 0.2)."""
+        text = text.strip()
+        if not text.startswith("parent"):
+            return cls(float(text), relative=False)
+        rest = text[len("parent") :]
+        if not rest:
+            return cls(0.0, relative=True)
+        if rest[0] not in "+-":
+            raise ValueError(f"FPU {text!r}: parent, parent-R or parent+R")
+        # "parent-0.2" is the parent's Q less 0.2: a reduction of 0.2
+        return cls(-float(rest), relative=True)
+
+    def __str__(self) -> str:
+        if not self.relative:
+            return f"{self.value:g}"
+        if self.value == 0:
+            return "parent"
+        return f"parent{-self.value:+g}"
+
+    def q(self, parent_q: ArrayLike, visited_prior: ArrayLike) -> jax.Array:
+        """The Q of an unvisited child.
+
+        Args:
+            parent_q: the parent's Q, from the side of the player choosing
+            visited_prior: the prior's mass on the parent's visited children
+
+        Returns:
+            jax.Array: the Q, ()
+        """
+        if not self.relative:
+            return jnp.asarray(self.value, dtype=jnp.float32)
+        return jnp.asarray(parent_q) - self.value * jnp.sqrt(visited_prior)
+
+
+# a loss, PUCTSelector's default
+LOSS_FPU = FPU(-1.0)
 
 
 class MCTSActionSelector:
@@ -152,10 +223,15 @@ class MCTSActionSelector:
 class PUCTSelector(MCTSActionSelector):
     """PUCT (Polynomial Upper Confidence Trees) action selector, as in AlphaZero.
 
-    Picks the action maximizing `Q + c * P * sqrt(N) / (1 + n)`, with
+    Picks the legal action maximizing `Q + c * P * sqrt(N) / (1 + n)`, with
     `c = c_init + log((N + c_base + 1) / c_base)`: AlphaZero's (and MuZero's) rule. By default Q is
     on the fixed range [-1, 1] (`bounded_q_values`), as in AlphaZero and MuZero's board games; use
     `normalize_q_values` (mctx's default, MuZero's Atari setting) for values without known bounds.
+    An unvisited child's Q is the first-play urgency, `fpu` (`root_fpu` at the root); with
+    `normalize_q_values` unvisited children take the bottom of the range instead, as in mctx.
+
+    The legal actions are those with a positive prior (`MCTSNode.p`): the rest are never chosen,
+    whatever their Q, so an FPU above a legal child's value can't send the search off the board.
     """
 
     def __init__(
@@ -164,6 +240,8 @@ class PUCTSelector(MCTSActionSelector):
         c_base: float = 19652,
         epsilon: float = 1e-8,
         q_transform=bounded_q_values,
+        fpu: FPU = LOSS_FPU,
+        root_fpu: FPU | None = None,
     ):
         """Initializes a PUCTSelector.
 
@@ -172,11 +250,16 @@ class PUCTSelector(MCTSActionSelector):
             c_base: visit count over which the exploration constant grows (by log(2) at N = c_base)
             epsilon: small value to avoid division by zero
             q_transform: function mapping q-values to [0, 1] before selection
+            fpu: first-play urgency, an unvisited child's Q (default -1, a loss)
+            root_fpu: (optional) the root's, if not `fpu`: e.g. KataGo's and Leela Zero's
+                self-play take no reduction at the root, whose noise already spreads the search
         """
         super().__init__(epsilon=epsilon)
         self.c_init = c_init
         self.c_base = c_base
         self.q_transform = q_transform
+        self.fpu = fpu
+        self.root_fpu = fpu if root_fpu is None else root_fpu
 
     def get_config(self) -> dict:
         """Returns the configuration of the PUCT action selector. Used for logging."""
@@ -184,8 +267,29 @@ class PUCTSelector(MCTSActionSelector):
             "c_init": self.c_init,
             "c_base": self.c_base,
             "q_transform": self.q_transform.__name__,
+            "fpu": str(self.fpu),
+            "root_fpu": str(self.root_fpu),
             **super().get_config(),
         }
+
+    def unvisited_q(
+        self, node: MCTSNode, is_root: ArrayLike, visited: jax.Array
+    ) -> jax.Array:
+        """The Q an unvisited child of `node` takes (see `FPU`): `root_fpu`'s at the root.
+
+        Args:
+            node: the node choosing
+            is_root: whether it's the root
+            visited: (F) which of its children are visited
+
+        Returns:
+            jax.Array: the Q, ()
+        """
+        visited_prior = jnp.sum(jnp.where(visited, node.p, 0.0))
+        q = self.fpu.q(node.q, visited_prior)
+        if self.root_fpu != self.fpu:
+            q = jnp.where(is_root, self.root_fpu.q(node.q, visited_prior), q)
+        return q
 
     def __call__(
         self, key: jax.Array, tree: MCTSTree, index: ArrayLike, discount: float
@@ -201,19 +305,22 @@ class PUCTSelector(MCTSActionSelector):
         Returns:
             jax.Array: id of action to take
         """
-        # get child q-values
         node = tree.data_at(index)
-        q_values = tree.get_child_data("q", index)
-        # apply discount to q-values
-        discounted_q_values = q_values * discount
-        # get child visit counts
+        # the children's values, from this node's side
+        q_values = tree.get_child_data("q", index) * discount
         n_values = tree.get_child_data("n", index)
+        visited = n_values > 0
+        # unvisited children take the first-play urgency
+        q_values = jnp.where(
+            visited, q_values, self.unvisited_q(node, index == tree.ROOT_INDEX, visited)
+        )
         # normalize/transform q-values
-        q_values = self.q_transform(discounted_q_values, n_values, node.q, self.epsilon)
+        q_values = self.q_transform(q_values, n_values, node.q, self.epsilon)
         # calculate U-values
         c = self.c_init + jnp.log((node.n + self.c_base + 1) / self.c_base)
         u_values = c * node.p * jnp.sqrt(node.n) / (n_values + 1)
-        # PUCT = Q-value + U-value
-        puct_values = q_values + u_values
+        # PUCT = Q-value + U-value, over the legal actions only: a legal action's prior is
+        # positive, however low its logit (see `MCTS.prior`)
+        puct_values = jnp.where(node.p > 0, q_values + u_values, -jnp.inf)
         # select action with highest PUCT value, ties broken at random
         return random_argmax(key, puct_values)

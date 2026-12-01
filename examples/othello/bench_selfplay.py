@@ -34,7 +34,7 @@ from xot import load_xot, make_xot_init_fn
 
 from core.evaluators.alphazero import AlphaZero
 from core.evaluators.evaluation_fns import make_nn_eval_fn
-from core.evaluators.mcts.action_selection import PUCTSelector
+from core.evaluators.mcts.action_selection import FPU, LOSS_FPU, PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import EpisodeReplayBuffer
 from core.training.loss_fns import az_default_loss_fn
@@ -55,7 +55,7 @@ def make_trainer(args) -> tuple[Trainer, tuple]:
         num_iterations=args.sims,
         max_nodes=int(args.tree_factor * args.sims),
         branching_factor=env.num_actions,
-        action_selector=PUCTSelector(),
+        action_selector=PUCTSelector(fpu=args.fpu, root_fpu=args.root_fpu),
         temperature=1.0,
         traversal_steps=args.traversal_steps,
         playout_cap=PlayoutCap(*args.playout_cap) if args.playout_cap else None,
@@ -135,6 +135,15 @@ def main():
         default=None,
         help="the trainer's moves_at_once: search trees moved on at a time when moves are "
         "played (by default the trainer's)",
+    )
+    parser.add_argument(
+        "--fpu",
+        type=FPU.parse,
+        default=LOSS_FPU,
+        help="first-play urgency (train.py's)",
+    )
+    parser.add_argument(
+        "--root-fpu", type=FPU.parse, default=None, help="the root's, if not --fpu's"
     )
     parser.add_argument("--ckpt", default=None, help="checkpoint to play with")
     parser.add_argument(

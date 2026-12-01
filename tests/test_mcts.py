@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from core.evaluators.alphazero import AlphaZero
-from core.evaluators.mcts.action_selection import MCTSActionSelector, PUCTSelector
+from core.evaluators.mcts.action_selection import FPU, MCTSActionSelector, PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.evaluators.mcts.policy_targets import CompletedQ
 from core.evaluators.mcts.weighted_mcts import WeightedMCTS, WeightedMCTSNode
@@ -1186,6 +1186,109 @@ def test_searches_in_a_tree_too_small_for_them(make_search, ttt, cls):
     # and values still reach the root
     out, _ = run_search(search, jax.random.PRNGKey(0), WIN_MOVES, ttt)
     assert out.action == WINNING_ACTION and root(out.eval_state).q > 0
+
+
+# legal moves under any first-play urgency
+
+TINY = np.finfo(np.float32).tiny
+
+
+def test_a_legal_moves_prior_stays_positive_however_low_its_logit(fixed_length_env):
+    # logits 300 apart: the softmax underflows to 0 for moves 1 and 3
+    mask = np.array([True, True, False, True])
+    env = fixed_length_env(length=10, num_actions=4, action_mask=mask)
+    logits = jnp.array([0.0, -300.0, 5.0, -300.0])
+    search = make_mcts(num_actions=4, logits=logits)
+    state, meta = env.init_fn(jax.random.PRNGKey(0))
+    tree = search.update_root(
+        jax.random.PRNGKey(0), search.init(template_embedding=state), state, None, meta
+    )
+
+    tree = iterate(search, env)(jax.random.PRNGKey(0), tree)
+
+    for index in (tree.ROOT_INDEX, 1):
+        p = np.asarray(tree.data_at(index).p)
+        np.testing.assert_array_equal(p > 0, mask)
+        np.testing.assert_array_equal(p, [1.0, TINY, 0.0, TINY])
+
+
+@pytest.mark.parametrize("alpha", [0.03, 0.3])
+def test_a_noisy_roots_legal_priors_stay_positive(fixed_length_env, alpha):
+    # the noise's Gamma draws underflow for small alphas, and its mix scales the policy's floor down
+    mask = np.array([True, True, False, True, True, False])
+    env = fixed_length_env(length=10, num_actions=6, action_mask=mask)
+    logits = jnp.array([0.0, -300.0, 0.0, -300.0, -200.0, 0.0])
+    search = make_mcts(
+        AZ_MCTS,
+        num_actions=6,
+        logits=logits,
+        dirichlet_alpha=alpha,
+        dirichlet_epsilon=0.25,
+    )
+    state, meta = env.init_fn(jax.random.PRNGKey(0))
+    tree = search.init(template_embedding=state)
+
+    priors = jax.jit(
+        jax.vmap(
+            lambda key: (
+                root(
+                    search.update_root(
+                        key, search.start_search(key, tree), state, None, meta
+                    )
+                ).p
+            )
+        )
+    )(jax.random.split(jax.random.PRNGKey(0), 256))
+
+    np.testing.assert_array_equal(
+        np.asarray(priors) > 0, np.broadcast_to(mask, priors.shape)
+    )
+
+
+def sparse_lost_eval_fn(state, params, key):  # pylint: disable=unused-argument
+    """Every position looks won for its player to move (so every child lost for the parent), and
+    half the moves' priors underflow."""
+    logits = jnp.where(jnp.arange(9) % 2 == 0, 0.0, -300.0)
+    return logits, jnp.array(0.9, dtype=jnp.float32)
+
+
+# one instance each, so that their searches share a compiled function
+SELECTORS = {
+    str(fpu): PUCTSelector(fpu=fpu)
+    for fpu in (
+        FPU(-1.0),
+        FPU(0.0),
+        FPU(1.0),
+        FPU(0.2, relative=True),
+        FPU(-1.0, relative=True),
+    )
+}
+SELECTORS["parent-0.2 root parent"] = PUCTSelector(
+    fpu=FPU(0.2, relative=True), root_fpu=FPU(0.0, relative=True)
+)
+
+
+@pytest.mark.parametrize("selector", SELECTORS, ids=str)
+@pytest.mark.parametrize("eval_fn", ["uniform", "sparse-lost"])
+@pytest.mark.parametrize("cls", SEARCHES)
+def test_searches_never_visit_illegal_moves(make_search, ttt, cls, eval_fn, selector):
+    kwargs = {} if eval_fn == "uniform" else {"eval_fn": sparse_lost_eval_fn}
+    search = make_search(cls, action_selector=SELECTORS[selector], **kwargs)
+    state, meta = ttt.play(MIDGAME_MOVES)
+
+    out = search.evaluate(jax.random.PRNGKey(0), search.init(), state, meta)
+
+    tree = out.eval_state
+    assert root(tree).n == 1 + search.evaluator.num_iterations
+    assert_consistent(tree)
+    np.testing.assert_array_equal(root_child_visits(tree)[~meta.action_mask], 0)
+    assert meta.action_mask[out.action]
+    # pgx marks every action legal in terminal states, which are never expanded
+    legal = np.asarray(tree.data.embedding.legal_action_mask)
+    has_child = np.asarray(tree.edge_map != tree.NULL_INDEX)
+    assert not (has_child & ~legal).any()
+    # and no move's reward is the illegal move's loss
+    assert jnp.isfinite(tree.data.q).all()
 
 
 # playout cap randomization

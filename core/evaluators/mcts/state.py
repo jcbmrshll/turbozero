@@ -17,7 +17,7 @@ class MCTSNode:
 
     Attributes:
         n: visit count
-        p: policy vector
+        p: prior over the actions, positive exactly for the legal ones (see `MCTS.legal_prior`)
         q: cumulative value estimate / visit count
         terminated: whether the environment state is terminal
         embedding: environment state

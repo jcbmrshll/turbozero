@@ -235,6 +235,20 @@ def test_a_batched_networks_c_init_is_recorded_only_when_set(tmp_path):
     assert explore.id != plain.id and explore.label.endswith(" c1.14")
 
 
+def test_a_cpu_networks_fpus_are_recorded_only_when_set(tmp_path):
+    checkpoint = tmp_path / "1.eqx"
+    checkpoint.write_bytes(b"params")
+    base = f"net:checkpoint={checkpoint},spec=s,backend=f32,visits=100"
+    plain = resolve(base, 8)
+    urgent = resolve(f"{base},fpu=parent-0.2,root_fpu=parent", 8)
+    # players from before the FPU was an option keep their ids
+    assert "fpu" not in plain.config["search"] and " fpu" not in plain.label
+    assert urgent.config["search"]["fpu"] == "parent-0.2"
+    assert urgent.runtime["options"]["root_fpu"] == "parent"
+    assert urgent.id != plain.id
+    assert urgent.label.endswith(" fpuparent-0.2 rootfpuparent")
+
+
 def test_engines_in_batched_matches_default_to_a_thread(engine_dir):
     assert (
         resolve(f"edax:level=8,dir={engine_dir}", 8, batched=True).config["threads"]

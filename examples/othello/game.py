@@ -14,7 +14,7 @@ from gated_scan import DIRECTIONS, scan_mixer
 from othello_env import Othello
 
 from core.evaluators.alphazero import AlphaZero
-from core.evaluators.mcts.action_selection import PUCTSelector
+from core.evaluators.mcts.action_selection import FPU, LOSS_FPU, PUCTSelector
 from core.evaluators.mcts.mcts import MCTS
 from core.memory.replay_memory import BaseExperience
 from core.networks.spec import make_network as build_network
@@ -340,6 +340,8 @@ def make_test_evaluator(
     tree_factor: int = 2,
     prior_temperature: float = PLAY_PRIOR_TEMPERATURE,
     c_init: float = 1.25,
+    fpu: FPU = LOSS_FPU,
+    root_fpu: FPU | None = None,
 ) -> MCTS:
     """Evaluator used in test games: temperature 0 to always play the most-visited
     action. Opponents share these settings, so that only the quality of their
@@ -350,7 +352,8 @@ def make_test_evaluator(
     evaluator at full strength when the games get their variety elsewhere (e.g. from
     XOT openings, see `xot.py`). `prior_temperature` flattens (above 1) or sharpens the
     search's prior (see `MCTS`); play's is flatter than self-play's (`PLAY_PRIOR_TEMPERATURE`).
-    `c_init` is PUCT's exploration constant (see `PUCTSelector`)."""
+    `c_init` is PUCT's exploration constant, `fpu` and `root_fpu` its first-play urgency (see
+    `PUCTSelector`)."""
     return AlphaZero(MCTS)(
         eval_fn=eval_fn,
         num_iterations=num_iterations,
@@ -358,7 +361,7 @@ def make_test_evaluator(
         # iterations on top (as self-play's, see train.py's --tree-factor)
         max_nodes=tree_factor * num_iterations,
         branching_factor=env.num_actions,
-        action_selector=PUCTSelector(c_init=c_init),
+        action_selector=PUCTSelector(c_init=c_init, fpu=fpu, root_fpu=root_fpu),
         temperature=0.0,
         dirichlet_epsilon=0.25 if noise else 0.0,
         traversal_steps=TRAVERSAL_STEPS,

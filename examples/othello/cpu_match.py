@@ -69,6 +69,8 @@ class Player:
             random_symmetry=bool(int(fields.pop("random_symmetry", 0))),
             reuse=bool(int(fields.pop("reuse", 1))),
             descend=int(fields.pop("descend", 0)),
+            fpu=fields.pop("fpu", SearchSettings.fpu),
+            root_fpu=fields.pop("root_fpu", None),
         )
         return cls(net, backend, visits, settings)
 

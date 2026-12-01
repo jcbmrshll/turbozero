@@ -66,7 +66,7 @@ from xot import load_xot, make_xot_init_fn
 
 from core.evaluators.alphazero import AlphaZero
 from core.evaluators.evaluation_fns import make_nn_eval_fn
-from core.evaluators.mcts.action_selection import PUCTSelector
+from core.evaluators.mcts.action_selection import FPU, LOSS_FPU, PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import EpisodeReplayBuffer
 from core.monitoring import DEFAULT_URL, Monitor
@@ -120,6 +120,16 @@ def play_past(text: str) -> float:
     if not moves >= 0:
         raise argparse.ArgumentTypeError(f"a mean of at least 0 or end, got {text!r}")
     return moves
+
+
+def fpu(text: str) -> FPU:
+    """Parses --fpu and --root-fpu (see `FPU.parse`)."""
+    try:
+        return FPU.parse(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: expected a Q (e.g. -1, 0), parent, or parent-R (e.g. parent-0.2)"
+        ) from None
 
 
 def playout_cap(text: str) -> PlayoutCap:
@@ -228,6 +238,25 @@ def make_parser() -> argparse.ArgumentParser:
         f"{COLLECTION_STEPS} moves' searches, {COLLECTION_STEPS} x (--sims + 1). Holds "
         "self-play's compute fixed across settings, e.g. with --playout-cap, whose moves take "
         "fewer on average. A multiple of --sims + 1",
+    )
+    parser.add_argument(
+        "--fpu",
+        type=fpu,
+        default=LOSS_FPU,
+        metavar="FPU",
+        help="first-play urgency of self-play's search: the Q, on [-1, 1], PUCT gives a move "
+        "it hasn't visited. A number is that Q: -1 (the default) a loss, as AlphaZero's "
+        "pseudocode, 0 a draw. parent-R is the node's own Q less R x sqrt(prior mass of the "
+        "moves visited), as Leela Zero, Lc0 and KataGo: parent-0.2 is 0.1 of a win "
+        "probability below it at most (see core's FPU)",
+    )
+    parser.add_argument(
+        "--root-fpu",
+        type=fpu,
+        default=None,
+        metavar="FPU",
+        help="the root's first-play urgency, if not --fpu's, e.g. parent (no reduction) as "
+        "KataGo's and Leela Zero's self-play, whose root noise spreads the search already",
     )
     parser.add_argument(
         "--sampling-moves",
@@ -620,7 +649,7 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
     return {
         "eval_fn": make_nn_eval_fn(network, state_to_nn_input),
         "branching_factor": env.num_actions,
-        "action_selector": PUCTSelector(),
+        "action_selector": PUCTSelector(fpu=args.fpu, root_fpu=args.root_fpu),
         "temperature": 1.0,
         "dirichlet_alpha": args.dirichlet_alpha,
         "dirichlet_epsilon": args.dirichlet_epsilon,
@@ -863,7 +892,11 @@ def make_trainer(
         # every argument but how the run starts (a fork or branch records its parent)
         extra_config={
             "args": {
-                k: v.get_config() if isinstance(v, PlayoutCap) else v
+                k: v.get_config()
+                if isinstance(v, PlayoutCap)
+                else str(v)
+                if isinstance(v, FPU)
+                else v
                 for k, v in vars(args).items()
                 if k
                 not in (

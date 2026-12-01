@@ -71,12 +71,18 @@ def test_rules_match_pgx_over_random_games():
 
 
 def core_visits(
-    sims: int, moves: list[int], prior_temperature: float | None = None
+    sims: int,
+    moves: list[int],
+    prior_temperature: float | None = None,
+    fpu: str = "-1",
+    root_fpu: str | None = None,
 ) -> np.ndarray:
     """The root visits of `core`'s MCTS, after `moves`, with `fake_eval` as its network, at the
-    play searches' prior temperature unless given."""
+    play searches' prior temperature unless given, with first-play urgency `fpu` (`root_fpu` at
+    the root)."""
     from game import env, make_test_evaluator, metadata, step_fn
 
+    from core.evaluators.mcts.action_selection import FPU
     from core.evaluators.mcts.policy_targets import VisitCounts
 
     def eval_callback(state, params, key):
@@ -91,11 +97,19 @@ def core_visits(
             state.observation,
         )
 
+    fpus = {
+        "fpu": FPU.parse(fpu),
+        "root_fpu": None if root_fpu is None else FPU.parse(root_fpu),
+    }
     evaluator = (
-        make_test_evaluator(eval_callback, sims, noise=False)
+        make_test_evaluator(eval_callback, sims, noise=False, **fpus)
         if prior_temperature is None
         else make_test_evaluator(
-            eval_callback, sims, noise=False, prior_temperature=prior_temperature
+            eval_callback,
+            sims,
+            noise=False,
+            prior_temperature=prior_temperature,
+            **fpus,
         )
     )
     key = jax.random.PRNGKey(0)
@@ -142,6 +156,46 @@ def test_a_prior_temperature_visits_as_cores_does(temperature):
     assert np.array_equal(search.visits(), visits)
     # and not as at the default
     assert not np.array_equal(visits, core_visits(sims, moves))
+
+
+FPUS = [("0", None), ("parent", None), ("parent-0.2", None), ("parent-0.2", "parent")]
+
+
+@pytest.mark.parametrize("fpu, root_fpu", FPUS)
+def test_a_first_play_urgency_visits_as_cores_does(fpu, root_fpu):
+    from cpu_search import Search, SearchSettings
+
+    # far enough in for a dozen moves, which a loss's FPU leaves some of unvisited
+    moves = [37, 45, 53, 38, 46, 54, 55, 20, 21, 47]
+    sims = 200
+    search = Search(SearchSettings(fpu=fpu, root_fpu=root_fpu))
+    for action in moves:
+        search.play(action)
+    search.run(sims + 1, fake_eval)
+    visits = core_visits(sims, moves, fpu=fpu, root_fpu=root_fpu)
+    assert np.array_equal(search.visits(), visits)
+    # and not as with a loss's
+    assert not np.array_equal(visits, core_visits(sims, moves))
+
+
+@pytest.mark.parametrize(
+    "text", ["-1", "0", "0.5", "parent", "parent-0.2", "parent+0.1"]
+)
+def test_fpus_parse_as_cores_do(text):
+    from cpu_search import parse_fpu
+
+    from core.evaluators.mcts.action_selection import FPU
+
+    fpu = FPU.parse(text)
+    assert parse_fpu(text) == (fpu.value, fpu.relative)
+
+
+def test_a_player_parses_its_fpus():
+    from cpu_match import Player
+
+    player = Player.parse("visits=10,fpu=parent-0.2,root_fpu=parent", "n", "f32")
+    assert (player.settings.fpu, player.settings.root_fpu) == ("parent-0.2", "parent")
+    assert Player.parse("visits=10", "n", "f32").settings.fpu == "-1"
 
 
 def test_every_play_search_defaults_to_the_same_prior_temperature():
@@ -201,11 +255,12 @@ def test_a_game_searched_a_leaf_at_a_time_evaluates_no_position_twice():
     assert len(seen) + search.reused() <= search.total_visits()
 
 
+@pytest.mark.parametrize("fpu", ["-1", "parent-0.2"])
 @pytest.mark.parametrize("mode", ["loss", "draw", "visit"])
-def test_batches_keep_the_tree_consistent(mode):
+def test_batches_keep_the_tree_consistent(mode, fpu):
     from cpu_search import Search, SearchSettings
 
-    search = Search(SearchSettings(batch=8, virtual_loss=mode))
+    search = Search(SearchSettings(batch=8, virtual_loss=mode, fpu=fpu))
     search.run(200, fake_eval)
     assert search.visits().sum() == 199
     assert search.total_visits() == 200
@@ -1006,6 +1061,7 @@ def test_workers_visit_exactly_and_leave_nothing_in_flight(tiny_model, mode):
         {"batch": 1, "virtual_loss": "visit"},
         {"batch": 2, "virtual_loss": "loss", "random_symmetry": True},
         {"batch": 1, "virtual_loss": "draw", "reuse": False, "descend": 2},
+        {"batch": 2, "virtual_loss": "loss", "fpu": "parent-0.2", "root_fpu": "parent"},
     ],
 )
 def test_many_workers_lose_no_visit_and_leave_nothing_in_flight(tiny_model, settings):
