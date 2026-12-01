@@ -290,13 +290,13 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--solve-stop-empties",
         type=stop_empties,
-        default=(0, 0),
+        default=(12, 6),
         metavar="HIGH:LOW",
         help="with --solve-empties, where games stop past N empty squares: each at a depth "
         "drawn uniformly from LOW + 1 to HIGH empty squares, so the share of games still "
         "playing falls linearly from all at HIGH to none at LOW (an even HIGH - LOW stops as "
         "many at even depths as at odd ones). A single number stops every game there: N or "
-        "more at its solve point, end (0) at its end. Default end",
+        "more at its solve point, end (0) at its end. Default 12:6",
     )
     parser.add_argument(
         "--solve-balance-parity",
@@ -310,13 +310,13 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--solve-past-labels",
         choices=PAST_LABELS,
-        default="exact",
+        default="outcome",
         help="with --solve-empties, how positions stored from N empty squares on are labelled: "
         "exact, each with its own exact result; outcome, with the game's: its stop "
         "position's exact result (or its played result if it ends before its stop), two "
         "solves a game at most. Exact labels are minimax values of positions often reached "
         "by a mistake; outcome labels, like those before N, include the game's own mistakes. "
-        "Default exact",
+        "Default outcome",
     )
     parser.add_argument(
         "--solver",

@@ -431,13 +431,13 @@ def test_a_run_starts_one_way(monkeypatch, options):
         run_fake(monkeypatch, "--ckpt-dir", "runs/c", *options)
 
 
-def test_every_position_at_20_empties_or_fewer_is_solved_by_default(monkeypatch):
+def test_games_are_solved_at_20_empties_and_stop_at_12_to_6_by_default(monkeypatch):
     with pytest.raises(BuiltTrainer) as built:
         run_main(monkeypatch)
     solve = built.value.kwargs["endgame_solve"]
     assert solve.solve_depth == 20
-    assert solve.stop_depths == (0, 0)
-    assert solve.past_labels == "exact" and solve.balance_parity is True
+    assert solve.stop_depths == (12, 6)
+    assert solve.past_labels == "outcome" and solve.balance_parity is True
     # depth is empty squares: 44 discs on the board is 20
     observation = jnp.zeros(128).at[:44].set(1).reshape(8, 8, 2)
     assert int(solve.depth_fn(SimpleNamespace(observation=observation))) == 20
@@ -517,12 +517,13 @@ def test_solve_slots_follow_the_flags(monkeypatch):
         return built.value.kwargs["endgame_solve"].slots
 
     cap = ("--playout-cap", "0.25:32")
-    assert slots(*cap) == 2 * (29 + 127)
-    assert slots(*cap, "--solve-stop-empties", "20") == 2 * (29 + 2 * 30)
-    assert slots(*cap, "--solve-past-labels", "outcome") == 2 * 29
-    outcome = ("--solve-past-labels", "outcome", "--solve-stop-empties", "12:6")
-    assert slots(*cap, *outcome) == 2 * (2 * 29 + 1)
-    assert slots(*cap, *outcome, "--standard-starts", "1") == 2 * 47
+    # by default outcome labels at a 12:6 stop: a solve point and a stop a game
+    assert slots(*cap) == 2 * (2 * 29 + 1)
+    assert slots(*cap, "--standard-starts", "1") == 2 * 47
+    assert slots(*cap, "--solve-stop-empties", "end") == 2 * 29
+    exact = ("--solve-past-labels", "exact")
+    assert slots(*cap, *exact, "--solve-stop-empties", "end") == 2 * (29 + 127)
+    assert slots(*cap, *exact, "--solve-stop-empties", "20") == 2 * (29 + 2 * 30)
 
 
 def test_solve_parity_and_past_label_flags(monkeypatch):

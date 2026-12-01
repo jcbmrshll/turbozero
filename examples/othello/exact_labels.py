@@ -2,8 +2,9 @@
 see core/training/endgame_solve.py): a game's solve point is its first position with `empties`
 or fewer empty squares (or the next, --solve-balance-parity), and an exact solver's result for
 it becomes the value target of every position before it; the game plays on to its stop depth
-(--solve-stop-empties, by default its end), each position stored from `empties` on getting its
-own solved result (--solve-past-labels exact) or the game's (outcome).
+(--solve-stop-empties, by default drawn from 7 to 12 empties), each position stored from `empties`
+on getting the game's result at its stop (--solve-past-labels outcome, the default) or its own
+(exact).
 
 Solvers:
 - `native`: endgame.py's C++ solver, a win/draw/loss solve (only the result's sign is needed),
