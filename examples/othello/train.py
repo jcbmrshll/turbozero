@@ -235,9 +235,10 @@ def make_parser() -> argparse.ArgumentParser:
         metavar="CYCLES",
         help="self-play's compute per epoch, in search cycles per environment (a cycle is a "
         f"network evaluation of the root or of an iteration's leaf): by default "
-        f"{COLLECTION_STEPS} moves' searches, {COLLECTION_STEPS} x (--sims + 1). Holds "
-        "self-play's compute fixed across settings, e.g. with --playout-cap, whose moves take "
-        "fewer on average. A multiple of --sims + 1",
+        f"{COLLECTION_STEPS} moves' searches, {COLLECTION_STEPS} x (--sims + 1), rounded down "
+        "to a multiple of --advance-every. Holds self-play's compute fixed across settings, "
+        "e.g. with --playout-cap, whose moves take fewer on average. A multiple of "
+        "--advance-every, so that every epoch's searches stay in step",
     )
     parser.add_argument(
         "--fpu",
@@ -723,9 +724,8 @@ def make_evaluator(args: argparse.Namespace, network) -> MCTS:
     )
 
 
-def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    """Checks train.py's arguments, filling in those whose defaults depend on others; returns
-    self-play's moves' compute an epoch (`Trainer`'s `collection_steps_per_epoch`)."""
+def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Checks train.py's arguments, filling in those whose defaults depend on others."""
     if args.resume and args.ckpt_dir is None:
         parser.error("--resume needs the run's --ckpt-dir")
     if args.optimizer != "sgd" and args.decoupled_decay:
@@ -752,6 +752,8 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
     args.holdout_positions = -(-args.holdout_positions // micro) * micro
     if args.init_without_buffers and args.init_from is None:
         parser.error("--init-without-buffers needs --init-from")
+    if args.advance_every is not None and args.advance_every < 1:
+        parser.error("--advance-every must be positive")
     if args.advance_every is None and args.playout_cap is not None:
         # searches of varying lengths: see Trainer's advance_every
         args.advance_every = 5
@@ -765,14 +767,19 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
         parser.error(
             "--solve-past-labels outcome requires --solve-play-past to be end or 0"
         )
-    collection_steps = COLLECTION_STEPS
-    if args.selfplay_cycles is not None:
-        if args.selfplay_cycles < 1 or args.selfplay_cycles % (args.sims + 1):
-            parser.error(
-                f"--selfplay-cycles must be a positive multiple of --sims + 1 ({args.sims + 1})"
-            )
-        # self-play runs as many cycles as this many moves' searches take at most
-        collection_steps = args.selfplay_cycles // (args.sims + 1)
+    # whole chunks of cycles between advances: a remainder would end each epoch with a shorter
+    # chunk, its searches played late, by the next epoch's first advance (see `Trainer`'s
+    # collection_cycles_per_epoch)
+    advance_every = args.advance_every or args.sims + 1
+    if args.selfplay_cycles is None:
+        args.selfplay_cycles = advance_every * max(
+            COLLECTION_STEPS * (args.sims + 1) // advance_every, 1
+        )
+    elif args.selfplay_cycles < 1 or args.selfplay_cycles % advance_every:
+        parser.error(
+            f"--selfplay-cycles must be a positive multiple of the cycles between advances, "
+            f"{advance_every} (--advance-every)"
+        )
     if args.buffer_window is not None and not 0 < args.buffer_window <= args.buffer:
         parser.error("--buffer-window is 1 to --buffer positions")
     if args.dirichlet_alpha <= 0:
@@ -792,20 +799,17 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
     if args.value_weight <= 0:
         parser.error("--value-weight must be positive")
 
-    return collection_steps
-
 
 def make_trainer(
     args: argparse.Namespace,
-    collection_steps: int,
     network,
     network_state,
     evaluator: MCTS,
     validators: list[Validator],
     monitor: Monitor | None = None,
 ) -> Trainer:
-    """Builds the trainer of a run with `args` (as `check_args` left them, with
-    `collection_steps` from it): `network` trains, and self-play searches with `evaluator`."""
+    """Builds the trainer of a run with `args` (as `check_args` left them): `network` trains,
+    and self-play searches with `evaluator`."""
     openings = load_xot()
     endgame_solve = None
     if args.solve_empties is not None:
@@ -820,7 +824,7 @@ def make_trainer(
                 args.solver, args.solve_threads or default_threads()
             ),
             slots=solve_slots(
-                collection_steps * search,
+                args.selfplay_cycles,
                 args.advance_every or search,
                 # self-play's searches run their whole budgets (none counts reused visits)
                 cheapest_move=search if cap is None else cap.fast_iterations + 1,
@@ -838,7 +842,7 @@ def make_trainer(
     return Trainer(
         batch_size=args.envs,
         train_batch_size=args.train_batch,
-        collection_steps_per_epoch=collection_steps,
+        collection_cycles_per_epoch=args.selfplay_cycles,
         train_steps_per_epoch=args.train_steps,
         nn=network,
         nn_state=network_state,
@@ -916,7 +920,7 @@ def make_trainer(
 def main():
     parser = make_parser()
     args = parser.parse_args()
-    collection_steps = check_args(parser, args)
+    check_args(parser, args)
     network, network_state = make_network(
         args.net,
         seed=args.seed,
@@ -954,7 +958,6 @@ def main():
         )
     trainer = make_trainer(
         args,
-        collection_steps,
         network,
         network_state,
         evaluator,

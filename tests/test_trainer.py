@@ -359,30 +359,30 @@ class FakeValidator:
 def fake_loop(monkeypatch):
     """`fake_loop(trainer)` replaces `trainer`'s self-play and training with fakes that return at
     once, so its training loop compiles nothing. Self-play counts an episode for every environment
-    and the moves it was asked for; training adds 1 to every param, counts a step, and reports a
-    loss of 0. By default the buffer can always train (`can_train`); with `can_train=None`, the
+    and a move for each cycle it was asked for; training adds 1 to every param, counts a step,
+    and reports a loss of 0. By default the buffer can always train (`can_train`); with `can_train=None`, the
     trainer's own check stands.
 
     Returns the calls, in order, as namespaces: self-play's `kind="collect"`, with `key`, `state`,
-    `params` and `num_steps`; training's `kind="train"`, with `key`, `buffer_state`,
+    `params` and `num_cycles`; training's `kind="train"`, with `key`, `buffer_state`,
     `num_steps`, `train_state`, the train state it got, and `result`, the one it returned.
     """
 
     def install(trainer, can_train=True):
         calls = []
 
-        def collect_steps(key, state, params, num_steps):
+        def collect_cycles(key, state, params, num_cycles):
             calls.append(
                 SimpleNamespace(
                     kind="collect",
                     key=key,
                     state=state,
                     params=params,
-                    num_steps=num_steps,
+                    num_cycles=num_cycles,
                 )
             )
             return replace(
-                state, episodes=state.episodes + 1, moves=state.moves + num_steps
+                state, episodes=state.episodes + 1, moves=state.moves + num_cycles
             )
 
         def train_epoch(key, buffer_state, train_state, num_steps):
@@ -403,7 +403,7 @@ def fake_loop(monkeypatch):
             )
             return result, {"loss": jnp.array(0.0)}
 
-        monkeypatch.setattr(trainer, "collect_steps", collect_steps)
+        monkeypatch.setattr(trainer, "collect_cycles", collect_cycles)
         monkeypatch.setattr(trainer, "train_epoch", train_epoch)
         monkeypatch.setattr(
             trainer,
@@ -516,7 +516,8 @@ def test_each_epoch_averages_plays_trains_validates_and_saves(env, tmp_path, fak
     trainer.train_loop(seed=0, num_epochs=3)
 
     assert [c.kind for c in calls] == ["collect", "train"] * 3
-    assert [c.num_steps for c in calls] == [STEPS, 1] * 3
+    assert [c.num_cycles for c in of_kind(calls, "collect")] == [STEPS] * 3
+    assert [c.num_steps for c in of_kind(calls, "train")] == [1] * 3
     assert monitor.activities == [
         "epoch 0: self-play",
         "epoch 0: training",
@@ -1560,6 +1561,66 @@ def test_each_move_starting_in_a_call_takes_the_calls_next_key(env, tmp_path):
     np.testing.assert_array_equal(state.move_key[1], jax.random.split(keys[1], 6)[1])
 
 
+@pytest.mark.parametrize(
+    "epoch_cycles, searched, in_progress",
+    [
+        # whole chunks: each epoch ends as a move is played, and every search takes its 2 cycles
+        (4, [2] * 6, 0),
+        # a chunk of 1 to end each epoch: the search it starts goes on into the next epoch's
+        # first chunk, 3 cycles, and is played only at its end
+        (3, [2, 3, 3, 3], 1),
+    ],
+)
+def test_epochs_of_whole_chunks_keep_searches_in_step(
+    env, tmp_path, epoch_cycles, searched, in_progress
+):
+    # searches of 2 cycles, played every 2 cycles: 12 cycles in epochs of `epoch_cycles`
+    trainer, state = budget_collection(env, tmp_path, [2, 2], advance_every=2)
+
+    for epoch in range(12 // epoch_cycles):
+        keys = jax.random.split(jax.random.PRNGKey(epoch), trainer.batch_size)
+        state = trainer.collect_cycles(keys, state, None, epoch_cycles)
+        np.testing.assert_array_equal(state.search_cycles, in_progress)
+
+    np.testing.assert_array_equal(state.moves, len(searched))
+    np.testing.assert_array_equal(
+        state.buffer_state.buffer.search_value[:, : len(searched)], [searched] * 2
+    )
+
+
+def test_self_plays_compute_is_given_in_moves_or_cycles(env, tmp_path, fake_loop):
+    evaluator = tiny_mcts(env, num_iterations=2)
+    # moves' compute: as many cycles as their searches take, 3 each
+    in_moves = make_trainer(env, tmp_path, evaluator=evaluator)
+    assert in_moves.collection_cycles_per_epoch == STEPS * 3
+    in_cycles = make_trainer(
+        env,
+        tmp_path,
+        evaluator=evaluator,
+        collection_steps_per_epoch=None,
+        collection_cycles_per_epoch=7,
+    )
+    assert in_cycles.get_config()["collection_cycles_per_epoch"] == 7
+    calls = fake_loop(in_cycles)
+
+    in_cycles.train_loop(seed=0, num_epochs=2)
+
+    assert [c.num_cycles for c in of_kind(calls, "collect")] == [7, 7]
+
+
+@pytest.mark.parametrize(
+    "compute",
+    [
+        {"collection_steps_per_epoch": None},
+        {"collection_cycles_per_epoch": 12},
+        {"collection_steps_per_epoch": None, "collection_cycles_per_epoch": -1},
+    ],
+)
+def test_self_plays_compute_is_given_once(env, tmp_path, compute):
+    with pytest.raises(ValueError):
+        make_trainer(env, tmp_path, **compute)
+
+
 def uneven_search_collection(env, tmp_path, advance_every=1, **kwargs):
     """A trainer whose MCTS self-play searches take 2 or 4 cycles (a playout cap), in trees of
     10 nodes, and plays the moves of those done every `advance_every` cycles; and its
@@ -1614,7 +1675,13 @@ def test_playing_moves_reads_and_writes_only_the_trees_of_the_moves_played(
     trainer, state = uneven_search_collection(env, tmp_path, advance_every=2)
     keys = jax.random.split(jax.random.PRNGKey(1), 5)
 
-    hlo = trainer.collect_steps.lower(trainer, keys, state, None, 3).compile().as_text()
+    hlo = (
+        trainer.collect_cycles.lower(
+            trainer, keys, state, None, 3 * trainer.evaluator.search_cycles()
+        )
+        .compile()
+        .as_text()
+    )
 
     assert hlo is not None
     # the loop of cycles and plays: the outer loop with loops within it
@@ -2003,13 +2070,13 @@ def test_a_forks_average_gets_its_own_statistics_once_self_play_stores_a_micro_b
         train_steps_per_epoch=0,
     )
     calls = fake_loop(fork)
-    fake_collect = fork.collect_steps
+    fake_collect = fork.collect_cycles
 
-    def collect_steps(key, state, params, num_steps):
-        state = fake_collect(key, state, params, num_steps)
+    def collect_cycles(key, state, params, num_cycles):
+        state = fake_collect(key, state, params, num_cycles)
         return replace(state, buffer_state=written(state.buffer_state, 4))
 
-    monkeypatch.setattr(fork, "collect_steps", collect_steps)
+    monkeypatch.setattr(fork, "collect_cycles", collect_cycles)
 
     output = fork.train_loop(
         seed=0,
@@ -2059,12 +2126,12 @@ def test_games_waiting_for_solves_are_solved_during_self_play_and_labelled_after
     # a batch of the 2 positions each self-play leaves to train on
     trainer = solving_trainer(env, tmp_path, monitor=monitor, train_batch_size=2)
     calls = fake_loop(trainer, can_train=None)
-    fake_collect = trainer.collect_steps
+    fake_collect = trainer.collect_cycles
     solved = []
 
-    def collect_steps(key, state, params, num_steps):
+    def collect_cycles(key, state, params, num_cycles):
         # every call stops a game, and finishes one to train on
-        state = fake_collect(key, state, params, num_steps)
+        state = fake_collect(key, state, params, num_cycles)
         return replace(
             state,
             pending=replace(state.pending, added=state.pending.added + 1),
@@ -2085,7 +2152,7 @@ def test_games_waiting_for_solves_are_solved_during_self_play_and_labelled_after
         calls.append(SimpleNamespace(kind="label", counts=np.asarray(counts)))
         return state
 
-    monkeypatch.setattr(trainer, "collect_steps", collect_steps)
+    monkeypatch.setattr(trainer, "collect_cycles", collect_cycles)
     monkeypatch.setattr(trainer, "solve_waiting", solve_waiting)
     monkeypatch.setattr(trainer, "label_solved", label_solved)
 
@@ -2107,11 +2174,11 @@ def labelling_fakes(trainer, monkeypatch, written_by_label, first_written=0):
     finishes `first_written` positions to train on), whose solves solve every game waiting, and
     whose labels leave `written_by_label` positions to train on. Returns the pending games'
     counts each solve was given."""
-    fake_collect = trainer.collect_steps
+    fake_collect = trainer.collect_cycles
     solved = []
 
-    def collect_steps(key, state, params, num_steps):
-        state = fake_collect(key, state, params, num_steps)
+    def collect_cycles(key, state, params, num_cycles):
+        state = fake_collect(key, state, params, num_cycles)
         buffer_state = state.buffer_state
         if first_written and not np.asarray(buffer_state.populated).any():
             buffer_state = written(buffer_state, first_written)
@@ -2136,7 +2203,7 @@ def labelling_fakes(trainer, monkeypatch, written_by_label, first_written=0):
             buffer_state=written(state.buffer_state, written_by_label),
         )
 
-    monkeypatch.setattr(trainer, "collect_steps", collect_steps)
+    monkeypatch.setattr(trainer, "collect_cycles", collect_cycles)
     monkeypatch.setattr(trainer, "solve_waiting", solve_waiting)
     monkeypatch.setattr(trainer, "label_solved", label_solved)
     return solved
@@ -2520,11 +2587,11 @@ def test_the_average_is_scored_on_held_out_games(env, tmp_path, monkeypatch):
     monitor = FakeMonitor()
     trainer = held_out_trainer(env, tmp_path, average_epochs=2, monitor=monitor)
     played, scored = [], []
-    collect_steps, holdout_metrics = trainer.collect_steps, trainer.holdout_metrics
+    collect_cycles, holdout_metrics = trainer.collect_cycles, trainer.holdout_metrics
 
-    def recording_collect(key, state, params, num_steps):
+    def recording_collect(key, state, params, num_cycles):
         played.append(jax.tree.map(np.asarray, params))
-        return collect_steps(key, state, params, num_steps)
+        return collect_cycles(key, state, params, num_cycles)
 
     def recording_holdout(key, buffer_state, params):
         scored.append(jax.tree.map(np.asarray, params))
@@ -2537,7 +2604,7 @@ def test_the_average_is_scored_on_held_out_games(env, tmp_path, monkeypatch):
         trained.append(snapshot(train_state.params))
         return train_state, metrics
 
-    monkeypatch.setattr(trainer, "collect_steps", recording_collect)
+    monkeypatch.setattr(trainer, "collect_cycles", recording_collect)
     monkeypatch.setattr(trainer, "holdout_metrics", recording_holdout)
     monkeypatch.setattr(trainer, "train_epoch", recording_train)
 
@@ -2676,13 +2743,13 @@ def test_a_run_resumed_from_its_saved_state_is_bit_identical(
     monitor = FakeMonitor()
     monkeypatch.setattr(real, "monitor", monitor)
     monkeypatch.setattr(real, "ckpt_dir", str(tmp_path))
-    played, collect_steps = [], real.collect_steps
+    played, collect_cycles = [], real.collect_cycles
 
-    def spy_collect_steps(key, state, params, num_steps):
+    def spy_collect_cycles(key, state, params, num_cycles):
         played.append(snapshot(params))
-        return collect_steps(key, state, params, num_steps)
+        return collect_cycles(key, state, params, num_cycles)
 
-    monkeypatch.setattr(real, "collect_steps", spy_collect_steps)
+    monkeypatch.setattr(real, "collect_cycles", spy_collect_cycles)
 
     # the seed is the saved run's rng's, whatever is passed
     output = real.train_loop(
@@ -2775,7 +2842,9 @@ def test_self_play_updates_the_collection_state_in_place(real):
 
     for num_steps in (0, STEPS):
         analysis = (
-            Trainer.collect_steps.lower(real, keys, state, params, num_steps)
+            Trainer.collect_cycles.lower(
+                real, keys, state, params, num_steps * real.evaluator.search_cycles()
+            )
             .compile()
             .memory_analysis()
         )
@@ -2831,13 +2900,13 @@ def test_loaded_states_are_donated_to_self_play(real, real_run, tmp_path, monkey
     monkeypatch.setattr(real, "ckpt_dir", str(tmp_path))
     monkeypatch.setattr(real, "save_weights", lambda *args, **kwargs: None)
     given = []
-    collect_steps = real.collect_steps
+    collect_cycles = real.collect_cycles
 
-    def spy_collect_steps(key, state, *args, **kwargs):
+    def spy_collect_cycles(key, state, *args, **kwargs):
         given.append(state)
-        return collect_steps(key, state, *args, **kwargs)
+        return collect_cycles(key, state, *args, **kwargs)
 
-    monkeypatch.setattr(real, "collect_steps", spy_collect_steps)
+    monkeypatch.setattr(real, "collect_cycles", spy_collect_cycles)
 
     with warnings.catch_warnings():
         # every array loaded is new, and reused by self-play in place
@@ -2954,17 +3023,17 @@ def test_data_metrics_are_logged_with_the_weights_self_play_played_with(
         env, tmp_path, average_epochs=2, data_positions=4, data_pairs=2, monitor=monitor
     )
     played, scored = [], []
-    collect_steps, data_metrics = trainer.collect_steps, trainer.data_metrics
+    collect_cycles, data_metrics = trainer.collect_cycles, trainer.data_metrics
 
-    def recording_collect(key, state, params, num_steps):
+    def recording_collect(key, state, params, num_cycles):
         played.append(jax.tree.map(np.asarray, params))
-        return collect_steps(key, state, params, num_steps)
+        return collect_cycles(key, state, params, num_cycles)
 
     def recording_data(key, before, buffer_state, params):
         scored.append(jax.tree.map(np.asarray, params))
         return data_metrics(key, before, buffer_state, params)
 
-    monkeypatch.setattr(trainer, "collect_steps", recording_collect)
+    monkeypatch.setattr(trainer, "collect_cycles", recording_collect)
     monkeypatch.setattr(trainer, "data_metrics", recording_data)
 
     trainer.train_loop(seed=0, num_epochs=2)

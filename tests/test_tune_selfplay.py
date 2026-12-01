@@ -1,6 +1,7 @@
 """tune_selfplay.py: its cost model (cycles a move takes, the advance_every it picks) and the
 self-play-like games it times the exact solver on."""
 
+import argparse
 import math
 
 import numpy as np
@@ -37,6 +38,36 @@ def test_advance_every_falls_as_advances_get_cheaper():
     assert picks[0] >= picks[1] >= picks[2]
     # with free advances, every move plays as soon as its search is done
     assert picks[2] == 1
+
+
+def held_epoch(envs, advance_every):
+    """`held_epoch`'s options for a run of 128 full searches at 128 sims, 2048 environments."""
+    run = argparse.Namespace(
+        envs=2048,
+        selfplay_cycles=128 * 129,
+        buffer=2250,
+        hold_buffer="total",
+        holdout_envs=0,
+    )
+    return tune.held_epoch(run, envs, advance_every)
+
+
+@pytest.mark.parametrize(
+    "envs, advance_every, options",
+    [
+        # 2x and 4x the environments, 1/2 and 1/4 the cycles: 8256 and 4128, rounded to 250
+        # and 125 chunks of 33
+        (4096, 33, " --buffer 1125 --selfplay-cycles 8250"),
+        (8192, 33, " --buffer 562 --selfplay-cycles 4125"),
+        # at the run's own count, only cycles that aren't whole chunks of the pick are changed
+        (2048, 33, " --selfplay-cycles 16500"),
+        (2048, 129, ""),
+    ],
+)
+def test_a_held_epoch_is_whole_chunks_of_the_picked_advance_every(
+    envs, advance_every, options
+):
+    assert held_epoch(envs, advance_every) == options
 
 
 def test_moves_match_engines_board():
