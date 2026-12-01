@@ -33,13 +33,39 @@ def normalize_q_values(
     return normalized
 
 
+def tie_noise(key: jax.Array, shape: tuple[int, ...]) -> jax.Array:
+    """Uniform floats in [0, 1), 24 bits each, for breaking ties: a hash (murmur3's finalizer) of
+    the key's bits and each entry's index along the last axis.
+
+    Not `jax.random.uniform`: XLA compiles threefry's draw into a GPU kernel of its own, where these
+    few integer ops fuse into the reduce that uses them (`random_argmax`, at every step of every
+    traversal). Different keys give unrelated noise, which is all a tie-break needs.
+
+    Args:
+        key: rng
+        shape: the noise's shape
+
+    Returns:
+        jax.Array: the noise, float32
+    """
+    if jnp.issubdtype(key.dtype, jax.dtypes.prng_key):
+        key = jax.random.key_data(key)
+    bits = key.astype(jnp.uint32)
+    index = jax.lax.broadcasted_iota(jnp.uint32, shape, len(shape) - 1)
+    x = bits[0] ^ (index * jnp.uint32(0x9E3779B1)) ^ (bits[1] * jnp.uint32(0x85EBCA77))
+    x = (x ^ (x >> 16)) * jnp.uint32(0x85EBCA6B)
+    x = (x ^ (x >> 13)) * jnp.uint32(0xC2B2AE35)
+    x = x ^ (x >> 16)
+    return (x >> 8).astype(jnp.float32) / (1 << 24)
+
+
 def random_argmax(key: jax.Array, scores: jax.Array) -> jax.Array:
     """Index of the highest score, exact ties broken at random rather than to the lowest index
     (as mctx does, though its tiny noise is only a few float32 ulps at scores near 1).
 
-    Of the highest scores, the one with the highest uniform noise, in a single reduce over
+    Of the highest scores, the one with the highest `tie_noise`, in a single reduce over
     (score, noise, index) taken in that order: on a GPU one kernel, where a max and then an argmax
-    among the tied are two, run at every step of every traversal.
+    among the tied are two.
 
     Args:
         key: rng
@@ -48,7 +74,7 @@ def random_argmax(key: jax.Array, scores: jax.Array) -> jax.Array:
     Returns:
         jax.Array: index of a highest score
     """
-    noise = jax.random.uniform(key, scores.shape)
+    noise = tie_noise(key, scores.shape)
     axis = scores.ndim - 1
     index = jax.lax.broadcasted_iota(jnp.int32, scores.shape, axis)
 
