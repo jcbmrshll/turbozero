@@ -8,7 +8,7 @@ RTX 5080. The recipe is the scan4x32 one from the chess-bias investigation, on a
 ```
 uv run --extra cuda examples/othello/train.py \
   --net resnet:2x32,pool_every=2,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,scan=rays,parity=true \
-  --envs 4096 --holdout-envs 128 --advance-every 33 --traversal-steps 8 --selfplay-cycles 4128 \
+  --envs 4096 --holdout-envs 128 --advance-every 33 --traversal-steps 8 --selfplay-cycles 4125 \
   --sims 128 --playout-cap 0.25:32 --tree-factor 4 \
   --sampling-moves 20 --dirichlet-alpha 0.3 --dirichlet-epsilon 0.25 --standard-starts 0 \
   --solve-empties 18 --solve-threads 20 --solve-play-past end --solve-balance-parity --solve-past-labels exact \
@@ -40,5 +40,6 @@ after compiling.
   changes.
 - **`--envs 4096 --advance-every 33 --traversal-steps 8`.** `tune_selfplay.py`'s pick for 2x32
   at `--solve-empties 18`: 33.1k moves/s over the run. 2048 and 8192 envs were about 10% slower.
-  Traversal steps 4 and 16 were within 2%.
+  Traversal steps 4 and 16 were within 2%. `--selfplay-cycles 4125` is 125 advances of 33, the
+  multiple of 33 nearest 32 full searches' 4128 cycles (train.py requires one).
 - **The rest** (batch, buffer, LR and weight decay, averaging) is the scan4x32 recipe unchanged.
