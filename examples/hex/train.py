@@ -237,7 +237,7 @@ def main():
         default=None,
         metavar="N",
         help="also save the network's own weights (its raw weights, which the average takes "
-        "in) to --ckpt-dir/raw/<epoch>.eqx at the start of every N epochs, all kept: "
+        "in) to --ckpt-dir/raw/<epoch>.eqx after every N-th epoch's training, all kept: "
         "avg<H>/<epoch>.eqx's raw counterpart",
     )
     parser.add_argument(

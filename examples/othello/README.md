@@ -300,10 +300,11 @@ targets, and the engine-set metrics how good its policy is.
 
 ### Resuming, branching and forking runs
 
-`--save-weights-every N` (1 by default) saves the weight average every N epochs as
-`--ckpt-dir/avg4/<epoch>.eqx`, its weights and BatchNorm statistics: what a player loads, and
-nothing for training to continue from. `--save-raw-every N` also saves the network's own weights
-as each N-th epoch starts, as `--ckpt-dir/raw/<epoch>.eqx`: the raw weights `avg4/<epoch>.eqx`
+`--save-weights-every N` (1 by default) saves the weight average after every N-th epoch's
+training as `--ckpt-dir/avg4/<epoch>.eqx`, its weights and BatchNorm statistics: what a player
+loads, and nothing for training to continue from. It's the average that epoch's validation
+scored and the next epoch's self-play plays. `--save-raw-every N` also saves the network's own
+weights at the same point, as `--ckpt-dir/raw/<epoch>.eqx`: the raw weights `avg4/<epoch>.eqx`
 took in, e.g. to measure what the training steps' noise costs against their average. `--save-state-at 50,150` also saves the whole training
 state once 50 and 150 epochs are done, as `state-50.npz` and `state-150.npz` in `--ckpt-dir`: the
 network, optimizer state, weight average, replay buffer, games in progress with their search
@@ -373,10 +374,10 @@ At a constant learning rate the network's weights jitter from epoch to epoch, an
 play: KataGo played and rated averaged weights. Here self-play plays with an average of the
 network's weights over about `--average-epochs` epochs (4 by default): the mean of the epochs so
 far, then an exponential moving average that moves 1/H of the way to each epoch's weights, its
-horizon growing from 1 early in the run (see `average_share` in core/training/train.py). Each
-epoch, before self-play, the average moves toward the network's weights and gets BatchNorm
-statistics of its own from `--average-norm-batches` micro-batches of the replay buffer through its
-weights. Training itself is unchanged. The engine-labelled set validates the average
+horizon growing from 1 early in the run (see `average_share` in core/training/train.py). After
+each epoch's training the average moves toward the trained weights and gets BatchNorm statistics
+of its own from `--average-norm-batches` micro-batches of the replay buffer through its weights;
+the next epoch's self-play plays it. Training itself is unchanged. The engine-labelled set validates the average
 (`engine_*`), and the checkpoints `--save-weights-every` saves are its own. `--average-epochs
 1` plays with, validates and saves the network's own weights.
 
@@ -386,8 +387,8 @@ A position is trained on many times while it's in the replay buffer (about 14 at
 4096 with `--playout-cap 0.25:64` and `--buffer 2250`), and the network fits what it can of each
 game's outcome there. The training loss can't tell that fit from learning.
 `--holdout-envs 32` plays 32 of the self-play environments' games like the others but never
-trains on them, and every epoch, after training, scores the weight average self-play played
-with on
+trains on them, and every epoch, after training, scores the weight average that training went
+into on
 `--holdout-positions` of their positions and as many of the trained-on games' positions of the
 same ages:
 
