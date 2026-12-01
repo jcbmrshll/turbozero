@@ -63,10 +63,14 @@ Only the full searches' positions are stored for training; the fast ones are pla
 count towards their game's outcome. At the same compute, that plays more moves and so more
 games (KataGo: P 0.25, 600 and 100 playouts). `--selfplay-cycles` holds an epoch's
 self-play compute fixed across settings, in cycles per environment (by default 128 full
-searches, 128 × (`--sims` + 1)); size `--buffer` by the share of moves stored, for the
-same span of self-play, and pass a small `--advance-every` whose multiples the searches'
-cycles (iterations + 1) are, so that no search waits for its move to be played. For
-example, 25% of moves at 127 iterations and 75% at 43, at the compute of uniform 64:
+searches, 128 × (`--sims` + 1), rounded down to a multiple of `--advance-every`); size
+`--buffer` by the share of moves stored, for the same span of self-play, and pass a small
+`--advance-every` whose multiples the searches' cycles (iterations + 1) are, so that no
+search waits for its move to be played. `--selfplay-cycles` must be a multiple of
+`--advance-every`: a remainder would end every epoch with a shorter chunk of cycles, whose
+searches the next epoch's first advance plays late and finishes with the next epoch's
+weights. For example, 25% of moves at 127 iterations and 75% at 43, at the compute of
+uniform 64:
 `--sims 127 --playout-cap 0.25:43 --selfplay-cycles 8320 --advance-every 4 --buffer 281`.
 
 `--traversal-steps` sets how many steps down the tree a search's traversal takes between
@@ -224,8 +228,9 @@ Counts are then compared over whole epochs of the run: self-play's time, then tr
 step, timed), or with `--solve-empties` the exact solver's if that's longer, since it solves an
 epoch's games while the next epoch plays and trains, and self-play waits for it. The solver is
 timed on games like self-play's, from the engine-labelled set's positions nearest the solve
-point. Other counts keep the run's epoch: as many positions (`--selfplay-cycles` scaled down),
-replay buffer positions and held-out share, so training's steps, reuse and weight average are
+point. Other counts keep the run's epoch: as many positions (`--selfplay-cycles` scaled down,
+to a multiple of the advance_every picked, which train.py requires), replay buffer positions
+and held-out share, so training's steps, reuse and weight average are
 the same; games then take more epochs each. A saved state forks into another count only with
 `--init-without-buffers`, so it's for new runs.
 
@@ -314,10 +319,11 @@ targets, and the engine-set metrics how good its policy is.
 
 ### Resuming, branching and forking runs
 
-`--save-weights-every N` (1 by default) saves the weight average every N epochs as
-`--ckpt-dir/avg4/<epoch>.eqx`, its weights and BatchNorm statistics: what a player loads, and
-nothing for training to continue from. `--save-raw-every N` also saves the network's own weights
-as each N-th epoch starts, as `--ckpt-dir/raw/<epoch>.eqx`: the raw weights `avg4/<epoch>.eqx`
+`--save-weights-every N` (1 by default) saves the weight average after every N-th epoch's
+training as `--ckpt-dir/avg4/<epoch>.eqx`, its weights and BatchNorm statistics: what a player
+loads, and nothing for training to continue from. It's the average that epoch's validation
+scored and the next epoch's self-play plays. `--save-raw-every N` also saves the network's own
+weights at the same point, as `--ckpt-dir/raw/<epoch>.eqx`: the raw weights `avg4/<epoch>.eqx`
 took in, e.g. to measure what the training steps' noise costs against their average. `--save-state-at 50,150` also saves the whole training
 state once 50 and 150 epochs are done, as `state-50.npz` and `state-150.npz` in `--ckpt-dir`: the
 network, optimizer state, weight average, replay buffer, games in progress with their search
@@ -387,10 +393,10 @@ At a constant learning rate the network's weights jitter from epoch to epoch, an
 play: KataGo played and rated averaged weights. Here self-play plays with an average of the
 network's weights over about `--average-epochs` epochs (4 by default): the mean of the epochs so
 far, then an exponential moving average that moves 1/H of the way to each epoch's weights, its
-horizon growing from 1 early in the run (see `average_share` in core/training/train.py). Each
-epoch, before self-play, the average moves toward the network's weights and gets BatchNorm
-statistics of its own from `--average-norm-batches` micro-batches of the replay buffer through its
-weights. Training itself is unchanged. The engine-labelled set validates the average
+horizon growing from 1 early in the run (see `average_share` in core/training/train.py). After
+each epoch's training the average moves toward the trained weights and gets BatchNorm statistics
+of its own from `--average-norm-batches` micro-batches of the replay buffer through its weights;
+the next epoch's self-play plays it. Training itself is unchanged. The engine-labelled set validates the average
 (`engine_*`), and the checkpoints `--save-weights-every` saves are its own. `--average-epochs
 1` plays with, validates and saves the network's own weights.
 
@@ -400,8 +406,8 @@ A position is trained on many times while it's in the replay buffer (about 14 at
 4096 with `--playout-cap 0.25:64` and `--buffer 2250`), and the network fits what it can of each
 game's outcome there. The training loss can't tell that fit from learning.
 `--holdout-envs 32` plays 32 of the self-play environments' games like the others but never
-trains on them, and every epoch, after training, scores the weight average self-play played
-with on
+trains on them, and every epoch, after training, scores the weight average that training went
+into on
 `--holdout-positions` of their positions and as many of the trained-on games' positions of the
 same ages:
 

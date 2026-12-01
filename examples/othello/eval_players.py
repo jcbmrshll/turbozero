@@ -248,6 +248,12 @@ def resolve_net(
     # was an option keeps its id
     if device == "gpu-batched" and "c_init" in options:
         search["c_init"] = _typed("c_init", options.pop("c_init"), float)
+    # first-play urgency (`cpu_search.SearchSettings`): recorded only when set, so every player
+    # from before it was an option keeps its id
+    if device == "cpu":
+        for key in ("fpu", "root_fpu"):
+            if key in options:
+                search[key] = str(options.pop(key)).strip()
     if device != "gpu-batched" and "solve" in options:
         search["solve"] = _typed("solve", options.pop("solve"), int)
         for key, (kind, default) in SOLVE.items():
@@ -321,6 +327,10 @@ def resolve_net(
     prior = f" T{temperature:g}" if temperature != known["prior_temperature"][1] else ""
     if device == "gpu-batched" and "c_init" in search:
         prior += f" c{search['c_init']:g}"
+    if "fpu" in search:
+        prior += f" fpu{search['fpu']}"
+    if "root_fpu" in search:
+        prior += f" rootfpu{search['root_fpu']}"
     relative = _relative(checkpoint)
     runtime = {
         "player": "net",

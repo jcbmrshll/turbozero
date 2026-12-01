@@ -71,7 +71,7 @@ from xot import load_xot, make_xot_init_fn
 
 from core.evaluators.alphazero import AlphaZero
 from core.evaluators.evaluation_fns import make_nn_eval_fn
-from core.evaluators.mcts.action_selection import PUCTSelector
+from core.evaluators.mcts.action_selection import FPU, LOSS_FPU, PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import EpisodeReplayBuffer
 from core.monitoring import DEFAULT_URL, Monitor
@@ -129,6 +129,16 @@ def stop_empties(text: str) -> tuple[int, int]:
             f"HIGH:LOW empty squares with 60 > HIGH >= LOW >= 0, N, or end, got {text!r}"
         )
     return depths
+
+
+def fpu(text: str) -> FPU:
+    """Parses --fpu and --root-fpu (see `FPU.parse`)."""
+    try:
+        return FPU.parse(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: expected a Q (e.g. -1, 0), parent, or parent-R (e.g. parent-0.2)"
+        ) from None
 
 
 def playout_cap(text: str) -> PlayoutCap:
@@ -234,9 +244,29 @@ def make_parser() -> argparse.ArgumentParser:
         metavar="CYCLES",
         help="self-play's compute per epoch, in search cycles per environment (a cycle is a "
         f"network evaluation of the root or of an iteration's leaf): by default "
-        f"{COLLECTION_STEPS} moves' searches, {COLLECTION_STEPS} x (--sims + 1). Holds "
-        "self-play's compute fixed across settings, e.g. with --playout-cap, whose moves take "
-        "fewer on average. A multiple of --sims + 1",
+        f"{COLLECTION_STEPS} moves' searches, {COLLECTION_STEPS} x (--sims + 1), rounded down "
+        "to a multiple of --advance-every. Holds self-play's compute fixed across settings, "
+        "e.g. with --playout-cap, whose moves take fewer on average. A multiple of "
+        "--advance-every, so that every epoch's searches stay in step",
+    )
+    parser.add_argument(
+        "--fpu",
+        type=fpu,
+        default=LOSS_FPU,
+        metavar="FPU",
+        help="first-play urgency of self-play's search: the Q, on [-1, 1], PUCT gives a move "
+        "it hasn't visited. A number is that Q: -1 (the default) a loss, as AlphaZero's "
+        "pseudocode, 0 a draw. parent-R is the node's own Q less R x sqrt(prior mass of the "
+        "moves visited), as Leela Zero, Lc0 and KataGo: parent-0.2 is 0.1 of a win "
+        "probability below it at most (see core's FPU)",
+    )
+    parser.add_argument(
+        "--root-fpu",
+        type=fpu,
+        default=None,
+        metavar="FPU",
+        help="the root's first-play urgency, if not --fpu's, e.g. parent (no reduction) as "
+        "KataGo's and Leela Zero's self-play, whose root noise spreads the search already",
     )
     parser.add_argument(
         "--sampling-moves",
@@ -476,8 +506,9 @@ def make_parser() -> argparse.ArgumentParser:
         type=int,
         default=32768,
         metavar="N",
-        help="with --holdout-envs, the positions scored from each side every epoch, rounded up "
-        "to whole micro-batches: 32768 adds about 5%% to training at the defaults",
+        help="with --holdout-envs, the positions scored from each side every epoch, without "
+        "replacement (all of a side's when it has fewer), rounded up to whole micro-batches: "
+        "32768 adds about 5%% to training at the defaults",
     )
     parser.add_argument(
         "--engine-set",
@@ -544,7 +575,8 @@ def make_parser() -> argparse.ArgumentParser:
         default=1,
         metavar="N",
         help="save the weight average (its weights and BatchNorm statistics, what a player "
-        "loads) to --ckpt-dir/avg<H>/<epoch>.eqx every N epochs, keeping them all",
+        "loads) to --ckpt-dir/avg<H>/<epoch>.eqx after every N-th epoch's training, keeping "
+        "them all",
     )
     parser.add_argument(
         "--save-raw-every",
@@ -552,7 +584,7 @@ def make_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help="also save the network's own weights (its raw weights, which the average takes "
-        "in) to --ckpt-dir/raw/<epoch>.eqx at the start of every N epochs, all kept: "
+        "in) to --ckpt-dir/raw/<epoch>.eqx after every N-th epoch's training, all kept: "
         "avg<H>/<epoch>.eqx's raw counterpart",
     )
     parser.add_argument(
@@ -629,7 +661,7 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
     return {
         "eval_fn": make_nn_eval_fn(network, state_to_nn_input),
         "branching_factor": env.num_actions,
-        "action_selector": PUCTSelector(),
+        "action_selector": PUCTSelector(fpu=args.fpu, root_fpu=args.root_fpu),
         "temperature": 1.0,
         "dirichlet_alpha": args.dirichlet_alpha,
         "dirichlet_epsilon": args.dirichlet_epsilon,
@@ -701,9 +733,8 @@ def make_evaluator(args: argparse.Namespace, network) -> MCTS:
     )
 
 
-def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    """Checks train.py's arguments, filling in those whose defaults depend on others; returns
-    self-play's moves' compute an epoch (`Trainer`'s `collection_steps_per_epoch`)."""
+def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Checks train.py's arguments, filling in those whose defaults depend on others."""
     if args.resume and args.ckpt_dir is None:
         parser.error("--resume needs the run's --ckpt-dir")
     if args.optimizer != "sgd" and args.decoupled_decay:
@@ -730,19 +761,26 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
     args.holdout_positions = -(-args.holdout_positions // micro) * micro
     if args.init_without_buffers and args.init_from is None:
         parser.error("--init-without-buffers needs --init-from")
+    if args.advance_every is not None and args.advance_every < 1:
+        parser.error("--advance-every must be positive")
     if args.advance_every is None and args.playout_cap is not None:
         # searches of varying lengths: see Trainer's advance_every
         args.advance_every = 5
     if args.playout_cap is not None and args.playout_cap.fast_iterations >= args.sims:
         parser.error("--playout-cap's fast sims must be fewer than --sims")
-    collection_steps = COLLECTION_STEPS
-    if args.selfplay_cycles is not None:
-        if args.selfplay_cycles < 1 or args.selfplay_cycles % (args.sims + 1):
-            parser.error(
-                f"--selfplay-cycles must be a positive multiple of --sims + 1 ({args.sims + 1})"
-            )
-        # self-play runs as many cycles as this many moves' searches take at most
-        collection_steps = args.selfplay_cycles // (args.sims + 1)
+    # whole chunks of cycles between advances: a remainder would end each epoch with a shorter
+    # chunk, its searches played late, by the next epoch's first advance (see `Trainer`'s
+    # collection_cycles_per_epoch)
+    advance_every = args.advance_every or args.sims + 1
+    if args.selfplay_cycles is None:
+        args.selfplay_cycles = advance_every * max(
+            COLLECTION_STEPS * (args.sims + 1) // advance_every, 1
+        )
+    elif args.selfplay_cycles < 1 or args.selfplay_cycles % advance_every:
+        parser.error(
+            f"--selfplay-cycles must be a positive multiple of the cycles between advances, "
+            f"{advance_every} (--advance-every)"
+        )
     if args.buffer_window is not None and not 0 < args.buffer_window <= args.buffer:
         parser.error("--buffer-window is 1 to --buffer positions")
     if args.dirichlet_alpha <= 0:
@@ -762,20 +800,17 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
     if args.value_weight <= 0:
         parser.error("--value-weight must be positive")
 
-    return collection_steps
-
 
 def make_trainer(
     args: argparse.Namespace,
-    collection_steps: int,
     network,
     network_state,
     evaluator: MCTS,
     validators: list[Validator],
     monitor: Monitor | None = None,
 ) -> Trainer:
-    """Builds the trainer of a run with `args` (as `check_args` left them, with
-    `collection_steps` from it): `network` trains, and self-play searches with `evaluator`."""
+    """Builds the trainer of a run with `args` (as `check_args` left them): `network` trains,
+    and self-play searches with `evaluator`."""
     openings = load_xot()
     endgame_solve = None
     if args.solve_empties is not None:
@@ -790,7 +825,7 @@ def make_trainer(
                 args.solver, args.solve_threads or default_threads()
             ),
             slots=solve_slots(
-                collection_steps * search,
+                args.selfplay_cycles,
                 args.advance_every or search,
                 # self-play's searches run their whole budgets (none counts reused visits)
                 cheapest_move=search if cap is None else cap.fast_iterations + 1,
@@ -809,7 +844,7 @@ def make_trainer(
     return Trainer(
         batch_size=args.envs,
         train_batch_size=args.train_batch,
-        collection_steps_per_epoch=collection_steps,
+        collection_cycles_per_epoch=args.selfplay_cycles,
         train_steps_per_epoch=args.train_steps,
         nn=network,
         nn_state=network_state,
@@ -865,7 +900,11 @@ def make_trainer(
         # every argument but how the run starts (a fork or branch records its parent)
         extra_config={
             "args": {
-                k: v.get_config() if isinstance(v, PlayoutCap) else v
+                k: v.get_config()
+                if isinstance(v, PlayoutCap)
+                else str(v)
+                if isinstance(v, FPU)
+                else v
                 for k, v in vars(args).items()
                 if k
                 not in (
@@ -883,7 +922,7 @@ def make_trainer(
 def main():
     parser = make_parser()
     args = parser.parse_args()
-    collection_steps = check_args(parser, args)
+    check_args(parser, args)
     network, network_state = make_network(
         args.net,
         seed=args.seed,
@@ -921,7 +960,6 @@ def main():
         )
     trainer = make_trainer(
         args,
-        collection_steps,
         network,
         network_state,
         evaluator,

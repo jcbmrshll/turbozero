@@ -8,7 +8,7 @@ training's step and of the exact solver.
 Takes train.py's arguments; those that don't change self-play's speed or memory are ignored, and
 so are --envs, --advance-every and --traversal-steps, which it picks.
 
-Self-play (`Trainer.collect_steps`) is chunks of `advance_every` search cycles
+Self-play (`Trainer.collect_cycles`) is chunks of `advance_every` search cycles
 (`Trainer.search_chunk`), each followed by an advance (`Trainer.advance`) that plays the moves
 whose searches are done. So at E environments, with c the time of a cycle, p0 the fixed time of
 an advance and t that of each `moves_at_once` moves it plays (a trip of its loop):
@@ -156,7 +156,7 @@ def run_chunks(
     advance_every: jax.Array,
     forced: jax.Array,
 ) -> tuple[CollectionState, jax.Array]:
-    """Runs `chunks` of self-play's loop (see `Trainer.collect_steps`), each `advance_every`
+    """Runs `chunks` of self-play's loop (see `Trainer.collect_cycles`), each `advance_every`
     search cycles in every environment (`Trainer.search_chunk`), then an advance
     (`Trainer.advance`). Before each advance, a `forced` share of the environments, drawn at
     random, have their searches done whether or not they are. The counts are arguments, not
@@ -499,20 +499,21 @@ def time_epoch_solver(
     )
 
 
-def held_epoch(
-    args: argparse.Namespace, collection_steps: int, evaluator: MCTS, envs: int
-) -> str:
-    """Spells out the options that keep the run's epoch at `envs` environments: as many
-    positions (--selfplay-cycles scaled down as the count goes up), replay buffer positions
-    (--buffer, see --hold-buffer) and held-out share, so training's steps, its reuse and the
-    weight average's horizon in steps stay the same. Games then take more epochs each."""
-    if envs == args.envs:
-        return ""
-    moves = collection_steps * args.envs / envs
-    text = f" --buffer {buffer_at(args, envs)}"
-    if moves != collection_steps:
-        text += f" --selfplay-cycles {max(round(moves), 1) * evaluator.search_cycles()}"
-    if args.holdout_envs:
+def held_epoch(args: argparse.Namespace, envs: int, advance_every: int) -> str:
+    """Spells out the options that keep the run's epoch at `envs` environments, advancing every
+    `advance_every` cycles: as many positions (--selfplay-cycles scaled down as the count goes
+    up), replay buffer positions (--buffer, see --hold-buffer) and held-out share, so training's
+    steps, its reuse and the weight average's horizon in steps stay the same. Games then take
+    more epochs each. --selfplay-cycles rounds to the nearest multiple of `advance_every`, as
+    train.py requires, so it's spelled out at the run's own count too if the run's isn't one."""
+    text = ""
+    if envs != args.envs:
+        text += f" --buffer {buffer_at(args, envs)}"
+    cycles = args.selfplay_cycles * args.envs / envs
+    aligned = advance_every * max(round(cycles / advance_every), 1)
+    if aligned != args.selfplay_cycles:
+        text += f" --selfplay-cycles {aligned}"
+    if args.holdout_envs and envs != args.envs:
         text += f" --holdout-envs {round(args.holdout_envs * envs / args.envs)}"
     return text
 
@@ -588,9 +589,16 @@ def main():
     if args.compile_cache:
         jax.config.update("jax_compilation_cache_dir", args.compile_cache)
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.5)
-    # the tuner picks --advance-every; any value works for the shapes, the solve slots aside
+    # the tuner picks --advance-every; any value works for the shapes, the solve slots aside.
+    # The run's --selfplay-cycles needn't be a multiple of the --advance-every it replaces:
+    # `held_epoch` rounds it to one of the pick
     args.advance_every = None
-    collection_steps = check_args(parser, args)
+    selfplay_cycles, args.selfplay_cycles = args.selfplay_cycles, None
+    check_args(parser, args)
+    if selfplay_cycles is not None:
+        if selfplay_cycles < 1:
+            parser.error("--selfplay-cycles must be positive")
+        args.selfplay_cycles = selfplay_cycles
 
     # the run's network (its training dtype and remat set training's memory); --ckpt's weights
     # only to play with
@@ -624,9 +632,7 @@ def main():
         run.buffer = buffer_at(args, envs)
         run.buffer_window = None
         run.holdout_envs = 0
-        return make_trainer(
-            run, collection_steps, network, network_state, evaluators[steps], []
-        )
+        return make_trainer(run, network, network_state, evaluators[steps], [])
 
     device = jax.devices()[0]
     limit = (device.memory_stats() or {}).get("bytes_limit")
@@ -761,7 +767,7 @@ def main():
     t_timed = time.perf_counter()
 
     # an epoch's positions as the given run plays them, whatever the count (see `held_epoch`)
-    cycles = collection_steps * evaluator.search_cycles() * args.envs
+    cycles = args.selfplay_cycles * args.envs
     for row in rows:
         if "speed" not in row:
             continue
@@ -848,7 +854,7 @@ def main():
     print(
         f"\nbest: --envs {envs} --advance-every {best['advance_every']} "
         f"--traversal-steps {best['steps']}"
-        + held_epoch(args, collection_steps, evaluator, envs)
+        + held_epoch(args, envs, best["advance_every"])
         + f": {best['run']:,.0f} moves/s over the run, self-play {best['speed']:,.0f} "
         f"({time.perf_counter() - t_start:.0f} s to tune: {t_setup - t_start:.0f} s to set "
         f"up, {t_lowered - t_setup:.0f} s to build and trace the rest, "
@@ -857,7 +863,9 @@ def main():
     )
     close = [
         f"--envs {row['envs']} --advance-every {row['advance_every']} "
-        f"--traversal-steps {row['steps']} ({row['run'] / best['run'] - 1:+.1%})"
+        f"--traversal-steps {row['steps']}"
+        + held_epoch(args, row["envs"], row["advance_every"])
+        + f" ({row['run'] / best['run'] - 1:+.1%})"
         for row in timed
         if row is not best and row["run"] >= 0.98 * best["run"]
     ]
