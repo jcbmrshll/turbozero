@@ -2281,7 +2281,8 @@ class Trainer:
             avg_out = v(avg_params)
         raw_out = v(raw_params)
         long_out = v(long_params) if long_params is not None else None
-        prefix = f"{v.name}_" if hasattr(v, "name") else ""
+        name = getattr(v, "name", None)
+        prefix = f"{name}_" if name else ""
         group_suffixes = tuple(
             f"_{g}" for g in getattr(v, "group_names", ()) if g != "all"
         )
