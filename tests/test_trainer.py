@@ -590,6 +590,40 @@ def test_an_epoch_whose_buffer_cant_sample_a_batch_doesnt_train(
     )
 
 
+def test_epoch_hyperparams_set_and_log_each_epochs_rates(env, tmp_path, fake_loop):
+    monitor = FakeMonitor()
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        optimizer=optax.inject_hyperparams(optax.adamw)(
+            learning_rate=1e-3, weight_decay=0.5
+        ),
+        epoch_hyperparams=lambda epoch: {
+            "learning_rate": 1e-3 / 10**epoch,
+            "weight_decay": 0.5 / 10**epoch,
+        },
+        monitor=monitor,
+    )
+    calls = fake_loop(trainer)
+
+    trainer.train_loop(seed=0, num_epochs=3)
+
+    trained_at = [
+        injected_hyperparams(c.train_state.opt_state) for c in of_kind(calls, "train")
+    ]
+    assert [float(h["learning_rate"]) for h in trained_at] == pytest.approx(
+        [1e-3, 1e-4, 1e-5]
+    )
+    assert [float(h["weight_decay"]) for h in trained_at] == pytest.approx(
+        [0.5, 0.05, 0.005]
+    )
+    assert logged(monitor, "opt_learning_rate") == pytest.approx(
+        {0: 1e-3, 1: 1e-4, 2: 1e-5}
+    )
+    # the config records the optimizer as built
+    assert trainer.get_config()["optimizer"]["learning_rate"] == 1e-3
+
+
 def test_train_loop_reports_to_the_monitor(env, tmp_path, fake_loop):
     monitor = FakeMonitor()
     trainer = make_trainer(

@@ -568,6 +568,7 @@ class Trainer:
         save_raw_every: int | None = None,
         save_state_every: int | None = None,
         save_state_at: Collection[int] = (),
+        epoch_hyperparams: Callable[[int], Mapping[str, float]] | None = None,
         extra_config: dict | None = None,
     ):
         """
@@ -674,6 +675,12 @@ class Trainer:
                 from. A state takes as much disk as the replay buffer's device memory
             save_state_at: (optional) numbers of epochs done after which to save the whole
                 training state too, to branch or fork from. Kept
+            epoch_hyperparams: (optional) epoch -> the optimizer's injected hyperparameters to
+                train that epoch at, by name (e.g. `learning_rate`, `weight_decay`), for a
+                schedule over epochs: each epoch's are set before it trains (see
+                `with_hyperparams`), and logged with its metrics. Set by epoch rather than by
+                the optimizer's step count, so a branched, forked or resumed run follows it
+                whatever steps came before
             extra_config: (optional) extra config to record with the monitor's run
         """
         # environment
@@ -692,6 +699,7 @@ class Trainer:
         # the injected hyperparameters, which a run from a saved state takes (see
         # `with_fixed_hyperparams`), and the config records
         self.hyperparams = injected_hyperparams(init_opt_state)
+        self.epoch_hyperparams = epoch_hyperparams
         self.train_batch_size = train_batch_size
         self.train_steps_per_epoch = train_steps_per_epoch
         if grad_accum_steps < 1 or train_batch_size % grad_accum_steps:
@@ -2421,6 +2429,18 @@ class Trainer:
                     collection_state.buffer_state
                 ):
                     self.set_activity(f"epoch {cur_epoch}: training")
+                    if self.epoch_hyperparams is not None:
+                        scheduled = dict(self.epoch_hyperparams(cur_epoch))
+                        train_state = replace(
+                            train_state,
+                            opt_state=with_hyperparams(
+                                train_state.opt_state, scheduled
+                            ),
+                        )
+                        self.log_metrics(
+                            {f"opt_{k}": float(v) for k, v in scheduled.items()},
+                            cur_epoch,
+                        )
                     train_key, key = jax.random.split(key)
                     train_state, train_metrics = self.train_epoch(
                         train_key,

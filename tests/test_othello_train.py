@@ -2,6 +2,7 @@
 
 import bisect
 import functools
+import itertools
 import math
 import sys
 from types import SimpleNamespace
@@ -178,6 +179,10 @@ def test_average_and_save_options_reach_the_trainer(monkeypatch):
         ("--decoupled-decay",),
         ("--init-without-buffers",),
         ("--resume",),
+        ("--lr-final", "1e-5"),
+        ("--weight-decay-final", "0.005"),
+        ("--anneal-from", "100"),
+        ("--epochs", "100", "--anneal-from", "99", "--lr-final", "1e-5"),
     ],
 )
 def test_bad_options_are_refused(monkeypatch, options):
@@ -209,6 +214,45 @@ def test_adamw_holds_its_learning_rate_and_weight_decay(monkeypatch):
     hyperparams = {k: float(v) for k, v in state.hyperparams.items()}
     assert hyperparams["learning_rate"] == pytest.approx(3e-4)
     assert hyperparams["weight_decay"] == train.WEIGHT_DECAY
+
+
+def test_without_anneal_from_the_rates_are_constant(monkeypatch):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch)
+    assert built.value.kwargs["epoch_hyperparams"] is None
+
+
+def test_anneal_from_cosine_anneals_the_rates_to_the_last_epoch(monkeypatch):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            *("--epochs", "250", "--anneal-from", "100", "--lr", "1e-3"),
+            *("--weight-decay", "0.5", "--lr-final", "1e-5"),
+            *("--weight-decay-final", "0.005"),
+        )
+    at = built.value.kwargs["epoch_hyperparams"]
+    for epoch, lr, wd in [
+        (0, 1e-3, 0.5),
+        (100, 1e-3, 0.5),
+        # halfway through the cosine, halfway between
+        (174.5, (1e-3 + 1e-5) / 2, (0.5 + 0.005) / 2),
+        (249, 1e-5, 0.005),
+    ]:
+        assert at(epoch) == pytest.approx({"learning_rate": lr, "weight_decay": wd})
+    rates = [at(epoch)["learning_rate"] for epoch in range(100, 250)]
+    assert all(a > b for a, b in itertools.pairwise(rates))
+
+
+def test_anneal_from_holds_the_weight_decay_by_default(monkeypatch):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            *("--epochs", "20", "--anneal-from", "10", "--lr-final", "1e-5"),
+        )
+    at = built.value.kwargs["epoch_hyperparams"]
+    assert at(19) == pytest.approx(
+        {"learning_rate": 1e-5, "weight_decay": train.WEIGHT_DECAY}
+    )
 
 
 def test_sgd_takes_its_momentum_and_its_own_weight_decay(monkeypatch):

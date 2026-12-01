@@ -400,6 +400,32 @@ def make_parser() -> argparse.ArgumentParser:
         "this rises by as much",
     )
     parser.add_argument(
+        "--anneal-from",
+        type=int,
+        default=None,
+        metavar="EPOCH",
+        help="cosine-anneal the learning rate from --lr at epoch EPOCH to --lr-final at the "
+        "last epoch (--epochs - 1), and the weight decay from --weight-decay to "
+        "--weight-decay-final the same way; before EPOCH both hold. Set each epoch by its "
+        "number, so it carries through --branch-from and --resume, e.g. a branch at epoch 100 "
+        "with --anneal-from 100 --epochs 250 anneals over its 150 epochs. Default none, constant",
+    )
+    parser.add_argument(
+        "--lr-final",
+        type=float,
+        default=None,
+        metavar="LR",
+        help="with --anneal-from, the learning rate of the last epoch",
+    )
+    parser.add_argument(
+        "--weight-decay-final",
+        type=float,
+        default=None,
+        metavar="WD",
+        help="with --anneal-from, the weight decay of the last epoch (default --weight-decay, "
+        "held)",
+    )
+    parser.add_argument(
         "--decoupled-decay",
         action="store_true",
         help="with --optimizer sgd, apply weight decay to the step after momentum, as AdamW "
@@ -614,6 +640,33 @@ def make_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def cosine_anneal(
+    start: float, final: float, first: int, last: int, epoch: int
+) -> float:
+    """`start` up to epoch `first`, then a half cosine down to `final` at epoch `last`, and
+    `final` after it."""
+    t = min(max((epoch - first) / (last - first), 0.0), 1.0)
+    return final + (start - final) * 0.5 * (1.0 + math.cos(math.pi * t))
+
+
+def epoch_hyperparams(args: argparse.Namespace):
+    """The optimizer's hyperparameters each epoch under --anneal-from (see `cosine_anneal`),
+    for `Trainer`'s `epoch_hyperparams`; None without it."""
+    if args.anneal_from is None:
+        return None
+    first, last = args.anneal_from, args.epochs - 1
+
+    def at(epoch: int) -> dict[str, float]:
+        return {
+            "learning_rate": cosine_anneal(args.lr, args.lr_final, first, last, epoch),
+            "weight_decay": cosine_anneal(
+                args.weight_decay, args.weight_decay_final, first, last, epoch
+            ),
+        }
+
+    return at
+
+
 def evaluator_settings(args: argparse.Namespace, network) -> dict:
     """Self-play's search settings with `network`, but its budget, tree size and playout cap,
     as `AlphaZero(MCTS)` takes them."""
@@ -703,6 +756,16 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
         args.weight_decay = (
             SGD_WEIGHT_DECAY if args.optimizer == "sgd" else WEIGHT_DECAY
         )
+    if args.anneal_from is None:
+        if args.lr_final is not None or args.weight_decay_final is not None:
+            parser.error("--lr-final and --weight-decay-final go with --anneal-from")
+    else:
+        if args.lr_final is None:
+            parser.error("--anneal-from needs --lr-final")
+        if not 0 <= args.anneal_from < args.epochs - 1:
+            parser.error("--anneal-from must be an epoch before the last, --epochs - 1")
+        if args.weight_decay_final is None:
+            args.weight_decay_final = args.weight_decay
     if args.average_epochs < 1:
         parser.error("--average-epochs must be at least 1")
     if args.noise_probe_every < 0:
@@ -860,6 +923,7 @@ def make_trainer(
         save_raw_every=args.save_raw_every,
         save_state_every=args.save_state_every,
         save_state_at=args.save_state_at,
+        epoch_hyperparams=epoch_hyperparams(args),
         # every argument but how the run starts (a fork or branch records its parent)
         extra_config={
             "args": {
