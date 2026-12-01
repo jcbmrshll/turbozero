@@ -74,7 +74,7 @@ class Evaluator:
         raise NotImplementedError()
 
     # A search can also run a cycle at a time, as self-play runs it (see
-    # `core.training.train.Trainer.collect_steps`): environments at different points of their
+    # `core.training.train.Trainer.collect_cycles`): environments at different points of their
     # searches then make their network evaluations together, a cycle at a time. A move's search is
     # `start_search`, then `search_cycle` until `search_done` and its move is played (self-play
     # checks for those every few cycles, and a search done in between goes on), then

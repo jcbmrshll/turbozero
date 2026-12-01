@@ -97,7 +97,7 @@ class CollectionState:
 @dataclass(frozen=True)
 class CollectionStats:
     """The counters of a collection state that `Trainer.collection_metrics` compares across an
-    epoch's self-play: copies, which outlive the state donated to `Trainer.collect_steps`."""
+    epoch's self-play: copies, which outlive the state donated to `Trainer.collect_cycles`."""
 
     episodes: jax.Array
     moves: jax.Array
@@ -348,7 +348,7 @@ def _to_host(x: Any) -> np.ndarray:
 
 def _to_device(x: Any) -> jax.Array:
     """A new device array holding `x`, sharing memory with nothing else, so that it can be
-    donated (see `Trainer.collect_steps`)."""
+    donated (see `Trainer.collect_cycles`)."""
     return jnp.array(x, copy=True)
 
 
@@ -534,7 +534,6 @@ class Trainer:
         self,
         batch_size: int,
         train_batch_size: int,
-        collection_steps_per_epoch: int,
         train_steps_per_epoch: int,
         nn: eqx.Module,
         loss_fn: LossFn,
@@ -545,6 +544,8 @@ class Trainer:
         env_step_fn: EnvStepFn,
         env_init_fn: EnvInitFn,
         state_to_nn_input_fn: StateToNNInputFn,
+        collection_steps_per_epoch: int | None = None,
+        collection_cycles_per_epoch: int | None = None,
         nn_state: eqx.nn.State | None = None,
         grad_accum_steps: int = 1,
         average_epochs: float = 1.0,
@@ -579,8 +580,6 @@ class Trainer:
         Args:
             batch_size: self-play environments
             train_batch_size: samples per training step
-            collection_steps_per_epoch: self-play moves' compute per environment each epoch
-                (see `collect_steps`)
             train_steps_per_epoch: training steps each epoch. An epoch whose buffer can't yet
                 sample a batch doesn't train
             nn: the network (an equinox module, see core.networks.utils.apply_nn); training
@@ -597,6 +596,14 @@ class Trainer:
             env_step_fn: (env_state, action) -> (new_env_state, metadata)
             env_init_fn: (key) -> (env_state, metadata)
             state_to_nn_input_fn: an environment state as the network takes it
+            collection_steps_per_epoch: self-play's compute per environment each epoch, in
+                moves: as many search cycles as this many moves' searches take at most (see
+                `collect_steps`). Give this or `collection_cycles_per_epoch`
+            collection_cycles_per_epoch: self-play's compute per environment each epoch, in
+                search cycles (see `collect_cycles`). A multiple of `advance_every` keeps
+                every epoch's searches in step: otherwise each epoch ends with a shorter
+                chunk of cycles, whose searches the next epoch's first advance plays late, and
+                with the next epoch's weights
             nn_state: (optional) `nn`'s state for stateful networks (e.g. with BatchNorm), from
                 `eqx.nn.make_with_state`
             grad_accum_steps: split each training batch into this many micro-batches and apply
@@ -657,7 +664,7 @@ class Trainer:
                 to whether it's in the group, e.g. a game's phases. Must be compatible with
                 `jax.jit`
             advance_every: (optional) self-play plays the moves whose searches are done every
-                this many cycles (see `collect_steps`); by default the evaluator's
+                this many cycles (see `collect_cycles`); by default the evaluator's
                 `search_cycles`. With searches of varying lengths, a few cycles balance the
                 cost of a check against a search waiting for it: about sqrt(2 * mean search
                 cycles * cost of a check / cost of a cycle)
@@ -721,9 +728,25 @@ class Trainer:
         self.position_groups = dict(position_groups or {})
         # self-play
         self.batch_size = batch_size
-        self.collection_steps_per_epoch = collection_steps_per_epoch
         self.memory_buffer = memory_buffer
         self.evaluator = evaluator
+        if (collection_steps_per_epoch is None) == (
+            collection_cycles_per_epoch is None
+        ):
+            raise ValueError(
+                "give one of collection_steps_per_epoch and collection_cycles_per_epoch"
+            )
+        if collection_cycles_per_epoch is None:
+            assert collection_steps_per_epoch is not None
+            collection_cycles_per_epoch = (
+                collection_steps_per_epoch * evaluator.search_cycles()
+            )
+        if collection_cycles_per_epoch < 0:
+            raise ValueError(
+                f"self-play's compute can't be negative, got "
+                f"{collection_cycles_per_epoch} cycles"
+            )
+        self.collection_cycles_per_epoch = collection_cycles_per_epoch
         if advance_every is not None and advance_every < 1:
             raise ValueError(f"advance_every must be positive, got {advance_every}")
         self.advance_every = advance_every
@@ -842,7 +865,7 @@ class Trainer:
         return {
             "batch_size": self.batch_size,
             "train_batch_size": self.train_batch_size,
-            "collection_steps_per_epoch": self.collection_steps_per_epoch,
+            "collection_cycles_per_epoch": self.collection_cycles_per_epoch,
             "advance_every": self.advance_every,
             "train_steps_per_epoch": self.train_steps_per_epoch,
             "grad_accum_steps": self.grad_accum_steps,
@@ -924,7 +947,7 @@ class Trainer:
         self, state: CollectionState, params: Any
     ) -> tuple[CollectionState, tuple[jax.Array, jax.Array, jax.Array]]:
         """Plays the move whose search is done, if it is (see `Evaluator.search_done`), all but
-        moving the evaluator's state on (see `collect_steps`): stores its position in the
+        moving the evaluator's state on (see `collect_cycles`): stores its position in the
         replay buffer if the evaluator `trains_on` the search, and starts a new game once one
         ends.
 
@@ -1068,8 +1091,8 @@ class Trainer:
     ) -> tuple[CollectionState, jax.Array]:
         """Runs `num` cycles of search in every environment, without playing any move: they
         only write the trees, in place. Moves start only in the first (after moves are played,
-        or at the start of `collect_steps`), so their searches start before it, rather than in
-        every cycle. One of `collect_steps`' two parts, with `advance`.
+        or at the start of `collect_cycles`), so their searches start before it, rather than in
+        every cycle. One of `collect_cycles`' two parts, with `advance`.
 
         Args:
             keys: (environments, keys) each environment's keys for the moves it starts, the
@@ -1098,7 +1121,7 @@ class Trainer:
     def advance(self, state: CollectionState, params: Any) -> CollectionState:
         """Plays the moves whose searches are done (`play_moves`, in every environment), then
         moves the evaluator's states on for the moves played, `moves_at_once` at a time. One of
-        `collect_steps`' two parts, with `search_chunk`: its cost is a fixed part, and a part
+        `collect_cycles`' two parts, with `search_chunk`: its cost is a fixed part, and a part
         for each `moves_at_once` moves played."""
         state, (done, action, ended) = jax.vmap(lambda s: self.play_moves(s, params))(
             state
@@ -1122,9 +1145,6 @@ class Trainer:
         )
         return replace(state, eval_state=eval_state)
 
-    # `self` is static, hashing by identity. `state` is donated: it holds the replay buffer, so
-    # self-play updates it in place rather than in a second copy
-    @partial(jax.jit, static_argnums=(0, 4), donate_argnames=("state",))
     def collect_steps(
         self,
         key: jax.Array,
@@ -1132,24 +1152,42 @@ class Trainer:
         params: Any,
         num_steps: int,
     ) -> CollectionState:
-        """Self-play for the compute of `num_steps` moves in every environment: as many cycles
-        as `num_steps` moves' searches take at most (see `Evaluator.search_cycles`).
+        """Self-play for the compute of `num_steps` moves in every environment: `collect_cycles`
+        for as many cycles as `num_steps` moves' searches take at most (see
+        `Evaluator.search_cycles`). With searches that all take the same cycles, from
+        environments that start together, and the default `advance_every`, that's `num_steps`
+        moves in each."""
+        return self.collect_cycles(
+            key, state, params, num_steps * self.evaluator.search_cycles()
+        )
+
+    # `self` is static, hashing by identity. `state` is donated: it holds the replay buffer, so
+    # self-play updates it in place rather than in a second copy
+    @partial(jax.jit, static_argnums=(0, 4), donate_argnames=("state",))
+    def collect_cycles(
+        self,
+        key: jax.Array,
+        state: CollectionState,
+        params: Any,
+        num_cycles: int,
+    ) -> CollectionState:
+        """Self-play for `num_cycles` search cycles in every environment.
 
         Each cycle, every environment runs a cycle of its move's search (`search_chunk`); every
         `advance_every` cycles, those whose search is done play their moves (`advance`, the
-        evaluator's states moved on only for the moves played, `moves_at_once` at a time). With
-        searches that all take the same cycles, from environments that start together, and the
-        default `advance_every`, that's `num_steps` moves in each.
+        evaluator's states moved on only for the moves played, `moves_at_once` at a time). Past
+        the last multiple of `advance_every`, the remaining cycles search without an advance:
+        their searches' moves wait for the next call's first, and the remainder compiles a
+        second chunk of cycles.
 
         Args:
             key: rng, one key per environment
             state: collection state, donated: its arrays are deleted, and can't be used after
                 the call
             params: the network's (parameters, network state) to play with
-            num_steps: number of moves' compute
+            num_cycles: search cycles
         """
         evaluator = self.evaluator
-        num_cycles = num_steps * evaluator.search_cycles()
         if num_cycles == 0:
             return state
         advance_every = (
@@ -1194,7 +1232,7 @@ class Trainer:
         They count as episodes that terminated, in `episode_metrics_fn`'s metrics too.
 
         Args:
-            state: collection state, donated (see `collect_steps`)
+            state: collection state, donated (see `collect_cycles`)
             results: (environments, slots, players) the results, by slot, from
                 `EndgameSolve.solve`
             counts: (environments,) how many of each environment's oldest waiting games to label
@@ -2213,7 +2251,7 @@ class Trainer:
         env_init_key, _ = jax.random.split(key)
         # compiled, so that no two of the state's arrays are one array, as an environment's eager
         # init can return (e.g. its current player, in both the state and the metadata):
-        # `collect_steps` can't be donated the same array twice
+        # `collect_cycles` can't be donated the same array twice
         env_state, metadata = jax.jit(jax.vmap(self.env_init_fn))(
             jax.random.split(env_init_key, self.batch_size)
         )
@@ -2253,7 +2291,7 @@ class Trainer:
         continued from `initial_state`. Each epoch (see `Trainer`):
 
         1. self-play plays with the weight average and its own network state (see
-           `collect_steps`, `average_params`): the initial weights in a new run's first
+           `collect_cycles`, `average_params`): the initial weights in a new run's first
            epoch, then the average the last epoch's training was taken into
         2. with `endgame_solve`, the solves of the positions waiting at the end of the last
            epoch's self-play, which ran on a host thread meanwhile, are waited for and
@@ -2412,11 +2450,11 @@ class Trainer:
                 self.set_activity(f"epoch {cur_epoch}: self-play")
                 before = CollectionStats.of(collection_state)
                 collect_key, key = jax.random.split(key)
-                collection_state = self.collect_steps(
+                collection_state = self.collect_cycles(
                     jax.random.split(collect_key, self.batch_size),
                     collection_state,
                     params,
-                    self.collection_steps_per_epoch,
+                    self.collection_cycles_per_epoch,
                 )
                 # 2. the last epoch's exact solves
                 solve_metrics: dict[str, jax.Array] = {}
