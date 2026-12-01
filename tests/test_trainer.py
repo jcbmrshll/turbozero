@@ -1,11 +1,16 @@
-"""Tests of the Trainer's self-play.
+"""Tests of the Trainer.
 
-Most tests run self-play a cycle at a time in one environment (see `make_collector`), or call
-one Trainer method on small hand-built states. A few compile `collect` on the smallest
-configuration that shows what they test: its cycles, the trees it reads and writes, and the
-donation of its state."""
+Most self-play tests run self-play a cycle at a time in one environment (see
+`make_collector`), or call one Trainer method on small hand-built states, and most training
+loop tests replace self-play and training with fakes that record their calls (see
+`fake_loop`), so that they compile nothing. A few compile the real thing on the smallest
+configuration that shows what they test: self-play's cycles, the trees it reads and writes,
+the donation of its state, and (see `real_norm`) a whole run."""
 
+import ast
+import gc
 import re
+import warnings
 from dataclasses import dataclass, replace
 from functools import partial
 from types import SimpleNamespace
@@ -14,6 +19,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
 from conftest import outer_loop_bodies
 
@@ -21,13 +27,37 @@ from turbozero.evaluators.evaluator import EvalOutput, Evaluator
 from turbozero.evaluators.leaf_eval import make_nn_leaf_eval_fn
 from turbozero.evaluators.mcts.action_selection import PUCTSelector
 from turbozero.evaluators.mcts.mcts import MCTS
-from turbozero.memory.replay_memory import EpisodeReplayBuffer
-from turbozero.training.train import CollectionStats, Trainer
+from turbozero.memory.replay_memory import BaseExperience, EpisodeReplayBuffer
+from turbozero.networks.nn_utils import BATCH_AXIS, apply_nn
+from turbozero.training.loss_fns import alphazero_loss
+from turbozero.training.train import CollectionStats, Trainer, describe_fn
 
 # self-play cycles per epoch: of first-legal play, more than an episode of the test
-# environment's 3 moves, so that the first epoch finishes episodes; whole chunks of the
+# environment's 3 moves, so that the first epoch finishes episodes to train on; whole chunks of the
 # tests' every 1 to 4 cycles between plays
 CYCLES = 12
+
+# a replay buffer capacity no other test's arrays have, so the real run's replay buffer is the
+# live arrays of its shape
+REAL_CAPACITY = 41
+
+
+def training_kwargs(num_actions, network=None):
+    """The Trainer's training arguments for the tests: by default it trains a small MLP.
+    `network` is (network, state)."""
+    nn, nn_state = (
+        network
+        if network is not None
+        else (MLP(2, num_actions, key=jax.random.PRNGKey(0)), None)
+    )
+    return {
+        "train_batch_size": 4,
+        "train_steps_per_epoch": 1,
+        "nn": nn,
+        "nn_state": nn_state,
+        "loss_fn": alphazero_loss,
+        "optimizer": optax.adam(1e-3),
+    }
 
 
 def fixed_length_input(state):
@@ -82,7 +112,7 @@ def make_collector(env, evaluator, max_episode_steps, **trainer_kwargs):
         env_step_fn=env.step_fn,
         env_init_fn=env.init_fn,
         state_to_nn_input_fn=fixed_length_input,
-        **trainer_kwargs,
+        **{**training_kwargs(env.num_actions), **trainer_kwargs},
     )
     return Collector(trainer)
 
@@ -156,10 +186,11 @@ def tiny_mcts(env, num_iterations=2, max_nodes=4, leaf_eval_fn=None, **kwargs):
     )
 
 
-def make_trainer(env, evaluator=None, **kwargs):
+def make_trainer(env, evaluator=None, network=None, **kwargs):
     """A Trainer for `env` that is cheap to compile: by default its self-play plays the first
-    legal move (a `TaggedEvaluator`)."""
+    legal move (a `TaggedEvaluator`) and it trains a small MLP. `network` is (network, state)."""
     kwargs = {
+        **training_kwargs(env.num_actions, network),
         "batch_size": 2,
         "collection_cycles_per_epoch": CYCLES,
         "memory_buffer": EpisodeReplayBuffer(capacity=8),
@@ -330,6 +361,7 @@ def test_self_play_plays_the_random_move_and_stores_the_evaluators_policy(
             env_init_fn=lambda key: ttt.init_fn(0),
             state_to_nn_input_fn=lambda state: state.board,
             random_move_prob=1.0,
+            **training_kwargs(9),
         )
     )
 
@@ -844,7 +876,7 @@ def test_self_play_updates_the_collection_state_in_place(real):
     assert not any(x.is_deleted() for x in jax.tree.leaves(vars(stats)))
 
 
-# training, as on dev@65294ba
+# training
 
 
 class NormMLP(eqx.Module):
@@ -858,7 +890,7 @@ class NormMLP(eqx.Module):
     def __init__(self, in_size: int, num_actions: int, *, key: jax.Array):
         keys = jax.random.split(key, 3)
         self.hidden = eqx.nn.Linear(in_size, 8, key=keys[0])
-        self.norm = batch_norm(8)
+        self.norm = eqx.nn.BatchNorm(8, axis_name=BATCH_AXIS, mode="batch")
         self.policy = eqx.nn.Linear(8, num_actions, key=keys[1])
         self.value = eqx.nn.Linear(8, 1, key=keys[2])
 
@@ -868,42 +900,10 @@ class NormMLP(eqx.Module):
         return (self.policy(h), jnp.tanh(self.value(h))), state
 
 
-def make_trainer(env, ckpt_dir, evaluator=None, network=None, **kwargs):
-    """A Trainer for `env` that is cheap to compile: by default its self-play plays the first legal
-    move (a `TaggedEvaluator`) and it trains a small MLP. `network` is (network, state)."""
-    net, nn_state = (
-        network
-        if network is not None
-        else (MLP(2, env.num_actions, key=jax.random.PRNGKey(0)), None)
-    )
-    kwargs = {
-        "batch_size": 2,
-        "train_batch_size": 4,
-        "collection_steps_per_epoch": STEPS,
-        "train_steps_per_epoch": 1,
-        "memory_buffer": EpisodeReplayBuffer(capacity=8),
-        "optimizer": optax.adam(1e-3),
-        "max_episode_steps": 8,
-        **kwargs,
-    }
-    return Trainer(
-        nn=net,
-        nn_state=nn_state,
-        loss_fn=az_default_loss_fn,
-        evaluator=evaluator if evaluator is not None else TaggedEvaluator(0.0),
-        env_step_fn=env.step_fn,
-        env_init_fn=env.init_fn,
-        state_to_nn_input_fn=env.state_to_nn_input,
-        ckpt_dir=str(ckpt_dir),
-        **kwargs,
-    )
-
-
-def norm_trainer(env, ckpt_dir, **kwargs):
+def norm_trainer(env, **kwargs):
     """A trainer of `NormMLP`, a network with BatchNorm statistics."""
     return make_trainer(
         env,
-        ckpt_dir,
         network=eqx.nn.make_with_state(NormMLP)(
             2, env.num_actions, key=jax.random.PRNGKey(0)
         ),
@@ -924,66 +924,25 @@ def snapshot(tree):
     return jax.tree.map(np.array, tree)
 
 
-class FakeMonitor(Monitor):
-    """Records what the training loop tells its monitor, in host arrays. Starting a run names it
-    (a new name each time) unless it has one already."""
-
-    names = itertools.count()
-
-    def __init__(self, run_id: str | None = None):  # pylint: disable=super-init-not-called
-        self.run_id = run_id
-        self.started, self.totals, self.logged = [], [], []
-        self.activities, self.finished = [], []
-
-    def start(self, config=None, total=None):
-        if self.run_id is None:
-            self.run_id = f"run-{next(self.names)}"
-        self.started.append(config)
-        self.totals.append(total)
-        return self
-
-    def log(self, step, data):
-        self.logged.append(
-            (
-                step,
-                {
-                    k: np.array(v) if isinstance(v, jax.Array) else v
-                    for k, v in data.items()
-                },
+def printed(capsys):
+    """The metrics the training loop printed (see `Trainer.log_metrics`), merged by epoch."""
+    logged = {}
+    for line in capsys.readouterr().out.splitlines():
+        match = re.fullmatch(r"Epoch (\d+): (\{.*\})", line)
+        if match:
+            metrics = ast.literal_eval(match[2])
+            logged.setdefault(int(match[1]), {}).update(
+                {k: float(v) for k, v in metrics.items()}
             )
-        )
-
-    def activity(self, text):
-        self.activities.append(text)
-
-    def finish(self, status="finished"):
-        self.finished.append(status)
-
-    def by_epoch(self):
-        """Everything logged, merged by epoch."""
-        logged = {}
-        for epoch, data in self.logged:
-            logged.setdefault(epoch, {}).update(data)
-        return logged
-
-
-def logged(monitor, name):
-    """The values `name` was logged with, by epoch."""
-    return {
-        epoch: float(metrics[name])
-        for epoch, metrics in monitor.by_epoch().items()
-        if name in metrics
-    }
+    return logged
 
 
 class FakeValidator:
     """Records the weights it scores, and scores them `top1` 1."""
 
-    def __init__(self, name="positions", every=None):
+    def __init__(self, name="positions"):
         self.name = name
         self.calls = []
-        if every is not None:
-            self.every = every
 
     def __call__(self, params):
         self.calls.append(params)
@@ -997,37 +956,36 @@ class FakeValidator:
 def fake_loop(monkeypatch):
     """`fake_loop(trainer)` replaces `trainer`'s self-play and training with fakes that return at
     once, so its training loop compiles nothing. Self-play counts an episode for every environment
-    and the moves it was asked for; training adds 1 to every param, counts a step, and reports a
-    loss of 0. By default the buffer can always train (`can_train`); with `can_train=None`, the
-    trainer's own check stands.
+    and a move for each cycle it was asked for; training adds 1 to every param and reports a loss of 0. By
+    default the buffer can always train (`can_train`); with `can_train=None`, the trainer's own
+    check stands.
 
     Returns the calls, in order, as namespaces: self-play's `kind="collect"`, with `key`, `state`,
-    `params` and `num_steps`; training's `kind="train"`, with `key`, `buffer_state`,
+    `params` and `num_cycles`; training's `kind="train"`, with `key`, `buffer_state`,
     `num_steps`, `train_state`, the train state it got, and `result`, the one it returned.
     """
 
     def install(trainer, can_train=True):
         calls = []
 
-        def collect_steps(key, state, params, num_steps):
+        def collect(key, state, params, num_cycles):
             calls.append(
                 SimpleNamespace(
                     kind="collect",
                     key=key,
                     state=state,
                     params=params,
-                    num_steps=num_steps,
+                    num_cycles=num_cycles,
                 )
             )
             return replace(
-                state, episodes=state.episodes + 1, moves=state.moves + num_steps
+                state, episodes=state.episodes + 1, moves=state.moves + num_cycles
             )
 
         def train_epoch(key, buffer_state, train_state, num_steps):
             result = replace(
                 train_state,
                 params=jax.tree.map(lambda x: x + 1, train_state.params),
-                step=train_state.step + 1,
             )
             calls.append(
                 SimpleNamespace(
@@ -1041,7 +999,7 @@ def fake_loop(monkeypatch):
             )
             return result, {"loss": jnp.array(0.0)}
 
-        monkeypatch.setattr(trainer, "collect_steps", collect_steps)
+        monkeypatch.setattr(trainer, "collect", collect)
         monkeypatch.setattr(trainer, "train_epoch", train_epoch)
         monkeypatch.setattr(
             trainer,
@@ -1062,145 +1020,97 @@ def of_kind(calls, kind):
 
 
 @pytest.mark.parametrize("grad_accum_steps", [0, 3])
-def test_grad_accum_must_divide_the_batch(env, tmp_path, grad_accum_steps):
+def test_grad_accum_must_divide_the_batch(env, grad_accum_steps):
     with pytest.raises(ValueError, match="must be positive and divide"):
-        make_trainer(env, tmp_path, grad_accum_steps=grad_accum_steps)
+        make_trainer(env, grad_accum_steps=grad_accum_steps)
 
 
-def test_config_records_the_loss_validators_and_injected_hyperparameters(env, tmp_path):
+def test_config_records_the_loss_validators_and_settings(env):
     config = make_trainer(
         env,
-        tmp_path,
-        optimizer=optax.inject_hyperparams(optax.adam)(learning_rate=1e-3),
         validators=[FakeValidator()],
-        average_epochs=4,
         grad_accum_steps=2,
+        num_sampling_moves=4,
+        random_move_prob=0.1,
     ).get_config()
 
-    # float32 values, recorded as the decimals they were given as
-    assert config["optimizer"] == {
-        "learning_rate": 1e-3,
-        "b1": 0.9,
-        "b2": 0.999,
-        "eps": 1e-8,
-        "eps_root": 0.0,
-    }
-    assert config["loss_fn"] == {"name": "az_default_loss_fn"}
+    assert config["loss_fn"] == {"name": "alphazero_loss", "value_weight": 0.5}
     assert config["validators"] == [{"name": "positions"}]
-    assert (config["average_epochs"], config["grad_accum_steps"]) == (4.0, 2)
+    assert config["grad_accum_steps"] == 2
     assert (config["nn"], config["max_episode_steps"]) == ("MLP", 8)
-    # nothing to record of an optimizer whose hyperparameters aren't injected
-    assert make_trainer(env, tmp_path).get_config()["optimizer"] is None
+    assert config["memory_buffer_capacity"] == 8
+    assert (config["num_sampling_moves"], config["random_move_prob"]) == (4, 0.1)
 
 
 # the training loop, with fake self-play and training
 
 
-def test_each_epoch_averages_plays_trains_validates_and_saves(env, tmp_path, fake_loop):
-    monitor = FakeMonitor()
+def test_each_epoch_plays_trains_and_validates(env, fake_loop, capsys):
     validator = FakeValidator()
-    trainer = make_trainer(
-        env,
-        tmp_path,
-        validators=[validator],
-        validate_every=2,
-        save_weights_every=2,
-        monitor=monitor,
-    )
+    trainer = make_trainer(env, validators=[validator], validate_every=2)
     calls = fake_loop(trainer)
 
     trainer.train_loop(seed=0, num_epochs=3)
 
     assert [c.kind for c in calls] == ["collect", "train"] * 3
-    assert [c.num_steps for c in calls] == [STEPS, 1] * 3
-    assert monitor.activities == [
-        "epoch 0: self-play",
-        "epoch 0: training",
-        "epoch 0: validation",
-        "epoch 0: saving weights",
-        "epoch 1: self-play",
-        "epoch 1: training",
-        "epoch 2: self-play",
-        "epoch 2: training",
-        "epoch 2: validation",
-        "epoch 2: saving weights",
-    ]
-    # validated every other epoch, logged under the average's name
-    assert logged(monitor, "top1") == {0: 1.0, 2: 1.0}
+    assert [c.num_cycles if c.kind == "collect" else c.num_steps for c in calls] == [
+        CYCLES,
+        1,
+    ] * 3
+    # validated every other epoch, logged by the names the validator returns
+    logged = printed(capsys)
+    assert {e for e, m in logged.items() if "top1" in m} == {0, 2}
     assert len(validator.calls) == 2
-    assert checkpoint_epochs(trainer.weights_dir) == [0, 2]
-    assert trainer.weights_dir == os.path.join(str(tmp_path), "avg1")
-    assert monitor.finished == ["finished"]
 
 
-@pytest.mark.parametrize(
-    "average_epochs, offsets",
-    # with a warmup of 1, a 2-epoch average is the mean of the last 2 epochs' weights (training
-    # adds 1 an epoch); an average over 1 epoch is the network's weights
-    [(2, [0.0, 0.5, 1.25, 2.125]), (1, [0.0, 1.0, 2.0, 3.0])],
-)
-def test_self_play_and_validation_use_the_average(
-    env, tmp_path, fake_loop, average_epochs, offsets
-):
+def test_self_play_and_validation_use_the_networks_weights(env, fake_loop):
     validator = FakeValidator()
-    trainer = make_trainer(
-        env,
-        tmp_path,
-        average_epochs=average_epochs,
-        average_warmup=1,
-        validators=[validator],
-    )
+    trainer = make_trainer(env, validators=[validator])
     calls = fake_loop(trainer)
 
-    output = trainer.train_loop(seed=0, num_epochs=4)
+    _, train_state = trainer.train_loop(seed=0, num_epochs=3)
 
-    initial = trainer.init_train_state().params
-    collects = of_kind(calls, "collect")
-    assert [offset_from(c.params[0], initial) for c in collects] == pytest.approx(
-        offsets
-    )
+    collects, trains = of_kind(calls, "collect"), of_kind(calls, "train")
     # each epoch's validation scores the weights its self-play played
     for c, params in zip(collects, validator.calls, strict=True):
         assert params is c.params
-    if average_epochs == 1:
-        for c, t in zip(collects[1:], of_kind(calls, "train"), strict=False):
-            assert leaves_equal(c.params[0], t.result.params)
-    # the network's own weights trained on, every epoch
-    assert offset_from(output.train_state.params, initial) == pytest.approx(4.0)
-    assert offset_from(output.average, initial) == pytest.approx(offsets[-1])
-    assert output.averaged == 4
+    # each epoch plays the weights the last one trained
+    assert leaves_equal(collects[0].params[0], trainer.init_train_state().params)
+    for c, t in zip(collects[1:], trains, strict=False):
+        assert c.params[0] is t.result.params
+    assert train_state is trains[-1].result
 
 
-def test_an_epoch_whose_buffer_cant_sample_a_batch_doesnt_train(
-    env, tmp_path, fake_loop, capsys
-):
-    trainer = make_trainer(env, tmp_path)
+def test_an_epoch_whose_buffer_cant_sample_a_batch_doesnt_train(env, fake_loop, capsys):
+    trainer = make_trainer(env)
     calls = fake_loop(trainer, can_train=False)
 
-    output = trainer.train_loop(seed=0, num_epochs=2)
+    _, train_state = trainer.train_loop(seed=0, num_epochs=2)
 
     assert [c.kind for c in calls] == ["collect", "collect"]
-    assert leaves_equal(output.train_state, trainer.init_train_state())
+    assert leaves_equal(train_state, trainer.init_train_state())
     assert "epoch 0: the replay buffer can't sample a batch yet" in (
         capsys.readouterr().out
     )
 
 
-def test_epoch_seconds_are_logged_each_epoch(env, tmp_path, fake_loop):
-    monitor = FakeMonitor()
-    trainer = make_trainer(env, tmp_path, monitor=monitor)
+def test_epoch_seconds_are_logged_each_epoch(env, fake_loop, capsys):
+    trainer = make_trainer(env)
     fake_loop(trainer)
 
     trainer.train_loop(seed=0, num_epochs=2)
 
-    seconds = logged(monitor, "epoch_seconds")
+    seconds = {e: m["epoch_seconds"] for e, m in printed(capsys).items()}
     assert set(seconds) == {0, 1} and all(s > 0 for s in seconds.values())
 
 
+# training
+
+
 @pytest.mark.parametrize("num_written, can", [(0, False), (3, False), (4, True)])
-def test_training_needs_a_batch_of_finished_entries(env, tmp_path, num_written, can):
+def test_training_needs_a_batch_of_finished_entries(env, num_written, can):
     # two environments' entries: a batch of 8 needs 4 each
-    trainer = make_trainer(env, tmp_path, train_batch_size=8)
+    trainer = make_trainer(env, train_batch_size=8)
     state = trainer.init_collection_state(jax.random.PRNGKey(0))
 
     assert trainer.can_train(written(state.buffer_state, num_written)) == can
@@ -1208,17 +1118,17 @@ def test_training_needs_a_batch_of_finished_entries(env, tmp_path, num_written, 
 
 @pytest.mark.parametrize("transform_fns, swapped", [([], 0.0), ([swap_actions], 0.5)])
 def test_training_maps_each_sample_through_a_random_transform(
-    env, tmp_path, monkeypatch, transform_fns, swapped
+    env, monkeypatch, transform_fns, swapped
 ):
     def spying_loss_fn(nn, nn_state, experience):
-        loss, (metrics, nn_state) = az_default_loss_fn(nn, nn_state, experience)
+        loss, (metrics, nn_state) = alphazero_loss(nn, nn_state, experience)
         # the samples whose policy target was swapped
         return loss, (
             {**metrics, "swapped": experience.policy_weights[:, 1].mean()},
             nn_state,
         )
 
-    trainer = make_trainer(env, tmp_path, data_transform_fns=transform_fns)
+    trainer = make_trainer(env, data_transform_fns=transform_fns)
     monkeypatch.setattr(trainer, "loss_fn", spying_loss_fn)
     state = trainer.init_collection_state(jax.random.PRNGKey(0))
     # stored with the first action's policy target
@@ -1270,11 +1180,9 @@ def assert_trees_close(a, b, rtol=1e-5, atol=1e-6):
         np.testing.assert_allclose(x, y, rtol=rtol, atol=atol)
 
 
-def test_grad_accum_matches_one_batch_without_batch_norm(env, tmp_path):
+def test_grad_accum_matches_one_batch_without_batch_norm(env):
     def make(**kwargs):
-        return make_trainer(
-            env, tmp_path, train_batch_size=8, optimizer=optax.sgd(0.1), **kwargs
-        )
+        return make_trainer(env, train_batch_size=8, optimizer=optax.sgd(0.1), **kwargs)
 
     whole, whole_metrics = train_steps_on(make(), env)
     accumulated, accumulated_metrics = train_steps_on(make(grad_accum_steps=2), env)
@@ -1292,15 +1200,13 @@ def test_grad_accum_matches_one_batch_without_batch_norm(env, tmp_path):
                 "policy_target_entropy",
                 "policy_kl",
                 "grad_norm",
-                "weight_norm",
-                "update_ratio",
             }
         )
         assert_trees_close(a, w)
 
 
-def test_grad_accum_updates_batch_norm_statistics_once_per_step(env, tmp_path):
-    trainer = norm_trainer(env, tmp_path, train_batch_size=8, grad_accum_steps=2)
+def test_grad_accum_updates_batch_norm_statistics_once_per_step(env):
+    trainer = norm_trainer(env, train_batch_size=8, grad_accum_steps=2)
     ts = trainer.init_train_state()
     batch = random_batch(env, jax.random.PRNGKey(0))
 
@@ -1328,100 +1234,74 @@ def test_grad_accum_updates_batch_norm_statistics_once_per_step(env, tmp_path):
     assert counters and all(np.array_equal(x, old + 1) for x, old in counters)
 
 
-# the weight average
-
-
-# a replay buffer capacity no other test's arrays have, so the real trainer's replay buffer is
-# the live arrays of its shape
-REAL_CAPACITY = 37
+# a real run
 
 
 class SumValidator:
-    """Scores weights by the sum of their first array, so a resumed run's validation can be
-    compared exactly."""
+    """Scores weights by the sum of their first array."""
 
     def __call__(self, params):
-        return {"engine_top1": jnp.sum(jax.tree.leaves(params)[0])}
+        return {"weight_sum": jnp.sum(jax.tree.leaves(params)[0])}
 
     def get_config(self):
         return {"name": "sum"}
 
 
 @pytest.fixture(scope="module")
-def real(env, tmp_path_factory):
-    """A Trainer with AlphaZero self-play, a network with BatchNorm, gradient accumulation, a
-    data transform, a 2-epoch weight average with its own statistics, a validator, and a (fake)
-    monitor. It saves its weights every epoch, and its state after 2 epochs."""
+def real_norm(env):
+    """A Trainer with MCTS self-play on a network with BatchNorm, gradient accumulation, a data
+    transform and a validator."""
     network = eqx.nn.make_with_state(NormMLP)(
         2, env.num_actions, key=jax.random.PRNGKey(0)
     )
-    eval_fn = make_nn_eval_fn(network[0], env.state_to_nn_input)
+    leaf_eval_fn = make_nn_leaf_eval_fn(network[0], fixed_length_input)
+    evaluator = tiny_mcts(env, num_iterations=2, leaf_eval_fn=leaf_eval_fn)
     return make_trainer(
         env,
-        tmp_path_factory.mktemp("real"),
         network=network,
-        evaluator=tiny_mcts(env, num_iterations=2, eval_fn=eval_fn),
-        monitor=FakeMonitor(),
+        evaluator=evaluator,
+        # 4 moves per environment: enough to finish episodes of 3
+        collection_cycles_per_epoch=4 * evaluator.search_cycles(),
         memory_buffer=EpisodeReplayBuffer(capacity=REAL_CAPACITY),
         data_transform_fns=[swap_actions],
         grad_accum_steps=2,
-        average_epochs=2,
-        average_norm_batches=2,
         validators=[SumValidator()],
-        save_weights_every=1,
-        save_state_at=[2],
     )
 
 
-@pytest.fixture(scope="module")
-def real_run(real):
-    """A 4-epoch run of the real trainer: a host copy of its output, what it logged by epoch, its
-    weights and saved states, and the path of the state it saved after epoch 2."""
-    real.monitor = FakeMonitor()
-    output = snapshot(real.train_loop(seed=0, num_epochs=4))
-    return SimpleNamespace(
-        output=output,
-        logged=real.monitor.by_epoch(),
-        weights=checkpoint_epochs(real.weights_dir),
-        states=state_epochs(real.ckpt_dir),
-        path=state_path(real.ckpt_dir, 2),
-    )
+def test_a_real_run_trains_and_reports_its_metrics(real_norm, capsys):
+    collection_state, train_state = real_norm.train_loop(seed=0, num_epochs=2)
 
-
-def test_a_real_run_trains_and_reports_its_metrics(real_run):
-    output = real_run.output
-    assert output.cur_epoch == 4 and int(output.train_state.step) == 4
-    assert output.averaged == 4
-    assert all(np.isfinite(x).all() for x in jax.tree.leaves(output.train_state.params))
-    for epoch in range(4):
-        assert real_run.logged[epoch].keys() == {
+    initial = real_norm.init_train_state()
+    assert not leaves_equal(train_state.params, initial.params)
+    assert not leaves_equal(train_state.nn_state, initial.nn_state)
+    assert all(np.isfinite(x).all() for x in jax.tree.leaves(train_state.params))
+    assert int(collection_state.moves.sum()) == 2 * 4 * real_norm.batch_size
+    logged = printed(capsys)
+    assert set(logged) == {0, 1}
+    for epoch in range(2):
+        assert logged[epoch].keys() == {
             "moves",
             "episodes",
             "buffer_samples",
-            "buffer_distinct_positions",
-            "buffer_distinct_fraction",
             "loss",
             "policy_loss",
             "policy_target_entropy",
             "policy_kl",
             "value_loss",
-            "weight_norm",
-            "update_ratio",
             "grad_norm",
             "grad_norm_max",
             "grad_norm_median",
             "grad_norm_spike",
             "loss_spike",
             "nonfinite_steps",
-            "engine_top1",
+            "weight_sum",
             "epoch_seconds",
         }
-    assert real_run.weights == [0, 1, 2, 3] and real_run.states == [2]
 
 
-def test_train_loop_keeps_one_copy_of_the_replay_buffer(real, tmp_path, monkeypatch):
-    monkeypatch.setattr(real, "ckpt_dir", str(tmp_path))
-    shape = (real.batch_size, REAL_CAPACITY)
+def test_train_loop_keeps_one_copy_of_the_replay_buffer(real_norm, monkeypatch):
+    shape = (real_norm.batch_size, REAL_CAPACITY)
 
     def buffer_bytes(arrays):
         return sum(x.nbytes for x in arrays if x.shape[:2] == shape)
@@ -1429,7 +1309,7 @@ def test_train_loop_keeps_one_copy_of_the_replay_buffer(real, tmp_path, monkeypa
     # (bytes in one replay buffer, bytes in all live ones), as each epoch's training starts:
     # after its self-play metrics
     measured = []
-    train_epoch = real.train_epoch
+    train_epoch = real_norm.train_epoch
 
     def spy_train_epoch(key, buffer_state, *args, **kwargs):
         gc.collect()
@@ -1441,12 +1321,12 @@ def test_train_loop_keeps_one_copy_of_the_replay_buffer(real, tmp_path, monkeypa
         )
         return train_epoch(key, buffer_state, *args, **kwargs)
 
-    monkeypatch.setattr(real, "train_epoch", spy_train_epoch)
+    monkeypatch.setattr(real_norm, "train_epoch", spy_train_epoch)
 
     with warnings.catch_warnings():
         # every donated array is reused
         warnings.filterwarnings("error", message="Some donated buffers were not usable")
-        real.train_loop(seed=0, num_epochs=2)
+        real_norm.train_loop(seed=0, num_epochs=2)
 
     assert len(measured) == 2
     for one, live in measured:
@@ -1456,12 +1336,15 @@ def test_train_loop_keeps_one_copy_of_the_replay_buffer(real, tmp_path, monkeypa
 
 def test_describe_fn():
     def loss(nn, nn_state, experience, scale=1.0, weight=2.0):
-        return az_default_loss_fn(nn, nn_state, experience)
+        return alphazero_loss(nn, nn_state, experience)
 
     assert describe_fn(partial(loss, weight=0.5)) == {
         "name": "loss",
         "scale": 1.0,
         "weight": 0.5,
     }
-    assert describe_fn(az_default_loss_fn) == {"name": "az_default_loss_fn"}
+    assert describe_fn(alphazero_loss) == {
+        "name": "alphazero_loss",
+        "value_weight": 0.5,
+    }
     assert describe_fn(len) == {"name": "len"}

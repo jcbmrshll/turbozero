@@ -22,11 +22,11 @@ from turbozero.pytree_utils import map_where, where_tree
 from turbozero.types import (
     EnvInitFn,
     EnvStepFn,
-    LossFn,
     StateToNNInputFn,
     StepMetadata,
     TrainState,
 )
+
 
 class Validator(Protocol):
     """Scores a network's weights on data training never sees (e.g.
@@ -147,7 +147,7 @@ class Trainer:
         train_batch_size: int,
         train_steps_per_epoch: int,
         nn: eqx.Module,
-        loss_fn: LossFn,
+        loss_fn: Callable,
         optimizer: optax.GradientTransformation,
         num_sampling_moves: int | None = None,
         random_move_prob: float = 0.0,
@@ -179,9 +179,9 @@ class Trainer:
             train_batch_size: samples per training step
             train_steps_per_epoch: training steps each epoch. An epoch whose buffer can't yet
                 sample a batch doesn't train
-            nn: the network (an equinox module, see core.networks.utils.apply_nn); training
+            nn: the network (an equinox module, see `apply_nn`); training
                 starts from its parameters
-            loss_fn: training's loss (see core.training.loss_fns)
+            loss_fn: training's loss (see `alphazero_loss`)
             optimizer: an optax optimizer
             num_sampling_moves: (optional) play the evaluator's move for the
                 first `num_sampling_moves` moves of an episode, then the action
@@ -281,7 +281,6 @@ class Trainer:
             params=params,
             nn_state=self.nn_state,
             opt_state=self.optimizer.init(params),
-            step=jnp.array(0, dtype=jnp.int32),
         )
 
     def get_config(self) -> dict:
@@ -289,8 +288,8 @@ class Trainer:
         return {
             "batch_size": self.batch_size,
             "train_batch_size": self.train_batch_size,
-            "collection_steps_per_epoch": self.collection_steps_per_epoch,
-            "advance_every": self.advance_every,
+            "collection_cycles_per_epoch": self.collection_cycles_per_epoch,
+            "play_every": self.play_every,
             "train_steps_per_epoch": self.train_steps_per_epoch,
             "grad_accum_steps": self.grad_accum_steps,
             "max_episode_steps": self.max_episode_steps,
@@ -300,13 +299,12 @@ class Trainer:
                 for x in jax.tree.leaves(eqx.filter(self.nn, eqx.is_inexact_array))
             ),
             "loss_fn": describe_fn(self.loss_fn),
-            "data_transforms": len(self.transform_fns),
+            "data_transforms": len(self.data_transform_fns),
             "evaluator": self.evaluator.__class__.__name__,
             "evaluator_config": self.evaluator.get_config(),
-            "exploration": self.exploration.get_config()
-            if self.exploration is not None
-            else None,
-            "memory_buffer": self.memory_buffer.get_config(),
+            "num_sampling_moves": self.num_sampling_moves,
+            "random_move_prob": self.random_move_prob,
+            "memory_buffer_capacity": self.memory_buffer.capacity,
             "validators": [v.get_config() for v in self.validators],
             "validate_every": self.validate_every,
         }
@@ -592,7 +590,6 @@ class Trainer:
             params=optax.apply_updates(ts.params, updates),
             nn_state=nn_state,
             opt_state=opt_state,
-            step=ts.step + 1,
         )
         return ts, metrics
 
@@ -662,7 +659,7 @@ class Trainer:
                 mask.shape,
             )
             batch = jax.tree.map(lambda x: x[indices], buffer_state.buffer)
-            batch = transform_randomly(transform_key, batch, self.transform_fns)
+            batch = transform_randomly(transform_key, batch, self.data_transform_fns)
             ts, metrics = self.train_step(ts, batch)
             return (key, ts), metrics
 
@@ -684,11 +681,7 @@ class Trainer:
 
     def log_metrics(self, metrics: dict, epoch: int):
         """Logs metrics to the console."""
-        metrics_str = {
-            k: f"{number:.4f}"
-            for k, v in metrics.items()
-            if (number := to_number(v)) is not None
-        }
+        metrics_str = {k: f"{float(v):.4f}" for k, v in metrics.items()}
         print(f"Epoch {epoch}: {metrics_str}")
 
     def init_collection_state(self, key: jax.Array) -> CollectionState:
@@ -745,7 +738,7 @@ class Trainer:
     ) -> tuple[CollectionState, TrainState]:
         """Runs the training loop for `num_epochs` epochs. Each epoch (see `Trainer`):
 
-        1. self-play plays with the network (see `collect_steps`)
+        1. self-play plays with the network (see `collect`)
         2. self-play's metrics are logged (see `collection_metrics`)
         3. the network trains `train_steps_per_epoch` steps, if the buffer can sample a batch,
            and their metrics are logged
@@ -782,11 +775,11 @@ class Trainer:
             # 1. self-play
             before = CollectionStats.of(collection_state)
             collect_key, key = jax.random.split(key)
-            collection_state = self.collect_steps(
+            collection_state = self.collect(
                 jax.random.split(collect_key, self.batch_size),
                 collection_state,
                 params,
-                self.collection_steps_per_epoch,
+                self.collection_cycles_per_epoch,
             )
             # 2. self-play's metrics
             self.log_metrics(
