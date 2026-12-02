@@ -72,12 +72,16 @@ class PolicyTarget:
 
 
 class VisitCounts(PolicyTarget):
-    """The root's visit distribution, as in AlphaZero; uniform if its children have none."""
+    """The root's visit distribution, as in AlphaZero. If its children have none (a search of no
+    simulations), the network's policy at the root, which gives illegal actions nothing: mass on an
+    illegal action would meet the loss's masked logit and make the loss infinite."""
 
     def __call__(self, tree: MCTSTree, discount: float) -> jax.Array:
         n = tree.get_child_data("n", tree.ROOT_INDEX)
         total = n.sum(axis=-1)
-        return jnp.where(total > 0, n / jnp.maximum(total, 1), 1 / n.shape[-1])
+        return jnp.where(
+            total > 0, n / jnp.maximum(total, 1), jax.nn.softmax(tree.root_logits)
+        )
 
 
 class CompletedQ(PolicyTarget):

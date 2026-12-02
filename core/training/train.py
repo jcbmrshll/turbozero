@@ -167,6 +167,14 @@ def average_share(averaged: int, horizon: float, warmup: float) -> float:
     return 1.0 / min(horizon, 1.0 + averaged / warmup)
 
 
+def _same_weights(a: Any, b: Any) -> bool:
+    """Whether two weight pytrees of one structure are exactly equal, on the host."""
+    return all(
+        bool(jnp.array_equal(x, y))
+        for x, y in zip(jax.tree.leaves(a), jax.tree.leaves(b), strict=True)
+    )
+
+
 @jax.jit
 def _move_average(average: Any, params: Any, share: jax.Array) -> Any:
     """`average` moved toward `params` by `share` (with a share of 1, exactly the params), then
@@ -733,10 +741,11 @@ class Trainer:
         self.exploration = exploration
         self.endgame_solve = endgame_solve
         self.episode_metrics_fn = episode_metrics_fn
+        transform_fns = tuple(self.transform_fns)
+        # over the positions training can sample: not the held-out games
         self.count_distinct_observations = jax.jit(
-            partial(
-                self.memory_buffer.count_distinct_observations,
-                transform_fns=tuple(self.transform_fns),
+            lambda buffer_state: self.memory_buffer.count_distinct_observations(
+                buffer_state, transform_fns, self.training_mask(buffer_state)
             )
         )
         # weight average
@@ -2348,9 +2357,9 @@ class Trainer:
         long_params: Any | None,
         avg_out: dict[str, jax.Array] | None,
     ) -> dict[str, Any]:
-        """Scores the raw weights and (if configured) the shadow longer weight average against
-        `average` on `average_probe_validator`, logging their headline metrics and signed
-        differences relative to `average`:
+        """Scores the raw weights and (if configured, once its weights differ from `average`'s)
+        the shadow longer weight average against `average` on `average_probe_validator`, logging
+        their headline metrics and signed differences relative to `average`:
         - `raw_<k>`, `raw_minus_avg_<metric>` (raw - avg: how much SGD jitter `avg` cancels)
         - `long_avg_<k>`, `long_minus_avg_<metric>` (long_avg - avg: negative MSE / positive
           top1 means a longer average still beats `avg`, indicating optimizer noise; opposite
@@ -2496,7 +2505,14 @@ class Trainer:
                     and cur_epoch % self.average_probe_every == 0
                 )
                 long_params = None
-                if probe_due and long_average is not None:
+                # until the long average's share first differs from the average's (with
+                # average_warmup 10, horizons 4 and 16: its first 31 epochs) its weights are the
+                # average's, and the probe would only score their network states' noise
+                if (
+                    probe_due
+                    and long_average is not None
+                    and not _same_weights(long_average, average)
+                ):
                     long_params = self.average_params(
                         key,
                         collection_state.buffer_state,

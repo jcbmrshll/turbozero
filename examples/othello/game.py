@@ -106,9 +106,10 @@ def position_states(observations: np.ndarray, legal: np.ndarray):
 
 # the groups of stored positions the training loop's self-play data metrics also report on
 # (see `Trainer`'s `position_groups`), by empty squares: an XOT opening has 52 (a standard
-# start 60), the exact solver labels positions with 20 or fewer; and by the side to move, from
-# the discs' parity (Black moves at an even count, but for passes), which is all the network
-# sees of it
+# start 60), the exact solver labels positions with 20 or fewer; and by the parity of the empty
+# squares, which is all the network sees of the side to move: even is Black's and odd White's,
+# swapped after an odd number of passes (so "black" and "white" mislabel only positions after a
+# pass, nearly all in the endgame)
 DATA_PHASES = {
     "opening": (40, 60),
     "midgame": (30, 39),
@@ -123,7 +124,9 @@ def empties(experience: BaseExperience) -> jax.Array:
 
 
 def make_position_groups() -> dict:
-    """Othello's `position_groups`: `DATA_PHASES`, then "black" and "white" to move."""
+    """Othello's `position_groups`: `DATA_PHASES`, then "black" and "white", the positions with
+    an even and an odd number of empty squares: the side to move unless the game has had an odd
+    number of passes."""
 
     def phase(low: int, high: int):
         return lambda e: (empties(e) >= low) & (empties(e) <= high)

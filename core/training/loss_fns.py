@@ -60,14 +60,18 @@ def az_default_loss_fn(
         jnp.arange(experience.reward.shape[0]), current_player
     ]
     # compute MSE value loss
-    value_loss = optax.l2_loss(pred_value.squeeze(), target_value).mean()
+    value_loss = optax.l2_loss(pred_value.squeeze(-1), target_value).mean()
 
     # the policy loss is the targets' entropy, which no network can lower, plus the KL divergence
     # from the targets to the network's policy: of the two, only the KL says how well the network
     # fits its targets whatever they are (a search that changes them changes the entropy)
     targets = experience.policy_weights
     target_entropy = (
-        -jnp.where(targets > 0, targets * jnp.log(targets), 0.0).sum(-1).mean()
+        -jnp.where(
+            targets > 0, targets * jnp.log(jnp.where(targets > 0, targets, 1.0)), 0.0
+        )
+        .sum(-1)
+        .mean()
     )
 
     # total loss (value_loss is 0.5 * MSE, so 2 * value_weight weights MSE by value_weight)

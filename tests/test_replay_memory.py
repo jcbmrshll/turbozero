@@ -205,6 +205,16 @@ def test_count_distinct_observations_counts_only_sampleable_experiences():
     assert (distinct, total) == (3, 5)
 
 
+def test_count_distinct_observations_counts_only_masked_experiences():
+    buffer = EpisodeReplayBuffer(capacity=8)
+    state = add(buffer, init_single(buffer), [1, 2, 1, 3, 2])
+    state = buffer.assign_rewards(state, jnp.array([1.0, -1.0]))
+    # the first three: 1, 2, 1
+    mask = buffer.sample_mask(state) & (jnp.arange(8) < 3)
+
+    assert buffer.count_distinct_observations(state, mask=mask) == (2, 3)
+
+
 def test_count_distinct_observations_across_batch_dimensions():
     buffer = EpisodeReplayBuffer(capacity=4)
     template = experience(0)
