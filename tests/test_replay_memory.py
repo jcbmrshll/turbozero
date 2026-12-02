@@ -251,6 +251,103 @@ def test_count_distinct_observations_up_to_transforms():
     assert (distinct, total) == (4, 7)
 
 
+def board_experience(board):
+    """An experience whose observation is a 3x3 board."""
+    return replace(experience(0), observation_nn=jnp.asarray(board, jnp.int32))
+
+
+def board_symmetry(k, flip):
+    """One of a square board's symmetries: rotated k quarter turns, after a transpose if `flip`."""
+
+    def transform_fn(e):
+        board = e.observation_nn.T if flip else e.observation_nn
+        return replace(e, observation_nn=jnp.rot90(board, k))
+
+    return transform_fn
+
+
+# the square's symmetries besides the identity
+BOARD_SYMMETRIES = tuple(
+    board_symmetry(k, flip) for flip in (False, True) for k in range(4)
+)[1:]
+
+
+def random_board_state(buffer, capacity, envs, steps, seed):
+    """A buffer state of `envs` environments of `capacity` after `steps` moves of random 3x3
+    boards of 0s and 1s, ending episodes and truncating them at random, so that buffers wrap
+    around, observations repeat and some entries are of episodes in progress."""
+    rng = np.random.default_rng(seed)
+    state = EpisodeReplayBuffer(capacity).init(envs, board_experience(np.zeros((3, 3))))
+    add = jax.jit(jax.vmap(buffer.add_experience))
+    end = jax.jit(jax.vmap(buffer.assign_rewards))
+    truncate = jax.jit(jax.vmap(buffer.truncate))
+
+    def where(which, a, b):
+        return jax.tree.map(
+            lambda x, y: jnp.where(which.reshape(-1, *[1] * (x.ndim - 1)), x, y), a, b
+        )
+
+    for _ in range(steps):
+        boards = rng.integers(0, 2, (envs, 3, 3))
+        state = add(state, jax.vmap(board_experience)(boards))
+        r = rng.random(envs)
+        state = where(r < 0.15, end(state, jnp.ones((envs, 2))), state)
+        state = where((r >= 0.15) & (r < 0.2), truncate(state), state)
+    return state
+
+
+def distinct_boards(buffer, state, transform_fns):
+    """`count_distinct_observations` by brute force: the sampleable boards, each as the least
+    of its images."""
+    mask = np.asarray(buffer.sample_mask(state)).reshape(-1)
+    boards = np.asarray(state.buffer.observation_nn).reshape(-1, 3, 3)[mask]
+
+    def canonical(board):
+        e = board_experience(board)
+        images = [board] + [np.asarray(fn(e).observation_nn) for fn in transform_fns]
+        return min(tuple(image.reshape(-1).tolist()) for image in images)
+
+    return len({canonical(b) for b in boards}), int(mask.sum())
+
+
+@pytest.mark.parametrize("transform_fns", [(), BOARD_SYMMETRIES])
+@pytest.mark.parametrize("window", [None, 1, 5, 12])
+@pytest.mark.parametrize("batch_shape", [(6,), (2, 3)])
+def test_count_distinct_observations_counts_the_sampleable_boards_up_to_symmetry(
+    transform_fns, window, batch_shape
+):
+    buffer = EpisodeReplayBuffer(capacity=12, window=window)
+    state = random_board_state(buffer, 12, 6, 40, seed=window or 0)
+    expected = distinct_boards(buffer, state, transform_fns)
+    state = jax.tree.map(lambda x: x.reshape(*batch_shape, *x.shape[1:]), state)
+
+    count = jax.jit(
+        lambda s: buffer.count_distinct_observations(s, transform_fns=transform_fns)
+    )(state)
+
+    assert tuple(int(c) for c in count) == expected
+
+
+@pytest.mark.parametrize("state_capacity", [12, 4])
+@pytest.mark.parametrize("transform_fns", [(), BOARD_SYMMETRIES])
+def test_a_windows_distinct_observations_are_those_of_its_entries_in_the_whole_buffer(
+    state_capacity, transform_fns
+):
+    # with the window under the state's capacity, only its entries are hashed; at or over it, all
+    windowed = EpisodeReplayBuffer(capacity=12, window=5)
+    state = random_board_state(windowed, state_capacity, 6, 40, seed=1)
+    only_window = replace(state, populated=windowed.sample_mask(state))
+
+    def count(buffer, s):
+        return jax.jit(
+            lambda s: buffer.count_distinct_observations(s, transform_fns=transform_fns)
+        )(s)
+
+    np.testing.assert_array_equal(
+        count(windowed, state), count(EpisodeReplayBuffer(12), only_window)
+    )
+
+
 def shift(k):
     """A data transform that adds 10**6 * k to the observation, to show which was drawn, and
     rolls the policy's actions k places."""
