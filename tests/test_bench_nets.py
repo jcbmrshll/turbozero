@@ -25,11 +25,13 @@ def test_accumulated_training_step_is_the_whole_batchs():
         )[0]
         for n in (1, 2)
     ]
+    # up to rounding, which Adam's first step magnifies where a gradient is near its epsilon: it
+    # divides each by its own size. A wrong update would be off by about the learning rate, 1e-3
     for other in updated[1:]:
         for a, b in zip(
             jax.tree.leaves(updated[0]), jax.tree.leaves(other), strict=True
         ):
-            np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
     # and it trains: the parameters moved
     moved = [
         bool(jnp.any(a != b))
