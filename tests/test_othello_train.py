@@ -570,7 +570,13 @@ def test_bad_solve_empties_is_refused(monkeypatch, value):
 
 @pytest.mark.parametrize(
     "value, depths",
-    [("end", (0, 0)), ("0", (0, 0)), ("20", (20, 20)), ("12:6", (12, 6))],
+    [
+        ("end", (0, 0)),
+        ("0", (0, 0)),
+        ("20", (20, 20)),
+        ("12:6", (12, 6)),
+        ("12:0", (12, 0)),
+    ],
 )
 def test_stop_empties_are_high_and_low(monkeypatch, value, depths):
     with pytest.raises(BuiltTrainer) as built:
@@ -578,7 +584,9 @@ def test_stop_empties_are_high_and_low(monkeypatch, value, depths):
     assert built.value.kwargs["endgame_solve"].stop_depths == depths
 
 
-@pytest.mark.parametrize("value", ["-1", "6:12", "12:-1", "60", "forever", "1.5"])
+@pytest.mark.parametrize(
+    "value", ["-1", "6:12", "12:-1", "12:", ":6", "60", "forever", "1.5"]
+)
 def test_bad_stop_empties_are_refused(monkeypatch, value):
     with pytest.raises(SystemExit):
         run_main(monkeypatch, "--solve-stop-empties", value)

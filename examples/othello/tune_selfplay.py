@@ -44,12 +44,13 @@ temporaries, from their compiled programs.
 
 A trained network's trees are deeper than a new one's, which changes a cycle's time: pass the
 run's --ckpt. Every program compiles (in threads) before any timing, since compiles beside it
-slowed self-play's loop by up to 40%; the persistent compilation cache (--compile-cache) makes
-later calls faster. On an RTX 5080 with scan 9x64 at 512 sims (playout cap 0.25:128), timing
-traversal steps 4, 8 and 16 at 1024-4096 environments, a call took 67 s with the cache warm and
-89 s cold. Timing one traversal steps count at 64 and 128 sims, its predictions came within 3% of
-`bench_selfplay.py`'s measurements at 1024-4096 environments and two advance_every each. Counts
-within 2% of the best are listed beside it: repeated calls differed by about 1%.
+slowed self-play's loop by up to 40%; the persistent compilation cache (--compile-cache, here
+~/.cache/turbozero/jax-tune by default, apart from runs') makes later calls faster. On an RTX
+5080 with scan 9x64 at 512 sims (playout cap 0.25:128), timing traversal steps 4, 8 and 16 at
+1024-4096 environments, a call took 67 s with the cache warm and 89 s cold. Timing one traversal
+steps count at 64 and 128 sims, its predictions came within 3% of `bench_selfplay.py`'s
+measurements at 1024-4096 environments and two advance_every each. Counts within 2% of the best
+are listed beside it: repeated calls differed by about 1%.
 """
 
 import argparse
@@ -76,6 +77,7 @@ from train import (
     make_evaluator,
     make_parser,
     make_trainer,
+    use_compile_cache,
 )
 
 from core.evaluators.mcts.mcts import MCTS
@@ -518,6 +520,9 @@ def held_epoch(args: argparse.Namespace, envs: int, advance_every: int) -> str:
     return text
 
 
+TUNE_COMPILE_CACHE = Path.home() / ".cache" / "turbozero" / "jax-tune"
+
+
 def add_tuner_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("tuning")
     group.add_argument(
@@ -567,11 +572,8 @@ def add_tuner_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument(
         "--repeats", type=int, default=2, help="timed calls of each kind at each count"
     )
-    group.add_argument(
-        "--compile-cache",
-        default=str(Path.home() / ".cache" / "turbozero" / "jax-tune"),
-        help="persistent compilation cache directory ('' for none)",
-    )
+    # train.py's --compile-cache, kept apart from runs' cache by default
+    parser.set_defaults(compile_cache=str(TUNE_COMPILE_CACHE))
 
 
 def buffer_at(args: argparse.Namespace, envs: int) -> int:
@@ -586,9 +588,7 @@ def main():
     parser = make_parser()
     add_tuner_args(parser)
     args = parser.parse_args()
-    if args.compile_cache:
-        jax.config.update("jax_compilation_cache_dir", args.compile_cache)
-        jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.5)
+    use_compile_cache(args.compile_cache)
     # the tuner picks --advance-every; any value works for the shapes, the solve slots aside.
     # The run's --selfplay-cycles needn't be a multiple of the --advance-every it replaces:
     # `held_epoch` rounds it to one of the pick

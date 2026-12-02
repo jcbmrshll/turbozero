@@ -29,7 +29,7 @@
   "episodes": {"description": "Self-play games that ended this epoch."},
   "buffer_samples": {"description": "Experiences in the replay buffer that training can sample."},
   "buffer_distinct_positions": {"description": "Distinct observations among the replay buffer's experiences, those a data transform maps to one another (e.g. a board and its rotations) counting as one."},
-  "solve_positions": {"description": "With exact endgame labels, every position solved this epoch: games' solve points, and with --solve-play-past each position stored past one."},
+  "solve_positions": {"description": "With exact endgame labels, every position solved this epoch: games' solve points, and past them, as games play on to --solve-stop-empties, each stored position with --solve-past-labels exact or each game's stop with outcome."},
   "solve_games": {"description": "With exact endgame labels (--solve-empties), the games labelled this epoch with the result at their solve points, those that reached them the epoch before (they count in episodes now)."},
   "solve_missed": {"description": "With exact endgame labels, solves that found every slot for waiting solves full (a game at its solve point then plays to the end unsolved; one past it ends, its position dropped): should be 0.", "better": "lower"},
   "solve_draw": {"description": "With exact endgame labels, the fraction of the games labelled this epoch that are draws under perfect play from where they stopped."},

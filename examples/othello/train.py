@@ -124,8 +124,8 @@ def stop_empties(text: str) -> tuple[int, int]:
     """Parses --solve-stop-empties: HIGH:LOW empty squares with HIGH >= LOW >= 0, N (N:N), or
     "end" (0:0)."""
     try:
-        high, _, low = ("0" if text == "end" else text).partition(":")
-        depths = (int(high), int(low or high))
+        high, sep, low = ("0" if text == "end" else text).partition(":")
+        depths = (int(high), int(low if sep else high))
     except ValueError:
         depths = (-1, -1)
     if not 0 <= depths[1] <= depths[0] < 60:

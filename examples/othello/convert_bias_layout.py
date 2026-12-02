@@ -287,10 +287,10 @@ def convert_state(src: str, dst: str, net: str | None) -> None:
             ]
             for i, x in enumerate(leaves.values()):
                 write(f"{part}.{i}", x)
+        # written compressed whatever the source's entries were (format 3's are plain .npy)
+        rewritten = ["meta", *(p for p in NETWORK_PARTS if p in meta["leaves"])]
         for info in saved.zip.infolist():
-            if info.filename == "meta.npy.zst" or info.filename.split(".")[0] in [
-                p for p in NETWORK_PARTS if p in meta["leaves"]
-            ]:
+            if info.filename.split(".")[0] in rewritten:
                 continue
             with (
                 saved.zip.open(info) as entry,
