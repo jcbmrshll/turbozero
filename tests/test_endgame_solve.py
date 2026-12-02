@@ -4,7 +4,6 @@ collection and labelling.
 Uses `make_fixed_length_env` (see conftest), whose games end after exactly `length` moves, and a
 fake solver: the player to move at the stopped position wins."""
 
-import math
 from dataclasses import replace
 
 import jax
@@ -17,6 +16,12 @@ from core.training.endgame_solve import EndgameSolve
 LENGTH = 6
 # games stop before their 4th move: 4 positions stored, the stopped one included
 STOP = 3
+# a position's depth: TOP at a game's start, falling a step a move
+TOP = 8
+SOLVE = TOP - STOP
+# stop depths: at the solve point, or at the game's end
+AT_SOLVE = (SOLVE, SOLVE)
+END = (0, 0)
 
 
 def mover_wins(positions):
@@ -27,16 +32,29 @@ def mover_wins(positions):
     return results
 
 
+def by_step(positions):
+    """A fake solver whose result says which position was solved: step / 16 for player 0."""
+    step = np.asarray(positions.step, dtype=np.float32) / 16
+    return np.stack([step, -step], axis=-1)
+
+
 def endgame_solve(
-    slots=4, play_past=0.0, balance_parity=False, solve_past=True, solve_fn=mover_wins
+    slots=4,
+    stop=AT_SOLVE,
+    balance_parity=False,
+    past_labels="exact",
+    solve_fn=mover_wins,
+    top=TOP,
+    solve_depth=SOLVE,
 ):
     return EndgameSolve(
-        stop_fn=lambda state: state.step >= STOP,
+        depth_fn=lambda state: top - state.step,
+        solve_depth=solve_depth,
         solve_fn=solve_fn,
         slots=slots,
-        play_past=play_past,
+        stop_depths=stop,
         balance_parity=balance_parity,
-        solve_past=solve_past,
+        past_labels=past_labels,
     )
 
 
@@ -198,17 +216,11 @@ def test_a_resized_buffer_keeps_its_waiting_games(
     np.testing.assert_array_equal(state.episodes, [2])
 
 
-# past the solve point: never ending early, a game plays to its end
-FOREVER = math.inf
-
-
 def test_past_the_solve_point_each_stored_position_is_solved_on_its_own(
     fixed_length_env, make_collector, scripted, tmp_path
 ):
     env = fixed_length_env(length=LENGTH, rewards=(1.0, -1.0))
-    collect = collector(
-        make_collector, env, scripted, tmp_path, slots=8, play_past=FOREVER
-    )
+    collect = collector(make_collector, env, scripted, tmp_path, slots=8, stop=END)
 
     state = collect(LENGTH)
 
@@ -239,9 +251,7 @@ def test_a_solve_past_the_solve_point_finding_no_slot_ends_the_game(
     fixed_length_env, make_collector, scripted, tmp_path
 ):
     env = fixed_length_env(length=LENGTH)
-    collect = collector(
-        make_collector, env, scripted, tmp_path, slots=1, play_past=FOREVER
-    )
+    collect = collector(make_collector, env, scripted, tmp_path, slots=1, stop=END)
 
     state = collect(STOP + 2)
 
@@ -255,191 +265,309 @@ def test_a_solve_past_the_solve_point_finding_no_slot_ends_the_game(
     np.testing.assert_array_equal(sampleable(state), np.arange(STOP + 1))
 
 
-@pytest.mark.parametrize("play_past", [0.0, 3.0, FOREVER])
-def test_past_the_solve_point_a_game_ends_before_each_move_at_one_over_one_plus_the_mean(
-    fixed_length_env, play_past
-):
-    env = fixed_length_env(length=LENGTH)
-    solve = endgame_solve(play_past=play_past)
+def at_step(env, step):
     position, _ = env.init_fn(jax.random.PRNGKey(0))
-    position = jax.tree.map(lambda x: x + STOP, position)
-    past = replace(solve.init(position, 16), past=jnp.array(True))
-    keys = jax.random.split(jax.random.PRNGKey(1), 4000)
+    return jax.tree.map(lambda x: x + step, position)
 
-    moves = jax.vmap(
-        lambda k: solve.move(k, past, position, jnp.array(True), jnp.array(False))
+
+def moves_at(solve, pending, position, stored=True, n=4000):
+    keys = jax.random.split(jax.random.PRNGKey(1), n)
+    return jax.vmap(
+        lambda k: solve.move(k, pending, position, jnp.array(True), jnp.array(stored))
     )(keys)
 
-    assert abs(float(moves.end.mean()) - 1 / (1 + play_past)) < 0.03
-    # a position past the solve point that isn't stored needs no solve
-    assert not moves.solve.any()
+
+@pytest.mark.parametrize(
+    "stop, depths",
+    [((12, 6), range(7, 13)), ((12, 0), range(1, 13)), ((5, 5), [5]), ((0, 0), [0])],
+)
+def test_stop_depths_are_uniform_from_low_plus_one_to_high(stop, depths):
+    solve = endgame_solve(stop=stop)
+    keys = jax.random.split(jax.random.PRNGKey(0), 12000)
+
+    drawn = np.asarray(jax.vmap(solve.draw_stop_depth)(keys))
+
+    assert set(drawn) == set(depths)
+    counts = np.bincount(drawn, minlength=max(depths) + 1)[list(depths)]
+    assert np.all(np.abs(counts / len(drawn) - 1 / len(depths)) < 0.02)
+    if len(depths) % 2 == 0:
+        # as many stops at even depths as at odd ones
+        assert abs(float((drawn % 2).mean()) - 0.5) < 0.02
+
+
+def test_past_the_solve_point_a_game_stops_at_its_stop_depth(fixed_length_env):
+    env = fixed_length_env(length=LENGTH)
+    solve = endgame_solve(stop=(SOLVE - 1, SOLVE - 3))
+    past = replace(solve.init(at_step(env, 0), 16), past=jnp.array(True))
+
+    for stop_depth in (SOLVE - 2, SOLVE - 1):
+        game = replace(past, stop_depth=jnp.array(stop_depth))
+        for step in range(STOP + 1, TOP):
+            moves = moves_at(solve, game, at_step(env, step), n=4)
+            assert bool(moves.end.all()) is (TOP - step <= stop_depth)
+            np.testing.assert_array_equal(moves.stop_depth, stop_depth)
+
+
+def test_reaching_the_solve_point_draws_the_stop_depth(fixed_length_env):
+    env = fixed_length_env(length=LENGTH)
+    solve = endgame_solve(stop=(SOLVE, SOLVE - 2))
+    fresh = solve.init(at_step(env, 0), 16)
+
+    moves = moves_at(solve, fresh, at_step(env, STOP))
+
+    assert set(np.asarray(moves.stop_depth)) == {SOLVE - 1, SOLVE}
+    # a game stops at its solve point if its stop depth is the solve point's
+    np.testing.assert_array_equal(moves.end, moves.stop_depth == SOLVE)
+    assert moves.first.all()
 
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"slots": 0}, {"play_past": -1.0}, {"play_past": 2.0, "solve_past": False}],
+    [
+        {"slots": 0},
+        {"stop": (2, 3)},
+        {"stop": (3, -1)},
+        {"past_labels": "played"},
+    ],
 )
 def test_settings_out_of_range_are_rejected(kwargs):
     with pytest.raises(ValueError):
         endgame_solve(**kwargs)
 
 
-def test_a_game_played_to_its_end_says_so_in_the_config():
-    cfg_end = endgame_solve(
-        play_past=FOREVER, balance_parity=True, solve_past=False
+def test_the_config_says_where_games_stop_and_how_they_are_labelled():
+    config = endgame_solve(
+        stop=(12, 6), balance_parity=True, past_labels="outcome"
     ).get_config()
-    assert cfg_end["play_past"] == "end"
-    assert cfg_end["balance_parity"] is True
-    assert cfg_end["solve_past"] is False
-    cfg_fin = endgame_solve(play_past=2.0).get_config()
-    assert cfg_fin["play_past"] == 2.0
-    assert cfg_fin["balance_parity"] is False
-    assert cfg_fin["solve_past"] is True
+    assert config == {
+        "slots": 4,
+        "solve_depth": SOLVE,
+        "stop_depths": [12, 6],
+        "balance_parity": True,
+        "past_labels": "outcome",
+    }
 
 
-@pytest.mark.parametrize("play_past", [0.0, FOREVER])
-def test_balance_parity_defers_half_of_solve_points_by_one_move(
-    fixed_length_env, play_past
+@pytest.mark.parametrize("stop", [AT_SOLVE, END])
+@pytest.mark.parametrize("past_labels", ["exact", "outcome"])
+def test_balance_parity_moves_half_of_solve_points_to_the_next_position(
+    fixed_length_env, stop, past_labels
 ):
     env = fixed_length_env(length=LENGTH)
-    solve = endgame_solve(play_past=play_past, balance_parity=True)
-    position, _ = env.init_fn(jax.random.PRNGKey(0))
-    at_stop = jax.tree.map(lambda x: x + STOP, position)
-    fresh = solve.init(position, 16)
-    keys = jax.random.split(jax.random.PRNGKey(0), 4000)
+    solve = endgame_solve(stop=stop, balance_parity=True, past_labels=past_labels)
+    fresh = solve.init(at_step(env, 0), 16)
 
-    moves = jax.vmap(
-        lambda k: solve.move(k, fresh, at_stop, jnp.array(True), jnp.array(True))
-    )(keys)
+    moves = moves_at(solve, fresh, at_step(env, STOP))
 
-    # half defer (no solve, no end), half solve immediately
     assert abs(float(moves.defer.mean()) - 0.5) < 0.03
-    assert np.array_equal(np.asarray(moves.solve), np.asarray(~moves.defer))
-    assert np.array_equal(np.asarray(moves.whole), np.asarray(~moves.defer))
-    if play_past == 0.0:
-        assert np.array_equal(np.asarray(moves.end), np.asarray(~moves.defer))
+    assert moves.first.all()
+    defer = np.asarray(moves.defer)
+    # a deferred solve point is a solve of its own, and the game never stops before it
+    assert moves.split[defer].all()
+    assert not moves.end[defer].any()
+    # the position reaching the solve depth is solved on its own with exact labels
+    np.testing.assert_array_equal(moves.solve[defer], past_labels == "exact")
+    if stop == AT_SOLVE:
+        # undeferred, the solve point is the position's own solve, and the game stops
+        assert not moves.split[~defer].any()
+        assert moves.solve[~defer].all() and moves.end[~defer].all()
+
+
+def test_two_solves_at_once_need_two_slots(fixed_length_env):
+    env = fixed_length_env(length=LENGTH)
+    solve = endgame_solve(slots=4, balance_parity=True)
+    one_left = replace(
+        solve.init(at_step(env, 0), 16), added=jnp.array(3, dtype=jnp.int32)
+    )
+
+    moves = moves_at(solve, one_left, at_step(env, STOP))
+    defer = np.asarray(moves.defer)
+
+    # the solve point takes the last slot; a position needing its own solve too is dropped,
+    # and the game ends there
+    assert moves.first.all() and defer.any() and (~defer).any()
+    assert not moves.solve[defer].any()
+    assert moves.drop[defer].all() and moves.end[defer].all()
+    np.testing.assert_array_equal(moves.missed, defer.astype(int))
+
+
+def collect_and_label(collect, cycles):
+    """Self-play of `cycles` cycles, each followed by solving and labelling what waits; yields
+    each cycle's state."""
+    trainer = collect.trainer
+    state = trainer.init_collection_state(jax.random.PRNGKey(0))
+    for i in range(cycles):
+        state = collect.step(jax.random.split(jax.random.PRNGKey(i), 1), state)
+        state = solve_and_label(trainer, state)
+        yield state
+
+
+def labelled_entries(state):
+    """The sampleable entries' steps and player 0's labels."""
+    entries = sampleable(state)
+    buffer = state.buffer_state.buffer
+    steps = np.rint(np.asarray(buffer.observation_nn[0, entries, 0])).astype(int)
+    return steps, np.asarray(buffer.reward[0, entries, 0])
+
+
+# a longer game for stops past the solve point: it ends at depth 0
+LONG = TOP
+
+
+@pytest.mark.parametrize("balance_parity", [False, True])
+def test_exact_labels_give_every_position_from_the_solve_depth_its_own_result(
+    fixed_length_env, make_collector, scripted, tmp_path, balance_parity
+):
+    env = fixed_length_env(length=LONG, rewards=(1.0, -1.0))
+    collect = collector(
+        make_collector, env, scripted, tmp_path, slots=32, stop=(SOLVE - 1, 1),
+        balance_parity=balance_parity, solve_fn=by_step,
+    )  # fmt: skip
+
+    pre = set()
+    for state in collect_and_label(collect, 80):
+        steps, labels = labelled_entries(state)
+        past = steps >= STOP
+        # from the solve depth on, each its own result
+        np.testing.assert_allclose(labels[past], steps[past] / 16)
+        # before it, the solve point's: the position reaching the solve depth, or the next
+        pre |= set(np.rint(labels[~past] * 16).astype(int))
+    assert pre == ({STOP, STOP + 1} if balance_parity else {STOP})
+
+
+@pytest.mark.parametrize("balance_parity", [False, True])
+def test_outcome_labels_give_positions_from_the_solve_depth_the_result_at_the_stop(
+    fixed_length_env, make_collector, scripted, tmp_path, balance_parity
+):
+    env = fixed_length_env(length=LONG, rewards=(1.0, -1.0))
+    stop = (SOLVE - 1, 1)
+    collect = collector(
+        make_collector, env, scripted, tmp_path, slots=32, stop=stop,
+        balance_parity=balance_parity, past_labels="outcome", solve_fn=by_step,
+    )  # fmt: skip
+
+    pre, past_labels = set(), set()
+    for state in collect_and_label(collect, 80):
+        trainer_solves = state.pending.added - state.pending.labelled
+        np.testing.assert_array_equal(trainer_solves, 0)
+        steps, labels = labelled_entries(state)
+        past = steps >= STOP
+        solved = np.rint(labels * 16).astype(int)
+        # from the solve depth on, the stop's: at least as deep as the position, and at a stop
+        # depth
+        assert np.all(solved[past] >= steps[past])
+        assert set(TOP - solved[past]) <= set(range(stop[1] + 1, stop[0] + 1))
+        past_labels |= set(solved[past])
+        pre |= set(solved[~past])
+    assert past_labels == {TOP - d for d in range(stop[1] + 1, stop[0] + 1)}
+    assert pre == ({STOP, STOP + 1} if balance_parity else {STOP})
+
+
+@pytest.mark.parametrize("past_labels", ["exact", "outcome"])
+def test_the_solve_depth_and_the_next_are_labelled_alike_with_balanced_parity(
+    fixed_length_env, make_collector, scripted, tmp_path, past_labels
+):
+    # the solve point is at STOP or STOP + 1; positions at both are labelled as past it, never
+    # by the solve point's solve, which labels only those before STOP
+    env = fixed_length_env(length=LONG, rewards=(1.0, -1.0))
+    collect = collector(
+        make_collector, env, scripted, tmp_path, slots=32, stop=(SOLVE - 2, 1),
+        balance_parity=True, past_labels=past_labels, solve_fn=by_step,
+    )  # fmt: skip
+
+    labels_at = {STOP: set(), STOP + 1: set()}
+    for state in collect_and_label(collect, 80):
+        steps, labels = labelled_entries(state)
+        for step in labels_at:
+            labels_at[step] |= set(np.rint(labels[steps == step] * 16).astype(int))
+
+    if past_labels == "exact":
+        assert labels_at == {STOP: {STOP}, STOP + 1: {STOP + 1}}
     else:
-        assert not moves.end.any()
-
-    # once deferred, the next move at or past STOP always solves and never defers again
-    deferred = replace(fresh, deferred=jnp.array(True))
-    at_next = jax.tree.map(lambda x: x + STOP + 1, position)
-    next_moves = jax.vmap(
-        lambda k: solve.move(k, deferred, at_next, jnp.array(True), jnp.array(True))
-    )(keys)
-    assert not next_moves.defer.any()
-    assert next_moves.solve.all() and next_moves.whole.all()
-    if play_past == 0.0:
-        assert next_moves.end.all()
-    # next_game clears deferred
-    reset = solve.next_game(deferred, jnp.array(True))
-    assert not bool(reset.deferred)
+        # the stop's result, the same stops for both
+        assert labels_at[STOP] == labels_at[STOP + 1]
+        assert min(labels_at[STOP]) > STOP + 1
 
 
-def test_balance_parity_collects_both_parities_and_labels_cleanly(
-    fixed_length_env, make_collector, scripted, tmp_path
+@pytest.mark.parametrize("past_labels", ["exact", "outcome"])
+@pytest.mark.parametrize("balance_parity", [False, True])
+def test_a_game_ending_as_it_reaches_its_solve_point_counts_once(
+    fixed_length_env, make_collector, scripted, tmp_path, past_labels, balance_parity
 ):
-    env = fixed_length_env(length=LENGTH, rewards=(1.0, -1.0))
-    collect = collector(
-        make_collector,
-        env,
-        scripted,
-        tmp_path,
-        slots=32,
-        play_past=0.0,
-        balance_parity=True,
-    )
-    # ~18 games (each 4 or 5 moves)
-    state = collect(80)
-    positions, _, _, whole = collect.trainer.endgame_solve.waiting(state.pending)
-    assert whole.all()
-    steps_solved = list(np.asarray(positions.step).reshape(-1))
-    # solve points land on both STOP and STOP + 1
-    assert STOP in steps_solved and (STOP + 1) in steps_solved
-    assert set(steps_solved) == {STOP, STOP + 1}
-
-    state = solve_and_label(collect.trainer, state)
-    assert int(state.episodes.sum()) == len(steps_solved)
-
-
-def test_balance_parity_deferred_game_terminating_early_gets_terminal_reward(
-    fixed_length_env, make_collector, scripted, tmp_path
-):
-    # STOP == LENGTH - 1: a game deferred at STOP terminates on that move before reaching STOP + 1
+    # the move from the position reaching the solve depth ends the game: it counts as an
+    # episode when its solve point is labelled, not also as it ends
     env = fixed_length_env(length=STOP + 1, rewards=(1.0, -1.0))
-    solve_fn = lambda positions: np.tile(
-        np.array([-1.0, 1.0], np.float32), (len(positions.step), 1)
-    )
     collect = collector(
-        make_collector,
-        env,
-        scripted,
-        tmp_path,
-        slots=32,
-        play_past=0.0,
-        balance_parity=True,
-        solve_fn=solve_fn,
-    )
-    n_games = 20
-    # both deferred (terminated at step STOP+1) and non-deferred (stopped at step STOP) games take
-    # exactly STOP + 1 moves
-    state = collect(n_games * (STOP + 1))
-    natural = int(state.episodes.sum())
-    waiting = int(state.pending.added.sum())
-    assert natural > 0 and waiting > 0 and natural + waiting == n_games
-    assert not bool(state.pending.deferred.any())
+        make_collector, env, scripted, tmp_path, slots=32, stop=END,
+        balance_parity=balance_parity, past_labels=past_labels, solve_fn=by_step,
+    )  # fmt: skip
+    games = 12
 
+    state = collect(games * (STOP + 1))
+
+    np.testing.assert_array_equal(state.episodes, [0])
     state = solve_and_label(collect.trainer, state)
-    assert int(state.episodes.sum()) == n_games
+    np.testing.assert_array_equal(state.episodes, [games])
+    steps, labels = labelled_entries(state)
+    # a deferred solve point whose game ended is the position reaching the solve depth
+    np.testing.assert_allclose(labels[steps < STOP], STOP / 16)
+    if past_labels == "exact":
+        np.testing.assert_allclose(labels[steps == STOP], STOP / 16)
+    else:
+        np.testing.assert_allclose(labels[steps == STOP], 1.0)
 
 
-def test_solve_past_false_labels_past_positions_with_played_outcome(
+def test_outcome_labels_without_a_stop_take_the_played_result(
     fixed_length_env, make_collector, scripted, tmp_path
 ):
     env = fixed_length_env(length=LENGTH, rewards=(1.0, -1.0))
-    # solver returns a distinct value from the terminal reward so we can tell them apart
-    exact = np.array([0.25, -0.25], np.float32)
-    solve_fn = lambda positions: np.tile(exact, (len(positions.step), 1))
     collect = collector(
-        make_collector,
-        env,
-        scripted,
-        tmp_path,
-        slots=4,
-        play_past=FOREVER,
-        solve_past=False,
-        solve_fn=solve_fn,
-    )
+        make_collector, env, scripted, tmp_path, slots=4, stop=END,
+        past_labels="outcome", solve_fn=by_step,
+    )  # fmt: skip
 
     state = collect(LENGTH)
 
     pending = state.pending
-    # only the solve point itself was queued; past-solve positions were not solved individually
+    # only the solve point is solved, labelling the positions before it
     np.testing.assert_array_equal(pending.added, [1])
     np.testing.assert_array_equal(pending.whole[0, :1], [True])
     np.testing.assert_array_equal(
-        pending.entry_solve[0, :LENGTH], [0] * (STOP + 1) + [-1, -1]
+        pending.entry_solve[0, :LENGTH], [0] * STOP + [-1] * (LENGTH - STOP)
     )
-    np.testing.assert_array_equal(pending.past, [False])
-    # past-solve positions already have the played outcome and are sampleable; pre-solve ones wait
-    np.testing.assert_array_equal(sampleable(state), np.arange(STOP + 1, LENGTH))
+    # the positions from it on have the played result already; those before it wait
+    np.testing.assert_array_equal(sampleable(state), np.arange(STOP, LENGTH))
     np.testing.assert_array_equal(
-        state.buffer_state.buffer.reward[0, STOP + 1 : LENGTH],
-        [[1.0, -1.0], [1.0, -1.0]],
+        state.buffer_state.buffer.reward[0, STOP:LENGTH],
+        [[1.0, -1.0]] * (LENGTH - STOP),
     )
-    # episode isn't counted on termination because its solve point counts it when labelled
+    # the game counts when its solve point is labelled
     np.testing.assert_array_equal(state.episodes, [0])
 
     state = solve_and_label(collect.trainer, state)
 
     np.testing.assert_array_equal(sampleable(state), np.arange(LENGTH))
-    np.testing.assert_array_equal(
-        state.buffer_state.buffer.reward[0, : STOP + 1],
-        np.tile(exact, (STOP + 1, 1)),
+    np.testing.assert_allclose(
+        state.buffer_state.buffer.reward[0, :STOP], [[STOP / 16, -STOP / 16]] * STOP
     )
-    np.testing.assert_array_equal(
-        state.buffer_state.buffer.reward[0, STOP + 1 : LENGTH],
-        [[1.0, -1.0], [1.0, -1.0]],
-    )
-    # counted once, not twice
     np.testing.assert_array_equal(state.episodes, [1])
+
+
+def test_balance_parity_labels_every_game_once(
+    fixed_length_env, make_collector, scripted, tmp_path
+):
+    env = fixed_length_env(length=LENGTH, rewards=(1.0, -1.0))
+    collect = collector(
+        make_collector, env, scripted, tmp_path, slots=64, stop=AT_SOLVE,
+        balance_parity=True,
+    )  # fmt: skip
+
+    state = collect(80)
+
+    positions, _, _, whole = collect.trainer.endgame_solve.waiting(state.pending)
+    steps = np.asarray(positions.step)
+    # solve points at STOP and STOP + 1; deferred games also solve STOP on its own
+    assert set(steps[whole]) == {STOP, STOP + 1}
+    assert set(steps[~whole]) <= {STOP, STOP + 1}
+    state = solve_and_label(collect.trainer, state)
+    assert int(state.episodes.sum()) == int(whole.sum())

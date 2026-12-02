@@ -2,7 +2,7 @@
 without any further search (e.g. a fixed teacher's games, for students).
 
 Self-play writes each move it plays to a log on the device (`MoveLog`, one per environment, as
-long as the most moves an environment can play in one call of `Trainer.collect_steps`), whether
+long as the most moves an environment can play in one call of `Trainer.collect_cycles`), whether
 its search trains or not (e.g. a fast search of a `PlayoutCap`). After each epoch's self-play the
 log is copied to the host, emptied, and written by `MoveLogWriter` as `moves-<epoch>.npy` in its
 directory: a numpy structured array (see `row_dtype`) of that epoch's moves, environment by

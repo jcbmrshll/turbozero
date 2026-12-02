@@ -188,6 +188,12 @@ SGD_WEIGHT_DECAY = 1e-4
 # sims (1.2x to 1.25x faster self-play than 1; 16 was slower again)
 TRAVERSAL_STEPS = 8
 
+# the deepest an MCTS tree's node can be below its root (see MCTS.max_depth): a game has at most
+# 60 moves and 62 passes (each but the last two followed by a move), so at most 122 plies from
+# any position. Backpropagation works over paths this long rather than the tree's size: 5% faster
+# self-play with 2x32 at 512 nodes, 1% with scan 9x64
+MAX_DEPTH = 128
+
 # the softmax temperature of the prior in every search that plays to win (test games,
 # evaluation, contests; see MCTS.prior_temperature), not self-play's, which trains at 1. On a
 # 4x64 against Edax, 2 beat 1 by about 57-101 Elo at 128 visits and 43 at 9,700, and was the
@@ -369,4 +375,5 @@ def make_test_evaluator(
         dirichlet_epsilon=0.25 if noise else 0.0,
         traversal_steps=TRAVERSAL_STEPS,
         prior_temperature=prior_temperature,
+        max_depth=MAX_DEPTH,
     )

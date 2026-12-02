@@ -1,7 +1,7 @@
 """tune_selfplay.py: its cost model (cycles a move takes, the advance_every it picks) and the
 self-play-like games it times the exact solver on."""
 
-import math
+import argparse
 
 import numpy as np
 import pytest
@@ -39,6 +39,36 @@ def test_advance_every_falls_as_advances_get_cheaper():
     assert picks[2] == 1
 
 
+def held_epoch(envs, advance_every):
+    """`held_epoch`'s options for a run of 128 full searches at 128 sims, 2048 environments."""
+    run = argparse.Namespace(
+        envs=2048,
+        selfplay_cycles=128 * 129,
+        buffer=2250,
+        hold_buffer="total",
+        holdout_envs=0,
+    )
+    return tune.held_epoch(run, envs, advance_every)
+
+
+@pytest.mark.parametrize(
+    "envs, advance_every, options",
+    [
+        # 2x and 4x the environments, 1/2 and 1/4 the cycles: 8256 and 4128, rounded to 250
+        # and 125 chunks of 33
+        (4096, 33, " --buffer 1125 --selfplay-cycles 8250"),
+        (8192, 33, " --buffer 562 --selfplay-cycles 4125"),
+        # at the run's own count, only cycles that aren't whole chunks of the pick are changed
+        (2048, 33, " --selfplay-cycles 16500"),
+        (2048, 129, ""),
+    ],
+)
+def test_a_held_epoch_is_whole_chunks_of_the_picked_advance_every(
+    envs, advance_every, options
+):
+    assert held_epoch(envs, advance_every) == options
+
+
 def test_moves_match_engines_board():
     engines = load_example("othello", "engines")[0]
     rng = np.random.default_rng(0)
@@ -70,7 +100,7 @@ def test_solve_mix_stops_at_the_solve_point():
     rng = np.random.default_rng(1)
     me = np.full(64, 0x0000000810000000, np.uint64)
     opp = np.full(64, 0x0000001008000000, np.uint64)
-    solved_me, solved_opp, game = tune.solve_mix(rng, me, opp, 20, 0.0, math.inf)
+    solved_me, solved_opp, game = tune.solve_mix(rng, me, opp, 20, 0.0, (0, 0), "exact")
     # one position a game, at its solve point, without stored positions past it
     assert len(solved_me) > 0 and (game == np.arange(len(game))).all()
     assert (64 - np.bitwise_count(solved_me | solved_opp) == 20).all()
@@ -80,7 +110,7 @@ def test_solve_mix_keeps_a_games_positions_together():
     rng = np.random.default_rng(2)
     me = np.full(32, 0x0000000810000000, np.uint64)
     opp = np.full(32, 0x0000001008000000, np.uint64)
-    solved_me, solved_opp, game = tune.solve_mix(rng, me, opp, 20, 1.0, math.inf)
+    solved_me, solved_opp, game = tune.solve_mix(rng, me, opp, 20, 1.0, (0, 0), "exact")
     assert (np.diff(game) >= 0).all()
     # each game's solve point first, then the positions past it, filling squares, but not
     # the finished board
@@ -88,6 +118,21 @@ def test_solve_mix_keeps_a_games_positions_together():
         both = solved_me[game == g] | solved_opp[game == g]
         left = 64 - np.bitwise_count(both).astype(int)
         assert left[0] == 20 and (np.diff(left) <= 0).all() and left[-1] > 0
+
+
+@pytest.mark.parametrize("labels", ["exact", "outcome"])
+def test_solve_mix_stops_games_at_their_stop_depths(labels):
+    rng = np.random.default_rng(3)
+    me = np.full(256, 0x0000000810000000, np.uint64)
+    opp = np.full(256, 0x0000001008000000, np.uint64)
+    solved_me, solved_opp, game = tune.solve_mix(rng, me, opp, 20, 1.0, (12, 6), labels)
+    left = 64 - np.bitwise_count(solved_me | solved_opp).astype(int)
+    # nothing past the deepest stop; with outcome labels, the solve point and the stop only
+    assert left.min() >= 7
+    if labels == "outcome":
+        assert (np.bincount(game) <= 2).all()
+        past = left < 20
+        assert set(left[past]) <= set(range(7, 13))
 
 
 def test_traversal_steps_programs_share_one_state_and_fit_apart(monkeypatch):

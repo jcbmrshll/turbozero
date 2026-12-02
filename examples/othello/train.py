@@ -18,7 +18,8 @@ With --monitor the run logs to slick's seaglass server ($SEAGLASS_URL, set in a 
 The run's page shows the metrics.
 
 The first epoch is slow: nearly all of the training loop is JIT-compiled the first time it
-runs.
+runs. The compiled programs are kept on disk (see --compile-cache), so a run's next start
+with the same shapes and code loads them instead.
 
 The average's weights go to --ckpt-dir/avg4/<epoch>.eqx every --save-weights-every epochs;
 `evaluate.py` evaluates them (see README.md). With --save-state-at or --save-state-every, the
@@ -34,7 +35,6 @@ settings with --branch-from (e.g. a lower --lr), or to fork new runs from with -
 """
 
 import argparse
-import math
 import tempfile
 import warnings
 from functools import partial
@@ -44,9 +44,16 @@ import jax
 import numpy as np
 from engine_set import DEFAULT_PATH as DEFAULT_ENGINE_SET
 from engine_set import EngineSet
-from exact_labels import SOLVERS, default_threads, make_solve_fn, solve_slots, stops_at
+from exact_labels import (
+    SOLVERS,
+    default_threads,
+    empty_squares,
+    make_solve_fn,
+    solve_slots,
+)
 from game import (
     DEFAULT_NET,
+    MAX_DEPTH,
     PLAY_PRIOR_TEMPERATURE,
     SGD_WEIGHT_DECAY,
     SYMMETRY_TRANSFORM_FNS,
@@ -70,7 +77,7 @@ from core.evaluators.mcts.action_selection import FPU, LOSS_FPU, PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import EpisodeReplayBuffer
 from core.monitoring import DEFAULT_URL, Monitor
-from core.training.endgame_solve import EndgameSolve
+from core.training.endgame_solve import PAST_LABELS, EndgameSolve
 from core.training.exploration import Exploration
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import Trainer, Validator
@@ -81,6 +88,8 @@ from core.training.validation import (
 
 # self-play moves' compute an epoch, in each environment (see --selfplay-cycles)
 COLLECTION_STEPS = 128
+# compiled programs, kept between runs (see --compile-cache)
+DEFAULT_COMPILE_CACHE = Path.home() / ".cache" / "turbozero" / "jax-train"
 
 
 def epoch_list(text: str) -> list[int]:
@@ -111,15 +120,19 @@ def solve_empties(text: str) -> int | None:
     return empties
 
 
-def play_past(text: str) -> float:
-    """Parses --solve-play-past: a mean number of moves of at least 0, or "end" (inf)."""
+def stop_empties(text: str) -> tuple[int, int]:
+    """Parses --solve-stop-empties: HIGH:LOW empty squares with HIGH >= LOW >= 0, N (N:N), or
+    "end" (0:0)."""
     try:
-        moves = math.inf if text == "end" else float(text)
+        high, _, low = ("0" if text == "end" else text).partition(":")
+        depths = (int(high), int(low or high))
     except ValueError:
-        moves = math.nan
-    if not moves >= 0:
-        raise argparse.ArgumentTypeError(f"a mean of at least 0 or end, got {text!r}")
-    return moves
+        depths = (-1, -1)
+    if not 0 <= depths[1] <= depths[0] < 60:
+        raise argparse.ArgumentTypeError(
+            f"HIGH:LOW empty squares with 60 > HIGH >= LOW >= 0, N, or end, got {text!r}"
+        )
+    return depths
 
 
 def fpu(text: str) -> FPU:
@@ -235,9 +248,10 @@ def make_parser() -> argparse.ArgumentParser:
         metavar="CYCLES",
         help="self-play's compute per epoch, in search cycles per environment (a cycle is a "
         f"network evaluation of the root or of an iteration's leaf): by default "
-        f"{COLLECTION_STEPS} moves' searches, {COLLECTION_STEPS} x (--sims + 1). Holds "
-        "self-play's compute fixed across settings, e.g. with --playout-cap, whose moves take "
-        "fewer on average. A multiple of --sims + 1",
+        f"{COLLECTION_STEPS} moves' searches, {COLLECTION_STEPS} x (--sims + 1), rounded down "
+        "to a multiple of --advance-every. Holds self-play's compute fixed across settings, "
+        "e.g. with --playout-cap, whose moves take fewer on average. A multiple of "
+        "--advance-every, so that every epoch's searches stay in step",
     )
     parser.add_argument(
         "--fpu",
@@ -302,41 +316,41 @@ def make_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="exact endgame labels: once a self-play game reaches N or fewer empty squares, "
         "an exact solver's result for that position is every earlier position's value "
-        "target, and with the default --solve-play-past end each stored position from there "
-        "on gets its own exact result (see exact_labels.py). A game cut in an epoch is "
-        "solved during the next epoch's self-play and trained on from then. Default 20; off "
-        "plays games to the end and labels them with the played result",
+        "target, and each position stored from there on is labelled as --solve-past-labels "
+        "says (see exact_labels.py). A game cut in an epoch is solved during the next "
+        "epoch's self-play and trained on from then. Default 20; off plays games to the end "
+        "and labels them with the played result",
     )
     parser.add_argument(
-        "--solve-play-past",
-        type=play_past,
-        default=math.inf,
-        metavar="MEAN",
-        help="with --solve-empties, games play on past N empty squares, ending before each "
-        "further move with probability 1 / (1 + MEAN): MEAN moves on average; end (or inf) "
-        "plays every game to its end. Each position stored past N is solved and labelled on "
-        "its own (or labelled with the played game outcome with --solve-past-labels outcome), "
-        "so the network still trains on positions past N, which searches from above N reach. "
-        "0 stops games at N. Default end",
+        "--solve-stop-empties",
+        type=stop_empties,
+        default=(12, 6),
+        metavar="HIGH:LOW",
+        help="with --solve-empties, where games stop past N empty squares: each at a depth "
+        "drawn uniformly from LOW + 1 to HIGH empty squares, so the share of games still "
+        "playing falls linearly from all at HIGH to none at LOW (an even HIGH - LOW stops as "
+        "many at even depths as at odd ones). A single number stops every game there: N or "
+        "more at its solve point, end (0) at its end. Default 12:6",
     )
     parser.add_argument(
         "--solve-balance-parity",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="with --solve-empties, defer each game's solve point by one move with probability "
-        "0.5 (e.g. splitting evenly between N and N-1 empty squares), so the solver's "
-        "perfect-play advantage at the solve point lands evenly on Black and White instead of "
-        "always on the even-ply mover. Default on (--no-solve-balance-parity to disable)",
+        help="with --solve-empties, with probability 0.5 solve each game at the position after "
+        "the one reaching N empty squares, so that the positions before it are as often an "
+        "odd number of moves from the solved one as an even number, and Black and White are "
+        "as often to move at it. Default on (--no-solve-balance-parity to disable)",
     )
     parser.add_argument(
         "--solve-past-labels",
-        choices=("exact", "outcome"),
-        default="exact",
-        help="with --solve-empties, how positions stored past a game's solve point are labelled: "
-        "exact solves each stored position individually with the exact solver; outcome labels "
-        "them with the played game's terminal result (needs --solve-play-past end or 0), "
-        "eliminating the active-player blunder bias of re-solving after each move and cutting "
-        "solver load to one solve per game. Default exact",
+        choices=PAST_LABELS,
+        default="outcome",
+        help="with --solve-empties, how positions stored from N empty squares on are labelled: "
+        "exact, each with its own exact result; outcome, with the game's: its stop "
+        "position's exact result (or its played result if it ends before its stop), two "
+        "solves a game at most. Exact labels are minimax values of positions often reached "
+        "by a mistake; outcome labels, like those before N, include the game's own mistakes. "
+        "Default outcome",
     )
     parser.add_argument(
         "--solver",
@@ -496,8 +510,9 @@ def make_parser() -> argparse.ArgumentParser:
         type=int,
         default=32768,
         metavar="N",
-        help="with --holdout-envs, the positions scored from each side every epoch, rounded up "
-        "to whole micro-batches: 32768 adds about 5%% to training at the defaults",
+        help="with --holdout-envs, the positions scored from each side every epoch, without "
+        "replacement (all of a side's when it has fewer), rounded up to whole micro-batches: "
+        "32768 adds about 5%% to training at the defaults",
     )
     parser.add_argument(
         "--engine-set",
@@ -641,7 +656,30 @@ def make_parser() -> argparse.ArgumentParser:
         metavar="URL",
         help=f"log to a seaglass server (default {DEFAULT_URL}: $SEAGLASS_URL, else slick's)",
     )
+    parser.add_argument(
+        "--compile-cache",
+        default=None,
+        metavar="DIR",
+        help="keep compiled XLA programs in DIR, so a run continued, branched or repeated "
+        "skips most of its first epoch's compiling (default $JAX_COMPILATION_CACHE_DIR, else "
+        f"{DEFAULT_COMPILE_CACHE}); '' or off for none",
+    )
     return parser
+
+
+def use_compile_cache(path: str | None) -> None:
+    """Points JAX's persistent compilation cache at `path` (None: $JAX_COMPILATION_CACHE_DIR
+    if set, else `DEFAULT_COMPILE_CACHE`; '' or "off": no cache). Before anything compiles: JAX
+    reads the setting once, at its first compile."""
+    if path is None:
+        path = jax.config.jax_compilation_cache_dir or str(DEFAULT_COMPILE_CACHE)
+    if path in ("", "off"):
+        jax.config.update("jax_compilation_cache_dir", None)
+        return
+    jax.config.update("jax_compilation_cache_dir", path)
+    # the self-play and training programs take seconds to tens of seconds; the many small
+    # ones under half a second aren't worth the disk
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.5)
 
 
 def evaluator_settings(args: argparse.Namespace, network) -> dict:
@@ -655,6 +693,7 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
         "dirichlet_alpha": args.dirichlet_alpha,
         "dirichlet_epsilon": args.dirichlet_epsilon,
         "traversal_steps": args.traversal_steps,
+        "max_depth": MAX_DEPTH,
     }
 
 
@@ -722,9 +761,8 @@ def make_evaluator(args: argparse.Namespace, network) -> MCTS:
     )
 
 
-def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    """Checks train.py's arguments, filling in those whose defaults depend on others; returns
-    self-play's moves' compute an epoch (`Trainer`'s `collection_steps_per_epoch`)."""
+def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Checks train.py's arguments, filling in those whose defaults depend on others."""
     if args.resume and args.ckpt_dir is None:
         parser.error("--resume needs the run's --ckpt-dir")
     if args.optimizer != "sgd" and args.decoupled_decay:
@@ -751,27 +789,26 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
     args.holdout_positions = -(-args.holdout_positions // micro) * micro
     if args.init_without_buffers and args.init_from is None:
         parser.error("--init-without-buffers needs --init-from")
+    if args.advance_every is not None and args.advance_every < 1:
+        parser.error("--advance-every must be positive")
     if args.advance_every is None and args.playout_cap is not None:
         # searches of varying lengths: see Trainer's advance_every
         args.advance_every = 5
     if args.playout_cap is not None and args.playout_cap.fast_iterations >= args.sims:
         parser.error("--playout-cap's fast sims must be fewer than --sims")
-    if (
-        args.solve_empties is not None
-        and args.solve_past_labels == "outcome"
-        and 0 < args.solve_play_past < math.inf
-    ):
-        parser.error(
-            "--solve-past-labels outcome requires --solve-play-past to be end or 0"
+    # whole chunks of cycles between advances: a remainder would end each epoch with a shorter
+    # chunk, its searches played late, by the next epoch's first advance (see `Trainer`'s
+    # collection_cycles_per_epoch)
+    advance_every = args.advance_every or args.sims + 1
+    if args.selfplay_cycles is None:
+        args.selfplay_cycles = advance_every * max(
+            COLLECTION_STEPS * (args.sims + 1) // advance_every, 1
         )
-    collection_steps = COLLECTION_STEPS
-    if args.selfplay_cycles is not None:
-        if args.selfplay_cycles < 1 or args.selfplay_cycles % (args.sims + 1):
-            parser.error(
-                f"--selfplay-cycles must be a positive multiple of --sims + 1 ({args.sims + 1})"
-            )
-        # self-play runs as many cycles as this many moves' searches take at most
-        collection_steps = args.selfplay_cycles // (args.sims + 1)
+    elif args.selfplay_cycles < 1 or args.selfplay_cycles % advance_every:
+        parser.error(
+            f"--selfplay-cycles must be a positive multiple of the cycles between advances, "
+            f"{advance_every} (--advance-every)"
+        )
     if args.buffer_window is not None and not 0 < args.buffer_window <= args.buffer:
         parser.error("--buffer-window is 1 to --buffer positions")
     if args.dirichlet_alpha <= 0:
@@ -791,20 +828,17 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
     if args.value_weight <= 0:
         parser.error("--value-weight must be positive")
 
-    return collection_steps
-
 
 def make_trainer(
     args: argparse.Namespace,
-    collection_steps: int,
     network,
     network_state,
     evaluator: MCTS,
     validators: list[Validator],
     monitor: Monitor | None = None,
 ) -> Trainer:
-    """Builds the trainer of a run with `args` (as `check_args` left them, with
-    `collection_steps` from it): `network` trains, and self-play searches with `evaluator`."""
+    """Builds the trainer of a run with `args` (as `check_args` left them): `network` trains,
+    and self-play searches with `evaluator`."""
     openings = load_xot()
     endgame_solve = None
     if args.solve_empties is not None:
@@ -812,32 +846,33 @@ def make_trainer(
         cap = args.playout_cap
         # the standard start has 60 empty squares, an XOT opening's 8 fewer
         start_empties = 60 if args.standard_starts >= 1 else 60 - openings.shape[1]
-        solve_past = args.solve_past_labels == "exact"
         endgame_solve = EndgameSolve(
-            stop_fn=stops_at(args.solve_empties),
+            depth_fn=empty_squares,
+            solve_depth=args.solve_empties,
             solve_fn=make_solve_fn(
                 args.solver, args.solve_threads or default_threads()
             ),
             slots=solve_slots(
-                collection_steps * search,
+                args.selfplay_cycles,
                 args.advance_every or search,
                 # self-play's searches run their whole budgets (none counts reused visits)
                 cheapest_move=search if cap is None else cap.fast_iterations + 1,
                 stored_move=search,
                 empties=args.solve_empties,
                 start_empties=start_empties,
-                play_past=args.solve_play_past if solve_past else 0.0,
+                stop_empties=args.solve_stop_empties,
+                past_labels=args.solve_past_labels,
             ),
-            play_past=args.solve_play_past,
+            stop_depths=args.solve_stop_empties,
             balance_parity=args.solve_balance_parity,
-            solve_past=solve_past,
+            past_labels=args.solve_past_labels,
         )
 
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix="turbozero-othello-")
     return Trainer(
         batch_size=args.envs,
         train_batch_size=args.train_batch,
-        collection_steps_per_epoch=collection_steps,
+        collection_cycles_per_epoch=args.selfplay_cycles,
         train_steps_per_epoch=args.train_steps,
         nn=network,
         nn_state=network_state,
@@ -890,7 +925,8 @@ def make_trainer(
         save_raw_every=args.save_raw_every,
         save_state_every=args.save_state_every,
         save_state_at=args.save_state_at,
-        # every argument but how the run starts (a fork or branch records its parent)
+        # every argument but how the run starts (a fork or branch records its parent) and
+        # where compiled programs are kept
         extra_config={
             "args": {
                 k: v.get_config()
@@ -906,6 +942,7 @@ def make_trainer(
                     "init_without_buffers",
                     "branch_from",
                     "notes",
+                    "compile_cache",
                 )
             }
         },
@@ -915,7 +952,8 @@ def make_trainer(
 def main():
     parser = make_parser()
     args = parser.parse_args()
-    collection_steps = check_args(parser, args)
+    use_compile_cache(args.compile_cache)
+    check_args(parser, args)
     network, network_state = make_network(
         args.net,
         seed=args.seed,
@@ -953,7 +991,6 @@ def main():
         )
     trainer = make_trainer(
         args,
-        collection_steps,
         network,
         network_state,
         evaluator,

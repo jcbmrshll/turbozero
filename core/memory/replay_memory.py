@@ -403,14 +403,32 @@ class EpisodeReplayBuffer:
         )
         return jax.tree_util.tree_map(lambda x: x[indices], state.buffer)
 
+    def _newest(
+        self, state: ReplayBufferState, n: int
+    ) -> tuple[BaseExperience, jax.Array]:
+        """Each environment's newest `n` entries, newest first, and which of them are populated
+        and from a finished episode, shaped like the buffer's with capacity `n`."""
+        axis = state.populated.ndim - 1
+        places = (state.next_idx[..., None] - 1 - jnp.arange(n)) % buffer_capacity(
+            state
+        )
+
+        def take(x: jax.Array) -> jax.Array:
+            index = places.reshape(places.shape + (1,) * (x.ndim - places.ndim))
+            return jnp.take_along_axis(x, index, axis=axis)
+
+        return jax.tree.map(take, state.buffer), take(state.populated) & take(
+            state.has_reward
+        )
+
     def count_distinct_observations(
         self,
         state: ReplayBufferState,
         transform_fns: Sequence[DataTransformFn] = (),
-        mask: jax.Array | None = None,
+        envs: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array]:
-        """Counts the experiences that can be sampled (or those `mask` marks), and how many
-        distinct observations they hold.
+        """Counts the experiences that can be sampled (of the environments `envs` marks), and how
+        many distinct observations they hold.
 
         A measure of how varied the replay data is. Observations are compared by a 64-bit hash
         of their contents, so collisions are possible but vanishingly rare at buffer sizes.
@@ -420,19 +438,28 @@ class EpisodeReplayBuffer:
         group (as a board's symmetries are). Works with any number of batch dimensions in front
         of the capacity dimension.
 
+        With a `window` under the state's capacity, only each environment's newest `window`
+        entries are hashed and sorted, as only they can be sampled.
+
         Args:
             state: replay buffer state
             transform_fns: (optional) the transforms besides the identity
-            mask: (optional) the experiences to count, shaped like `state.populated`; default
-                `sample_mask(state)`
+            envs: (optional) the environments whose experiences count, shaped like the batch
+                dimensions; default all
 
         Returns:
             Tuple[jax.Array, jax.Array]: (number of distinct observations, number of experiences)
         """
-        valid = (self.sample_mask(state) if mask is None else mask).reshape(-1)
+        if self.window is not None and self.window < buffer_capacity(state):
+            experiences, valid = self._newest(state, self.window)
+        else:
+            experiences, valid = state.buffer, self.sample_mask(state)
+        if envs is not None:
+            valid = valid & envs[..., None]
+        valid = valid.reshape(-1)
         experiences = jax.tree.map(
             lambda x: x.reshape(valid.shape[0], *x.shape[state.populated.ndim :]),
-            state.buffer,
+            experiences,
         )
 
         def hashes(obs: jax.Array) -> tuple[jax.Array, jax.Array]:

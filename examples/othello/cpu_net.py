@@ -177,7 +177,10 @@ def extract(network, state) -> Program:
         raise unsupported(norm)
 
     def linear(layer) -> Linear:
-        return Linear(f32(layer.weight), f32(layer.bias))
+        """A linear map, zero biases if it has none (the C++ always adds them)."""
+        w = f32(layer.weight)
+        b = np.zeros(len(w), np.float32) if layer.bias is None else f32(layer.bias)
+        return Linear(w, b)
 
     def folded(conv, norm) -> Conv:
         """A convolution with the normalization after it, if any, folded in: one that must fold."""
@@ -201,7 +204,7 @@ def extract(network, state) -> Program:
             length=n,
             w=w[:, taps] * f32(scale)[:, None],
             gate_w=gate_conv.w[:, :, 0, 0],
-            gate_b=gate_conv.b + f32(dw.gate_offset),
+            gate_b=gate_conv.b,
         )
 
     def convnext(block, pool: Linear | None) -> ConvNeXtBlock:

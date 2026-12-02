@@ -280,7 +280,7 @@ def make_search():
 
 
 def collect_cycle(trainer: Trainer, key, state, params=None):
-    """A self-play cycle in one environment, as `Trainer.collect_steps` runs them with an
+    """A self-play cycle in one environment, as `Trainer.collect_cycles` runs them with an
     `advance_every` of 1: the move's search starts if none is in progress, runs a cycle, and
     the move is played if its search is done, the evaluator's state moving on with it."""
     state = trainer.start_searches(key, state)

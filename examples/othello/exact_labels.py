@@ -1,8 +1,10 @@
 """Exact endgame labels for Othello self-play (train.py's --solve-empties, on at 20 by default;
 see core/training/endgame_solve.py): a game's solve point is its first position with `empties`
-or fewer empty squares, and an exact solver's result for it becomes the value target of every
-position before it; with --solve-play-past (by default `end`), the game plays on a few moves or
-to its end, each position stored past the solve point getting its own solved result.
+or fewer empty squares (or the next, --solve-balance-parity), and an exact solver's result for
+it becomes the value target of every position before it; the game plays on to its stop depth
+(--solve-stop-empties, by default drawn from 7 to 12 empties), each position stored from `empties`
+on getting the game's result at its stop (--solve-past-labels outcome, the default) or its own
+(exact).
 
 Solvers:
 - `native`: endgame.py's C++ solver, a win/draw/loss solve (only the result's sign is needed),
@@ -32,10 +34,9 @@ EDAX_BATCH = 32
 EDAX_HASH_BITS = 20
 
 
-def stops_at(empties: int) -> Callable[[Any], jax.Array]:
-    """The stop function (see `EndgameSolve.stop_fn`) of games stopping at `empties` or fewer empty
-    squares."""
-    return lambda state: 64 - jnp.sum(state.observation, dtype=jnp.int32) <= empties
+def empty_squares(state: Any) -> jax.Array:
+    """A position's empty squares: its depth (see `EndgameSolve.depth_fn`)."""
+    return 64 - jnp.sum(state.observation, dtype=jnp.int32)
 
 
 def bitboards(observation: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -131,23 +132,25 @@ def solve_slots(
     stored_move: int,
     empties: int,
     start_empties: int,
-    play_past: float = 0.0,
+    stop_empties: tuple[int, int] = (0, 0),
+    past_labels: str = "exact",
 ) -> int:
     """`EndgameSolve.slots` for self-play of `cycles` search cycles an epoch, playing the moves
     whose searches are done every `advance_every` cycles: the most solves an environment can add
     in two epochs, so that none finds every slot full. A move's search takes at least
     `cheapest_move` cycles, and a stored position's at least `stored_move` (with a playout cap, a
     fast search's and a full one's); games start with at most `start_empties` empty squares,
-    and their solve points are at `empties`, with `play_past` moves past them on average
-    (`math.inf`: to the end).
+    reach their solve points at `empties`, and stop at `stop_empties` (`EndgameSolve`'s
+    `stop_depths`), their positions from `empties` on labelled as `past_labels` says.
 
     A move is played at the first advance after its search is done, so an epoch's moves are at
     least ceil(cycles / advance_every) of its advances apart, but for its first, which can come
-    at its first advance, searched in the epoch before. A game's solve, at its solve point, is its
+    at its first advance, searched in the epoch before. A game reaches `empties` in its
     (start_empties - empties + 1)-th move at the earliest (a move fills a square or passes), all
-    played after the last solve; a solve past a solve point is a stored position's. With
-    `play_past` 0 there are only games' solves; otherwise any game may play to its end, so
-    there is a solve a stored move, to at most 2 * empties + 1 a game."""
+    played after the last game's, and its solve point's solve is then. With exact labels, a
+    stored position from there to its stop has a solve too (the one reaching `empties` as well
+    as the solve point's, if that is the position after it); with outcome labels, the game's
+    stop has one (the solve point's, if it stops there)."""
     advances = cycles // advance_every
 
     def most(apart: int) -> int:
@@ -157,13 +160,20 @@ def solve_slots(
     to_solve = max(start_empties - empties, 0) + 1
     game = to_solve * -(-cheapest_move // advance_every)
     stored = -(-stored_move // advance_every)
-    solves = games = most(game)
-    if play_past > 0:
-        # past its solve point a game plays at most a move on each empty square, a pass before
-        # each, and the two passes that end a game neither player can move in; the game in
-        # progress as the epoch starts may be past its solve point already
-        most_past = 2 * empties + 1
-        solves = min(most(min(game, stored)), games * (1 + most_past) + most_past)
+    games = most(game)
+    high, low = stop_empties
+    # the deepest a game stops at, 0 at its end
+    deepest = min(low + 1 if high > low else high, empties)
+    if past_labels == "exact":
+        # from `empties` to its stop a game plays at most a move on each empty square and a pass
+        # before each; the game in progress as the epoch starts may be past its solve point
+        most_past = 2 * (empties - deepest + 1)
+        solves = games + min(most(stored), (games + 1) * most_past)
+    elif high > 0:
+        # the game in progress as the epoch starts may be past its solve point
+        solves = 2 * games + 1
+    else:
+        solves = games
     return max(2 * solves, 1)
 
 

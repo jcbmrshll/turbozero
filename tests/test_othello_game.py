@@ -284,7 +284,7 @@ def test_a_spec_names_the_gated_scan_along_the_rays():
     assert isinstance(network, AZResnet)
     for block in network.blocks:
         assert isinstance(block, PreActConvNeXt) and isinstance(block.dw, GatedScan)
-        assert block.dw.length == 4 and block.dw.gate_offset.shape == (2,)
+        assert block.dw.length == 4 and block.dw.gate_conv.out_channels == 2
     obs = jnp.zeros((3, 8, 8, 2), bool)
     (policy, value), _ = jax.vmap(lambda o: network(o, state), axis_name="batch")(obs)
     assert policy.shape == (3, 65) and value.shape == (3, 1)

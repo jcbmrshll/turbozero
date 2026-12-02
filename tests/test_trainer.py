@@ -359,30 +359,30 @@ class FakeValidator:
 def fake_loop(monkeypatch):
     """`fake_loop(trainer)` replaces `trainer`'s self-play and training with fakes that return at
     once, so its training loop compiles nothing. Self-play counts an episode for every environment
-    and the moves it was asked for; training adds 1 to every param, counts a step, and reports a
-    loss of 0. By default the buffer can always train (`can_train`); with `can_train=None`, the
+    and a move for each cycle it was asked for; training adds 1 to every param, counts a step,
+    and reports a loss of 0. By default the buffer can always train (`can_train`); with `can_train=None`, the
     trainer's own check stands.
 
     Returns the calls, in order, as namespaces: self-play's `kind="collect"`, with `key`, `state`,
-    `params` and `num_steps`; training's `kind="train"`, with `key`, `buffer_state`,
+    `params` and `num_cycles`; training's `kind="train"`, with `key`, `buffer_state`,
     `num_steps`, `train_state`, the train state it got, and `result`, the one it returned.
     """
 
     def install(trainer, can_train=True):
         calls = []
 
-        def collect_steps(key, state, params, num_steps):
+        def collect_cycles(key, state, params, num_cycles):
             calls.append(
                 SimpleNamespace(
                     kind="collect",
                     key=key,
                     state=state,
                     params=params,
-                    num_steps=num_steps,
+                    num_cycles=num_cycles,
                 )
             )
             return replace(
-                state, episodes=state.episodes + 1, moves=state.moves + num_steps
+                state, episodes=state.episodes + 1, moves=state.moves + num_cycles
             )
 
         def train_epoch(key, buffer_state, train_state, num_steps):
@@ -403,7 +403,7 @@ def fake_loop(monkeypatch):
             )
             return result, {"loss": jnp.array(0.0)}
 
-        monkeypatch.setattr(trainer, "collect_steps", collect_steps)
+        monkeypatch.setattr(trainer, "collect_cycles", collect_cycles)
         monkeypatch.setattr(trainer, "train_epoch", train_epoch)
         monkeypatch.setattr(
             trainer,
@@ -516,7 +516,8 @@ def test_each_epoch_averages_plays_trains_validates_and_saves(env, tmp_path, fak
     trainer.train_loop(seed=0, num_epochs=3)
 
     assert [c.kind for c in calls] == ["collect", "train"] * 3
-    assert [c.num_steps for c in calls] == [STEPS, 1] * 3
+    assert [c.num_cycles for c in of_kind(calls, "collect")] == [STEPS] * 3
+    assert [c.num_steps for c in of_kind(calls, "train")] == [1] * 3
     assert monitor.activities == [
         "epoch 0: self-play",
         "epoch 0: training",
@@ -1549,15 +1550,75 @@ def test_playing_moves_leaves_an_environment_whose_search_is_not_done_as_it_is(
     jax.tree.map(np.testing.assert_array_equal, advanced, state)
 
 
-def test_each_move_starting_in_a_call_takes_the_calls_next_key(env, tmp_path):
+def test_each_move_starting_in_a_call_folds_in_its_count(env, tmp_path):
     trainer, state = budget_collection(env, tmp_path, [1, 3], advance_every=1)
     keys = jax.random.split(jax.random.PRNGKey(1), trainer.batch_size)
 
     state = trainer.collect_steps(keys, state, None, 2)
 
-    # of the 6 cycles' keys, the first's 6th move took the 6th, and the second's 2nd the 2nd
-    np.testing.assert_array_equal(state.move_key[0], jax.random.split(keys[0], 6)[5])
-    np.testing.assert_array_equal(state.move_key[1], jax.random.split(keys[1], 6)[1])
+    # the first's 6th move took its key with 5 folded in, and the second's 2nd with 1
+    np.testing.assert_array_equal(state.move_key[0], jax.random.fold_in(keys[0], 5))
+    np.testing.assert_array_equal(state.move_key[1], jax.random.fold_in(keys[1], 1))
+
+
+@pytest.mark.parametrize(
+    "epoch_cycles, searched, in_progress",
+    [
+        # whole chunks: each epoch ends as a move is played, and every search takes its 2 cycles
+        (4, [2] * 6, 0),
+        # a chunk of 1 to end each epoch: the search it starts goes on into the next epoch's
+        # first chunk, 3 cycles, and is played only at its end
+        (3, [2, 3, 3, 3], 1),
+    ],
+)
+def test_epochs_of_whole_chunks_keep_searches_in_step(
+    env, tmp_path, epoch_cycles, searched, in_progress
+):
+    # searches of 2 cycles, played every 2 cycles: 12 cycles in epochs of `epoch_cycles`
+    trainer, state = budget_collection(env, tmp_path, [2, 2], advance_every=2)
+
+    for epoch in range(12 // epoch_cycles):
+        keys = jax.random.split(jax.random.PRNGKey(epoch), trainer.batch_size)
+        state = trainer.collect_cycles(keys, state, None, epoch_cycles)
+        np.testing.assert_array_equal(state.search_cycles, in_progress)
+
+    np.testing.assert_array_equal(state.moves, len(searched))
+    np.testing.assert_array_equal(
+        state.buffer_state.buffer.search_value[:, : len(searched)], [searched] * 2
+    )
+
+
+def test_self_plays_compute_is_given_in_moves_or_cycles(env, tmp_path, fake_loop):
+    evaluator = tiny_mcts(env, num_iterations=2)
+    # moves' compute: as many cycles as their searches take, 3 each
+    in_moves = make_trainer(env, tmp_path, evaluator=evaluator)
+    assert in_moves.collection_cycles_per_epoch == STEPS * 3
+    in_cycles = make_trainer(
+        env,
+        tmp_path,
+        evaluator=evaluator,
+        collection_steps_per_epoch=None,
+        collection_cycles_per_epoch=7,
+    )
+    assert in_cycles.get_config()["collection_cycles_per_epoch"] == 7
+    calls = fake_loop(in_cycles)
+
+    in_cycles.train_loop(seed=0, num_epochs=2)
+
+    assert [c.num_cycles for c in of_kind(calls, "collect")] == [7, 7]
+
+
+@pytest.mark.parametrize(
+    "compute",
+    [
+        {"collection_steps_per_epoch": None},
+        {"collection_cycles_per_epoch": 12},
+        {"collection_steps_per_epoch": None, "collection_cycles_per_epoch": -1},
+    ],
+)
+def test_self_plays_compute_is_given_once(env, tmp_path, compute):
+    with pytest.raises(ValueError):
+        make_trainer(env, tmp_path, **compute)
 
 
 def uneven_search_collection(env, tmp_path, advance_every=1, **kwargs):
@@ -1593,12 +1654,11 @@ def test_self_play_moves_on_only_the_trees_of_the_moves_played(
     collected = trainer.collect_steps(keys, jax.tree.map(jnp.copy, state), None, 3)
 
     cycles = 3 * trainer.evaluator.search_cycles()
-    move_keys = jax.vmap(lambda k: jax.random.split(k, cycles))(keys)
     collect = jax.jit(jax.vmap(lambda k, s: collect_cycle(trainer, k, s)))
     started = np.zeros(5, dtype=int)
     for _ in range(cycles):
         starting = np.asarray(state.search_cycles == 0)
-        state = collect(move_keys[np.arange(5), started], state)
+        state = collect(jax.vmap(jax.random.fold_in)(keys, started), state)
         started += starting
     assert 0 < int(collected.moves.sum()) and int(collected.episodes.sum()) > 0
     jax.tree.map(np.testing.assert_array_equal, collected, state)
@@ -1614,7 +1674,13 @@ def test_playing_moves_reads_and_writes_only_the_trees_of_the_moves_played(
     trainer, state = uneven_search_collection(env, tmp_path, advance_every=2)
     keys = jax.random.split(jax.random.PRNGKey(1), 5)
 
-    hlo = trainer.collect_steps.lower(trainer, keys, state, None, 3).compile().as_text()
+    hlo = (
+        trainer.collect_cycles.lower(
+            trainer, keys, state, None, 3 * trainer.evaluator.search_cycles()
+        )
+        .compile()
+        .as_text()
+    )
 
     assert hlo is not None
     # the loop of cycles and plays: the outer loop with loops within it
@@ -1922,6 +1988,20 @@ def test_an_average_follows_the_weights_direction_at_their_norm():
         plain * np.linalg.norm(params["w"]) / np.linalg.norm(plain),
         rtol=1e-6,
     )
+    # growing weights (output heads after a drop at a constant-norm weight decay): the average
+    # takes their larger norm, not the plain average's smaller one
+    grown = {"w": 3 * params["w"], "b": params["b"]}
+    moved = _move_average(average, grown, jnp.float32(0.5))
+    plain = 0.5 * (average["w"] + grown["w"])
+    assert np.linalg.norm(plain) < np.linalg.norm(grown["w"])
+    np.testing.assert_allclose(
+        np.linalg.norm(moved["w"]), np.linalg.norm(grown["w"]), rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        moved["w"] / np.linalg.norm(moved["w"]),
+        plain / np.linalg.norm(plain),
+        rtol=1e-6,
+    )
     # a share of 1 is exactly the weights
     exact = _move_average(average, params, jnp.float32(1.0))
     assert all(np.array_equal(exact[k], params[k]) for k in params)
@@ -2025,13 +2105,13 @@ def test_a_forks_average_gets_its_own_statistics_once_self_play_stores_a_micro_b
         train_steps_per_epoch=0,
     )
     calls = fake_loop(fork)
-    fake_collect = fork.collect_steps
+    fake_collect = fork.collect_cycles
 
-    def collect_steps(key, state, params, num_steps):
-        state = fake_collect(key, state, params, num_steps)
+    def collect_cycles(key, state, params, num_cycles):
+        state = fake_collect(key, state, params, num_cycles)
         return replace(state, buffer_state=written(state.buffer_state, 4))
 
-    monkeypatch.setattr(fork, "collect_steps", collect_steps)
+    monkeypatch.setattr(fork, "collect_cycles", collect_cycles)
 
     output = fork.train_loop(
         seed=0,
@@ -2058,9 +2138,11 @@ def solving_trainer(env, ckpt_dir, **kwargs):
         env,
         ckpt_dir,
         endgame_solve=EndgameSolve(
-            stop_fn=lambda state: state.step >= 2,
+            depth_fn=lambda state: 10 - state.step,
+            solve_depth=8,
             solve_fn=lambda positions: np.zeros((len(positions.step), 2)),
             slots=2,
+            stop_depths=(8, 8),
         ),
         **kwargs,
     )
@@ -2081,12 +2163,12 @@ def test_games_waiting_for_solves_are_solved_during_self_play_and_labelled_after
     # a batch of the 2 positions each self-play leaves to train on
     trainer = solving_trainer(env, tmp_path, monitor=monitor, train_batch_size=2)
     calls = fake_loop(trainer, can_train=None)
-    fake_collect = trainer.collect_steps
+    fake_collect = trainer.collect_cycles
     solved = []
 
-    def collect_steps(key, state, params, num_steps):
+    def collect_cycles(key, state, params, num_cycles):
         # every call stops a game, and finishes one to train on
-        state = fake_collect(key, state, params, num_steps)
+        state = fake_collect(key, state, params, num_cycles)
         return replace(
             state,
             pending=replace(state.pending, added=state.pending.added + 1),
@@ -2107,7 +2189,7 @@ def test_games_waiting_for_solves_are_solved_during_self_play_and_labelled_after
         calls.append(SimpleNamespace(kind="label", counts=np.asarray(counts)))
         return state
 
-    monkeypatch.setattr(trainer, "collect_steps", collect_steps)
+    monkeypatch.setattr(trainer, "collect_cycles", collect_cycles)
     monkeypatch.setattr(trainer, "solve_waiting", solve_waiting)
     monkeypatch.setattr(trainer, "label_solved", label_solved)
 
@@ -2129,11 +2211,11 @@ def labelling_fakes(trainer, monkeypatch, written_by_label, first_written=0):
     finishes `first_written` positions to train on), whose solves solve every game waiting, and
     whose labels leave `written_by_label` positions to train on. Returns the pending games'
     counts each solve was given."""
-    fake_collect = trainer.collect_steps
+    fake_collect = trainer.collect_cycles
     solved = []
 
-    def collect_steps(key, state, params, num_steps):
-        state = fake_collect(key, state, params, num_steps)
+    def collect_cycles(key, state, params, num_cycles):
+        state = fake_collect(key, state, params, num_cycles)
         buffer_state = state.buffer_state
         if first_written and not np.asarray(buffer_state.populated).any():
             buffer_state = written(buffer_state, first_written)
@@ -2158,7 +2240,7 @@ def labelling_fakes(trainer, monkeypatch, written_by_label, first_written=0):
             buffer_state=written(state.buffer_state, written_by_label),
         )
 
-    monkeypatch.setattr(trainer, "collect_steps", collect_steps)
+    monkeypatch.setattr(trainer, "collect_cycles", collect_cycles)
     monkeypatch.setattr(trainer, "solve_waiting", solve_waiting)
     monkeypatch.setattr(trainer, "label_solved", label_solved)
     return solved
@@ -2336,7 +2418,8 @@ def test_held_out_positions_are_compared_with_trained_on_ones_of_their_ages(
         assert metrics[f"heldout_{metric}"] == pytest.approx(metrics[f"seen_{metric}"])
     for short in ("policy", "value"):
         assert metrics[f"memorized_{short}"] == pytest.approx(0.0, abs=1e-6)
-        assert metrics[f"memorized_{short}_se"] == pytest.approx(0.0, abs=1e-6)
+        # one environment a side: no spread between environments to measure
+        assert np.isnan(metrics[f"memorized_{short}_se"])
     assert int(metrics["heldout_stored"]) == 3
     # held-out positions newer than every trained-on one score nothing
     populated = np.zeros((2, 8), bool)
@@ -2346,15 +2429,206 @@ def test_held_out_positions_are_compared_with_trained_on_ones_of_their_ages(
     assert trainer.holdout_metrics(jax.random.PRNGKey(0), newer, (params, None)) == {}
 
 
+def env_buffer(trainer, env, populated, rewards, key=0, alike=False):
+    """A replay buffer of `populated.shape[0]` environments holding random positions (see
+    `random_batch`) in the places `populated` (environments, capacity) marks, finished games
+    written up to place 0 (the newest is the last place). Every position of environment e is
+    player 0's to move with value target `rewards[e]`, as if all from one game; with `alike`,
+    all of an environment's places hold the same position."""
+    num_envs, capacity = populated.shape
+    positions = random_batch(
+        env, jax.random.PRNGKey(key), size=num_envs if alike else num_envs * capacity
+    )
+    if alike:
+        positions = jax.tree.map(lambda x: jnp.repeat(x, capacity, 0), positions)
+    z = jnp.repeat(jnp.asarray(rewards, jnp.float32), capacity)
+    positions = replace(
+        positions,
+        reward=jnp.stack([z, -z], -1),
+        cur_player_id=jnp.zeros(num_envs * capacity, jnp.int32),
+    )
+    state = trainer.memory_buffer.init(num_envs, one_position(env))
+    return replace(
+        state,
+        next_idx=jnp.zeros(num_envs, jnp.int32),
+        buffer=jax.tree.map(
+            lambda x, b: x.reshape(b.shape).astype(b.dtype), positions, state.buffer
+        ),
+        populated=jnp.asarray(populated),
+        has_reward=jnp.ones((num_envs, capacity), bool),
+    )
+
+
+def position_losses(trainer, state, mask):
+    """The policy KL and value loss (N, 2) of each of the N positions `mask` marks, from the
+    network's outputs as `az_default_loss_fn` computes them, and their environments (N,)."""
+    envs, places = np.nonzero(np.asarray(mask))
+    batch = jax.tree.map(lambda x: x[envs, places], state.buffer)
+    (logits, value), _ = apply_nn(trainer.nn, None, batch.observation_nn)
+    log_policy = jax.nn.log_softmax(
+        jnp.where(batch.policy_mask, logits, jnp.finfo(jnp.float32).min)
+    )
+    t = batch.policy_weights
+    kl = jnp.where(t > 0, t * (jnp.log(jnp.where(t > 0, t, 1)) - log_policy), 0).sum(-1)
+    z = batch.reward[jnp.arange(len(envs)), batch.cur_player_id]
+    value_loss = 0.5 * (value.reshape(-1) - z) ** 2
+    return np.stack([kl, value_loss], 1), envs
+
+
+def env_level_se(values, envs):
+    """The standard error of the mean of the environments' mean values, with as many
+    positions in each: std(ddof=1) / sqrt(environments)."""
+    means = np.stack([values[envs == e].mean(0) for e in np.unique(envs)])
+    return means.std(0, ddof=1) / np.sqrt(len(means))
+
+
+def holdout_masks(trainer, state):
+    """The held-out entries and the trained-on ones, all of one age as the held-out ones."""
+    stored = np.asarray(trainer.memory_buffer.sample_mask(state))
+    trained = np.asarray(trainer.trained_envs)[:, None]
+    return stored & ~trained, stored & trained
+
+
+def test_few_held_out_positions_are_each_scored_once_and_their_errors_are_calibrated(
+    env, tmp_path
+):
+    # 8 of 16 environments held out, each with 2 finished positions, against 64 positions a
+    # side: sampling with replacement would score each about 4 times
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        batch_size=16,
+        holdout_envs=8,
+        holdout_positions=64,
+        memory_buffer=EpisodeReplayBuffer(capacity=4),
+    )
+    params = (eqx.filter(trainer.nn, eqx.is_inexact_array), None)
+    populated = np.zeros((16, 4), bool)
+    populated[:, 2:] = True
+    z_scores = []
+    for trial in range(200):
+        # each environment's positions share their game's outcome: an untrained network's
+        # value loss moves with it, environment by environment, the same on both sides
+        rewards = jax.random.uniform(
+            jax.random.PRNGKey(10_000 + trial), (16,), minval=-1
+        )
+        state = env_buffer(trainer, env, populated, rewards, key=trial)
+        metrics = trainer.holdout_metrics(jax.random.PRNGKey(trial), state, params)
+        if trial < 3:
+            held, seen = holdout_masks(trainer, state)
+            for side, mask in (("heldout", held), ("seen", seen)):
+                losses, _ = position_losses(trainer, state, mask)
+                np.testing.assert_allclose(
+                    [metrics[f"{side}_policy_kl"], metrics[f"{side}_value_loss"]],
+                    losses.mean(0),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+        z_scores.append(
+            [
+                metrics[f"memorized_{k}"] / metrics[f"memorized_{k}_se"]
+                for k in ("policy", "value")
+            ]
+        )
+    z_scores = np.asarray(z_scores)
+
+    # an untrained network memorizes nothing: its z-scores spread about as N(0, 1)'s (a t
+    # distribution's, from 8 environments a side)
+    np.testing.assert_allclose(np.mean(z_scores**2, 0), 1.0, rtol=0.5)
+    assert np.all(np.abs(z_scores.mean(0)) < 0.3)
+
+
+@pytest.mark.parametrize("positions_per_env", [1, 2, 4])
+def test_errors_count_environments_not_positions(env, tmp_path, positions_per_env):
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        batch_size=12,
+        holdout_envs=6,
+        holdout_positions=24,
+        memory_buffer=EpisodeReplayBuffer(capacity=4),
+    )
+    params = (eqx.filter(trainer.nn, eqx.is_inexact_array), None)
+    populated = np.zeros((12, 4), bool)
+    populated[:, 4 - positions_per_env :] = True
+    rewards = jax.random.uniform(jax.random.PRNGKey(1), (12,), minval=-1)
+    # every position of an environment is the same, so has the same loss
+    state = env_buffer(trainer, env, populated, rewards, alike=True)
+
+    metrics = trainer.holdout_metrics(jax.random.PRNGKey(0), state, params)
+
+    # repeats of a position are no more information: the error is the environments' alone,
+    # however many positions each has
+    held, seen = holdout_masks(trainer, state)
+    expected = np.sqrt(
+        sum(
+            env_level_se(*position_losses(trainer, state, m)) ** 2 for m in (held, seen)
+        )
+    )
+    for i, short in enumerate(("policy", "value")):
+        assert metrics[f"memorized_{short}_se"] == pytest.approx(expected[i], rel=1e-4)
+    if positions_per_env > 1:
+        # where positions taken as independent would give a smaller one
+        naive = np.sqrt(
+            sum(
+                np.var(losses, 0, ddof=1) / len(losses)
+                for losses, _ in (
+                    position_losses(trainer, state, m) for m in (held, seen)
+                )
+            )
+        )
+        assert np.all(expected > 1.3 * naive)
+
+
+@pytest.mark.parametrize("holdout_envs", [1, 2, 3])
+def test_errors_match_the_environment_level_calculation(env, tmp_path, holdout_envs):
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        batch_size=6,
+        holdout_envs=holdout_envs,
+        holdout_positions=24,
+        memory_buffer=EpisodeReplayBuffer(capacity=4),
+    )
+    params = (eqx.filter(trainer.nn, eqx.is_inexact_array), None)
+    populated = np.ones((6, 4), bool)
+    rewards = jax.random.uniform(jax.random.PRNGKey(2), (6,), minval=-1)
+    state = env_buffer(trainer, env, populated, rewards)
+
+    metrics = trainer.holdout_metrics(jax.random.PRNGKey(0), state, params)
+
+    held, seen = holdout_masks(trainer, state)
+    held_losses, held_envs = position_losses(trainer, state, held)
+    seen_losses, seen_envs = position_losses(trainer, state, seen)
+    for i, (short, metric) in enumerate(
+        (("policy", "policy_kl"), ("value", "value_loss"))
+    ):
+        assert metrics[f"heldout_{metric}"] == pytest.approx(
+            held_losses[:, i].mean(), rel=1e-5
+        )
+        assert metrics[f"seen_{metric}"] == pytest.approx(
+            seen_losses[:, i].mean(), rel=1e-5
+        )
+        if holdout_envs == 1:
+            # one held-out environment: its games' outcomes can't be told apart from chance
+            assert np.isnan(metrics[f"memorized_{short}_se"])
+        else:
+            expected = np.hypot(
+                env_level_se(held_losses, held_envs)[i],
+                env_level_se(seen_losses, seen_envs)[i],
+            )
+            assert metrics[f"memorized_{short}_se"] == pytest.approx(expected, rel=1e-4)
+
+
 def test_the_average_is_scored_on_held_out_games(env, tmp_path, monkeypatch):
     monitor = FakeMonitor()
     trainer = held_out_trainer(env, tmp_path, average_epochs=2, monitor=monitor)
     played, scored = [], []
-    collect_steps, holdout_metrics = trainer.collect_steps, trainer.holdout_metrics
+    collect_cycles, holdout_metrics = trainer.collect_cycles, trainer.holdout_metrics
 
-    def recording_collect(key, state, params, num_steps):
+    def recording_collect(key, state, params, num_cycles):
         played.append(jax.tree.map(np.asarray, params))
-        return collect_steps(key, state, params, num_steps)
+        return collect_cycles(key, state, params, num_cycles)
 
     def recording_holdout(key, buffer_state, params):
         scored.append(jax.tree.map(np.asarray, params))
@@ -2367,7 +2641,7 @@ def test_the_average_is_scored_on_held_out_games(env, tmp_path, monkeypatch):
         trained.append(snapshot(train_state.params))
         return train_state, metrics
 
-    monkeypatch.setattr(trainer, "collect_steps", recording_collect)
+    monkeypatch.setattr(trainer, "collect_cycles", recording_collect)
     monkeypatch.setattr(trainer, "holdout_metrics", recording_holdout)
     monkeypatch.setattr(trainer, "train_epoch", recording_train)
 
@@ -2506,13 +2780,13 @@ def test_a_run_resumed_from_its_saved_state_is_bit_identical(
     monitor = FakeMonitor()
     monkeypatch.setattr(real, "monitor", monitor)
     monkeypatch.setattr(real, "ckpt_dir", str(tmp_path))
-    played, collect_steps = [], real.collect_steps
+    played, collect_cycles = [], real.collect_cycles
 
-    def spy_collect_steps(key, state, params, num_steps):
+    def spy_collect_cycles(key, state, params, num_cycles):
         played.append(snapshot(params))
-        return collect_steps(key, state, params, num_steps)
+        return collect_cycles(key, state, params, num_cycles)
 
-    monkeypatch.setattr(real, "collect_steps", spy_collect_steps)
+    monkeypatch.setattr(real, "collect_cycles", spy_collect_cycles)
 
     # the seed is the saved run's rng's, whatever is passed
     output = real.train_loop(
@@ -2605,7 +2879,9 @@ def test_self_play_updates_the_collection_state_in_place(real):
 
     for num_steps in (0, STEPS):
         analysis = (
-            Trainer.collect_steps.lower(real, keys, state, params, num_steps)
+            Trainer.collect_cycles.lower(
+                real, keys, state, params, num_steps * real.evaluator.search_cycles()
+            )
             .compile()
             .memory_analysis()
         )
@@ -2661,13 +2937,13 @@ def test_loaded_states_are_donated_to_self_play(real, real_run, tmp_path, monkey
     monkeypatch.setattr(real, "ckpt_dir", str(tmp_path))
     monkeypatch.setattr(real, "save_weights", lambda *args, **kwargs: None)
     given = []
-    collect_steps = real.collect_steps
+    collect_cycles = real.collect_cycles
 
-    def spy_collect_steps(key, state, *args, **kwargs):
+    def spy_collect_cycles(key, state, *args, **kwargs):
         given.append(state)
-        return collect_steps(key, state, *args, **kwargs)
+        return collect_cycles(key, state, *args, **kwargs)
 
-    monkeypatch.setattr(real, "collect_steps", spy_collect_steps)
+    monkeypatch.setattr(real, "collect_cycles", spy_collect_cycles)
 
     with warnings.catch_warnings():
         # every array loaded is new, and reused by self-play in place
@@ -2784,17 +3060,17 @@ def test_data_metrics_are_logged_with_the_weights_self_play_played_with(
         env, tmp_path, average_epochs=2, data_positions=4, data_pairs=2, monitor=monitor
     )
     played, scored = [], []
-    collect_steps, data_metrics = trainer.collect_steps, trainer.data_metrics
+    collect_cycles, data_metrics = trainer.collect_cycles, trainer.data_metrics
 
-    def recording_collect(key, state, params, num_steps):
+    def recording_collect(key, state, params, num_cycles):
         played.append(jax.tree.map(np.asarray, params))
-        return collect_steps(key, state, params, num_steps)
+        return collect_cycles(key, state, params, num_cycles)
 
     def recording_data(key, before, buffer_state, params):
         scored.append(jax.tree.map(np.asarray, params))
         return data_metrics(key, before, buffer_state, params)
 
-    monkeypatch.setattr(trainer, "collect_steps", recording_collect)
+    monkeypatch.setattr(trainer, "collect_cycles", recording_collect)
     monkeypatch.setattr(trainer, "data_metrics", recording_data)
 
     trainer.train_loop(seed=0, num_epochs=2)

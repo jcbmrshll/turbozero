@@ -17,6 +17,9 @@ from core.networks.azresnet import Norm, NormMaker, Stats, conv, conv_norm
 # Othello's 8 directions, the lines along which a move flips discs
 DIRECTIONS = tuple((dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx)
 
+# the gate logits' initial offset: gates start at sigmoid(2), about 0.88
+GATE_OFFSET = 2.0
+
 
 def scan_mixer(
     steps: tuple[tuple[int, int], ...], length: int = 7, gates: int = 8
@@ -36,12 +39,12 @@ class GatedScan(eqx.Module):
     A gate is in (0, 1), a sigmoid of a 1x1 convolution of the input, normalized, so a line can
     stop at a square, e.g. an empty one (a selective scan along lines, as VMamba's along rows and
     columns). `gates` gate channels, each shared by a group of consecutive channels. Gates start
-    near 1 (an offset of 2): the filter starts close to the plain filter along the lines."""
+    near 1, the normalization's offset at `GATE_OFFSET`: the filter starts close to the plain
+    filter along the lines."""
 
     weight: jax.Array
     gate_conv: eqx.nn.Conv2d
     gate_norm: Norm
-    gate_offset: jax.Array
     steps: tuple[tuple[int, int], ...] = eqx.field(static=True)
     length: int = eqx.field(static=True)
 
@@ -67,8 +70,10 @@ class GatedScan(eqx.Module):
             keys[0], (channels, taps), minval=-bound, maxval=bound
         )
         self.gate_conv = conv(channels, gates, 1, keys[1])
-        self.gate_norm = make_norm(gates, stats, 1)
-        self.gate_offset = jnp.full((gates,), 2.0)
+        norm = make_norm(gates, stats, 1)
+        self.gate_norm = eqx.tree_at(
+            lambda n: n.bias, norm, jnp.full((gates,), GATE_OFFSET)
+        )
 
     @property
     def kernel_size(self) -> int:
@@ -79,8 +84,7 @@ class GatedScan(eqx.Module):
     ) -> tuple[jax.Array, eqx.nn.State]:
         """Each gate channel's logit at each square, (gates, height, width), float32."""
         g, state = conv_norm(self.gate_conv, self.gate_norm, x, state, dtype)
-        offset = self.gate_offset.reshape(-1, 1, 1)
-        return g.astype(jnp.float32) + offset, state
+        return g.astype(jnp.float32), state
 
     def gates(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
@@ -92,11 +96,13 @@ class GatedScan(eqx.Module):
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
     ) -> tuple[jax.Array, eqx.nn.State]:
-        """The scan applied to `x`, computing in float32. Each path's product of gates is the exp
-        of its gates' log-sigmoids summed, one matrix product for all paths, which also keeps the
-        gradient's digits where gates are near 1 (a sigmoid's, g (1 - g), loses them). The sum
-        along the lines is `line_sum`. Its matrix products ask for full precision: a GPU's
-        default for float32 ones (TF32, 10-bit mantissas) was 1e-3 off."""
+        """Applies the scan to `x`, computing and returning float32: the normalization after it
+        computes in float32 anyway, and rounding in between would only add error, forward and
+        backward. Each path's product of gates is the exp of its gates' log-sigmoids summed, one
+        matrix product for all paths, which also keeps the gradient's digits where gates are near
+        1 (a sigmoid's, g (1 - g), loses them). The sum along the lines is `line_sum`. Its matrix
+        products ask for full precision: a GPU's default for float32 ones (TF32, 10-bit
+        mantissas) was 1e-3 off."""
         channels, height, width = x.shape
         logits, state = self.gate_logits(x, state, dtype)
         gates, squares = logits.shape[0], height * width
@@ -116,7 +122,7 @@ class GatedScan(eqx.Module):
             through,
             x.astype(jnp.float32).reshape(gates, group, squares),
         )
-        return y.reshape(x.shape).astype(dtype), state
+        return y.reshape(x.shape), state
 
 
 class Slots(NamedTuple):
