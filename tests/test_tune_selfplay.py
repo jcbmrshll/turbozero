@@ -164,3 +164,11 @@ def test_traversal_steps_programs_share_one_state_and_fit_apart(monkeypatch):
     # after the warmup (the first program's) and a call of each, they take turns
     assert order[1:4] == [4, 8, 16]
     assert order[4:] == [4, 8, 16] * (len(order[4:]) // 3)
+
+
+def test_the_tuners_flags_extend_trains_parser():
+    parser = tune.make_parser()
+    tune.add_tuner_args(parser)
+    assert parser.parse_args([]).compile_cache == str(tune.TUNE_COMPILE_CACHE)
+    for value in ("/tmp/cache", "", "off"):
+        assert parser.parse_args(["--compile-cache", value]).compile_cache == value

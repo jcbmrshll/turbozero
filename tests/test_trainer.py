@@ -2620,6 +2620,45 @@ def test_errors_match_the_environment_level_calculation(env, tmp_path, holdout_e
             assert metrics[f"memorized_{short}_se"] == pytest.approx(expected, rel=1e-4)
 
 
+@pytest.mark.parametrize("capacity", [3, 4])
+def test_a_buffer_smaller_than_the_sample_is_scored_whole(env, tmp_path, capacity):
+    # 6 environments of 3 or 4 places: 18 entries (not whole micro-batches of 4) or 24, under
+    # the 64 positions a side
+    trainer = make_trainer(
+        env,
+        tmp_path,
+        batch_size=6,
+        holdout_envs=2,
+        holdout_positions=64,
+        memory_buffer=EpisodeReplayBuffer(capacity=capacity),
+    )
+    params = (eqx.filter(trainer.nn, eqx.is_inexact_array), None)
+    rewards = jax.random.uniform(jax.random.PRNGKey(3), (6,), minval=-1)
+    state = env_buffer(trainer, env, np.ones((6, capacity), bool), rewards)
+
+    metrics = trainer.holdout_metrics(jax.random.PRNGKey(0), state, params)
+
+    # every position of each side, once
+    held, seen = holdout_masks(trainer, state)
+    held_losses, held_envs = position_losses(trainer, state, held)
+    seen_losses, seen_envs = position_losses(trainer, state, seen)
+    assert int(metrics["heldout_stored"]) == 2 * capacity
+    for i, (short, metric) in enumerate(
+        (("policy", "policy_kl"), ("value", "value_loss"))
+    ):
+        assert metrics[f"heldout_{metric}"] == pytest.approx(
+            held_losses[:, i].mean(), rel=1e-5
+        )
+        assert metrics[f"seen_{metric}"] == pytest.approx(
+            seen_losses[:, i].mean(), rel=1e-5
+        )
+        expected = np.hypot(
+            env_level_se(held_losses, held_envs)[i],
+            env_level_se(seen_losses, seen_envs)[i],
+        )
+        assert metrics[f"memorized_{short}_se"] == pytest.approx(expected, rel=1e-4)
+
+
 def test_the_average_is_scored_on_held_out_games(env, tmp_path, monkeypatch):
     monitor = FakeMonitor()
     trainer = held_out_trainer(env, tmp_path, average_epochs=2, monitor=monitor)

@@ -1803,11 +1803,20 @@ class Trainer:
         environment (see `env_clustered_means`), each (2,), of the network with `params`
         ((parameters, network state)) in inference mode on `holdout_positions` of the entries
         `mask` marks, without replacement. When it marks fewer, all of them, and the rest of
-        the fixed-size sample is padding left out of the means."""
-        indices = self.memory_buffer.sample_indices(key, mask, self.holdout_positions)
-        valid = mask.reshape(-1)[indices]
+        the fixed-size sample is padding left out of the means. A buffer of no more entries
+        than `holdout_positions` (a small run's, say) is scored whole, padded to whole
+        micro-batches."""
+        if mask.size <= self.holdout_positions:
+            indices = jnp.arange(mask.size)
+            valid = jnp.pad(mask.reshape(-1), (0, -mask.size % self.micro_batch_size))
+            indices = jnp.pad(indices, (0, len(valid) - mask.size))
+        else:
+            indices = self.memory_buffer.sample_indices(
+                key, mask, self.holdout_positions
+            )
+            valid = mask.reshape(-1)[indices]
         envs, places = jnp.unravel_index(indices, mask.shape)
-        n = self.holdout_positions // self.micro_batch_size
+        n = len(indices) // self.micro_batch_size
         batches = jax.tree.map(
             lambda x: x[envs, places].reshape(n, self.micro_batch_size, *x.shape[2:]),
             buffer_state.buffer,
