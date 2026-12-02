@@ -718,10 +718,11 @@ def test_a_normalized_convnext_trunk_ignores_the_scale_of_its_convolutions(
     assert change < 1e-3 if invariant else change > 1e-2, change
 
 
-def test_a_normalized_convnext_blocks_pooling_bias_comes_after_its_norm():
-    # in training mode, a shift of the pooling bias the same for every input changes the outputs:
-    # the norm doesn't take it out, so training sees all of the bias, and an average of the
-    # weights moves only what training saw
+def test_a_normalized_convnext_blocks_hidden_offset_is_its_norms_alone():
+    # the pooling bias adds no offset of its own to the hidden channels, whose norm has one
+    # already (two would double the learning rate of their sum). The norm's comes after the
+    # normalization, so in training mode a shift of it, the same for every input, changes the
+    # outputs: training sees all of it, and an average of the weights moves only what training saw
     net, state = make_variant("normalized convnext")
     rng = np.random.default_rng(0)
     params, static = eqx.partition(net, eqx.is_inexact_array)
@@ -733,10 +734,11 @@ def test_a_normalized_convnext_blocks_pooling_bias_comes_after_its_norm():
     pooled = [i for i, b in enumerate(net.blocks) if b.pool_linear is not None]
     assert pooled
     i = pooled[0]
+    assert net.blocks[i].pool_linear.bias is None
     shifted = eqx.tree_at(
-        lambda n: n.blocks[i].pool_linear.bias,
+        lambda n: n.blocks[i].expand_norm.bias,
         net,
-        net.blocks[i].pool_linear.bias + 1.0,
+        net.blocks[i].expand_norm.bias + 1.0,
     )
 
     (policy, value), _ = apply_nn(net, state, x)
@@ -744,6 +746,102 @@ def test_a_normalized_convnext_blocks_pooling_bias_comes_after_its_norm():
 
     assert float(jnp.abs(shifted_value - value).max()) > 1e-3
     assert float(jnp.abs(shifted_policy - policy).max()) > 1e-3
+    # without a norm there, the pooling bias's offset is the hidden channels' only one
+    plain, _ = make_variant("normalized convnext", expand_norm=False)
+    block = plain.blocks[i]
+    assert isinstance(block, PreActConvNeXt) and block.pool_linear is not None
+    assert block.pool_linear.bias is not None
+
+
+def perturbed_variant(name: str, **options):
+    """`make_variant`'s network with every parameter moved off its initial value, and its state."""
+    net, state = make_variant(name, **options)
+    rng = np.random.default_rng(0)
+    params, static = eqx.partition(net, eqx.is_inexact_array)
+    params = jax.tree.map(
+        lambda x: x + 0.3 * rng.normal(size=x.shape).astype(x.dtype), params
+    )
+    return eqx.combine(params, static), state
+
+
+# the offsets of "normalized convnext" (2 blocks of 6 channels, the second pooling 2) that a
+# BatchNorm after them cancels: the first block's norm's, the second's but for the pooled
+# channels', and the last block's project norm's; and some it doesn't
+CANCELLED = (
+    (lambda n: n.blocks[0].norm.bias, slice(None)),
+    (lambda n: n.blocks[1].norm.bias, slice(0, 4)),
+    (lambda n: n.blocks[1].project_norm.bias, slice(None)),
+)
+NOT_CANCELLED = (
+    (lambda n: n.blocks[1].norm.bias, slice(4, 6)),
+    (lambda n: n.blocks[0].project_norm.bias, slice(None)),
+)
+
+
+def test_the_frozen_offsets_are_those_a_batch_norm_after_them_cancels():
+    # in float32 training, shifting the offsets the network freezes changes no output; shifting
+    # the pooled channels' or an earlier block's output offset does
+    net, state = perturbed_variant("normalized convnext")
+    x = jnp.asarray(observations(np.random.default_rng(1), batch_size=8))
+    outputs, _ = apply_nn(net, state, x)
+
+    def change(where, channels):
+        bias = where(net)
+        shifted = eqx.tree_at(where, net, bias.at[channels].add(0.7))
+        moved, _ = apply_nn(shifted, state, x)
+        return max(float(jnp.abs(a - b).max()) for a, b in zip(moved, outputs))
+
+    for where, channels in CANCELLED:
+        assert change(where, channels) < 1e-4
+    for where, channels in NOT_CANCELLED:
+        assert change(where, channels) > 1e-3
+
+
+def test_cancelled_offsets_stay_put_in_bfloat16_training():
+    # rounding gives a cancelled offset a small noisy gradient, which Adam would scale to full
+    # steps; frozen, its gradient is exactly 0 and Adam leaves it alone
+    import optax
+
+    net, state = perturbed_variant("normalized convnext", train_dtype="bfloat16")
+    x = jnp.asarray(observations(np.random.default_rng(1), batch_size=8))
+    params, static = eqx.partition(net, eqx.is_inexact_array)
+    opt = optax.adam(1e-2)  # training leaves offsets out of weight decay
+
+    def loss(params, state):
+        (policy, value), state = apply_nn(eqx.combine(params, static), state, x)
+        return (policy**2).mean() + (value**2).mean(), state
+
+    @jax.jit
+    def step(params, opt_state, state):
+        (_, state), grads = jax.value_and_grad(loss, has_aux=True)(params, state)
+        updates, opt_state = opt.update(grads, opt_state, params)
+        return optax.apply_updates(params, updates), opt_state, state, grads
+
+    start, opt_state = params, opt.init(params)
+    _, _, _, grads = step(params, opt_state, state)
+    for _ in range(3):
+        params, opt_state, state, _ = step(params, opt_state, state)
+
+    for where, channels in CANCELLED:
+        assert np.all(np.asarray(where(grads))[channels] == 0)
+        np.testing.assert_array_equal(where(params)[channels], where(start)[channels])
+    for where, channels in NOT_CANCELLED:
+        assert np.all(np.asarray(where(grads))[channels] != 0)
+        assert np.all(where(params)[channels] != where(start)[channels])
+
+
+@pytest.mark.parametrize("options", [{"norm": "layer"}, {"expand_norm": False}])
+def test_offsets_a_batch_norm_does_not_follow_are_not_frozen(options):
+    # with a batch-independent norm after them, or none, the offsets reach the outputs
+    net, state = perturbed_variant("normalized convnext", **options)
+    x = jnp.asarray(observations(np.random.default_rng(1), batch_size=8))
+
+    def policy_sum(bias):
+        shifted = eqx.tree_at(lambda n: n.blocks[0].norm.bias, net, bias)
+        return apply_nn(shifted, state, x)[0][0].sum()
+
+    grad = jax.grad(policy_sum)(net.blocks[0].norm.bias)
+    assert np.all(np.asarray(grad) != 0)
 
 
 def test_a_convnext_trunk_is_normalized_after_every_convolution_by_default():

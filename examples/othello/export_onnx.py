@@ -164,14 +164,10 @@ class Graph:
         return self.relu(self.group_norm(norm, x))
 
     def linear(self, layer: eqx.nn.Linear, x: str) -> str:
-        assert layer.bias is not None
-        return self.node(
-            "Gemm",
-            x,
-            self.weight(np.asarray(layer.weight, np.float32)),
-            self.weight(np.asarray(layer.bias, np.float32)),
-            transB=1,
-        )
+        inputs = [x, self.weight(np.asarray(layer.weight, np.float32))]
+        if layer.bias is not None:
+            inputs.append(self.weight(np.asarray(layer.bias, np.float32)))
+        return self.node("Gemm", *inputs, transB=1)
 
     def board_pool(self, x: str) -> str:
         """Each channel's mean and maximum over the board (see `azresnet.board_pool`)."""
@@ -279,11 +275,9 @@ class Graph:
         gates = None
         if longest > 1:
             logits = self.conv_norm(scan.gate_conv, scan.gate_norm, state, x)
-            offset = np.asarray(scan.gate_offset, np.float32).reshape(-1, 1, 1)
-            gates = self.node(
-                "Sigmoid", self.add(logits, self.weight(offset, "offset"))
-            )
-            count = len(offset)
+            gates = self.node("Sigmoid", logits)
+            count = scan.gate_conv.out_channels
+            assert isinstance(count, int)
             if count < channels:  # each gate spread over its group of channels
                 group = np.arange(channels) // (channels // count)
                 gates = self.node("Gather", gates, self.weight(group, "group"), axis=1)

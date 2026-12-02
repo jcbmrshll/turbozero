@@ -529,6 +529,19 @@ def zeroed(conv: eqx.nn.Conv2d) -> eqx.nn.Conv2d:
     return eqx.tree_at(lambda c: c.weight, conv, jnp.zeros_like(conv.weight))
 
 
+def frozen_offset(norm: Norm, channels: slice = slice(None)) -> Norm:
+    """Returns `norm` with its learned offset's `channels` cut off from the gradient: for
+    offsets a BatchNorm downstream cancels. Such an offset's true gradient is 0, but rounding
+    (e.g. in bfloat16 training) gives it a small, noisy one, which Adam scales to full steps:
+    a random walk that, with biases left out of weight decay, nothing pulls back. Frozen, they
+    keep their initial 0."""
+    if not isinstance(norm, eqx.nn.BatchNorm | GroupNorm) or norm.bias is None:
+        raise TypeError(f"no learned offset to freeze in {norm!r}")
+    bias = norm.bias
+    frozen = bias.at[channels].set(jax.lax.stop_gradient(bias[channels]))
+    return eqx.tree_at(lambda n: n.bias, norm, frozen)
+
+
 def zero_scale(norm: Norm) -> Norm:
     """`norm` with its learned scale at zero: a residual branch ending in it starts adding nothing,
     as one ending in a `zeroed` convolution does, but the convolution before it starts random (a
@@ -729,7 +742,12 @@ class PreActConvNeXt(eqx.Module):
     `zeroed`). Optionally normalized after expand and after project too, `expand_norm` and
     `project_norm`: x + project_norm(project(relu(expand_norm(expand(y)) + pool bias))),
     project_norm's scale then starting at zero instead (see `zero_scale`). An application's own
-    step between squares may stand in for the depthwise filter (`mixer`)."""
+    step between squares may stand in for the depthwise filter (`mixer`).
+
+    With expand_norm, its offset is the hidden channels' only one: the pooling bias's linear map
+    has none of its own, which would only double the learning rate of their sum. With a
+    BatchNorm there, which takes out any constant the first norm's offset adds through expand,
+    that offset is frozen (see `frozen_offset`) but for the pooled channels'."""
 
     dw: Depthwise | Mixer
     norm: Norm
@@ -774,7 +792,9 @@ class PreActConvNeXt(eqx.Module):
         self.expand = conv(channels, hidden, 1, keys[1])
         self.expand_norm = make_norm(hidden, stats, 1) if expand_norm else None
         self.pool_linear = (
-            eqx.nn.Linear(2 * pool_channels, hidden, key=keys[2])
+            eqx.nn.Linear(
+                2 * pool_channels, hidden, use_bias=not expand_norm, key=keys[2]
+            )
             if pool_channels
             else None
         )
@@ -792,7 +812,11 @@ class PreActConvNeXt(eqx.Module):
             y = self.dw(x, dtype)
         else:
             y, state = self.dw(x, state, dtype)
-        y, state = norm_act(self.norm, y, state, dtype, relu=False)
+        norm = self.norm
+        if isinstance(self.expand_norm, eqx.nn.BatchNorm):
+            kept = y.shape[0] - self.pool_channels
+            norm = frozen_offset(norm, slice(0, kept))
+        y, state = norm_act(norm, y, state, dtype, relu=False)
         if self.expand_norm is None:
             h = convolve(self.expand, y, dtype)
         else:
@@ -906,8 +930,10 @@ class PooledHeads(eqx.Module):
         self.policy_norm = make_norm(head_channels, stats, 1)
         self.policy_pool_conv = conv(channels, head_channels, 1, keys[1])
         self.policy_pool_norm = make_norm(head_channels, stats, 1)
+        # no offset of its own: policy_norm's is the policy channels' (two would only double
+        # the learning rate of their sum)
         self.policy_pool_linear = eqx.nn.Linear(
-            2 * head_channels, head_channels, key=keys[2]
+            2 * head_channels, head_channels, use_bias=False, key=keys[2]
         )
         self.policy_square_conv = conv(head_channels, 1, 1, keys[3])
         self.pass_linear = eqx.nn.Linear(2 * head_channels, 1, key=keys[4])
@@ -1124,7 +1150,19 @@ class AZResnet(eqx.Module):
             x = jax.nn.relu(x)
 
         # residual blocks
-        for block in self.blocks:
+        blocks = list(self.blocks)
+        last = blocks[-1] if blocks else None
+        if (
+            isinstance(self.final_norm, eqx.nn.BatchNorm)
+            and isinstance(last, PreActConvNeXt)
+            and last.project_norm is not None
+        ):
+            # the last block's output offset adds a constant to the trunk that the final
+            # BatchNorm takes out
+            blocks[-1] = eqx.tree_at(
+                lambda b: b.project_norm, last, frozen_offset(last.project_norm)
+            )
+        for block in blocks:
             if self.remat and not self.inference:
                 x, state = checkpointed(block, x, state, dtype)
             else:

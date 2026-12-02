@@ -11,7 +11,13 @@ import numpy as np
 import pytest
 from test_azresnet import make_variant, observations
 
-from core.networks.azresnet import Depthwise, PreActConvNeXt, conv_norm, norm_maker
+from core.networks.azresnet import (
+    AZResnet,
+    Depthwise,
+    PreActConvNeXt,
+    conv_norm,
+    norm_maker,
+)
 from core.networks.utils import BATCH_AXIS, apply_nn
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
@@ -35,12 +41,12 @@ def gated_scan(gate: float, channels: int = 2, length: int = 3):
     logit = float(np.log(gate / (1 - gate)))
     zero = jnp.zeros_like(scan.gate_conv.weight)
     scan = eqx.tree_at(
-        lambda s: (s.weight, s.gate_conv.weight, s.gate_offset),
+        lambda s: (s.weight, s.gate_conv.weight, s.gate_norm.bias),
         scan,
         (
             jnp.asarray(weight, jnp.float32),
             zero,
-            jnp.full_like(scan.gate_offset, logit),
+            jnp.full((1,), logit),  # one gate channel
         ),
     )
     return eqx.nn.inference_mode(scan), state
@@ -114,7 +120,7 @@ def unrolled_scan(scan: GatedScan, x, state, dtype):
             y = y + tap * through * shifted(xp, k * dy, k * dx)
             if k < scan.length:
                 through = through * shifted(gp, k * dy, k * dx)
-    return y.astype(dtype), state
+    return y, state
 
 
 EIGHT_WAYS = tuple((a, b) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b)
@@ -148,7 +154,7 @@ def test_a_gated_scan_is_its_unrolled_definition_with_its_gradients(
         make_norm=norm_maker(),
         stats=(1.0, 1.0),
     )
-    scan = eqx.tree_at(lambda s: s.gate_offset, scan, jnp.full((3,), offset))
+    scan = eqx.tree_at(lambda s: s.gate_norm.bias, scan, jnp.full((3,), offset))
     params, static = eqx.partition(scan, eqx.is_inexact_array)
     x = jnp.asarray(rng.normal(size=(3, 6, *board)), jnp.float32)
     cotangent = jnp.asarray(rng.normal(size=x.shape), jnp.float32)
@@ -242,3 +248,109 @@ def test_a_scanned_trunk_starts_as_the_stem():
         trunk, _ = block(trunk, state, dtype)
 
     np.testing.assert_allclose(trunk, stem, atol=1e-6)
+
+
+def test_a_gated_scan_returns_float32_whatever_its_dtype():
+    # the normalization after it computes in float32: rounding to bfloat16 between would only add
+    # error, to the outputs and to the gradients coming back
+    scan, state = gated_scan(0.5)
+    x = jnp.asarray(np.random.default_rng(0).normal(size=(2, 5, 5)), jnp.bfloat16)
+    y, _ = scan(x, state, jnp.dtype(jnp.bfloat16))
+    assert y.dtype == jnp.float32
+
+
+def test_gates_start_open_by_their_norms_offset_alone():
+    # one learned offset to the gate logits, the norm's, starting at GATE_OFFSET
+    from gated_scan import GATE_OFFSET
+
+    scan, state = eqx.nn.make_with_state(GatedScan)(
+        4,
+        EIGHT_WAYS,
+        3,
+        2,
+        key=jax.random.PRNGKey(0),
+        make_norm=norm_maker(),
+        stats=(1.0, 1.0),
+    )
+    params = jax.tree.leaves(eqx.filter(scan, eqx.is_inexact_array))
+    assert sum(p.size for p in params) == scan.weight.size + 4 * 2 + 2 + 2
+    gates, _ = eqx.nn.inference_mode(scan).gates(
+        jnp.zeros((4, 3, 3)), state, jnp.float32
+    )
+    np.testing.assert_allclose(gates, jax.nn.sigmoid(GATE_OFFSET), rtol=1e-4)
+
+
+def test_a_converted_checkpoint_computes_as_the_old_layout_did(tmp_path):
+    # the old layout: the pooling biases' maps had offsets of their own, the gates an offset
+    # beside their norm's, and the offsets now frozen had drifted. Converted, the network computes
+    # the same, in training and in inference, with the frozen offsets zeroed
+    from convert_bias_layout import convert_checkpoint, frozen_offsets
+    from game import load_checkpoint, make_network
+
+    spec = (
+        "resnet:2x16,pool_every=1,heads=pooled,pool_channels=4,head_channels=8,layout=pre,"
+        "block=convnext,expand=2,scan=rays,scan_gates=2,scan_length=2"
+    )
+    network, state = make_network(spec)
+    rng = np.random.default_rng(0)
+    params, static = eqx.partition(network, eqx.is_inexact_array)
+    params = jax.tree.map(
+        lambda x: x + 0.3 * rng.normal(size=x.shape).astype(x.dtype), params
+    )
+    network = eqx.combine(params, static)
+    x = jnp.asarray(rng.random((16, 8, 8, 2)) < 0.4)
+    for _ in range(3):  # BatchNorm statistics
+        _, state = apply_nn(network, state, x)
+
+    def with_offset(linear: eqx.nn.Linear) -> eqx.nn.Linear:
+        out = linear.out_features
+        assert isinstance(out, int)
+        biased = eqx.nn.Linear(linear.in_features, out, key=jax.random.PRNGKey(1))
+        bias = rng.normal(size=out).astype(np.float32)
+        return eqx.tree_at(
+            lambda m: (m.weight, m.bias), biased, (linear.weight, jnp.asarray(bias))
+        )
+
+    old = eqx.tree_at(
+        lambda n: [b.pool_linear for b in n.blocks] + [n.heads.policy_pool_linear],
+        network,
+        [with_offset(b.pool_linear) for b in network.blocks]
+        + [with_offset(network.heads.policy_pool_linear)],
+    )
+    gate_offsets = [rng.normal(size=2).astype(np.float32) for _ in network.blocks]
+    reference = eqx.tree_at(
+        lambda n: [b.dw.gate_norm.bias for b in n.blocks],
+        old,
+        [b.dw.gate_norm.bias + o for b, o in zip(old.blocks, gate_offsets)],
+    )
+    # the old file: the gate offsets followed their norms
+    path = tmp_path / "old.eqx"
+    tree = (eqx.filter(old, eqx.is_inexact_array), state)
+    with open(path, "wb") as f:
+        for leaf_path, leaf in jax.tree_util.tree_flatten_with_path(tree)[0]:
+            np.save(f, np.asarray(leaf))
+            name = jax.tree_util.keystr(leaf_path)
+            if name.endswith(".dw.gate_norm.bias"):
+                np.save(f, gate_offsets[int(name.split("blocks[")[1].split("]")[0])])
+
+    convert_checkpoint(str(path), str(tmp_path / "new.eqx"), spec)
+    converted, (new_params, new_state) = load_checkpoint(
+        str(tmp_path / "new.eqx"), spec
+    )
+    converted = eqx.combine(new_params, converted)
+    assert isinstance(converted, AZResnet)
+
+    leaves = {
+        jax.tree_util.keystr(p): leaf
+        for p, leaf in jax.tree_util.tree_flatten_with_path(new_params)[0]
+    }
+    frozen = frozen_offsets(converted)
+    assert len(frozen) == 3  # each block's norm's, and the last block's project norm's
+    for suffix, channels in frozen:
+        assert np.all(np.asarray(leaves[suffix])[:channels] == 0)
+    for inference in (False, True):
+        mode = eqx.nn.inference_mode if inference else lambda n: n
+        expected, _ = apply_nn(mode(reference), state, x)
+        actual, _ = apply_nn(mode(converted), new_state, x)
+        for a, b in zip(actual, expected, strict=True):
+            np.testing.assert_allclose(a, b, atol=2e-5)
