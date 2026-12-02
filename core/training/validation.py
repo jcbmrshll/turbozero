@@ -17,6 +17,18 @@ from core.types import EnvInitFn, EnvStepFn, StepMetadata
 
 # what `scored_position_metrics` reports, for all positions and for each group
 METRICS = ("top1", "regret", "exp_regret", "value_mse", "value_sign", "result_change")
+# which way each of them is better: +1 higher, -1 lower. A comparison of two of a metric's
+# values is logged as a gain, (a - b) times this, so it's positive where a is better whatever
+# the metric
+BETTER = {
+    "top1": 1,
+    "regret": -1,
+    "exp_regret": -1,
+    "value_mse": -1,
+    "value_sign": 1,
+    "result_change": -1,
+}
+assert set(BETTER) == set(METRICS)
 
 
 @dataclass(frozen=True)
@@ -79,7 +91,7 @@ def clustered_means(
     positions of w (x - mean))^2) / sum of w. Positions of one cluster that move together widen
     it, which an independent-samples error would miss. With `values` a per-position difference
     (e.g. one search budget's metric minus another's on the same positions), the error of a
-    paired comparison.
+    paired comparison; flipping its sign leaves the error as it is.
 
     Args:
         values: (N, M) per-position values
@@ -379,8 +391,10 @@ class SearchTargetValidator:
     A `Trainer` validator, costly (a search per position and budget, and one more at the first),
     so it runs every `every` epochs. It returns, for each evaluator `<k>`, `<name>_<k>_<metric>`
     for all positions and `<name>_<k>_<metric>_<group>` for each group; for each later
-    evaluator, `<name>_<k>_minus_<first>_<metric>[_<group>]`, its metric minus the first's,
-    paired position by position; and, over the same groups, `<name>_kl_<k>_<first>`, the KL
+    evaluator, `<name>_<k>_gain_over_<first>_<metric>[_<group>]`, how much better its metric
+    is than the first's, paired position by position (its metric minus the first's for a metric
+    better higher, the first's minus its for one better lower (see `BETTER`): positive always
+    means the bigger budget's targets are better); and, over the same groups, `<name>_kl_<k>_<first>`, the KL
     divergence of each later evaluator's targets from the first's (how much the extra search
     changes them); `<name>_kl_<first>_repeat`, of the first's from a second search of its own
     with other noise (the floor those differences sit on); and `<name>_kl_<first>_prior`, of the
@@ -549,11 +563,13 @@ class SearchTargetValidator:
             means, _ = self._clustered(columns[k], weights[k])
             out.update(self._named(f"{self.name}_{k}", means, METRICS))
         first, *later = self.evaluators
+        better = jnp.array([BETTER[m] for m in METRICS], jnp.float32)
         for k in later:
             # which metrics count where depends only on the position, so the budgets' weights
             # are the same
-            means, errors = self._clustered(columns[k] - columns[first], weights[k])
-            prefix = f"{self.name}_{k}_minus_{first}"
+            gains = (columns[k] - columns[first]) * better
+            means, errors = self._clustered(gains, weights[k])
+            prefix = f"{self.name}_{k}_gain_over_{first}"
             out.update(self._named(prefix, means, METRICS))
             out.update(self._named(prefix, errors, METRICS, "_se"))
         repeat, _ = self.search(params, first, self.keys[f"{first}_repeat"])

@@ -490,8 +490,8 @@ def make_parser() -> argparse.ArgumentParser:
         default=5,
         metavar="N",
         help="epochs between scoring raw weights and --long-average-epochs against the weight "
-        "average on the engine-labelled set: logs raw_minus_avg_* (SGD jitter) and "
-        "long_minus_avg_* (residual noise vs lag). 0 for never",
+        "average on the engine-labelled set: logs raw_gain_over_avg_* (SGD jitter) and "
+        "long_gain_over_avg_* (residual noise vs lag). 0 for never",
     )
     # memorization and validation
     parser.add_argument(

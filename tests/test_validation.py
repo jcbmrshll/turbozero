@@ -445,15 +445,16 @@ def test_search_budgets_are_compared_position_by_position_with_clustered_errors(
     metrics = validator(params)
 
     odd = np.arange(n) % 2 == 1
-    differences = {
+    # the big budget's gains, positive where it's better: higher top1, lower regret and MSE
+    gains = {
         "top1": 1.0 - small_found,
-        "regret": -2.0 * ~small_found,
-        "value_mse": (big_values - 1) ** 2 - (np.linspace(-0.5, 0.9, n) - 1) ** 2,
+        "regret": 2.0 * ~small_found,
+        "value_mse": (np.linspace(-0.5, 0.9, n) - 1) ** 2 - (big_values - 1) ** 2,
     }
-    for metric, d in differences.items():
+    for metric, d in gains.items():
         for suffix, keep in (("", np.ones(n, bool)), ("_odd", odd)):
             mean, error = clustered_reference(d[keep], clusters[keep])
-            name = f"search_x2_minus_x1_{metric}{suffix}"
+            name = f"search_x2_gain_over_x1_{metric}{suffix}"
             assert metrics[name] == pytest.approx(mean, abs=1e-5)
             assert metrics[f"{name}_se"] == pytest.approx(error, rel=1e-4)
     # the KL's per-position values: the floor alone where the budgets agree

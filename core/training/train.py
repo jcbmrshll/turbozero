@@ -34,7 +34,7 @@ from core.pytree import map_where, where_tree
 from core.training import selfplay_data
 from core.training.endgame_solve import EndgameSolve, PendingSolves, Solved
 from core.training.exploration import Exploration
-from core.training.validation import clustered_means
+from core.training.validation import BETTER, clustered_means
 from core.types import (
     EnvInitFn,
     EnvStepFn,
@@ -2451,11 +2451,12 @@ class Trainer:
     ) -> dict[str, Any]:
         """Scores the raw weights and (if configured, once its weights differ from `average`'s)
         the shadow longer weight average against `average` on `average_probe_validator`, logging
-        their headline metrics and signed differences relative to `average`:
-        - `raw_<k>`, `raw_minus_avg_<metric>` (raw - avg: how much SGD jitter `avg` cancels)
-        - `long_avg_<k>`, `long_minus_avg_<metric>` (long_avg - avg: negative MSE / positive
-          top1 means a longer average still beats `avg`, indicating optimizer noise; opposite
-          sign means `long_avg` lags active progress)."""
+        their headline metrics and how much better each does than `average`, for the metrics
+        whose better direction is known (`core.training.validation.BETTER`), positive where it
+        beats `average` whichever way the metric is better:
+        - `raw_<k>`, `raw_gain_over_avg_<metric>` (negative: how much SGD jitter `avg` cancels)
+        - `long_avg_<k>`, `long_gain_over_avg_<metric>` (positive: a longer average still beats
+          `avg`, indicating optimizer noise; negative: `long_avg` lags active progress)."""
         v = self.average_probe_validator
         assert v is not None
         if avg_out is None:
@@ -2475,11 +2476,18 @@ class Trainer:
         metrics: dict[str, Any] = {}
         for k in keys:
             short = k.removeprefix(prefix) if prefix and k.startswith(prefix) else k
+            better = BETTER.get(short)
             metrics[f"raw_{k}"] = raw_out[k]
-            metrics[f"raw_minus_avg_{short}"] = raw_out[k] - avg_out[k]
+            if better is not None:
+                metrics[f"raw_gain_over_avg_{short}"] = better * (
+                    raw_out[k] - avg_out[k]
+                )
             if long_out is not None:
                 metrics[f"long_avg_{k}"] = long_out[k]
-                metrics[f"long_minus_avg_{short}"] = long_out[k] - avg_out[k]
+                if better is not None:
+                    metrics[f"long_gain_over_avg_{short}"] = better * (
+                        long_out[k] - avg_out[k]
+                    )
         if long_out is not None and self.long_average_epochs is not None:
             metrics["long_average_epochs"] = self.long_average_epochs
         return metrics

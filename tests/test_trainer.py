@@ -3177,11 +3177,11 @@ def test_average_probe_logs_raw_avg_and_long_avg_gaps(env, tmp_path, fake_loop):
 
     # probe runs on epochs 0, 2, 4 (reusing avg validation call rather than re-running it)
     assert set(logged(monitor, "raw_engine_value_mse")) == {0, 2, 4}
-    assert set(logged(monitor, "raw_minus_avg_value_mse")) == {0, 2, 4}
+    assert set(logged(monitor, "raw_gain_over_avg_value_mse")) == {0, 2, 4}
     # the long average only from epoch 4: the first 4 epochs' shares (1, 1/2, 1/3, 1/4) are
     # the same in both averages, so until then its weights are the average's
     assert set(logged(monitor, "long_avg_engine_value_mse")) == {4}
-    assert set(logged(monitor, "long_minus_avg_value_mse")) == {4}
+    assert set(logged(monitor, "long_gain_over_avg_value_mse")) == {4}
     assert set(logged(monitor, "long_average_epochs")) == {4}
     # grouped suffixes are excluded from the probe
     assert logged(monitor, "raw_engine_value_mse_opening") == {}
@@ -3195,18 +3195,21 @@ def test_average_probe_logs_raw_avg_and_long_avg_gaps(env, tmp_path, fake_loop):
             float(jnp.sum(jax.tree.leaves(trains[epoch].result.params)[0]))
         )
     # epoch 0's training is the first in the average, share 1: raw == avg
-    assert float(logged(monitor, "raw_minus_avg_value_mse")[0]) == pytest.approx(0.0)
+    assert float(logged(monitor, "raw_gain_over_avg_value_mse")[0]) == pytest.approx(
+        0.0
+    )
 
     # at epoch 4, fake_loop adds +1 to every param each epoch, so raw > avg > long_avg
-    # (and raw_minus_avg / long_minus_avg match the exact logged differences)
+    # (and the gains match the logged values' differences, signed so that lower value_mse,
+    # the better, is a positive gain)
     avg4 = float(logged(monitor, "engine_value_mse")[4])
     raw4 = float(logged(monitor, "raw_engine_value_mse")[4])
     long4 = float(logged(monitor, "long_avg_engine_value_mse")[4])
-    assert float(logged(monitor, "raw_minus_avg_value_mse")[4]) == pytest.approx(
-        raw4 - avg4, abs=1e-4
+    assert float(logged(monitor, "raw_gain_over_avg_value_mse")[4]) == pytest.approx(
+        avg4 - raw4, abs=1e-4
     )
-    assert float(logged(monitor, "long_minus_avg_value_mse")[4]) == pytest.approx(
-        long4 - avg4, abs=1e-4
+    assert float(logged(monitor, "long_gain_over_avg_value_mse")[4]) == pytest.approx(
+        avg4 - long4, abs=1e-4
     )
     assert float(logged(monitor, "long_average_epochs")[4]) == pytest.approx(16.0)
 

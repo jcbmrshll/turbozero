@@ -828,16 +828,19 @@ that changes `--sims` keeps one series per metric; `search_sims` logs `--sims` b
 scores each budget's visit distribution and root value like the network's raw outputs, as
 `search_x<multiple>_*` (`search_x1_top1`, `search_x2_value_mse`, `search_x0p5_top1` for 0.5,
 ...), and each bigger budget against the first position by position, as
-`search_x<k>_minus_x<first>_*` (`search_x2_minus_x1_top1`, ...). It logs KL divergences between
+`search_x<k>_gain_over_x<first>_*` (`search_x2_gain_over_x1_top1`, ...): how much better the
+bigger budget's metric is, signed so positive always means more search is better (the bigger
+minus the first for `top1` and `value_sign`, the first minus the bigger for the regrets,
+`value_mse` and `result_change`). It logs KL divergences between
 them too: `search_kl_x2_x1`, how much the extra search changes the targets;
 `search_kl_x1_repeat`, the same budget searched again with other noise, the floor that sits on;
 and `search_kl_x1_prior`, how far search moves the network's prior. Each difference and KL has a
-standard error, `_se` (`search_x2_minus_x1_top1_se`), clustered by game: the positions of a game,
+standard error, `_se` (`search_x2_gain_over_x1_top1_se`), clustered by game: the positions of a game,
 being alike, are resampled together, so a gap of 2 standard errors is about the edge of what
 other positions and other search noise could give. Every call searches with the same keys, so
 epochs differ only by the weights, and an epoch-to-epoch change is less noisy than `_se`.
 
-`search_x2_minus_x1_*` is what doubling self-play's sims would put in its labels; the gap between
+`search_x2_gain_over_x1_*` is what doubling self-play's sims would put in its labels; the gap between
 `search_x1_*` and `engine_*` is what the network hasn't yet learned from its own. A bigger gap at
 2N doesn't mean the network will learn it: at 4x64, 512-sim targets beat 128-sim ones by about
 0.04 top-1 on an Edax-labelled set, and a fork trained on them gained no Elo. With sparse visit
