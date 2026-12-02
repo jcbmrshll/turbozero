@@ -1803,6 +1803,28 @@ def test_collection_metrics(env, tmp_path):
     assert "episode_draw" not in trainer.collection_metrics(before, no_episodes)
 
 
+def test_buffer_metrics_count_only_the_positions_training_samples(env, tmp_path):
+    trainer = held_out_trainer(env, tmp_path)
+    state = trainer.init_collection_state(jax.random.PRNGKey(0))
+    # the trained-on environment holds (0, 0), (0, 0) and (1, 0); the held-out one (2, 0) twice
+    buffer_state = written(state.buffer_state, 3)
+    observations = jnp.zeros_like(buffer_state.buffer.observation_nn)
+    observations = observations.at[0, 2, 0].set(1.0).at[1, :, 0].set(2.0)
+    after = replace(
+        state,
+        buffer_state=replace(
+            buffer_state,
+            buffer=replace(buffer_state.buffer, observation_nn=observations),
+        ),
+    )
+
+    metrics = trainer.collection_metrics(CollectionStats.of(state), after)
+
+    assert float(metrics["buffer_samples"]) == 3
+    assert float(metrics["buffer_distinct_positions"]) == 2
+    assert float(metrics["buffer_distinct_fraction"]) == pytest.approx(2 / 3)
+
+
 # training
 
 
@@ -3117,13 +3139,15 @@ def test_average_probe_logs_raw_avg_and_long_avg_gaps(env, tmp_path, fake_loop):
     # probe runs on epochs 0, 2, 4 (reusing avg validation call rather than re-running it)
     assert set(logged(monitor, "raw_engine_value_mse")) == {0, 2, 4}
     assert set(logged(monitor, "raw_minus_avg_value_mse")) == {0, 2, 4}
-    assert set(logged(monitor, "long_avg_engine_value_mse")) == {0, 2, 4}
-    assert set(logged(monitor, "long_minus_avg_value_mse")) == {0, 2, 4}
-    assert set(logged(monitor, "long_average_epochs")) == {0, 2, 4}
+    # the long average only from epoch 4: the first 4 epochs' shares (1, 1/2, 1/3, 1/4) are
+    # the same in both averages, so until then its weights are the average's
+    assert set(logged(monitor, "long_avg_engine_value_mse")) == {4}
+    assert set(logged(monitor, "long_minus_avg_value_mse")) == {4}
+    assert set(logged(monitor, "long_average_epochs")) == {4}
     # grouped suffixes are excluded from the probe
     assert logged(monitor, "raw_engine_value_mse_opening") == {}
-    # 5 regular avg calls + 3 probe epochs * 2 extra calls (raw + long) = 11 total
-    assert validator.calls == 11
+    # 5 regular avg calls + 3 probe epochs of raw + 1 of long = 9 total
+    assert validator.calls == 9
 
     # raw is the weights the epoch trained, as the averages took them in
     trains = of_kind(calls, "train")
@@ -3131,9 +3155,8 @@ def test_average_probe_logs_raw_avg_and_long_avg_gaps(env, tmp_path, fake_loop):
         assert float(logged(monitor, "raw_engine_value_mse")[epoch]) == pytest.approx(
             float(jnp.sum(jax.tree.leaves(trains[epoch].result.params)[0]))
         )
-    # epoch 0's training is the first in both averages, share 1: raw == avg == long_avg
+    # epoch 0's training is the first in the average, share 1: raw == avg
     assert float(logged(monitor, "raw_minus_avg_value_mse")[0]) == pytest.approx(0.0)
-    assert float(logged(monitor, "long_minus_avg_value_mse")[0]) == pytest.approx(0.0)
 
     # at epoch 4, fake_loop adds +1 to every param each epoch, so raw > avg > long_avg
     # (and raw_minus_avg / long_minus_avg match the exact logged differences)

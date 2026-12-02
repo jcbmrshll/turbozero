@@ -425,8 +425,10 @@ class EpisodeReplayBuffer:
         self,
         state: ReplayBufferState,
         transform_fns: Sequence[DataTransformFn] = (),
+        envs: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array]:
-        """Counts the experiences that can be sampled, and how many distinct observations they hold.
+        """Counts the experiences that can be sampled (of the environments `envs` marks), and how
+        many distinct observations they hold.
 
         A measure of how varied the replay data is. Observations are compared by a 64-bit hash
         of their contents, so collisions are possible but vanishingly rare at buffer sizes.
@@ -442,6 +444,8 @@ class EpisodeReplayBuffer:
         Args:
             state: replay buffer state
             transform_fns: (optional) the transforms besides the identity
+            envs: (optional) the environments whose experiences count, shaped like the batch
+                dimensions; default all
 
         Returns:
             Tuple[jax.Array, jax.Array]: (number of distinct observations, number of experiences)
@@ -450,6 +454,8 @@ class EpisodeReplayBuffer:
             experiences, valid = self._newest(state, self.window)
         else:
             experiences, valid = state.buffer, self.sample_mask(state)
+        if envs is not None:
+            valid = valid & envs[..., None]
         valid = valid.reshape(-1)
         experiences = jax.tree.map(
             lambda x: x.reshape(valid.shape[0], *x.shape[state.populated.ndim :]),

@@ -125,3 +125,15 @@ def test_the_visit_counts_target():
     tree = root_tree(np.log(PRIOR), RAW_VALUE, VISITS, Q)
 
     np.testing.assert_allclose(VisitCounts()(tree, -1.0), VISITS / 4)
+
+
+def test_without_visits_the_visit_counts_target_is_the_networks_policy_over_legal_actions():
+    logits = [0.0, MIN, 1.0, MIN]
+    tree = root_tree(logits, 0.0, [0, 0, 0, 0], [0.0] * 4)
+
+    target = VisitCounts()(tree, -1.0)
+
+    np.testing.assert_array_equal(target[np.array([1, 3])], 0.0)
+    np.testing.assert_allclose(
+        target[np.array([0, 2])], jax.nn.softmax(jnp.array([0.0, 1.0])), rtol=1e-6
+    )

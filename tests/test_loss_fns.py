@@ -155,3 +155,23 @@ def test_value_weight_scales_mse_term_without_rescaling_logged_value_loss():
         loss_one, m_one["policy_loss"] + 2.0 * m_one["value_loss"], rtol=1e-6
     )
     assert float(loss_one - loss_half) > 0
+
+
+def test_a_batch_of_one_keeps_its_batch_axis():
+    batch = experience(
+        rewards=[[1, -1]],
+        cur_player_id=[1],
+        policy_weights=[[1.0, 0.0]],
+        policy_mask=[[True, False]],
+    )
+    net = OutputAsParams(jnp.zeros((1, 2)), jnp.array([[0.5]]))
+
+    (loss, (metrics, _)), grads = eqx.filter_value_and_grad(
+        az_default_loss_fn, has_aux=True
+    )(net, None, batch)
+
+    # 0.5 * (0.5 - -1) ** 2
+    np.testing.assert_allclose(metrics["value_loss"], 1.125, rtol=1e-6)
+    assert float(metrics["policy_target_entropy"]) == 0.0
+    assert jnp.isfinite(loss)
+    assert all(jnp.isfinite(g).all() for g in jax.tree.leaves(grads))

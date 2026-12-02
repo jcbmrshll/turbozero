@@ -70,7 +70,11 @@ def az_default_loss_fn(
     # fits its targets whatever they are (a search that changes them changes the entropy)
     targets = experience.policy_weights
     target_entropy = (
-        -jnp.where(targets > 0, targets * jnp.log(targets), 0.0).sum(-1).mean()
+        -jnp.where(
+            targets > 0, targets * jnp.log(jnp.where(targets > 0, targets, 1.0)), 0.0
+        )
+        .sum(-1)
+        .mean()
     )
 
     # total loss (value_loss is 0.5 * MSE, so 2 * value_weight weights MSE by value_weight)

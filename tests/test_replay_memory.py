@@ -205,6 +205,24 @@ def test_count_distinct_observations_counts_only_sampleable_experiences():
     assert (distinct, total) == (3, 5)
 
 
+@pytest.mark.parametrize("window", [None, 3])
+def test_count_distinct_observations_counts_only_the_given_environments(window):
+    buffer = EpisodeReplayBuffer(capacity=4, window=window)
+    state = buffer.init(3, experience(0))
+    # environment i holds observations i, i + 10 and i
+    for obs_ids in ([0, 1, 2], [10, 11, 12], [0, 1, 2]):
+        state = jax.vmap(buffer.add_experience)(
+            state, jax.vmap(experience)(jnp.array(obs_ids))
+        )
+    state = jax.vmap(buffer.assign_rewards)(state, jnp.ones((3, 2)))
+
+    distinct, total = buffer.count_distinct_observations(
+        state, envs=jnp.array([True, False, True])
+    )
+
+    assert (distinct, total) == (4, 6)
+
+
 def test_count_distinct_observations_across_batch_dimensions():
     buffer = EpisodeReplayBuffer(capacity=4)
     template = experience(0)
