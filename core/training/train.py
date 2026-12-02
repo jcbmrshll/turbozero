@@ -180,7 +180,19 @@ def _move_average(average: Any, params: Any, share: jax.Array) -> Any:
     branches nothing normalizes, that scale error reaches the outputs: an Othello ConvNeXt
     net's 4-epoch average, 2-4% larger than its weights after a drop to 1e-4, rose to 0.40
     engine value MSE against its weights' 0.34; rescaled to their norms it scored 0.342. A
-    3-seed A/B (2026-11-27) found plain averages behind on every seed."""
+    3-seed A/B (2026-11-27) found plain averages behind on every seed.
+
+    It follows growing weights too. After a drop whose weight decay holds the normalized
+    layers' norms (weight decay in proportion to the learning rate), the layers nothing
+    normalizes, the output heads and pooling biases, grow: an Othello 9x64's value output
+    layer grew 16% in 15 epochs, and a plain average trailed its weights' norms by 2-5%. At
+    a constant learning rate, averaging out the steps' noise leaves a plain average under 1%
+    smaller than the weights in the output heads (1-3% in the normalized layers, where it only
+    scales the statistics `average_norm_batches` re-estimates). Swapping in plain-average heads
+    moved no engine metric beyond 0.0003 at a constant rate; after a drop they cost 0.11-0.13
+    expected regret and 0.009 result change for 0.0016 lower value MSE (2026-12-01). Trained
+    for 50 epochs that way (a 2x32), rescaling only down to the weights' norms lost 0.07
+    expected regret after such a drop and matched at a constant rate."""
 
     def move(a: jax.Array, p: jax.Array) -> jax.Array:
         moved = (1 - share) * a + share * p

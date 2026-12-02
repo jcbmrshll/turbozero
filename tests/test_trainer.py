@@ -1966,6 +1966,20 @@ def test_an_average_follows_the_weights_direction_at_their_norm():
         plain * np.linalg.norm(params["w"]) / np.linalg.norm(plain),
         rtol=1e-6,
     )
+    # growing weights (output heads after a drop at a constant-norm weight decay): the average
+    # takes their larger norm, not the plain average's smaller one
+    grown = {"w": 3 * params["w"], "b": params["b"]}
+    moved = _move_average(average, grown, jnp.float32(0.5))
+    plain = 0.5 * (average["w"] + grown["w"])
+    assert np.linalg.norm(plain) < np.linalg.norm(grown["w"])
+    np.testing.assert_allclose(
+        np.linalg.norm(moved["w"]), np.linalg.norm(grown["w"]), rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        moved["w"] / np.linalg.norm(moved["w"]),
+        plain / np.linalg.norm(plain),
+        rtol=1e-6,
+    )
     # a share of 1 is exactly the weights
     exact = _move_average(average, params, jnp.float32(1.0))
     assert all(np.array_equal(exact[k], params[k]) for k in params)
