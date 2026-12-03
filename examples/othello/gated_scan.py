@@ -9,9 +9,13 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 import equinox as eqx
+import gated_scan_kernel
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import core
+from jax.extend.core import Primitive
+from jax.interpreters import ad, batching, mlir
 
 from core.networks.azresnet import Norm, NormMaker, Stats, conv, conv_norm
 
@@ -20,6 +24,14 @@ DIRECTIONS = tuple((dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or d
 
 # the gate logits' initial offset: gates start at sigmoid(2), about 0.88
 GATE_OFFSET = 2.0
+
+# How the scan runs: "kernel", as `gated_scan_kernel`'s kernels where they compile (CUDA GPUs)
+# and as XLA's ops (`xla_scan`) elsewhere, the backward pass recomputing the forward's paths;
+# "interpret", the kernels everywhere, in Pallas's interpreter (tests on the CPU); "xla", XLA's
+# ops everywhere, the forward's paths saved for the backward pass.
+KERNEL = "kernel"
+
+FLOAT32 = jnp.dtype(jnp.float32)
 
 
 def scan_mixer(
@@ -98,44 +110,205 @@ class GatedScan(eqx.Module):
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
     ) -> tuple[jax.Array, eqx.nn.State]:
         """Applies the scan to `x`, returning float32: the normalization after it computes in
-        float32 anyway, and rounding in between would only add error, forward and backward. Each
-        path's product of gates is the exp of its gates' log-sigmoids summed, one matrix product
-        for all paths, which also keeps the gradient's digits where gates are near 1 (a
-        sigmoid's, g (1 - g), loses them). The sum along the lines is `line_sum`.
-
-        In training its factors are float32 and its matrix products ask for full precision: a
-        GPU's default for float32 ones (TF32, 10-bit mantissas) was 1e-3 off, in the outputs and
-        the gradients. In inference mode at a narrower `dtype` (self-play's bfloat16), the
-        log-sigmoids and the line sum's factors are rounded to `dtype` and summed in float32: on
-        a GPU the paths' product then runs on tensor cores and the line sum reads half the bytes,
-        8-13% off a forward pass on an L40S. The outputs stay about as close to float32's as
-        bfloat16's were (a trained 9x64's mean value error 0.0079 against 0.0075, engine-set
-        metrics within 0.001)."""
+        float32 anyway, and rounding in between would only add error, forward and backward. On a
+        CUDA GPU it runs as `gated_scan_kernel`'s kernels (see `KERNEL`), which compute in
+        float32 and need power-of-two gate channels and channels a gate; otherwise as
+        `xla_scan`, at `dtype`'s factors in inference mode at a narrower `dtype`."""
         channels, height, width = x.shape
         logits, state = self.gate_logits(x, state, dtype)
-        gates, squares = logits.shape[0], height * width
-        shape = (self.steps, self.length, height, width)
-        between = scan_lines(*shape).between
-        log_gates = jax.nn.log_sigmoid(logits.reshape(gates, squares))
-        if self.gate_norm.inference and jnp.dtype(dtype) != jnp.float32:
-            factors = jnp.dtype(dtype)
-            # the paths' counts of squares are small integers, exact in any float
-            paths = jnp.einsum(
-                "eq,gq->ge",
-                between.astype(factors),
-                log_gates.astype(factors),
-                preferred_element_type=jnp.float32,
+        if KERNEL != "xla" and gated_scan_kernel.supported(channels, logits.shape[0]):
+            config = gated_scan_kernel.Config(
+                self.steps, self.length, height, width, KERNEL == "interpret"
             )
-        else:
-            factors = jnp.dtype(jnp.float32)
-            paths = jnp.einsum("eq,gq->ge", between, log_gates, precision="highest")
-        through = jnp.exp(paths).astype(factors)
-        group = channels // gates
-        rows = to_rows(shape, self.weight.astype(factors).reshape(gates, group, -1))
-        y = line_sum(
-            shape, rows, through, x.astype(factors).reshape(gates, group, squares)
+            flat = x.reshape(channels, -1).T[None]
+            z = logits.reshape(logits.shape[0], -1).T[None]
+            y = scan_p.bind(flat, z, self.weight, config=config)
+            return y[0].T.reshape(x.shape), state
+        narrow = self.gate_norm.inference and jnp.dtype(dtype) != jnp.float32
+        factors = jnp.dtype(dtype) if narrow else FLOAT32
+        return xla_scan(self.steps, self.length, x, logits, self.weight, factors), state
+
+
+def xla_scan(
+    steps: tuple[tuple[int, int], ...],
+    length: int,
+    x: jax.Array,
+    logits: jax.Array,
+    weight: jax.Array,
+    factors: jnp.dtype = FLOAT32,
+) -> jax.Array:
+    """`GatedScan`'s sum along the lines as XLA's ops, float32: x (channels, height, width), the
+    gates' logits (gates, height, width), weight (channels, taps). Each path's product of gates
+    is the exp of its gates' log-sigmoids summed, one matrix product for all paths, which also
+    keeps the gradient's digits where gates are near 1 (a sigmoid's, g (1 - g), loses them). The
+    sum along the lines is `line_sum`.
+
+    With float32 `factors` (training's) its matrix products ask for full precision: a GPU's
+    default for float32 ones (TF32, 10-bit mantissas) was 1e-3 off, in the outputs and the
+    gradients. With narrower `factors` (inference at self-play's bfloat16), the log-sigmoids and
+    the line sum's factors are rounded to them and summed in float32: on a GPU the paths'
+    product then runs on tensor cores and the line sum reads half the bytes, 8-13% off a forward
+    pass on an L40S. The outputs stay about as close to float32's as bfloat16's were (a trained
+    9x64's mean value error 0.0079 against 0.0075, engine-set metrics within 0.001)."""
+    channels, height, width = x.shape
+    gates, squares = logits.shape[0], height * width
+    shape = (steps, length, height, width)
+    between = scan_lines(*shape).between
+    log_gates = jax.nn.log_sigmoid(logits.reshape(gates, squares))
+    if factors != jnp.float32:
+        # the paths' counts of squares are small integers, exact in any float
+        paths = jnp.einsum(
+            "eq,gq->ge",
+            between.astype(factors),
+            log_gates.astype(factors),
+            preferred_element_type=jnp.float32,
         )
-        return y.reshape(x.shape), state
+    else:
+        paths = jnp.einsum("eq,gq->ge", between, log_gates, precision="highest")
+    through = jnp.exp(paths).astype(factors)
+    group = channels // gates
+    rows = to_rows(shape, weight.astype(factors).reshape(gates, group, -1))
+    y = line_sum(shape, rows, through, x.astype(factors).reshape(gates, group, squares))
+    return y.reshape(x.shape)
+
+
+def xla_batched(
+    config: gated_scan_kernel.Config,
+    x: jax.Array,
+    logits: jax.Array,
+    weight: jax.Array,
+) -> jax.Array:
+    """`xla_scan` of a batch laid out as the kernels take it (see `gated_scan_kernel.forward`)."""
+    channels = x.shape[-1]
+    board = (config.height, config.width)
+
+    def one(x, logits):
+        return (
+            xla_scan(
+                config.steps,
+                config.length,
+                x.T.reshape(channels, *board),
+                logits.T.reshape(-1, *board),
+                weight,
+            )
+            .reshape(channels, -1)
+            .T
+        )
+
+    return jax.vmap(one)(x, logits)
+
+
+# The scan of a batch as primitives, (batch, squares, channels) in and out, so that vmap folds
+# into the batch (`fold_batch`) before differentiation sees it: vmapping a custom_vjp would vmap
+# its backward pass, the weights' cotangent made board by board and summed outside the kernel.
+# Each lowers as the kernels on CUDA and as XLA's ops elsewhere. Only the inputs are saved for
+# the backward pass.
+scan_p = Primitive("gated_scan")
+scan_bwd_p = Primitive("gated_scan_bwd")
+scan_bwd_p.multiple_results = True
+
+
+def scan_forward(x, logits, weight, *, config, cuda=False):
+    if cuda or config.interpret:
+        return gated_scan_kernel.forward(config, x, logits, weight)
+    return xla_batched(config, x, logits, weight)
+
+
+def scan_backward(x, logits, weight, ybar, *, config, cuda=False):
+    if cuda or config.interpret:
+        return gated_scan_kernel.backward(config, x, logits, weight, ybar)
+    _, pull = jax.vjp(functools.partial(xla_batched, config), x, logits, weight)
+    return pull(ybar)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
+def batched_scan(config, x, logits, weight):
+    return scan_p.bind(x, logits, weight, config=config)
+
+
+def batched_scan_fwd(config, x, logits, weight):
+    return batched_scan(config, x, logits, weight), (x, logits, weight)
+
+
+def batched_scan_bwd(config, saved, ybar):
+    return tuple(scan_bwd_p.bind(*saved, ybar, config=config))
+
+
+batched_scan.defvjp(batched_scan_fwd, batched_scan_bwd)
+
+
+def fold_batch(args, dims, *, config):
+    """scan_p under vmap: the vmapped axis folded into the batch."""
+    size = next(a.shape[d] for a, d in zip(args, dims, strict=True) if d is not None)
+    x, logits, weight = args
+    if dims[2] is not None:  # the weights vary too: one call each
+        return jax.lax.map(
+            lambda a: scan_p.bind(*a, config=config),
+            tuple(
+                jnp.broadcast_to(a, (size, *a.shape))
+                if d is None
+                else jnp.moveaxis(a, d, 0)
+                for a, d in zip(args, dims, strict=True)
+            ),
+        ), 0
+
+    def fold(a, d):
+        a = (
+            jnp.broadcast_to(a, (size, *a.shape))
+            if d is None
+            else jnp.moveaxis(a, d, 0)
+        )
+        return a.reshape(-1, *a.shape[2:])
+
+    y = scan_p.bind(fold(x, dims[0]), fold(logits, dims[1]), weight, config=config)
+    return y.reshape(size, -1, *y.shape[1:]), 0
+
+
+def map_batch(args, dims, *, config):
+    """scan_bwd_p under vmap (as vmapping a gradient makes it): one call each."""
+    size = next(a.shape[d] for a, d in zip(args, dims, strict=True) if d is not None)
+    stacked = tuple(
+        jnp.broadcast_to(a, (size, *a.shape)) if d is None else jnp.moveaxis(a, d, 0)
+        for a, d in zip(args, dims, strict=True)
+    )
+    outs = jax.lax.map(lambda a: tuple(scan_bwd_p.bind(*a, config=config)), stacked)
+    return outs, (0, 0, 0)
+
+
+def scan_jvp(primals, tangents, *, config):
+    tangents = tuple(ad.instantiate_zeros(t) for t in tangents)
+    return jax.jvp(functools.partial(batched_scan, config), primals, tangents)
+
+
+scan_p.def_abstract_eval(
+    lambda x, logits, weight, *, config: core.ShapedArray(x.shape, jnp.float32)
+)
+scan_bwd_p.def_abstract_eval(
+    lambda x, logits, weight, ybar, *, config: [
+        core.ShapedArray(a.shape, a.dtype) for a in (x, logits, weight)
+    ]
+)
+for primitive, compute, many in (
+    (scan_p, scan_forward, False),
+    (scan_bwd_p, scan_backward, True),
+):
+    primitive.def_impl(
+        functools.partial(
+            lambda p, *args, config: jax.jit(functools.partial(p.bind, config=config))(
+                *args
+            ),
+            primitive,
+        )
+    )
+    mlir.register_lowering(primitive, mlir.lower_fun(compute, many))
+    mlir.register_lowering(
+        primitive,
+        mlir.lower_fun(functools.partial(compute, cuda=True), many),
+        platform="cuda",
+    )
+batching.primitive_batchers[scan_p] = fold_batch
+batching.primitive_batchers[scan_bwd_p] = map_batch
+ad.primitive_jvps[scan_p] = scan_jvp
 
 
 class Slots(NamedTuple):
