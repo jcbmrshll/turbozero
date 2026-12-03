@@ -125,6 +125,20 @@
       ]
     },
     {
+      "title": "By square",
+      "rows": [
+        [
+          {
+            "type": "view",
+            "module": "best_square.js",
+            "props": {
+              "stream": "best_square"
+            }
+          }
+        ]
+      ]
+    },
+    {
       "title": "All metrics",
       "rows": [
         [

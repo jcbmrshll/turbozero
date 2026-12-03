@@ -1,0 +1,65 @@
+/* accuracy by the engine's best square (best_square.js); style.css's variables. The
+   shading is the theme's good (green) for better, its bad (red) for worse */
+.bsq { font: 12px var(--sg-font); color: var(--sg-fg); display: flex; flex-direction: column; gap: 10px; padding: 2px 0 6px; }
+.bsq .dim { color: var(--sg-dim); }
+.bsq-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; }
+.bsq-title { display: flex; align-items: baseline; gap: 10px; }
+.bsq-title b { color: var(--sg-fg-strong); font-weight: 600; font-size: 13px; }
+.bsq-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.bsq-group { display: inline-flex; align-items: center; gap: 4px; }
+.bsq-group > .dim:first-child { margin-right: 2px; }
+.bsq-check { cursor: pointer; user-select: none; }
+.bsq-check input { margin: 0; accent-color: var(--sg-accent); }
+.bsq-seg { font: 11px var(--sg-font); color: var(--mid); background: transparent; border: 1px solid var(--edge-soft); border-radius: 10px; padding: 2px 8px; cursor: pointer; }
+.bsq-seg:hover { color: var(--sg-fg); border-color: var(--sg-edge); background: var(--hover); }
+.bsq-seg.on { color: var(--sg-accent); border-color: var(--sg-accent); }
+.bsq-num { font: 12px var(--sg-mono); color: var(--sg-fg); background: var(--sg-well); border: 1px solid var(--sg-edge); border-radius: 4px; padding: 2px 4px; width: 56px; }
+.bsq-num:focus { outline: none; border-color: var(--sg-accent); }
+.bsq-empty { padding: 18px 4px; }
+.bsq-hint { font-size: 11px; padding-left: 14px; }
+.bsq-foot { font-size: 11px; padding-top: 6px; border-top: 1px solid var(--edge-soft); }
+
+.bsq-boards { display: flex; flex-wrap: wrap; gap: 28px; }
+.bsq-board-box { display: flex; flex-direction: column; gap: 4px; }
+.bsq-board-title { display: flex; align-items: baseline; gap: 8px; padding-left: 14px; }
+.bsq-board-title b { color: var(--sg-fg-strong); font-weight: 600; }
+.bsq-board { display: block; }
+.bsq-board .coord { font: 10px var(--sg-mono); fill: var(--sg-dim); }
+.bsq-board .sq { cursor: pointer; }
+.bsq-board .cell { fill: var(--sg-well); stroke: var(--edge-soft); stroke-width: 1; }
+.bsq-board .sq.empty .cell { fill: var(--sunken); }
+.bsq-board .val { font-family: var(--sg-mono); font-variant-numeric: tabular-nums; fill: var(--sg-fg-strong); stroke: var(--sg-well); stroke-width: 3px; stroke-opacity: 0.7; paint-order: stroke; pointer-events: none; }
+.bsq-board .sq.thin .val { fill: var(--sg-faint); }
+.bsq-board .sq.hot .cell { stroke: var(--sg-fg-strong); stroke-width: 2; }
+.bsq-board .sq.mate .cell { stroke: var(--sg-fg-strong); stroke-width: 1.5; stroke-dasharray: 3 2; }
+.bsq-board .pick { fill: none; stroke-width: 3; pointer-events: none; }
+.bsq-board .pick-ring { fill: none; stroke: var(--sg-well); stroke-width: 1; pointer-events: none; }
+.bsq-board .frame { fill: none; stroke: var(--sg-edge); stroke-width: 1; pointer-events: none; }
+
+.bsq-legend { display: flex; flex-direction: column; gap: 2px; }
+.bsq-ramp { height: 8px; border-radius: 2px; border: 1px solid var(--edge-soft); }
+.bsq-ramp-labels { display: flex; justify-content: space-between; font: 10px var(--sg-mono); color: var(--sg-fg); }
+
+.bsq-history { display: flex; flex-direction: column; gap: 6px; padding: 8px 0 0; }
+.bsq-keys { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 11px; padding-left: 14px; }
+.bsq-keys > span:nth-child(2n):not(:last-child) { margin-right: 10px; }
+.bsq-key { width: 14px; height: 3px; border-radius: 2px; display: inline-block; flex: none; background: var(--c); }
+.bsq-key.dashed { background: repeating-linear-gradient(90deg, var(--c) 0 4px, transparent 4px 6px); }
+.bsq-charts { display: flex; flex-wrap: wrap; gap: 24px; }
+.bsq-chart-box { display: flex; flex-direction: column; gap: 2px; }
+.bsq-chart-title { display: flex; align-items: baseline; gap: 8px; font-size: 11px; }
+.bsq-chart-title b { color: var(--sg-fg-strong); font-weight: 600; }
+.bsq-chart { cursor: crosshair; background: var(--sg-well); border-radius: 3px; }
+.bsq-chart text { font: 10px var(--sg-mono); fill: var(--sg-dim); }
+.bsq-chart .grid { stroke: var(--edge-soft); stroke-width: 1; }
+.bsq-chart .line { fill: none; stroke: var(--c); stroke-width: 2; stroke-linejoin: round; }
+.bsq-chart .ref .line { stroke-width: 1.5; stroke-dasharray: 4 3; }
+.bsq-chart .band { fill: var(--c); stroke: none; opacity: 0.16; }
+.bsq-chart .now { stroke: var(--sg-accent); stroke-width: 1.5; stroke-dasharray: 3 2; }
+.bsq-chart .cross { stroke: var(--sg-dim); stroke-width: 1; }
+.bsq-chart .dot { fill: var(--c); stroke: var(--sg-well); stroke-width: 2; }
+
+.bsq-tip { position: fixed; display: none; pointer-events: none; z-index: 10; background: var(--sg-panel); border: 1px solid var(--sg-edge); border-radius: 4px; padding: 5px 8px; font: 11px var(--sg-mono); color: var(--sg-fg); box-shadow: 0 2px 8px rgb(0 0 0 / 0.15); white-space: pre; }
+.bsq-tip div { display: flex; justify-content: space-between; gap: 14px; }
+.bsq-tip .dim { color: var(--sg-dim); }
+.bsq-tip b { color: var(--sg-fg-strong); font-weight: 600; }

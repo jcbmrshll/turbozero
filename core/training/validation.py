@@ -154,6 +154,37 @@ def scored_position_columns(
     return values, weights
 
 
+def best_action_sums(
+    legal: ArrayLike, scores: ArrayLike, top1: ArrayLike, sq_err: ArrayLike
+) -> dict[str, np.ndarray]:
+    """Sums over the positions whose best action (the engine's) is each action, of how a
+    network did on them: what `core/monitoring/views/best_square.js` shades a board with. A
+    position whose best actions tie counts 1/k to each of its k.
+
+    Args:
+        legal: (N, A) bool, legal actions
+        scores: (N, A) the engine's scores, higher better (ignored where illegal)
+        top1: (N,) whether the network's first choice is one of the best (`top1` of
+            `scored_position_columns`)
+        sq_err: (N,) its value's squared error, (v - z)^2 (`value_mse` there)
+
+    Returns:
+        (A,) each, by action: `n` positions, `top1` of them, `sum_se` and `sum_se2`, the sums
+        of the squared error and of its square
+    """
+    legal = np.asarray(legal, bool)
+    scores = np.where(legal, np.asarray(scores, np.float64), -np.inf)
+    best = scores == scores.max(1, keepdims=True)
+    share = best / np.maximum(best.sum(1, keepdims=True), 1)
+    sq_err = np.asarray(sq_err, np.float64)
+    return {
+        "n": share.sum(0),
+        "top1": np.asarray(top1, np.float64) @ share,
+        "sum_se": sq_err @ share,
+        "sum_se2": sq_err**2 @ share,
+    }
+
+
 def scored_position_metrics(
     logits: ArrayLike,
     value: ArrayLike,
