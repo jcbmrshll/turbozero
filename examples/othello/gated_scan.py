@@ -94,9 +94,18 @@ class GatedScan(eqx.Module):
         self.shared = symmetric_taps(self.steps, length) if symmetric else None
         weights = taps if self.shared is None else max(self.shared) + 1
         bound = 1 / math.sqrt(taps)
-        self.weight = jax.random.uniform(
+        weight = jax.random.uniform(
             keys[0], (channels, weights), minval=-bound, maxval=bound
         )
+        if self.shared is not None:
+            # orthonormalize the tying map: each stored parameter is divided by sqrt(multiplicity)
+            # in `tap_weights`, so ||weight|| == ||tap_weights()||, keeping L2 weight decay,
+            # gradient norms, and AdamW step size per unit filter norm balanced between the centre
+            # tap (multiplicity 1) and ray taps (multiplicity 4)
+            weight = weight * jnp.asarray(
+                np.sqrt(np.bincount(self.shared)), weight.dtype
+            )
+        self.weight = weight
         self.gate_conv = conv(channels, gates, 1, keys[1])
         norm = make_norm(gates, stats, 1)
         self.gate_norm = eqx.tree_at(
@@ -112,7 +121,8 @@ class GatedScan(eqx.Module):
         then each step's from the nearest square out."""
         if self.shared is None:
             return self.weight
-        return self.weight[:, np.array(self.shared)]
+        scale = jnp.asarray(1.0 / np.sqrt(np.bincount(self.shared)), self.weight.dtype)
+        return (self.weight * scale)[:, np.array(self.shared)]
 
     def gate_logits(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype

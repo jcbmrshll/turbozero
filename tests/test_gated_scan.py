@@ -237,6 +237,44 @@ def test_a_symmetric_scan_commutes_with_the_boards_symmetries():
             )
 
 
+def test_a_symmetric_scan_is_norm_preserving_between_stored_and_tap_weights():
+    # each shared parameter is divided by sqrt(multiplicity) in tap_weights, so expanding is an
+    # isometry: weight norms, init tap range, and symmetric gradient norms all match untied taps
+    scan, _ = eqx.nn.make_with_state(GatedScan)(
+        8,
+        EIGHT_WAYS,
+        7,
+        2,
+        True,
+        key=jax.random.PRNGKey(0),
+        make_norm=norm_maker(),
+        stats=(1.0, 1.0),
+    )
+    bound = 1.0 / np.sqrt(57)
+    taps = np.asarray(scan.tap_weights())
+    assert np.max(np.abs(taps)) <= bound + 1e-6
+    np.testing.assert_allclose(
+        jnp.linalg.norm(scan.tap_weights(), axis=1),
+        jnp.linalg.norm(scan.weight, axis=1),
+        rtol=1e-6,
+    )
+    rng = np.random.default_rng(0)
+    sym_cotangent = jnp.asarray(rng.normal(size=(8, 15)), jnp.float32)[
+        :, np.array(scan.shared)
+    ]
+
+    def expand(w):
+        return eqx.tree_at(lambda s: s.weight, scan, w).tap_weights()
+
+    _, pull = jax.vjp(expand, scan.weight)
+    (grad_w,) = pull(sym_cotangent)
+    np.testing.assert_allclose(
+        jnp.linalg.norm(grad_w, axis=1),
+        jnp.linalg.norm(sym_cotangent, axis=1),
+        rtol=1e-6,
+    )
+
+
 def test_a_gated_scans_matrix_products_ask_for_full_float32():
     # a GPU computes float32 matrix products with 10-bit mantissas unless asked not to, which
     # tests on the CPU can't see: the scan was 1e-3 off there
