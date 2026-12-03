@@ -60,6 +60,18 @@ class AZResnetConfig:
             pooled over the board (mean and max), and a linear map of them biases the others, which
             go on to the second convolution. 0 for none
         pool_channels: channels each global pooling bias pools
+        pool_film: the ConvNeXt blocks' global pooling also scales their hidden channels, after
+            expand_norm, before the ReLU: h * (1 + tanh(gamma)) + bias, gamma a second linear map
+            of the pooled features (FiLM). Its weights start at zero, so the network starts as it
+            would without it. Per board and channel, so in inference it folds into the expand
+            convolution's scale and offset (expand_norm's BatchNorm's, folded in already) once a
+            board. block="convnext" with pooling only
+        orbit_bias: add a learned bias per channel and orbit of the board's squares under its
+            symmetries (rotations and reflections) to the stem's output, alongside `parity`'s:
+            on an 8x8 board, 10 orbits (corners, X-squares, C-squares, the centre, ...). It
+            tells squares apart that the convolutions see alike away from the edges, without
+            breaking the symmetries. Centered over the board, as the stem's own offset is each
+            channel's constant. Square boards only
         heads: "alphazero", AlphaZero's heads: a 1x1 convolution to 2 channels and a linear map to
             the policy logits; a 1x1 convolution to 1 channel and a hidden layer to the value. Or
             "pooled", KataGo's: a policy logit per square from 1x1 convolutions, biased by features
@@ -67,6 +79,10 @@ class AZResnetConfig:
             features pooled over the board. Only for games whose actions are the board's squares,
             row by row, then a pass
         head_channels: the pooled heads' channels
+        value_pool_norm: the pooled value head normalizes its pooled features (mean and
+            maximum) before its hidden layer, each on its own (with BatchNorm, over the batch):
+            they come in at very different scales. In inference an affine map, which folds into
+            the hidden layer
         value_hidden_size: width of the value head's hidden layer (AlphaZero's: 256)
         inference_dtype: dtype the network computes in, in inference mode (see `eqx.nn.inference_mode`),
             e.g. "bfloat16" for faster self-play
@@ -131,8 +147,11 @@ class AZResnetConfig:
     mixer: Callable[..., "Mixer"] | None = None
     pool_every: int = 0
     pool_channels: int = 32
+    pool_film: bool = False
+    orbit_bias: bool = False
     heads: Literal["alphazero", "pooled"] = "alphazero"
     head_channels: int = 32
+    value_pool_norm: bool = False
     value_hidden_size: int = 256
     inference_dtype: str = "float32"
     train_dtype: str = "float32"
@@ -840,13 +859,18 @@ class PreActConvNeXt(eqx.Module):
     With expand_norm, its offset is the hidden channels' only one: the pooling bias's linear map
     has none of its own, which would only double the learning rate of their sum. With a
     BatchNorm there, which takes out any constant the first norm's offset adds through expand,
-    that offset is frozen (see `frozen_offset`) but for the pooled channels'."""
+    that offset is frozen (see `frozen_offset`) but for the pooled channels'.
+
+    With `film`, the pooled features scale the hidden channels too, before the bias:
+    h * (1 + tanh(pool_gamma(pooled))) (see `AZResnetConfig.pool_film`). pool_gamma has no
+    bias: a constant scale is the expand convolution's (or expand_norm's)."""
 
     dw: Depthwise | Mixer
     norm: Norm
     expand: eqx.nn.Conv2d
     expand_norm: Norm | None
     pool_linear: eqx.nn.Linear | None
+    pool_gamma: eqx.nn.Linear | None
     project: eqx.nn.Conv2d
     project_norm: Norm | None
     pool_channels: int = eqx.field(static=True)
@@ -864,6 +888,7 @@ class PreActConvNeXt(eqx.Module):
         expand_norm: bool = False,
         project_norm: bool = False,
         mixer: Mixer | None = None,
+        film: bool = False,
     ):
         """
         Args:
@@ -878,7 +903,12 @@ class PreActConvNeXt(eqx.Module):
             expand_norm: normalize the hidden channels before their ReLU
             project_norm: normalize the output, its scale starting at zero
             mixer: the step between squares, in place of a depthwise filter of `taps`
+            film: the pooled channels scale the hidden ones too (needs `pool_channels`)
         """
+        if film and not pool_channels:
+            raise ValueError(
+                "FiLM scales by the global pooling: it needs pool_channels"
+            )
         keys = jax.random.split(key, 4)
         self.dw = Depthwise(channels, taps, key=keys[0]) if mixer is None else mixer
         self.norm = make_norm(channels, stats, self.dw.kernel_size)
@@ -891,6 +921,15 @@ class PreActConvNeXt(eqx.Module):
             if pool_channels
             else None
         )
+        self.pool_gamma = None
+        if film:
+            # from zero: the scales start at exactly 1, the network as it would be without
+            gamma = eqx.nn.Linear(
+                2 * pool_channels, hidden, use_bias=False, key=keys[2]
+            )
+            self.pool_gamma = eqx.tree_at(
+                lambda g: g.weight, gamma, jnp.zeros_like(gamma.weight)
+            )
         self.project = conv(hidden, channels, 1, keys[3])
         if project_norm:
             self.project_norm = zero_scale(make_norm(channels, stats, 1))
@@ -915,7 +954,11 @@ class PreActConvNeXt(eqx.Module):
         else:
             h, state = conv_norm(self.expand, self.expand_norm, y, state, dtype)
         if self.pool_linear is not None:
-            bias = self.pool_linear(board_pool(y[-self.pool_channels :]))
+            pooled = board_pool(y[-self.pool_channels :])
+            if self.pool_gamma is not None:
+                scale = 1.0 + jnp.tanh(self.pool_gamma(pooled))
+                h = h * scale.reshape(-1, 1, 1).astype(h.dtype)
+            bias = self.pool_linear(pooled)
             h = h + bias.reshape(-1, 1, 1).astype(h.dtype)
         h = jax.nn.relu(h)
         if self.project_norm is None:
@@ -1010,6 +1053,7 @@ class PooledHeads(eqx.Module):
     pass_linear: eqx.nn.Linear
     value_conv: eqx.nn.Conv2d
     value_norm: Norm
+    value_pool_norm: Norm | None
     value_hidden: eqx.nn.Linear
     value_linear: eqx.nn.Linear
 
@@ -1022,7 +1066,9 @@ class PooledHeads(eqx.Module):
         key: jax.Array,
         make_norm: NormMaker,
         stats: Stats,
+        value_pool_norm: bool = False,
     ):
+        """See `AZResnetConfig.heads` and `value_pool_norm`."""
         keys = jax.random.split(key, 8)
         self.policy_conv = conv(channels, head_channels, 1, keys[0])
         self.policy_norm = make_norm(head_channels, stats, 1)
@@ -1037,6 +1083,9 @@ class PooledHeads(eqx.Module):
         self.pass_linear = eqx.nn.Linear(2 * head_channels, 1, key=keys[4])
         self.value_conv = conv(channels, head_channels, 1, keys[5])
         self.value_norm = make_norm(head_channels, stats, 1)
+        self.value_pool_norm = (
+            make_norm(2 * head_channels, stats, 1) if value_pool_norm else None
+        )
         self.value_hidden = eqx.nn.Linear(
             2 * head_channels, value_hidden_size, key=keys[6]
         )
@@ -1060,9 +1109,36 @@ class PooledHeads(eqx.Module):
         policy = jnp.concatenate([squares, self.pass_linear(pooled)])
 
         value = board_pool(jax.nn.relu(value))
+        if self.value_pool_norm is not None:
+            # as a (features, 1, 1) map, normalized in float32 whatever the dtype
+            value, state = norm_act(
+                self.value_pool_norm,
+                value.reshape(-1, 1, 1),
+                state,
+                jnp.dtype(jnp.float32),
+                relu=False,
+            )
+            value = value.reshape(-1)
         value = jax.nn.relu(self.value_hidden(value))
         value = jnp.tanh(self.value_linear(value))
         return (policy, value), state
+
+
+@functools.cache
+def board_orbits(height: int, width: int) -> np.ndarray:
+    """(height, width), each square's orbit under the square board's 8 symmetries (rotations
+    and reflections), numbered from 0: squares a symmetry maps onto each other share one. A
+    square's orbit is its pair of distances to the nearest edge across rows and across columns,
+    unordered: n (n + 1) / 2 orbits for n = ceil(height / 2), 10 on an 8x8 board."""
+    if height != width:
+        raise ValueError(
+            f"orbits under rotations need a square board, not {height}x{width}"
+        )
+    rows, cols = np.indices((height, width))
+    a, b = np.minimum(rows, height - 1 - rows), np.minimum(cols, width - 1 - cols)
+    pairs = np.minimum(a, b) * height + np.maximum(a, b)
+    _, orbit = np.unique(pairs, return_inverse=True)
+    return orbit.reshape(height, width)
 
 
 class AZResnet(eqx.Module):
@@ -1075,6 +1151,8 @@ class AZResnet(eqx.Module):
     stem_conv: eqx.nn.Conv2d
     stem_norm: Norm | None
     parity_bias: jax.Array | None
+    # (orbits * channels,), orbit by orbit: one dimension, so left out of weight decay as biases are
+    orbit_bias: jax.Array | None
     blocks: list[Block]
     final_norm: Norm | None
     heads: AlphaZeroHeads | PooledHeads
@@ -1123,11 +1201,17 @@ class AZResnet(eqx.Module):
             )
         if config.mixer is not None and not convnext:
             raise ValueError('mixer is block="convnext"\'s option')
+        if config.pool_film and not (convnext and config.pool_every):
+            raise ValueError('pool_film is block="convnext"\'s, with pool_every')
         self.stem_conv = conv(in_channels, channels, 3, stem_key)
         self.stem_norm = (
             make_norm(channels, INPUT_STATS, 3) if stem_norm or not pre else None
         )
         self.parity_bias = jnp.zeros((channels,)) if config.parity else None
+        self.orbit_bias = None
+        if config.orbit_bias:
+            orbits = int(board_orbits(height, width).max()) + 1
+            self.orbit_bias = jnp.zeros((orbits * channels,))
 
         # residual blocks: the global pooling channels of each basic block, counting those inside
         # bottleneck blocks
@@ -1165,6 +1249,7 @@ class AZResnet(eqx.Module):
                         make_norm=make_norm,
                         stats=block_stats,
                     ),
+                    film=config.pool_film and bool(pool),
                 )
                 for pool, k, block_stats in zip(
                     pool_channels, block_keys, stats[:-1], strict=True
@@ -1193,6 +1278,12 @@ class AZResnet(eqx.Module):
         # the pre-activation trunk's end: normalized, and a ReLU, before the heads
         self.final_norm = make_norm(channels, stats[-1], 1) if pre else None
 
+        if config.value_pool_norm and config.heads == "alphazero":
+            raise ValueError('value_pool_norm is heads="pooled"\'s option')
+        if config.value_pool_norm and config.norm in ("fixed", "ws"):
+            raise ValueError(
+                f"norm={config.norm} scales a convolution: value_pool_norm has none to scale"
+            )
         if config.heads == "alphazero":
             self.heads = AlphaZeroHeads(
                 channels,
@@ -1216,11 +1307,22 @@ class AZResnet(eqx.Module):
                 key=heads_key,
                 make_norm=make_norm,
                 stats=stats[-1],
+                value_pool_norm=config.value_pool_norm,
             )
         self.inference = False
         self.inference_dtype = config.inference_dtype
         self.train_dtype = config.train_dtype
         self.remat = config.remat
+
+    def orbit_map(self, height: int, width: int) -> jax.Array:
+        """`orbit_bias` over the board, (channels, height, width) in float32: each square its
+        orbit's (see `board_orbits`), less each channel's mean over the board. The mean would be
+        a constant per channel, the stem's offset's; its gradient through this is 0."""
+        assert self.orbit_bias is not None
+        orbit = board_orbits(height, width)
+        per_orbit = self.orbit_bias.reshape(int(orbit.max()) + 1, -1)
+        bias = jnp.moveaxis(per_orbit[orbit], -1, 0).astype(jnp.float32)
+        return bias - bias.mean(axis=(1, 2), keepdims=True)
 
     def __call__(
         self, x: jax.Array, state: eqx.nn.State
@@ -1246,6 +1348,8 @@ class AZResnet(eqx.Module):
         if self.parity_bias is not None:
             assert parity is not None
             x = x + (parity * self.parity_bias).reshape(-1, 1, 1).astype(x.dtype)
+        if self.orbit_bias is not None:
+            x = x + self.orbit_map(x.shape[1], x.shape[2]).astype(x.dtype)
         if self.stem_norm is not None and self.final_norm is None:
             # the pre-activation trunk starts from the normalized stem as it is
             x = jax.nn.relu(x)
