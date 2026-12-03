@@ -1366,9 +1366,10 @@ CONVNEXT_SPECS = [
 
 
 # ConvNeXt blocks of gated scans along the rays (see `gated_scan.GatedScan`): at the
-# width its direct kernel reads, and off it, a gate's 6 channels splitting vectors of channels
+# widths its kernels read in place, and off them, a gate's 6 channels splitting vectors of channels
 SCAN_SPECS = [
     "resnet:2x64,pool_every=2,heads=pooled,pool_channels=16,layout=pre,block=convnext,expand=2,scan=rays",
+    "resnet:1x128,heads=pooled,pool_channels=16,layout=pre,block=convnext,scan=rays",
     "resnet:2x48,pool_every=1,heads=pooled,pool_channels=8,head_channels=16,layout=pre,block=convnext,scan=rays",
 ]
 
