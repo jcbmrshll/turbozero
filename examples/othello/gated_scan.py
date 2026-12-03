@@ -5,6 +5,7 @@ scan=rays (see `game.SPEC_OPTIONS`)."""
 
 import functools
 import math
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import equinox as eqx
@@ -140,8 +141,8 @@ class GatedScan(eqx.Module):
 class Slots(NamedTuple):
     """The terms of some sums of products, a row a sum, short rows padded with terms of mask 0:
     each term's three indices. For `slot_sum` they are into the first factor, into the second and
-    into the paths' gate products. `ScanLines.by_path` holds (p, q, tap's row) in the same
-    fields."""
+    into the paths' gate products, OPEN for a term with no square between (no gates, so nothing to
+    multiply by). `ScanLines.by_path` holds (p, q, tap's row) in the same fields."""
 
     first: np.ndarray
     second: np.ndarray
@@ -149,28 +150,37 @@ class Slots(NamedTuple):
     mask: np.ndarray
 
 
+# a term's path when no square is between its two: the center tap's and the adjacent squares'
+OPEN = -1
+
+
 class ScanLines(NamedTuple):
     """What `GatedScan` sums, as tables over its (square p, tap t) pairs that stay inside, tap t
-    joining p to square q along a path of the squares between them. The tables index the
-    weights by row of `by_tap`, a tap's weight at its first row, as `line_sum` takes them.
+    joining p to square q along a path of the squares between them, or none (`OPEN`). The tables
+    index the weights by row of `open_taps` then `gated_taps`, a tap's weight at its first row,
+    as `line_sum` takes them.
 
     Attributes:
-        between: (paths, squares), how many times each path passes each square. Path 0 passes
-            none (it is always open), and the two ways along a line share a path.
+        between: (paths, squares), how many times each path passes each square; the two ways
+            along a line share a path
         forward: a row for each p, its terms weight[t] * x[q]
         backward: a row for each q, its terms weight[t] * ybar[p]: the transpose
-        by_path: a row for each path but 0's (empty), its terms' (p, q, t's row): the paths'
-            cotangents
-        by_tap: rows of up to `TAP_ROW` terms ybar[p] * x[q], each row one tap's
-        tap_rows: (rows of by_tap, taps), 1 where the row is the tap's
-        row_taps: (rows of by_tap,), each row's tap
+        by_path: a row for each path, its terms' (p, q, t's row): the paths' cotangents
+        open_taps: rows of up to `TAP_ROW` terms ybar[p] * x[q], each row one open tap's
+        gated_taps: as open_taps, of the gated taps
+        tap_rows: (rows of open_taps then of gated_taps, taps), 1 where the row is the tap's
+        row_taps: (rows of open_taps then of gated_taps,), each row's tap
+
+    forward's and backward's rows hold their open terms first, each in the same few slots, so
+    `slot_sum` multiplies none of them by a gate product: about a third of the terms on 8 x 8.
     """
 
     between: np.ndarray
     forward: Slots
     backward: Slots
     by_path: Slots
-    by_tap: Slots
+    open_taps: Slots
+    gated_taps: Slots
     tap_rows: np.ndarray
     row_taps: np.ndarray
 
@@ -186,8 +196,8 @@ def scan_lines(
     """The tables of a `GatedScan` of `steps` and `length` on (height, width) inputs."""
     squares = height * width
     taps = [((0, 0), 0)] + [(step, k) for step in steps for k in range(1, length + 1)]
-    paths: dict[tuple, int] = {(): 0}
-    between = [np.zeros(squares, np.float32)]
+    paths: dict[tuple, int] = {}
+    between = []
     pairs = []  # (p, q, tap, path)
     for t, ((dy, dx), k) in enumerate(taps):
         for p in range(squares):
@@ -196,7 +206,10 @@ def scan_lines(
                 continue
             q = p + k * (dy * width + dx)
             passed = tuple(sorted(p + j * (dy * width + dx) for j in range(1, k)))
-            line = (min(p, q), max(p, q), passed) if passed else ()
+            if not passed:
+                pairs.append((p, q, t, OPEN))
+                continue
+            line = (min(p, q), max(p, q), passed)
             if line not in paths:
                 paths[line] = len(between)
                 counts = np.bincount(np.array(passed), minlength=squares)
@@ -206,40 +219,58 @@ def scan_lines(
     by_t = [[] for _ in taps]
     for p, q, t, path in pairs:
         by_t[t].append((p, q, path))
-    tap_rows, owners, first_row = [], [], {}
+    rows = {False: [], True: []}  # open taps' rows, gated taps'
+    owners = {False: [], True: []}
     for t, terms in enumerate(by_t):
+        gated = any(path != OPEN for _, _, path in terms)
         for i in range(0, len(terms), TAP_ROW):
-            first_row.setdefault(t, len(tap_rows))
-            tap_rows.append(terms[i : i + TAP_ROW])
-            owners.append(t)
-    by_p = [[] for _ in range(squares)]
-    by_q = [[] for _ in range(squares)]
+            rows[gated].append(terms[i : i + TAP_ROW])
+            owners[gated].append(t)
+    row_taps = owners[False] + owners[True]
+    first_row = {}
+    for r, t in enumerate(row_taps):
+        first_row.setdefault(t, r)
+    by_p = [([], []) for _ in range(squares)]  # (open terms, gated terms)
+    by_q = [([], []) for _ in range(squares)]
     by_path = [[] for _ in between]
     for p, q, t, path in pairs:
-        r = first_row[t]
-        by_p[p].append((r, q, path))
-        by_q[q].append((r, p, path))
-        if path:
+        r, gated = first_row[t], path != OPEN
+        by_p[p][gated].append((r, q, path))
+        by_q[q][gated].append((r, p, path))
+        if gated:
             by_path[path].append((p, q, r))
     return ScanLines(
-        between=np.stack(between),
-        forward=slots(by_p),
-        backward=slots(by_q),
+        between=np.stack(between) if between else np.zeros((0, squares), np.float32),
+        forward=slots(open_first(by_p)),
+        backward=slots(open_first(by_q)),
         by_path=slots(by_path),
-        by_tap=slots(tap_rows),
-        tap_rows=np.eye(len(taps), dtype=np.float32)[owners],
-        row_taps=np.array(owners, np.int32),
+        open_taps=slots(rows[False]),
+        gated_taps=slots(rows[True]),
+        tap_rows=np.eye(len(taps), dtype=np.float32)[row_taps],
+        row_taps=np.array(row_taps, np.int32),
     )
 
 
-def slots(rows: list[list[tuple[int, int, int]]]) -> Slots:
-    """`rows` of (first, second, third index) terms as `Slots`."""
-    table = np.zeros((3, len(rows), max(1, *map(len, rows))), np.int32)
+Term = tuple[int, int, int]
+
+
+def open_first(rows: list[tuple[list[Term], list[Term]]]) -> list[list[Term | None]]:
+    """Rows of (open terms, gated terms) as rows of terms, each row's open ones padded (None) to
+    the most any row has, so that each slot is open in every row or in none."""
+    width = max(len(opened) for opened, _ in rows)
+    return [opened + [None] * (width - len(opened)) + gated for opened, gated in rows]
+
+
+def slots(rows: Sequence[Sequence[Term | None]]) -> Slots:
+    """`rows` of (first, second, third index) terms as `Slots`, a None term padding as the slots
+    after a short row's terms are."""
+    table = np.zeros((3, len(rows), max([1, *map(len, rows)])), np.int32)
     mask = np.zeros(table.shape[1:], np.float32)
     for r, row in enumerate(rows):
         for s, term in enumerate(row):
-            table[:, r, s] = term
-            mask[r, s] = 1
+            if term is not None:
+                table[:, r, s] = term
+                mask[r, s] = 1
     return Slots(table[0], table[1], table[2], mask)
 
 
@@ -248,7 +279,9 @@ def slot_sum(
 ) -> jax.Array:
     """For each row of `table`, the sum over its terms of first * second * through at the term's
     indices, (gates, group, rows), `first` and `second` (gates, group, ...) and `through`
-    (gates, paths). It computes in float32 whatever the factors' dtype.
+    (gates, paths); an `OPEN` term's through is 1. A slot (the terms at one place in each row)
+    must be open in all its rows or in none, but padding (mask 0) may be either. It computes in
+    float32 whatever the factors' dtype.
 
     It is written for how XLA compiles it on a GPU, into one kernel: the terms added one by one
     (a reduce over them ran 5x slower, its loads one after another), and `through` broadcast to
@@ -257,16 +290,20 @@ def slot_sum(
     through = jnp.broadcast_to(through[:, None], (*first.shape[:2], through.shape[-1]))
     total = None
     for s in range(table.mask.shape[1]):
+        live, opened = table.mask[:, s] > 0, table.path[:, s] == OPEN
+        if not live.any():
+            continue
         left = first[:, :, table.first[:, s]].astype(f32)
-        if not table.mask[:, s].all():
+        if not live.all():
             left = left * table.mask[:, s]
-        term = (
-            left
-            * through[:, :, table.path[:, s]].astype(f32)
-            * second[:, :, table.second[:, s]].astype(f32)
-        )
+        if not (live & opened).any():
+            left = left * through[:, :, table.path[:, s]].astype(f32)
+        elif (live & ~opened).any():
+            raise ValueError(f"slot {s} has open and gated terms")
+        term = left * second[:, :, table.second[:, s]].astype(f32)
         total = term if total is None else total + term
-    assert total is not None
+    if total is None:  # no terms at all
+        return jnp.zeros((*first.shape[:2], table.mask.shape[0]), f32)
     return total
 
 
@@ -274,9 +311,10 @@ def line_sum_primal(
     shape: tuple, rows: jax.Array, through: jax.Array, x: jax.Array
 ) -> jax.Array:
     """`GatedScan`'s sum along the lines, y[g, m, p] = sum over the taps t from square p that
-    stay inside, to square q by path e, of weight[g, m, t] * through[g, e] * x[g, m, q], for
-    gate g and its group's channel m. `shape` is `scan_lines`' arguments, and `rows` the weights
-    repeated to the rows of its `by_tap`, (gates, group, rows): tap t's weight at each of t's.
+    stay inside, to square q by path e, of weight[g, m, t] * through[g, e] * x[g, m, q] (no
+    through[g, e] if no square is between), for gate g and its group's channel m. `shape` is
+    `scan_lines`' arguments, and `rows` the weights repeated to the rows of its `open_taps` then
+    `gated_taps`, (gates, group, rows): tap t's weight at each of t's.
 
     Its transpose is written out (so it has no forward-mode derivative): autodiff's has a
     scatter for each lookup, and a training step took 18x as long with it. It returns each
@@ -293,6 +331,10 @@ line_sum = jax.custom_vjp(line_sum_primal, nondiff_argnums=(0,))
 
 
 def line_sum_fwd(shape: tuple, rows: jax.Array, through: jax.Array, x: jax.Array):
+    # x behind a barrier as y is, so that both sums and the transpose read it from memory:
+    # without, XLA fused x's computation (the first blocks' sums and normalizations) into
+    # their kernels, once per term, and they ran up to 3.5 times slower (scan 9x128)
+    x = jax.lax.optimization_barrier(x)
     y = jax.lax.optimization_barrier(line_sum(shape, rows, through, x))
     return y, (rows, through, x)
 
@@ -317,7 +359,14 @@ def line_sum_bwd(shape: tuple, saved: tuple, ybar: jax.Array):
     # rows first, flattened under a barrier: a kernel that writes them so needs no transpose
     # (with rows last it was the step's slowest), and without the barrier XLA merges it with
     # the batch's sum and writes gigabytes of intermediates
-    rows_bar = jnp.moveaxis(slot_sum(lines.by_tap, ybar, x, through), -1, 0)
+    rows_bar = jnp.concatenate(
+        [
+            slot_sum(lines.open_taps, ybar, x, through),
+            slot_sum(lines.gated_taps, ybar, x, through),
+        ],
+        axis=-1,
+    )
+    rows_bar = jnp.moveaxis(rows_bar, -1, 0)
     rows_bar = jax.lax.optimization_barrier(rows_bar.reshape(-1)).reshape(
         rows_bar.shape
     )
@@ -331,8 +380,8 @@ line_sum.defvjp(line_sum_fwd, line_sum_bwd)
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(0,))
 def to_rows(shape: tuple, weight: jax.Array) -> jax.Array:
-    """`weight`, (gates, group, taps), repeated to the rows of `scan_lines(*shape).by_tap`,
-    each tap's at each of its rows, as `line_sum` takes it.
+    """`weight`, (gates, group, taps), repeated to the rows of `scan_lines(*shape)`'s
+    `open_taps` then `gated_taps`, each tap's at each of its rows, as `line_sum` takes it.
 
     Its transpose adds each tap's rows up, one matrix product (at full precision, as
     `GatedScan`'s), and the repeat is a lookup: written as the product's transpose instead, XLA
