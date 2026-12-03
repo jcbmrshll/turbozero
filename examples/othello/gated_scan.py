@@ -22,11 +22,31 @@ GATE_OFFSET = 2.0
 
 
 def scan_mixer(
-    steps: tuple[tuple[int, int], ...], length: int = 7, gates: int = 8
+    steps: tuple[tuple[int, int], ...],
+    length: int = 7,
+    gates: int = 8,
+    symmetric: bool = False,
 ) -> functools.partial:
-    """Makes the ConvNeXt blocks' `GatedScan`s of `steps`, `length` and `gates`, as
+    """Makes the ConvNeXt blocks' `GatedScan`s of `steps`, `length`, `gates` and `symmetric`, as
     `AZResnetConfig.mixer`."""
-    return functools.partial(GatedScan, steps=steps, length=length, gates=gates)
+    return functools.partial(
+        GatedScan, steps=steps, length=length, gates=gates, symmetric=symmetric
+    )
+
+
+def symmetric_taps(steps: tuple[tuple[int, int], ...], length: int) -> tuple[int, ...]:
+    """For each tap of a scan along `steps` (the centre's, then each step's `length`), the
+    index of the weight it shares when the board's 8 symmetries tie them: taps the symmetries
+    map onto each other share one, i.e. those at the same distance along steps of the same
+    (|dy|, |dx|) up to order. Along Othello's 8 directions, 57 taps share 15 weights: the
+    centre's, and 7 each for the rows and columns and for the diagonals."""
+    shared: dict[tuple, int] = {(): 0}
+    taps = [0]
+    for dy, dx in steps:
+        orbit = tuple(sorted((abs(dy), abs(dx))))
+        for k in range(1, length + 1):
+            taps.append(shared.setdefault((orbit, k), len(shared)))
+    return tuple(taps)
 
 
 class GatedScan(eqx.Module):
@@ -40,13 +60,18 @@ class GatedScan(eqx.Module):
     stop at a square, e.g. an empty one (a selective scan along lines, as VMamba's along rows and
     columns). `gates` gate channels, each shared by a group of consecutive channels. Gates start
     near 1, the normalization's offset at `GATE_OFFSET`: the filter starts close to the plain
-    filter along the lines."""
+    filter along the lines. With `symmetric`, the taps the board's symmetries map onto each other
+    share a weight (see `symmetric_taps`): `weight` holds the shared ones and `tap_weights` each
+    tap's. Trained untied, a scan's weights end up nearly symmetric anyway, learnt from the
+    augmented data."""
 
     weight: jax.Array
     gate_conv: eqx.nn.Conv2d
     gate_norm: Norm
     steps: tuple[tuple[int, int], ...] = eqx.field(static=True)
     length: int = eqx.field(static=True)
+    # with `symmetric`, each tap's index into `weight`'s columns
+    shared: tuple[int, ...] | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -54,6 +79,7 @@ class GatedScan(eqx.Module):
         steps: tuple[tuple[int, int], ...],
         length: int,
         gates: int,
+        symmetric: bool = False,
         *,
         key: jax.Array,
         make_norm: NormMaker,
@@ -65,9 +91,11 @@ class GatedScan(eqx.Module):
         self.steps = tuple((int(dy), int(dx)) for dy, dx in steps)
         self.length = length
         taps = 1 + len(steps) * length
+        self.shared = symmetric_taps(self.steps, length) if symmetric else None
+        weights = taps if self.shared is None else max(self.shared) + 1
         bound = 1 / math.sqrt(taps)
         self.weight = jax.random.uniform(
-            keys[0], (channels, taps), minval=-bound, maxval=bound
+            keys[0], (channels, weights), minval=-bound, maxval=bound
         )
         self.gate_conv = conv(channels, gates, 1, keys[1])
         norm = make_norm(gates, stats, 1)
@@ -78,6 +106,13 @@ class GatedScan(eqx.Module):
     @property
     def kernel_size(self) -> int:
         return 2 * self.length + 1
+
+    def tap_weights(self) -> jax.Array:
+        """Each channel's weight for each tap, (channels, 1 + len(steps) * length): the centre's,
+        then each step's from the nearest square out."""
+        if self.shared is None:
+            return self.weight
+        return self.weight[:, np.array(self.shared)]
 
     def gate_logits(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
@@ -118,7 +153,7 @@ class GatedScan(eqx.Module):
         group = channels // gates
         y = line_sum(
             shape,
-            self.weight.astype(jnp.float32).reshape(gates, group, -1),
+            self.tap_weights().astype(jnp.float32).reshape(gates, group, -1),
             through,
             x.astype(jnp.float32).reshape(gates, group, squares),
         )

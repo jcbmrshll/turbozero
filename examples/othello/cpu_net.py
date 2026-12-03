@@ -196,7 +196,7 @@ def extract(network, state) -> Program:
         if sorted(dw.steps) != sorted(SCAN_DIRECTIONS):
             raise TypeError(f"no native gated scan along {dw.steps}")
         n = dw.length
-        w = f32(dw.weight)
+        w = f32(dw.tap_weights())
         order = [dw.steps.index(d) for d in SCAN_DIRECTIONS]
         taps = [0] + [1 + d * n + k for d in order for k in range(n)]
         gate_conv, _ = conv_norm(dw.gate_conv, dw.gate_norm)

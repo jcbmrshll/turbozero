@@ -685,6 +685,8 @@ def test_a_player_parses_random_symmetry():
         "batch,layout=pre,block=convnext,expand=2,scan=rays,scan_gates=1,scan_length=3",
         "batch,layout=pre,block=convnext,expand=2,scan=rays,scan_gates=2,scan_length=1",
         "layer,layout=pre,block=convnext,scan=rays,scan_gates=4,scan_length=5",
+        # its taps' weights tied by the board's symmetries
+        "batch,layout=pre,block=convnext,expand=2,scan=rays,scan_gates=2,scan_sym=true",
     ],
 )
 def test_export_matches_the_network(norm):
@@ -1366,10 +1368,12 @@ CONVNEXT_SPECS = [
 
 
 # ConvNeXt blocks of gated scans along the rays (see `gated_scan.GatedScan`): at the
-# width its direct kernel reads, and off it, a gate's 6 channels splitting vectors of channels
+# width its direct kernel reads, and off it, a gate's 6 channels splitting vectors of channels,
+# and its taps' weights tied by the board's symmetries
 SCAN_SPECS = [
     "resnet:2x64,pool_every=2,heads=pooled,pool_channels=16,layout=pre,block=convnext,expand=2,scan=rays",
     "resnet:2x48,pool_every=1,heads=pooled,pool_channels=8,head_channels=16,layout=pre,block=convnext,scan=rays",
+    "resnet:2x64,pool_every=2,heads=pooled,pool_channels=16,layout=pre,block=convnext,expand=2,scan=rays,scan_gates=4,scan_sym=true",
 ]
 
 

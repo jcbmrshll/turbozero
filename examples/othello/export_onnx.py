@@ -252,7 +252,7 @@ class Graph:
         square filtered. Only lines on the board are computed, as rows of channels, (batch, lines,
         channels), longest first: those still running at a step are the first rows, so a step
         pads the sums of the step before."""
-        weight = np.asarray(scan.weight, np.float32)
+        weight = np.asarray(scan.tap_weights(), np.float32)
         if scale is not None:
             weight = weight * scale[:, None]
         channels, length = weight.shape[0], scan.length
