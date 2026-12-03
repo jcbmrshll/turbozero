@@ -372,26 +372,32 @@ class RaySSM(eqx.Module):
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
     ) -> tuple[jax.Array, eqx.nn.State]:
-        """Applies the scan to `x`, in float32 as `GatedScan`. Elementwise products of shifted
-        boards only, each line's recurrence in log2(board) steps of a parallel scan (see
-        `line_scan`), which XLA fuses into a few kernels."""
-        channels = x.shape[0]
+        """Applies the scan to `x`, in float32 as `GatedScan`: elementwise products of shifted
+        boards only, each gate broadcast over its group of channels rather than copied to them,
+        so that XLA fuses them into few kernels (see `line_scan`)."""
+        channels, height, width = x.shape
         g, state = self.gates(x, state, dtype)
-        g = jnp.repeat(g, channels // g.shape[0], axis=0)
-        x = x.astype(jnp.float32)
-        weight, tail = self.weight.astype(jnp.float32), self.tail.astype(jnp.float32)
-        rates = self.rate.astype(jnp.float32).reshape(channels, -1, 1, 1)
-        y = weight[:, 0, None, None] * x
+        gates = g.shape[0]
+        g = g[:, None]  # (gates, 1, height, width)
+        x = x.astype(jnp.float32).reshape(gates, -1, height, width)
+
+        def per_channel(a: jax.Array) -> jax.Array:
+            return a.astype(jnp.float32).reshape(gates, channels // gates, -1, 1, 1)
+
+        weight, tail, rates = map(per_channel, (self.weight, self.tail, self.rate))
+        y = weight[:, :, 0] * x
         for d, (dy, dx) in enumerate(self.steps):
-            through = jnp.ones_like(x)  # the gates of the squares passed
+            through = None  # the gates of the squares passed
             for k in range(1, self.exact + 1):
-                w = weight[:, 1 + d * self.exact + k - 1, None, None]
-                y = y + w * through * shift(x, k * dy, k * dx)
-                through = through * shift(g, k * dy, k * dx)
-            h = line_scan(shift(x, dy, dx), rates[:, d] * shift(g, dy, dx), dy, dx)
-            e = self.exact
-            y = y + tail[:, d, None, None] * through * shift(h, e * dy, e * dx)
-        return y, state
+                near = shift(x, k * dy, k * dx)
+                tap = weight[:, :, 1 + d * self.exact + k - 1]
+                y = y + tap * (near if through is None else through * near)
+                gate = shift(g, k * dy, k * dx)
+                through = gate if through is None else through * gate
+            h = line_scan(shift(x, dy, dx), rates[:, :, d] * shift(g, dy, dx), dy, dx)
+            far = shift(h, self.exact * dy, self.exact * dx)
+            y = y + tail[:, :, d] * (far if through is None else through * far)
+        return y.reshape(channels, height, width), state
 
 
 def shift(a: jax.Array, dy: int, dx: int) -> jax.Array:
@@ -407,12 +413,13 @@ def shift(a: jax.Array, dy: int, dx: int) -> jax.Array:
 
 def line_scan(u: jax.Array, v: jax.Array, dy: int, dx: int) -> jax.Array:
     """h with h[p] = u[p] + v[p] h[p + (dy, dx)] along each line to the board's edge, of
-    (..., height, width) `u` and `v`: by doubling, h = u + v shift(h, m) becomes
-    h = (u + v shift(u, m)) + v shift(v, m) shift(h, 2m), until the shift leaves the board."""
+    (..., height, width) `u` and `v`: h = u + v shift(h) a step at a time, as many as the
+    longest line has squares past the first. Each step reads the last once, so XLA fuses the
+    whole recurrence into one kernel; by doubling (log2 steps), each read the last twice, and
+    XLA stored every one: on a GPU, a 2x32 training epoch took 2.7x as long as with `GatedScan`."""
     height, width = u.shape[-2:]
-    m = 1
-    while m * abs(dy) < height and m * abs(dx) < width:
-        u = u + v * shift(u, m * dy, m * dx)
-        v = v * shift(v, m * dy, m * dx)
-        m *= 2
-    return u
+    h, k = u, 2
+    while k * abs(dy) < height and k * abs(dx) < width:
+        h = u + v * shift(h, dy, dx)
+        k += 1
+    return h
