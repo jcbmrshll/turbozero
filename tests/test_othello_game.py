@@ -26,7 +26,7 @@ from game import (
 from gated_scan import GatedScan
 
 from core.memory.replay_memory import BaseExperience
-from core.networks.azresnet import AZResnet, Depthwise, PreActConvNeXt
+from core.networks.azresnet import AZResnet, Depthwise, PooledHeads, PreActConvNeXt
 from core.training.train import with_hyperparams
 
 
@@ -344,3 +344,70 @@ def test_position_groups_split_by_empties_and_side_to_move():
     assert members(31) == {"midgame", "white"}
     assert members(40) == {"late", "black"}
     assert members(44) == {"endgame", "black"}
+
+
+BENCH_COMBO = (
+    "resnet:2x32,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,"
+    "expand=2,scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true"
+)
+
+
+def test_the_bench_net_with_film_the_orbit_bias_and_the_value_pool_norm_trains():
+    # the rapid bench's scan 2x32 with all three: the loss drops in 5 AdamW steps, and the FiLM
+    # weights (from zero), the orbit bias (from zero) and the pooled value features' norm all
+    # have finite, nonzero gradients and move. The project norms' scales start at zero, holding
+    # back the blocks' gradients for the first step: the last step's are checked
+    network, state = make_network(BENCH_COMBO)
+    assert isinstance(network, AZResnet) and network.orbit_bias is not None
+    assert isinstance(network.heads, PooledHeads)
+    assert network.heads.value_pool_norm is not None
+    params, static = eqx.partition(network, eqx.is_inexact_array)
+    initial = params
+    optimizer = make_optimizer(1e-3)
+    opt_state = optimizer.init(params)
+    obs = jnp.asarray(np.random.default_rng(0).random((16, 8, 8, 2)) < 0.4)
+    target = jax.nn.one_hot(jnp.arange(16) % 65, 65)
+
+    @jax.jit
+    def step(params, state, opt_state):
+        def loss(params):
+            (policy, value), state_ = jax.vmap(
+                lambda o: eqx.combine(params, static)(o, state),
+                axis_name="batch",
+                out_axes=(0, None),
+            )(obs)
+            ce = -jnp.mean(jnp.sum(target * jax.nn.log_softmax(policy), -1))
+            return ce + jnp.mean((value - 0.5) ** 2), state_
+
+        (value, state), grads = jax.value_and_grad(loss, has_aux=True)(params)
+        updates, opt_state = optimizer.update(grads, opt_state, params)
+        return eqx.apply_updates(params, updates), state, opt_state, value, grads
+
+    losses, grads = [], None
+    for _ in range(5):
+        params, state, opt_state, value, grads = step(params, state, opt_state)
+        losses.append(float(value))
+    assert grads is not None
+    assert all(np.isfinite(losses)) and losses[-1] < losses[0]
+    assert all(np.all(np.isfinite(g)) for g in jax.tree.leaves(grads))
+
+    def new_parameters(tree):
+        norm = tree.heads.value_pool_norm
+        return [
+            *(block.pool_gamma.weight for block in tree.blocks),
+            tree.orbit_bias,
+            norm.weight,
+            norm.bias,
+        ]
+
+    for g, before, after in zip(
+        new_parameters(grads),
+        new_parameters(initial),
+        new_parameters(params),
+        strict=True,
+    ):
+        assert float(jnp.abs(g).max()) > 1e-6
+        assert float(jnp.abs(after - before).max()) > 1e-4
+    assert all(b.pool_gamma.weight.shape == (64, 16) for b in params.blocks)
+    # one dimension: left out of weight decay, as biases are
+    assert params.orbit_bias.shape == (10 * 32,)

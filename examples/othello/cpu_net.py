@@ -208,6 +208,8 @@ def extract(network, state) -> Program:
         )
 
     def convnext(block, pool: Linear | None) -> ConvNeXtBlock:
+        if block.pool_gamma is not None:
+            raise TypeError("no native FiLM pooling (pool_film) yet")
         gated = isinstance(block.dw, GatedScan)
         if not (gated or isinstance(block.dw, Depthwise)):
             raise TypeError(
@@ -238,6 +240,8 @@ def extract(network, state) -> Program:
             pool=pool,
         )
 
+    if network.orbit_bias is not None:
+        raise TypeError("no native orbit stem bias (orbit_bias) yet")
     pre = network.final_norm is not None
     if pre:
         # the pre-activation trunk starts from the stem as it is, or normalized (folded in)
@@ -270,6 +274,8 @@ def extract(network, state) -> Program:
     heads = network.heads
     if not isinstance(heads, PooledHeads):
         raise TypeError("only pooled heads are native")
+    if heads.value_pool_norm is not None:
+        raise TypeError("no native pooled-feature norm (value_pool_norm) yet")
     parts = [
         conv_norm(heads.policy_conv, heads.policy_norm),
         conv_norm(heads.policy_pool_conv, heads.policy_pool_norm),
