@@ -212,3 +212,70 @@ button.explore-eval:hover { background: var(--hover); }
 .scrub button:disabled { color: var(--sg-faint); cursor: default; }
 .scrub button.on { border-color: var(--sg-accent); color: var(--sg-accent); }
 .scrub .pos { min-width: 70px; text-align: center; font-variant-numeric: tabular-nums; }
+
+/* value vs truth by tactical margin (value_by_margin.js): truth z in the first series
+   colour, the net's v in the second */
+.vbm { --z: var(--sg-s1); --v: var(--sg-s2); font: 12px var(--sg-font); color: var(--sg-fg); display: flex; flex-direction: column; gap: 8px; padding: 2px 0 6px; }
+.vbm .dim { color: var(--sg-dim); }
+.vbm .num { font: 12px var(--sg-mono); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.vbm-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; }
+.vbm-title { display: flex; align-items: baseline; gap: 10px; }
+.vbm-title b { color: var(--sg-fg-strong); font-weight: 600; font-size: 13px; }
+.vbm-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.vbm-edges { font: 12px var(--sg-mono); color: var(--sg-fg); background: var(--sg-well); border: 1px solid var(--sg-edge); border-radius: 4px; padding: 3px 6px; width: 240px; }
+.vbm-edges:focus { outline: none; border-color: var(--sg-accent); }
+.vbm-chip { font: 11px var(--sg-font); color: var(--mid); background: transparent; border: 1px solid var(--edge-soft); border-radius: 10px; padding: 2px 8px; cursor: pointer; }
+.vbm-chip:hover:not(:disabled) { color: var(--sg-fg); border-color: var(--sg-edge); background: var(--hover); }
+.vbm-chip:disabled { opacity: 0.4; cursor: default; }
+.vbm-error { color: var(--sg-bad); font-size: 11px; }
+.vbm-empty { padding: 18px 4px; }
+.vbm-legend { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--mid); }
+.vbm-legend .vbm-key:not(:first-child) { margin-left: 8px; }
+.vbm-key { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex: none; background: var(--sg-dim); }
+.vbm-key.z { background: var(--z); }
+.vbm-key.v { background: var(--v); }
+.vbm-key.one { background: var(--sg-s3); }
+.vbm-key.two { background: var(--sg-s4); }
+
+.vbm-table { display: flex; flex-direction: column; }
+.vbm-row { display: grid; grid-template-columns: minmax(96px, 1.2fr) 48px auto 108px 58px 48px 48px 4px; align-items: center; column-gap: 12px; padding: 3px 6px; }
+.vbm-colhead { font-size: 11px; padding-bottom: 0; }
+.vbm-bucket { border-top: 1px solid var(--edge-soft); cursor: pointer; border-left: 2px solid transparent; }
+.vbm-bucket:hover { background: var(--hover); }
+.vbm-bucket.open { background: var(--sunken); border-left-color: var(--sg-accent); }
+.vbm-name { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; overflow: hidden; }
+.vbm-name b { color: var(--sg-fg-strong); font-weight: 600; }
+.vbm-caret { color: var(--sg-dim); width: 10px; font-size: 10px; }
+.vbm-flag { color: var(--sg-bad); font: 600 11px var(--sg-font); }
+.vbm-foot { font-size: 11px; padding: 6px 6px 0; border-top: 1px solid var(--edge-soft); }
+
+.vbm svg text { font: 10px var(--sg-mono); fill: var(--sg-dim); }
+.vbm .grid { stroke: var(--edge-soft); stroke-width: 1; }
+.vbm .zero { stroke: var(--sg-dim); stroke-width: 1; }
+.vbm-bars .z rect { fill: var(--z); }
+.vbm-bars .v rect { fill: var(--v); }
+.vbm-bars .whisker { stroke: var(--sg-fg-strong); stroke-width: 1.2; fill: none; opacity: 0.7; }
+
+.vbm-history { display: flex; flex-wrap: wrap; gap: 12px; padding: 8px 6px 12px 22px; background: var(--sunken); border-left: 2px solid var(--sg-accent); cursor: default; }
+.vbm-chart-box { display: flex; flex-direction: column; gap: 2px; }
+.vbm-chart-title { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--sg-fg); }
+.vbm-chart-title > span:first-child { margin-right: 6px; }
+.vbm-chart { cursor: crosshair; background: var(--sg-well); border-radius: 3px; }
+.vbm-chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; }
+.vbm-chart .band { stroke: none; opacity: 0.18; }
+.vbm-chart .z .line { stroke: var(--z); } .vbm-chart .z .band { fill: var(--z); }
+.vbm-chart .v .line { stroke: var(--v); } .vbm-chart .v .band { fill: var(--v); }
+.vbm-chart .one .line { stroke: var(--sg-s3); } .vbm-chart .one .band { fill: var(--sg-s3); }
+.vbm-chart .two .line { stroke: var(--sg-s4); } .vbm-chart .two .band { fill: var(--sg-s4); }
+.vbm-chart .now { stroke: var(--sg-accent); stroke-width: 1.5; stroke-dasharray: 3 2; }
+.vbm-chart .cross { stroke: var(--sg-dim); stroke-width: 1; }
+.vbm-chart .dot { stroke: var(--sg-well); stroke-width: 2; }
+.vbm-chart .dot.z { fill: var(--z); } .vbm-chart .dot.v { fill: var(--v); }
+.vbm-chart .dot.one { fill: var(--sg-s3); } .vbm-chart .dot.two { fill: var(--sg-s4); }
+
+.vbm-tip { position: fixed; display: none; pointer-events: none; z-index: 10; background: var(--sg-panel); border: 1px solid var(--sg-edge); border-radius: 4px; padding: 5px 8px; font: 11px var(--sg-mono); box-shadow: 0 2px 8px rgb(0 0 0 / 0.15); }
+.vbm-tip div { display: flex; justify-content: space-between; gap: 12px; }
+.vbm-tip .dim { color: var(--sg-dim); }
+.vbm-tip b { color: var(--sg-fg-strong); font-weight: 600; }
+.vbm-chart .mark { fill: var(--sg-bad); opacity: 0.12; }
+.vbm-key.mark { background: color-mix(in srgb, var(--sg-bad) 30%, transparent); }
