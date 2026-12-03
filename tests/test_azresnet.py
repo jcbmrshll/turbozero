@@ -18,12 +18,14 @@ from core.networks.azresnet import (
     batch_norm,
     conv,
     conv_norm,
+    conv_norms,
     inference_affine,
     norm_act,
     norm_maker,
     residual_stats,
     square_taps,
 )
+from core.networks.azresnet import batch_norms as train_batch_norms
 from core.networks.utils import BATCH_AXIS, apply_nn
 
 INPUT_SHAPE = (3, 3, 2)
@@ -260,6 +262,123 @@ def test_inference_before_any_training_leaves_batch_norm_inputs_as_they_are():
 
     np.testing.assert_allclose(scale, np.full(3, 1 / np.sqrt(1 + bn.eps)), rtol=1e-6)
     np.testing.assert_array_equal(offset, np.zeros(3))
+
+
+@eqx.filter_jit
+def train_batch_norms_and_grads(norms, state, x, cotangent, ours: bool):
+    """Training outputs, new state, and the gradients (of the outputs' dot product with
+    `cotangent`) for `x` and the norms' scales and offsets: of `batch_norms`, the channels
+    of all `norms` at once, or (not `ours`) of equinox's BatchNorm, each norm's channels on its own."""
+
+    def apply(norms, x):
+        def one(x, state):
+            if ours:
+                return train_batch_norms(norms, x, state)
+            outputs, start = [], 0
+            for bn in norms:
+                y, state = bn(x[start : start + bn.input_size], state)
+                outputs.append(y)
+                start += bn.input_size
+            return jnp.concatenate(outputs), state
+
+        y, state_ = jax.vmap(
+            one, axis_name=BATCH_AXIS, in_axes=(0, None), out_axes=(0, None)
+        )(x, state)
+        return jnp.sum(y * cotangent), (y, state_)
+
+    grads, (y, new_state) = eqx.filter_grad(apply, has_aux=True)(norms, x)
+    return y, new_state, grads
+
+
+@pytest.mark.parametrize("steps, offset", [(0, 0.0), (3, 0.0), (3, 100.0)])
+def test_batch_norms_train_as_equinox_does(steps, offset):
+    # outputs, gradients and running averages as equinox's two-pass BatchNorm's, for several
+    # norms' channels at once; also for channels a hundred standard deviations from 0,
+    # whose running averages know about where they are (see `batch_norms`)
+    rng = np.random.default_rng(0)
+    sizes = [3, 1, 2]
+    norms, state = eqx.nn.make_with_state(lambda: [batch_norm(s) for s in sizes])()
+    norms = [with_affine(bn, rng) for bn in norms]
+    channels = sum(sizes)
+    mean, var = random_statistics(rng, channels)
+    mean = mean + offset
+    if steps:
+        start = 0
+        for bn, size in zip(norms, sizes, strict=True):
+            part = slice(start, start + size)
+            state = with_statistics(bn, state, mean[part], var[part], steps)
+            start += size
+    x = mean[:, None, None] + np.sqrt(var)[:, None, None] * rng.normal(
+        size=(16, channels, 3, 3)
+    )
+    x = jnp.asarray(x, jnp.float32)
+    cotangent = jnp.asarray(rng.normal(size=x.shape), jnp.float32)
+
+    ours = train_batch_norms_and_grads(norms, state, x, cotangent, True)
+    equinox = train_batch_norms_and_grads(norms, state, x, cotangent, False)
+
+    (y, new_state, grads), (y_eqx, new_state_eqx, grads_eqx) = ours, equinox
+    np.testing.assert_allclose(y, y_eqx, rtol=1e-4, atol=1e-4)
+    for a, b in zip(
+        jax.tree.leaves(new_state), jax.tree.leaves(new_state_eqx), strict=True
+    ):
+        assert a.dtype == b.dtype
+        np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
+    grads, grads_eqx = (
+        jax.tree.leaves(eqx.filter(g, eqx.is_inexact_array)) for g in (grads, grads_eqx)
+    )
+    for a, b in zip(grads, grads_eqx, strict=True):
+        scale = max(float(np.max(np.abs(b))), 1.0)
+        np.testing.assert_allclose(a / scale, b / scale, atol=1e-4)
+
+
+@pytest.mark.parametrize("norm", ["batch", "fixed", "ws", "layer"])
+@pytest.mark.parametrize("inference", [False, True])
+def test_fused_convolutions_compute_as_each_alone(norm, inference):
+    rng = np.random.default_rng(0)
+    make_norm = norm_maker(norm, groups=1)
+    keys = jax.random.split(jax.random.PRNGKey(0), 3)
+    sizes = [3, 2, 3]
+    convs = [conv(4, n, 1, k) for n, k in zip(sizes, keys, strict=True)]
+    norms, state = eqx.nn.make_with_state(
+        lambda: [make_norm(n, (1.0, 1.0), 1) for n in sizes]
+    )()
+    if norm == "batch":
+        norms = [
+            with_affine(bn, rng) for bn in norms if isinstance(bn, eqx.nn.BatchNorm)
+        ]
+        for bn, n in zip(norms, sizes, strict=True):
+            state = with_statistics(bn, state, *random_statistics(rng, n))
+    if inference:
+        norms = eqx.nn.inference_mode(norms)
+    x = jnp.asarray(rng.normal(size=(8, 4, 3, 3)), jnp.float32)
+    dtype = jnp.dtype(jnp.float32)
+
+    def fused(x, state):
+        return conv_norms(convs, norms, x, state, dtype)
+
+    def alone(x, state):
+        outputs = []
+        for c, n in zip(convs, norms, strict=True):
+            y, state = conv_norm(c, n, x, state, dtype)
+            outputs.append(y)
+        return outputs, state
+
+    results = [
+        jax.vmap(f, axis_name=BATCH_AXIS, in_axes=(0, None), out_axes=(0, None))(
+            x, state
+        )
+        for f in (fused, alone)
+    ]
+
+    (ys, new_state), (ys_alone, new_state_alone) = results
+    for y, y_alone in zip(ys, ys_alone, strict=True):
+        assert y.shape == y_alone.shape and y.dtype == y_alone.dtype
+        np.testing.assert_allclose(y, y_alone, rtol=1e-5, atol=1e-5)
+    for a, b in zip(
+        jax.tree.leaves(new_state), jax.tree.leaves(new_state_alone), strict=True
+    ):
+        np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6)
 
 
 VARIANTS = {
