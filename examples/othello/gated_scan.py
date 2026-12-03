@@ -97,29 +97,43 @@ class GatedScan(eqx.Module):
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
     ) -> tuple[jax.Array, eqx.nn.State]:
-        """Applies the scan to `x`, computing and returning float32: the normalization after it
-        computes in float32 anyway, and rounding in between would only add error, forward and
-        backward. Each path's product of gates is the exp of its gates' log-sigmoids summed, one
-        matrix product for all paths, which also keeps the gradient's digits where gates are near
-        1 (a sigmoid's, g (1 - g), loses them). The sum along the lines is `line_sum`. Its matrix
-        products ask for full precision: a GPU's default for float32 ones (TF32, 10-bit
-        mantissas) was 1e-3 off."""
+        """Applies the scan to `x`, returning float32: the normalization after it computes in
+        float32 anyway, and rounding in between would only add error, forward and backward. Each
+        path's product of gates is the exp of its gates' log-sigmoids summed, one matrix product
+        for all paths, which also keeps the gradient's digits where gates are near 1 (a
+        sigmoid's, g (1 - g), loses them). The sum along the lines is `line_sum`.
+
+        In training its factors are float32 and its matrix products ask for full precision: a
+        GPU's default for float32 ones (TF32, 10-bit mantissas) was 1e-3 off, in the outputs and
+        the gradients. In inference mode at a narrower `dtype` (self-play's bfloat16), the
+        log-sigmoids and the line sum's factors are rounded to `dtype` and summed in float32: on
+        a GPU the paths' product then runs on tensor cores and the line sum reads half the bytes,
+        8-13% off a forward pass on an L40S. The outputs stay about as close to float32's as
+        bfloat16's were (a trained 9x64's mean value error 0.0079 against 0.0075, engine-set
+        metrics within 0.001)."""
         channels, height, width = x.shape
         logits, state = self.gate_logits(x, state, dtype)
         gates, squares = logits.shape[0], height * width
         shape = (self.steps, self.length, height, width)
-        through = jnp.exp(
-            jnp.einsum(
+        between = scan_lines(*shape).between
+        log_gates = jax.nn.log_sigmoid(logits.reshape(gates, squares))
+        if self.gate_norm.inference and jnp.dtype(dtype) != jnp.float32:
+            factors = jnp.dtype(dtype)
+            # the paths' counts of squares are small integers, exact in any float
+            paths = jnp.einsum(
                 "eq,gq->ge",
-                scan_lines(*shape).between,
-                jax.nn.log_sigmoid(logits.reshape(gates, squares)),
-                precision="highest",
+                between.astype(factors),
+                log_gates.astype(factors),
+                preferred_element_type=jnp.float32,
             )
-        )
+        else:
+            factors = jnp.dtype(jnp.float32)
+            paths = jnp.einsum("eq,gq->ge", between, log_gates, precision="highest")
+        through = jnp.exp(paths).astype(factors)
         group = channels // gates
-        rows = to_rows(shape, self.weight.astype(jnp.float32).reshape(gates, group, -1))
+        rows = to_rows(shape, self.weight.astype(factors).reshape(gates, group, -1))
         y = line_sum(
-            shape, rows, through, x.astype(jnp.float32).reshape(gates, group, squares)
+            shape, rows, through, x.astype(factors).reshape(gates, group, squares)
         )
         return y.reshape(x.shape), state
 
@@ -266,28 +280,30 @@ def slot_sum(
     """For each row of `table`, the sum over its terms of first * second * through at the term's
     indices, (gates, group, rows), `first` and `second` (gates, group, ...) and `through`
     (gates, paths); an `OPEN` term's through is 1. A slot (the terms at one place in each row)
-    must be open in all its rows or in none, but padding (mask 0) may be either.
+    must be open in all its rows or in none, but padding (mask 0) may be either. It computes in
+    float32 whatever the factors' dtype.
 
     It is written for how XLA compiles it on a GPU, into one kernel: the terms added one by one
     (a reduce over them ran 5x slower, its loads one after another), and `through` broadcast to
     the channels before it is indexed (indexed first, each term's is an array of its own)."""
+    f32 = jnp.float32
     through = jnp.broadcast_to(through[:, None], (*first.shape[:2], through.shape[-1]))
     total = None
     for s in range(table.mask.shape[1]):
         live, opened = table.mask[:, s] > 0, table.path[:, s] == OPEN
         if not live.any():
             continue
-        left = first[:, :, table.first[:, s]]
+        left = first[:, :, table.first[:, s]].astype(f32)
         if not live.all():
             left = left * table.mask[:, s]
         if not (live & opened).any():
-            left = left * through[:, :, table.path[:, s]]
+            left = left * through[:, :, table.path[:, s]].astype(f32)
         elif (live & ~opened).any():
             raise ValueError(f"slot {s} has open and gated terms")
-        term = left * second[:, :, table.second[:, s]]
+        term = left * second[:, :, table.second[:, s]].astype(f32)
         total = term if total is None else total + term
     if total is None:  # no terms at all
-        return jnp.zeros((*first.shape[:2], table.mask.shape[0]), first.dtype)
+        return jnp.zeros((*first.shape[:2], table.mask.shape[0]), f32)
     return total
 
 
