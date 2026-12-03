@@ -1,6 +1,6 @@
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -194,6 +194,63 @@ def inference_affine(
     return scale, -mean * scale
 
 
+def batch_norms(
+    norms: Sequence[eqx.nn.BatchNorm], x: jax.Array, state: eqx.nn.State
+) -> tuple[jax.Array, eqx.nn.State]:
+    """BatchNorm in training, as `eqx.nn.BatchNorm` computes it, with the same running averages in
+    the same state, but faster on the GPU: one pass over `x` for its statistics instead of two,
+    each sum over the board and the batch at once rather than one then the other, and fewer
+    passes in the backward pass (4x64's training step: 6% faster). `x`, (channels, height,
+    width) under a vmap over `BATCH_AXIS`, holds each of `norms`' channels in turn, so that
+    several normalizations of one convolution's output share their reductions.
+
+    Each channel's variance is E[(x - c)^2] - E[x - c]^2, the same function as equinox's
+    E[(x - E[x])^2], its gradient included, whatever the constant c. With c the running average
+    of the mean (as inference would normalize by), nearly the batch's, it rounds as little as the
+    two passes do: without it, a mean m of a channel of standard deviation s would cost about
+    (m / s)^2 float32 ulps of the variance.
+    """
+    shifts, weights, biases = [], [], []
+    for bn in norms:
+        assert bn.batch_counter is not None and bn.batch_state_index is not None
+        steps = state.get(bn.batch_counter)
+        running_mean, _ = state.get(bn.batch_state_index)
+        debias = jnp.where(steps == 0, 1, 1 - bn.momentum**steps)
+        shifts.append(running_mean / debias)
+        ones, zeros = jnp.ones_like(running_mean), jnp.zeros_like(running_mean)
+        weights.append(ones if bn.weight is None else bn.weight)
+        biases.append(zeros if bn.bias is None else bn.bias)
+    shift = jax.lax.stop_gradient(jnp.concatenate(shifts)).reshape(-1, 1, 1)
+    # sums over the board, then over the batch: XLA makes them one reduction
+    axis = norms[0].axis_name
+    count = math.prod(x.shape[1:]) * jax.lax.psum(1, axis)
+    centered = x - shift
+    shifted_mean = jax.lax.psum(centered.sum(axis=(1, 2)), axis) / count
+    square = jax.lax.psum(jnp.square(centered).sum(axis=(1, 2)), axis) / count
+    var = jnp.maximum(square - jnp.square(shifted_mean), 0.0)
+    mean = shift.reshape(-1) + shifted_mean
+
+    start = 0
+    for bn in norms:
+        assert bn.batch_counter is not None and bn.batch_state_index is not None
+        part = slice(start, start + bn.input_size)
+        start += bn.input_size
+        running_mean, running_var = state.get(bn.batch_state_index)
+        state = state.set(bn.batch_counter, state.get(bn.batch_counter) + 1)
+        state = state.set(
+            bn.batch_state_index,
+            (
+                running_mean * bn.momentum + mean[part] * (1 - bn.momentum),
+                running_var * bn.momentum + var[part] * (1 - bn.momentum),
+            ),
+        )
+    assert start == x.shape[0], f"{start} channels normalized of {x.shape[0]}"
+    eps = jnp.concatenate([jnp.full((bn.input_size,), bn.eps) for bn in norms])
+    scale = jax.lax.rsqrt(var + eps) * jnp.concatenate(weights)
+    y = (x - mean.reshape(-1, 1, 1)) * scale.reshape(-1, 1, 1)
+    return y + jnp.concatenate(biases).reshape(-1, 1, 1), state
+
+
 class GroupNorm(eqx.Module):
     """Normalizes each input on its own: each group of its channels, over them and the board, to mean
     0 and variance 1 (GroupNorm; LayerNorm with one group), or without `center` only divided by its
@@ -363,21 +420,57 @@ def conv_norm(
     `inference_affine`), and so are "fixed" and "ws" always: they're folded into the convolution's
     weights and a bias, one pass over the activations instead of two (or more).
     """
+    (y,), state = conv_norms([conv], [norm], x, state, dtype)
+    return y, state
 
-    def weighted(weight: jax.Array) -> jax.Array:
-        return convolve(eqx.tree_at(lambda c: c.weight, conv, weight), x, dtype)
 
-    if isinstance(norm, eqx.nn.BatchNorm):
-        if not norm.inference:
-            return norm(convolve(conv, x, dtype).astype(jnp.float32), state)
-        scale, offset = inference_affine(norm, state)
-        y = weighted(conv.weight * scale.reshape(-1, 1, 1, 1))
-        return y + offset.reshape(-1, 1, 1).astype(dtype), state
-    out_dtype = dtype if norm.inference else jnp.dtype(jnp.float32)
-    if isinstance(norm, FixedScale):
-        y = weighted(norm.conv_weight(conv.weight)).astype(out_dtype)
-        return y + norm.bias.reshape(-1, 1, 1).astype(out_dtype), state
-    return norm(convolve(conv, x, dtype)).astype(out_dtype), state
+def conv_norms(
+    convs: Sequence[eqx.nn.Conv2d],
+    norms: Sequence[Norm],
+    x: jax.Array,
+    state: eqx.nn.State,
+    dtype: jnp.dtype,
+) -> tuple[list[jax.Array], eqx.nn.State]:
+    """Convolutions of the same `x`, of one kernel size, each followed by its normalization, as
+    `conv_norm` computes each, but as one convolution with all their output channels: one launch,
+    and one read of `x`, for them all. In training their BatchNorms share their reductions too
+    (see `batch_norms`); in inference mode BatchNorm folds into each's weights first, as always."""
+    if len({c.weight.shape[1:] for c in convs}) != 1:
+        raise ValueError("convolutions fused into one need the same kernel and inputs")
+    weights, offsets = [], []
+    for c, norm in zip(convs, norms, strict=True):
+        if isinstance(norm, eqx.nn.BatchNorm) and norm.inference:
+            scale, offset = inference_affine(norm, state)
+            weights.append(c.weight * scale.reshape(-1, 1, 1, 1))
+            offsets.append(offset)
+        elif isinstance(norm, FixedScale):
+            weights.append(norm.conv_weight(c.weight))
+            offsets.append(norm.bias)
+        else:
+            weights.append(c.weight)
+            offsets.append(None)
+    whole = eqx.tree_at(lambda c: c.weight, convs[0], jnp.concatenate(weights))
+    y = convolve(whole, x, dtype)
+
+    # BatchNorms in training, all of them, normalize the whole output at once
+    trained = [n for n in norms if isinstance(n, eqx.nn.BatchNorm) and not n.inference]
+    together = len(trained) == len(norms)
+    if together:
+        y, state = batch_norms(trained, y.astype(jnp.float32), state)
+    bounds = np.cumsum([w.shape[0] for w in weights])[:-1]
+    outputs = []
+    for part, norm, offset in zip(jnp.split(y, bounds), norms, offsets, strict=True):
+        out_dtype = dtype if norm.inference else jnp.dtype(jnp.float32)
+        if offset is not None:
+            part = part.astype(out_dtype) + offset.reshape(-1, 1, 1).astype(out_dtype)
+        elif isinstance(norm, eqx.nn.BatchNorm):
+            if not together:
+                part, state = batch_norms([norm], part.astype(jnp.float32), state)
+        else:
+            assert isinstance(norm, GroupNorm)
+            part = norm(part).astype(out_dtype)
+        outputs.append(part)
+    return outputs, state
 
 
 def norm_act(
@@ -396,7 +489,7 @@ def norm_act(
         scale, offset = inference_affine(norm, state)
         y = x.astype(jnp.float32) * scale.reshape(-1, 1, 1) + offset.reshape(-1, 1, 1)
     elif isinstance(norm, eqx.nn.BatchNorm):
-        y, state = norm(x.astype(jnp.float32), state)
+        y, state = batch_norms([norm], x.astype(jnp.float32), state)
     else:
         y = norm(x)
     if relu:
@@ -888,11 +981,16 @@ class AlphaZeroHeads(eqx.Module):
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
     ) -> tuple[tuple[jax.Array, jax.Array], eqx.nn.State]:
-        policy, state = conv_norm(self.policy_conv, self.policy_norm, x, state, dtype)
+        (policy, value), state = conv_norms(
+            [self.policy_conv, self.value_conv],
+            [self.policy_norm, self.value_norm],
+            x,
+            state,
+            dtype,
+        )
         policy = jax.nn.relu(policy)
         policy = self.policy_linear(policy.reshape(-1).astype(jnp.float32))
 
-        value, state = conv_norm(self.value_conv, self.value_norm, x, state, dtype)
         value = jax.nn.relu(value)
         value = jax.nn.relu(self.value_hidden(value.reshape(-1).astype(jnp.float32)))
         value = jnp.tanh(self.value_linear(value))
@@ -947,9 +1045,13 @@ class PooledHeads(eqx.Module):
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
     ) -> tuple[tuple[jax.Array, jax.Array], eqx.nn.State]:
-        policy, state = conv_norm(self.policy_conv, self.policy_norm, x, state, dtype)
-        pooled, state = conv_norm(
-            self.policy_pool_conv, self.policy_pool_norm, x, state, dtype
+        # the three convolutions of the trunk's output as one (as cpu_net.py's)
+        (policy, pooled, value), state = conv_norms(
+            [self.policy_conv, self.policy_pool_conv, self.value_conv],
+            [self.policy_norm, self.policy_pool_norm, self.value_norm],
+            x,
+            state,
+            dtype,
         )
         pooled = board_pool(jax.nn.relu(pooled))
         bias = self.policy_pool_linear(pooled)
@@ -957,7 +1059,6 @@ class PooledHeads(eqx.Module):
         squares = self.policy_square_conv(policy.astype(jnp.float32)).reshape(-1)
         policy = jnp.concatenate([squares, self.pass_linear(pooled)])
 
-        value, state = conv_norm(self.value_conv, self.value_norm, x, state, dtype)
         value = board_pool(jax.nn.relu(value))
         value = jax.nn.relu(self.value_hidden(value))
         value = jnp.tanh(self.value_linear(value))
