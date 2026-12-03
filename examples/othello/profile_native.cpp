@@ -101,9 +101,9 @@ Linear make_linear(int in, int out) {
 }
 
 // a ConvNeXt block of Othello's ray filters (57 taps: the row, the column and both diagonals, 7
-// squares each way), expand 2; with a pooling bias from `pool_channels` if `pooled`; with
-// `scan_length`, a gated scan of that many steps and `scan_gates` gate channels instead
-Block make_ray_block(int channels, bool pooled, int pool_channels, int scan_length = 0, int scan_gates = 8) {
+// squares each way), through `hidden` channels; with a pooling bias from `pool_channels` if `pooled`;
+// with `scan_length`, a gated scan of that many steps and `scan_gates` gate channels instead
+Block make_ray_block(int channels, int hidden, bool pooled, int pool_channels, int scan_length = 0, int scan_gates = 8) {
     Block b;
     b.convnext = true;
     for (int dy = -7; dy <= 7; dy++)
@@ -141,19 +141,19 @@ Block make_ray_block(int channels, bool pooled, int pool_channels, int scan_leng
         for (auto& v : gate_b) v = 2 + 0.1f * normal();
         prepare_scan(b.dw, channels, scan_length, scan_gates, w.data(), bias.data(), gate_w.data(), gate_b.data());
     }
-    b.expand = conv1x1(channels, 2 * channels, 128);
-    b.project = conv1x1(2 * channels, channels, 0);
+    b.expand = conv1x1(channels, hidden, 128);
+    b.project = conv1x1(hidden, channels, 0);
     if (pooled) {
         b.pool_channels = pool_channels;
-        b.pool = make_linear(2 * pool_channels, 2 * channels);
+        b.pool = make_linear(2 * pool_channels, hidden);
     }
     return b;
 }
 
 // as `core.networks.azresnet` builds a ResNet of pooled heads, pool_every=2; with `ray`, of
-// ConvNeXt blocks (`make_ray_block`), pre layout
+// ConvNeXt blocks (`make_ray_block`) through `expand` times the channels, pre layout
 Net make_net(int blocks, int channels, bool pre, int norm, int pool_channels, int head_channels, int hidden,
-             bool ray = false, int scan_length = 0, int scan_gates = 8, int scan_every = 1) {
+             bool ray = false, int scan_length = 0, int scan_gates = 8, int scan_every = 1, double expand = 2) {
     Net n;
     n.channels = channels;
     n.pre = pre;
@@ -169,7 +169,8 @@ Net make_net(int blocks, int channels, bool pre, int norm, int pool_channels, in
         const bool pooled = (i + 1) % 2 == 0;
         if (ray) {
             const bool scan = scan_length && (i + 1) % scan_every == 0;
-            n.blocks.push_back(make_ray_block(channels, pooled, pool_channels, scan ? scan_length : 0, scan_gates));
+            n.blocks.push_back(make_ray_block(channels, (int)std::lround(expand * channels), pooled, pool_channels,
+                                              scan ? scan_length : 0, scan_gates));
             continue;
         }
         b.conv1 = make_conv(channels, channels, 3, pre ? 0 : 0);
@@ -197,7 +198,7 @@ Net make_net(int blocks, int channels, bool pre, int norm, int pool_channels, in
 
 int main(int argc, char** argv) {
     if (argc < 5) {
-        std::fprintf(stderr, "usage: profile_native BLOCKS CHANNELS pre|post channel|batch [ROUNDS] [VALUE_HIDDEN]\n");
+        std::fprintf(stderr, "usage: profile_native BLOCKS CHANNELS pre|post channel|batch [ROUNDS] [VALUE_HIDDEN] [EXPAND]\n");
         return 2;
     }
     int blocks = std::atoi(argv[1]), channels = std::atoi(argv[2]);
@@ -218,7 +219,10 @@ int main(int argc, char** argv) {
     int norm = std::string(argv[4]) == "channel" ? NORM_CHANNEL : NORM_AFFINE;
     int rounds = argc > 5 ? std::atoi(argv[5]) : 15;
     int hidden = argc > 6 ? std::atoi(argv[6]) : 256;
-    Net n = make_net(blocks, channels, pre, norm, channels >= 96 ? 32 : 16, 32, hidden, ray, scan_length, scan_gates, scan_every);
+    // a ConvNeXt block's hidden channels, in multiples of CHANNELS (a multiple of 16 in all)
+    const double expand = argc > 7 ? std::atof(argv[7]) : 2;
+    Net n = make_net(blocks, channels, pre, norm, channels >= 96 ? 32 : 16, 32, hidden, ray, scan_length, scan_gates, scan_every,
+                     expand);
     Scratch s(n);
     // positions of random discs, the same every run
     const int P = 1024;
@@ -254,8 +258,8 @@ int main(int argc, char** argv) {
     }
     double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
     double per_ns = (profile::now() - c0) / ns;
-    std::printf("{\"shape\": \"%dx%d%s\", \"pre\": %d, \"norm\": \"%s\", \"ns\": %.1f, \"min_ns\": %.1f, \"marked_ns\": %.1f, \"stages\": {",
-                blocks, channels, scan_length ? (" " + kind).c_str() : ray ? " ray" : "", (int)pre, argv[4], times[times.size() / 2], times[0], ns / marked);
+    std::printf("{\"shape\": \"%dx%d%s\", \"expand\": %g, \"pre\": %d, \"norm\": \"%s\", \"ns\": %.1f, \"min_ns\": %.1f, \"marked_ns\": %.1f, \"stages\": {",
+                blocks, channels, scan_length ? (" " + kind).c_str() : ray ? " ray" : "", expand, (int)pre, argv[4], times[times.size() / 2], times[0], ns / marked);
     for (size_t i = 0; i < profile::names.size(); i++)
         std::printf("%s\"%s\": %.1f", i ? ", " : "", profile::names[i].c_str(), profile::ticks[i] / per_ns / marked);
     std::printf("}, \"check\": %g}\n", (double)check);

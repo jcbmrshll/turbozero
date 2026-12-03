@@ -685,6 +685,8 @@ def test_a_player_parses_random_symmetry():
         "batch,layout=pre,block=convnext,expand=2,scan=rays,scan_gates=1,scan_length=3",
         "batch,layout=pre,block=convnext,expand=2,scan=rays,scan_gates=2,scan_length=1",
         "layer,layout=pre,block=convnext,scan=rays,scan_gates=4,scan_length=5",
+        # a hidden width off whole multiples of the trunk's, its ReLU capped
+        "batch,layout=pre,block=convnext,expand=1.5,scan=rays,relu_cap=0.5",
     ],
 )
 def test_export_matches_the_network(norm):
@@ -1362,6 +1364,8 @@ CONVNEXT_SPECS = [
         "dw_taps=rays,stem_norm=false,expand_norm=false,project_norm=false"
     ),
     "resnet:2x48,pool_every=1,heads=pooled,pool_channels=8,head_channels=16,layout=pre,block=convnext,expand=3,dw_kernel=5",
+    # 32 to 48 to 32 channels, the hidden ReLU capped low enough to bind (about a quarter of them)
+    "resnet:2x32,pool_every=2,heads=pooled,pool_channels=8,head_channels=16,layout=pre,block=convnext,expand=1.5,dw_kernel=3,relu_cap=0.25",
 ]
 
 
@@ -1370,6 +1374,7 @@ CONVNEXT_SPECS = [
 SCAN_SPECS = [
     "resnet:2x64,pool_every=2,heads=pooled,pool_channels=16,layout=pre,block=convnext,expand=2,scan=rays",
     "resnet:2x48,pool_every=1,heads=pooled,pool_channels=8,head_channels=16,layout=pre,block=convnext,scan=rays",
+    "resnet:2x32,pool_every=2,heads=pooled,pool_channels=8,head_channels=16,layout=pre,block=convnext,expand=1.5,scan=rays,relu_cap=0.25",
 ]
 
 
@@ -1562,6 +1567,44 @@ def test_seven_bit_avx2_changes_only_convnext_blocks(spec, monkeypatch):
     eight_bit = np.abs(want_logits - float_logits).mean()
     assert np.abs(logits - float_logits).mean() < max(3 * eight_bit, 0.02)
     assert np.abs(values - float_values).mean() < 0.05
+
+
+@pytest.mark.parametrize("level", ["v4", "v3-vnni", "v3", "v3-7bit", "arm-i8mm"])
+def test_the_native_network_caps_the_hidden_relu_by_saturating(level, monkeypatch):
+    import cpu_net
+
+    # the C++ has no cap of its own: the project's input grid stops at it
+    lib = library(level, monkeypatch)
+    program = cpu_net.extract(*random_network(SCAN_SPECS[-1]))
+    x = (np.random.default_rng(0).random((48, 2, 8, 8)) < 0.3).astype(np.float32)
+    uncapped = cpu_net.dataclasses.replace(
+        program,
+        blocks=[cpu_net.dataclasses.replace(b, relu_cap=None) for b in program.blocks],
+    )
+    capped_logits, _ = cpu_net.float_forward(program, x)
+    plain_logits, _ = cpu_net.float_forward(uncapped, x)
+    program, quantized = cpu_net.quantize(program, x)
+    for i, b in enumerate(program.blocks):
+        assert isinstance(b, cpu_net.ConvNeXtBlock) and b.relu_cap is not None
+        qc = quantized[f"{i}.project"]
+        assert qc.zero_point == 0
+        # each channel's grid tops out at or below the cap
+        assert (
+            255 / qc.inverse[: b.project.w.shape[1]] <= b.relu_cap * (1 + 1e-6)
+        ).all()
+    logits, values = cpu_net.NativeNet(program, quantized, lib).forward(x)
+    # nearer the capped network than the uncapped by far, the cap binding
+    capped, plain = (
+        np.abs(logits - want).mean() for want in (capped_logits, plain_logits)
+    )
+    assert capped < plain / 4
+    if (
+        level != "v3-7bit"
+    ):  # (its grid is half as fine: close to the float network only)
+        want_logits, want_values = cpu_net.int8_forward(program, quantized, x)
+        np.testing.assert_allclose(logits, want_logits, atol=2e-2)
+        np.testing.assert_allclose(values, want_values, atol=2e-2)
+        assert np.abs(logits - want_logits).mean() < 1e-3
 
 
 def test_a_network_too_big_for_the_native_buffers_is_refused():

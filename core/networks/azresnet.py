@@ -31,7 +31,11 @@ class AZResnetConfig:
             multiply-adds per square
         bottleneck_channels: the bottleneck blocks' inner width, by default half of `num_channels`
         bottleneck_inner: basic blocks inside each bottleneck block
-        expand: the ConvNeXt blocks' hidden width, in multiples of `num_channels`
+        expand: the ConvNeXt blocks' hidden width, in multiples of `num_channels`: a fraction
+            too (e.g. 1.5), as long as it makes a whole number of channels
+        relu_cap: the ConvNeXt blocks' hidden ReLU capped at this value, min(relu(h), relu_cap)
+            (ReLU6's for 6), or None for none. Bounds the rare large hidden activations that set
+            an 8-bit quantization's range, and keeps the ReLU's zero at 0
         expand_norm: the ConvNeXt blocks also normalize their hidden channels, after the expand
             convolution, before the global pooling bias and the ReLU. By default (None), ConvNeXt
             blocks do. With BatchNorm it folds into
@@ -123,7 +127,8 @@ class AZResnetConfig:
     block: Literal["basic", "bottleneck", "convnext"] = "basic"
     bottleneck_channels: int | None = None
     bottleneck_inner: int = 1
-    expand: int = 4
+    expand: float = 4
+    relu_cap: float | None = None
     expand_norm: bool | None = None
     project_norm: bool | None = None
     dw_kernel: int = 7
@@ -742,7 +747,8 @@ class PreActConvNeXt(eqx.Module):
     `zeroed`). Optionally normalized after expand and after project too, `expand_norm` and
     `project_norm`: x + project_norm(project(relu(expand_norm(expand(y)) + pool bias))),
     project_norm's scale then starting at zero instead (see `zero_scale`). An application's own
-    step between squares may stand in for the depthwise filter (`mixer`).
+    step between squares may stand in for the depthwise filter (`mixer`). The ReLU may be capped,
+    min(relu(h), `relu_cap`).
 
     With expand_norm, its offset is the hidden channels' only one: the pooling bias's linear map
     has none of its own, which would only double the learning rate of their sum. With a
@@ -757,6 +763,7 @@ class PreActConvNeXt(eqx.Module):
     project: eqx.nn.Conv2d
     project_norm: Norm | None
     pool_channels: int = eqx.field(static=True)
+    relu_cap: float | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -771,6 +778,7 @@ class PreActConvNeXt(eqx.Module):
         expand_norm: bool = False,
         project_norm: bool = False,
         mixer: Mixer | None = None,
+        relu_cap: float | None = None,
     ):
         """
         Args:
@@ -785,6 +793,7 @@ class PreActConvNeXt(eqx.Module):
             expand_norm: normalize the hidden channels before their ReLU
             project_norm: normalize the output, its scale starting at zero
             mixer: the step between squares, in place of a depthwise filter of `taps`
+            relu_cap: the hidden ReLU's cap, or None for none
         """
         keys = jax.random.split(key, 4)
         self.dw = Depthwise(channels, taps, key=keys[0]) if mixer is None else mixer
@@ -804,6 +813,7 @@ class PreActConvNeXt(eqx.Module):
         else:
             self.project, self.project_norm = zeroed(self.project), None
         self.pool_channels = pool_channels
+        self.relu_cap = relu_cap
 
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
@@ -825,6 +835,8 @@ class PreActConvNeXt(eqx.Module):
             bias = self.pool_linear(board_pool(y[-self.pool_channels :]))
             h = h + bias.reshape(-1, 1, 1).astype(h.dtype)
         h = jax.nn.relu(h)
+        if self.relu_cap is not None:
+            h = jnp.minimum(h, jnp.asarray(self.relu_cap, h.dtype))
         if self.project_norm is None:
             y = convolve(self.project, h, dtype)
         else:
@@ -1022,6 +1034,10 @@ class AZResnet(eqx.Module):
             )
         if config.mixer is not None and not convnext:
             raise ValueError('mixer is block="convnext"\'s option')
+        if config.relu_cap is not None and not convnext:
+            raise ValueError('relu_cap is block="convnext"\'s option')
+        if config.relu_cap is not None and config.relu_cap <= 0:
+            raise ValueError(f"relu_cap is positive, not {config.relu_cap}")
         self.stem_conv = conv(in_channels, channels, 3, stem_key)
         self.stem_norm = (
             make_norm(channels, INPUT_STATS, 3) if stem_norm or not pre else None
@@ -1045,10 +1061,15 @@ class AZResnet(eqx.Module):
             if not pre:
                 raise ValueError('block="convnext" needs layout="pre"')
             taps = config.dw_taps or square_taps(config.dw_kernel)
+            hidden = round(config.expand * channels)
+            if hidden <= 0 or not math.isclose(hidden, config.expand * channels):
+                raise ValueError(
+                    f"expand={config.expand} of {channels} channels isn't a whole number of them"
+                )
             self.blocks = [
                 PreActConvNeXt(
                     channels,
-                    config.expand * channels,
+                    hidden,
                     taps,
                     pool,
                     key=k,
@@ -1056,6 +1077,7 @@ class AZResnet(eqx.Module):
                     stats=block_stats,
                     expand_norm=expand_norm,
                     project_norm=project_norm,
+                    relu_cap=config.relu_cap,
                     mixer=None
                     if config.mixer is None
                     else config.mixer(

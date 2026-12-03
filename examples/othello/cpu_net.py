@@ -87,7 +87,9 @@ class ConvNeXtBlock:
     """ConvNeXt's block (see `core.networks.azresnet.PreActConvNeXt`): x + project(relu(expand(y) +
     pool)), y = dw(x) + dw_bias, a depthwise filter of the trunk with its BatchNorm folded in;
     `pool` biases the hidden channels from the last `pool_channels` of y. BatchNorms after expand
-    and project fold into them. The depthwise filter stays in float."""
+    and project fold into them. The depthwise filter stays in float. The ReLU may be capped,
+    min(relu(h), `relu_cap`): the C++ only takes relu(h) to the project's 8-bit grid, which
+    `quantize` makes saturate at or below the cap, so the cap costs it nothing."""
 
     taps: np.ndarray  # (taps, 2): each tap's (dy, dx), in order of dy, then dx
     dw: np.ndarray  # (channels, taps)
@@ -97,6 +99,7 @@ class ConvNeXtBlock:
     pool_channels: int = 0
     pool: Linear | None = None
     scan: Scan | None = None  # in place of the taps
+    relu_cap: float | None = None
 
 
 @dataclass
@@ -226,6 +229,7 @@ def extract(network, state) -> Program:
                 pool_channels=block.pool_channels,
                 pool=pool,
                 scan=scan(block.dw, scale),
+                relu_cap=block.relu_cap,
             )
         order = sorted(range(len(block.dw.taps)), key=lambda t: block.dw.taps[t])
         return ConvNeXtBlock(
@@ -236,6 +240,7 @@ def extract(network, state) -> Program:
             project=folded(block.project, block.project_norm),
             pool_channels=block.pool_channels,
             pool=pool,
+            relu_cap=block.relu_cap,
         )
 
     pre = network.final_norm is not None
@@ -412,7 +417,10 @@ def forward(
                 assert b.pool is not None
                 pooled = board_pool(y[..., -b.pool_channels :])
                 h = h + dense(b.pool, pooled)[:, None, None, :]
-            x = x + apply(f"{i}.project", b.project, np.maximum(h, 0))
+            h = np.maximum(h, 0)
+            if b.relu_cap is not None:
+                h = np.minimum(h, np.float32(b.relu_cap))
+            x = x + apply(f"{i}.project", b.project, h)
             continue
         kept = p.channels - b.pool_channels
         if p.pre:
@@ -502,19 +510,27 @@ def quantize_conv(
     low: np.ndarray,
     high: np.ndarray,
     alpha: float = ALPHA,
+    cap: float | None = None,
 ) -> QuantizedConv:
     """`c`, its input's channels ranging from `low` to `high`: each channel divided by a scale of
     its own (SmoothQuant's, `alpha`), folded into the weights, and then the whole input by one scale
-    and zero point."""
+    and zero point. With a `cap`, the input's at least 0 and no channel's grid reaches past it, so
+    saturating at the grid's top takes min(x, cap) as well."""
     w = c.w
     reach = np.maximum(np.maximum(-low, high), 1e-3)
     weights = np.maximum(np.abs(w).max((0, 2, 3)), 1e-6)
     channel = reach**alpha / weights ** (1 - alpha)
     channel = f32(channel / channel.max())
-    w = w * channel[None, :, None, None]
+    if cap is not None:
+        assert (low >= 0).all() and (high <= cap).all()
     low_all = min(float((low / channel).min()), 0.0)
     high_all = max(float((high / channel).max()), 0.0)
     in_scale = np.float32(max(high_all - low_all, 1e-6) / 255)
+    if cap is not None:
+        # each channel's grid tops out at 255 * in_scale * channel: lowering a channel's scale
+        # leaves high_all as it is (its high / channel only grows to at most high_all)
+        channel = np.minimum(channel, f32(cap / (255 * in_scale)))
+    w = w * channel[None, :, None, None]
     zero_point = int(np.clip(np.rint(-low_all / in_scale), 0, 255))
     inverse = f32(1 / (channel * in_scale))
     if w.shape[1] % 4:
@@ -558,18 +574,23 @@ CLIPS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5)
 
 
 def searched_conv(
-    c: Conv, low: np.ndarray, high: np.ndarray, x: np.ndarray
+    c: Conv,
+    low: np.ndarray,
+    high: np.ndarray,
+    x: np.ndarray,
+    cap: float | None = None,
 ) -> QuantizedConv:
     """`c`, a 1x1 convolution, quantized with the alpha and clip (`ALPHAS`, `CLIPS`) whose outputs on
     `x`, (n, cin) samples of its input, are nearest the float convolution's (least squared error).
     A ConvNeXt block's expand takes the depthwise filter's output, signed, with channels' ranges
     many times apart and set by rare outliers, which no one setting suited: the value's error on
-    two ray-filter nets was least at alpha 1.0 for one and 0.9 for the other."""
+    two ray-filter nets was least at alpha 1.0 for one and 0.9 for the other. `cap`: as
+    `quantize_conv`'s."""
     want = x @ c.w[:, :, 0, 0].T + c.b
     best, best_error = None, np.inf
     for alpha in ALPHAS:
         for clip in CLIPS:
-            qc = quantize_conv(c, low * clip, high * clip, alpha=alpha)
+            qc = quantize_conv(c, low * clip, high * clip, alpha=alpha, cap=cap)
             error = float(np.square(pointwise(qc, x) - want).mean())
             if error < best_error:
                 best, best_error = qc, error
@@ -614,8 +635,13 @@ def quantize(
         for part in ("expand", "project")
     }
     samples = layer_inputs(p, positions[:256], searched) if searched else {}
+    caps = {
+        f"{i}.project": b.relu_cap
+        for i, b in enumerate(p.blocks)
+        if isinstance(b, ConvNeXtBlock)
+    }
     quantized = {
-        name: searched_conv(c, *ranges[name], samples[name])
+        name: searched_conv(c, *ranges[name], samples[name], cap=caps.get(name))
         if name in searched
         else quantize_conv(c, *ranges[name])
         for name, c in convs.items()
@@ -743,6 +769,8 @@ def save(path: Path, p: Program, q: dict[str, QuantizedConv]) -> None:
             for part in ("expand", "project", "pool"):
                 if getattr(b, part) is not None:
                     put(f"b{i}.{part}", getattr(b, part))
+            if b.relu_cap is not None:
+                arrays[f"b{i}.relu_cap"] = np.array(b.relu_cap, np.float64)
             continue
         for part in ("conv1", "norm1", "conv2", "norm2", "pool"):
             if getattr(b, part) is not None:
@@ -795,6 +823,7 @@ def load(path: Path) -> tuple[Program, dict[str, QuantizedConv]]:
                 )
                 if f"b{i}.scan_w" in a
                 else None,
+                float(a[f"b{i}.relu_cap"]) if f"b{i}.relu_cap" in a else None,
             )
         return Block(
             conv(f"b{i}.conv1"),
@@ -847,7 +876,8 @@ class NativeNet:
         if lib is None:
             from cpu_search import LIB as lib
 
-        if p.channels % 16 or (3 * p.head_channels) % 16:
+        hidden = [b.expand.w.shape[0] for b in p.blocks if isinstance(b, ConvNeXtBlock)]
+        if p.channels % 16 or (3 * p.head_channels) % 16 or any(h % 16 for h in hidden):
             raise ValueError("the native network takes channels in multiples of 16")
         self.lib = lib
         self.handle = lib.net_new(p.channels, int(p.pre), p.head_channels)

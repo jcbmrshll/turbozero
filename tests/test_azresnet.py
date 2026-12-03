@@ -339,6 +339,12 @@ PRE_VARIANTS["mixed convnext"] = {
     **PRE_VARIANTS["normalized convnext"],
     "mixer": NormedFilter,
 }
+# a hidden width of 1.5 times the trunk's, its ReLU capped
+PRE_VARIANTS["capped convnext"] = {
+    **PRE_VARIANTS["normalized convnext"],
+    "expand": 1.5,
+    "relu_cap": 0.5,
+}
 
 
 def make_variant(name: str, **options):
@@ -864,6 +870,52 @@ def test_the_mixer_takes_the_depthwise_filters_place():
 def test_the_mixer_belongs_to_convnext_blocks():
     with pytest.raises(ValueError, match="convnext"):
         make_variant("global pooling", mixer=NormedFilter)
+
+
+def test_a_fractional_expand_makes_a_whole_number_of_hidden_channels():
+    net, _ = make_variant("capped convnext")
+    for block in net.blocks:
+        assert isinstance(block, PreActConvNeXt)
+        assert block.expand.out_channels == 9 and block.project.in_channels == 9
+    with pytest.raises(ValueError, match="whole number"):
+        make_variant("capped convnext", expand=1.25)
+
+
+def test_a_relu_cap_belongs_to_convnext_blocks_and_is_positive():
+    with pytest.raises(ValueError, match="convnext"):
+        make_variant("global pooling", relu_cap=6.0)
+    with pytest.raises(ValueError, match="positive"):
+        make_variant("capped convnext", relu_cap=0.0)
+
+
+def test_a_relu_cap_changes_only_hidden_activations_above_it():
+    # a cap above every hidden activation leaves the network as it is; a low one doesn't
+    x = observations(np.random.default_rng(0), batch_size=8)
+
+    def outputs(**options):
+        net, state = make_variant("capped convnext", **options)
+        params, static = eqx.partition(net, eqx.is_inexact_array)
+        rng = np.random.default_rng(1)
+        params = jax.tree.map(
+            lambda p: p + 0.3 * rng.normal(size=p.shape).astype(p.dtype), params
+        )
+        net = eqx.nn.inference_mode(eqx.combine(params, static))
+        (logits, values), _ = apply_nn(net, state, jnp.asarray(x, jnp.float32))
+        return np.concatenate([np.asarray(logits), np.asarray(values)], -1)
+
+    plain = outputs(relu_cap=None)
+    np.testing.assert_allclose(outputs(relu_cap=1e6), plain, atol=1e-6)
+    assert np.abs(outputs(relu_cap=0.05) - plain).max() > 1e-2
+
+
+def test_a_spec_sets_a_fractional_expand_and_a_relu_cap():
+    from core.networks.spec import network_config
+
+    config = network_config(
+        "resnet:2x32,layout=pre,block=convnext,expand=1.5,relu_cap=6", 65
+    )
+    assert isinstance(config, AZResnetConfig)
+    assert config.expand == 1.5 and config.relu_cap == 6.0
 
 
 @pytest.mark.parametrize(

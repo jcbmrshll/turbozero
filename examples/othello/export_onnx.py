@@ -367,7 +367,13 @@ class Graph:
                 self.slice_channels(y, channels - block.pool_channels, channels)
             )
             h = self.add(h, self.board_bias(self.linear(block.pool_linear, pooled)))
-        h = self.relu(h)
+        if block.relu_cap is None:
+            h = self.relu(h)
+        else:
+            low = self.weight(np.float32(0), "relu_low")
+            h = self.node(
+                "Clip", h, low, self.weight(np.float32(block.relu_cap), "cap")
+            )
         if block.project_norm is None:
             return self.add(x, self.conv(block.project, h))
         return self.add(x, self.conv_norm(block.project, block.project_norm, state, h))
