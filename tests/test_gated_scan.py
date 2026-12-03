@@ -16,6 +16,7 @@ from test_azresnet import make_variant, observations
 from core.networks.azresnet import (
     AZResnet,
     Depthwise,
+    PooledHeads,
     PreActConvNeXt,
     conv_norm,
     norm_maker,
@@ -584,3 +585,46 @@ def test_the_kernels_under_any_vmap_are_the_scan(monkeypatch):
     actual = run()
     for a, b in zip(actual, expected, strict=True):
         np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
+
+
+BENCH_NET = (
+    "resnet:2x32,pool_every=2,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,"
+    "scan=rays,parity=true"
+)
+
+
+@pytest.mark.parametrize(
+    "options", ["", ",value_pool_norm=true", ",value_attn_heads=4,value_pool_norm=true"]
+)
+def test_the_rapid_bench_net_trains_and_infers_with_the_value_head_options(options):
+    # the 2x32 bench's net (examples/othello/rapid_experiments.md) as its spec names it: finite
+    # gradients for every parameter, and after a training step inference on its batch as training
+    from game import make_network
+
+    network, state = make_network(BENCH_NET + options)
+    assert isinstance(network, AZResnet) and isinstance(network.heads, PooledHeads)
+    heads = network.heads
+    attn = ",value_attn_heads=4" in options
+    assert (heads.value_attn_conv is not None) == attn
+    assert (heads.value_pool_norm is not None) == ("value_pool_norm" in options)
+    assert heads.value_hidden.in_features == (2 + 4 * attn) * 32
+    rng = np.random.default_rng(0)
+    x = jnp.asarray(rng.random((16, 8, 8, 2)) < 0.4)
+
+    @eqx.filter_jit
+    def step(network, state):
+        def loss(network):
+            (policy, value), new_state = apply_nn(network, state, x)
+            return jnp.mean(jax.nn.log_softmax(policy)) + jnp.mean(value**2), new_state
+
+        (_, new_state), grads = eqx.filter_value_and_grad(loss, has_aux=True)(network)
+        training, _ = apply_nn(network, state, x)
+        inference, _ = apply_nn(eqx.nn.inference_mode(network), new_state, x)
+        return grads, training, inference
+
+    grads, (policy, value), inference = step(network, state)
+
+    assert policy.shape == (16, 65) and value.shape == (16, 1)
+    assert all(np.all(np.isfinite(g)) for g in jax.tree.leaves(grads))
+    for a, b in zip(inference, (policy, value), strict=True):
+        np.testing.assert_allclose(a, b, atol=1e-4, rtol=1e-4)

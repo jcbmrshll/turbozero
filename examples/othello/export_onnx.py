@@ -397,6 +397,9 @@ def to_onnx(network: AZResnet, state: eqx.nn.State) -> onnx.ModelProto:
     if it has any)."""
     if not isinstance(network.heads, PooledHeads):
         raise TypeError("only pooled heads export")
+    heads = network.heads
+    if heads.value_attn_conv is not None or heads.value_pool_norm is not None:
+        raise TypeError("value_attn_heads and value_pool_norm don't export yet")
     graph = Graph()
     x = "input"
     if network.stem_norm is None:

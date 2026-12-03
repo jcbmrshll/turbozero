@@ -13,6 +13,7 @@ from core.networks.azresnet import (
     FixedScale,
     GroupNorm,
     Norm,
+    PooledHeads,
     PreActConvNeXt,
     ResidualBlock,
     batch_norm,
@@ -402,6 +403,14 @@ VARIANTS = {
         "heads": "pooled",
         "head_channels": 3,
     },
+    "attention pooled heads": {
+        "num_blocks": 1,
+        "num_channels": 4,
+        "heads": "pooled",
+        "head_channels": 3,
+        "value_attn_heads": 2,
+        "value_pool_norm": True,
+    },
 }
 
 
@@ -548,7 +557,11 @@ def test_batch_independent_norms_train_as_they_infer_one_input_at_a_time(
 ):
     # no state, and each input's outputs its own: the same in training as in inference, and
     # whatever else is in the batch
-    net, state = make_variant(name, norm=norm, norm_groups=2, layout=layout)
+    # fixed scales normalize nothing, so they don't normalize the pooled features
+    pool_norm = {"value_pool_norm": False} if norm in ("fixed", "ws") else {}
+    net, state = make_variant(
+        name, norm=norm, norm_groups=2, layout=layout, **pool_norm
+    )
     # random scales and offsets, and every weight nonzero (the pre-activation branches start at
     # zero), so that they're all checked
     rng = np.random.default_rng(0)
@@ -1100,3 +1113,223 @@ def test_parity_bias_lets_a_small_network_learn_board_parity():
 
     assert test_mse(True) < 0.05
     assert test_mse(False) > 0.7
+
+
+HEAD_NORMS = (
+    "policy_norm",
+    "policy_pool_norm",
+    "value_norm",
+    "value_attn_norm",
+    "value_pool_norm",
+)
+
+
+def make_heads(attn_heads: int, pool_norm: bool, rng: np.random.Generator):
+    """Pooled heads on 6 channels of an 8x8 board, 4 head channels, each BatchNorm with a random
+    scale and offset and statistics of its own (as after 3 training steps), and their state."""
+    heads, state = eqx.nn.make_with_state(PooledHeads)(
+        6,
+        4,
+        16,
+        key=jax.random.PRNGKey(0),
+        make_norm=norm_maker(),
+        stats=(1.0, 1.0),
+        value_attn_heads=attn_heads,
+        value_pool_norm=pool_norm,
+    )
+    for name in HEAD_NORMS:
+        bn = getattr(heads, name)
+        if bn is None:
+            continue
+        bn = with_affine(bn, rng)
+        heads = eqx.tree_at(lambda h, name=name: getattr(h, name), heads, bn)
+        state = with_statistics(bn, state, *random_statistics(rng, bn.input_size))
+    return heads, state
+
+
+def head_features(rng: np.random.Generator, batch_size: int = 8):
+    """A batch of features for `make_heads`' heads: the trunk's output, (6, 8, 8) each."""
+    return jnp.asarray(rng.normal(size=(batch_size, 6, 8, 8)), jnp.float32)
+
+
+@eqx.filter_jit
+def run_heads(heads, state, x, dtype="float32"):
+    """`heads` on the batch `x` (training or inference, as `heads` is): (policy, value), state."""
+    return jax.vmap(
+        lambda x, state: heads(x, state, jnp.dtype(dtype)),
+        axis_name=BATCH_AXIS,
+        in_axes=(0, None),
+        out_axes=(0, None),
+    )(x, state)
+
+
+def unfolded_value(heads: PooledHeads, state, x):
+    """The pooled value head in inference by its definition: each convolution, then equinox's
+    BatchNorm (the pooled features' on their (features,) vector), the mean and maximum of the
+    value channels and their averages under each attention map's softmax over the squares."""
+
+    def conv_bn(conv, bn, x):
+        return bn(conv(x), state, inference=True)[0]
+
+    value = jax.nn.relu(conv_bn(heads.value_conv, heads.value_norm, x))
+    channels = value.reshape(value.shape[0], -1)
+    features = [channels.mean(axis=1), channels.max(axis=1)]
+    if heads.value_attn_conv is not None:
+        logits = conv_bn(heads.value_attn_conv, heads.value_attn_norm, x)
+        for weights in jax.nn.softmax(logits.reshape(logits.shape[0], -1), axis=-1):
+            features.append(channels @ weights)
+    value = jnp.concatenate(features)
+    if heads.value_pool_norm is not None:
+        assert isinstance(heads.value_pool_norm, eqx.nn.BatchNorm)
+        value = heads.value_pool_norm(value, state, inference=True)[0]
+    value = jax.nn.relu(heads.value_hidden(value))
+    return jnp.tanh(heads.value_linear(value))
+
+
+@pytest.mark.parametrize(
+    "attn_heads, pool_norm", [(0, False), (0, True), (3, False), (3, True)]
+)
+@pytest.mark.parametrize("dtype, tolerance", [("float32", 1e-5), ("bfloat16", 5e-2)])
+def test_pooled_value_infers_as_defined(attn_heads, pool_norm, dtype, tolerance):
+    # the attention logits' BatchNorm folds into the heads' one convolution, and the pooled
+    # features' normalizes by its running statistics, as equinox's BatchNorm does on a vector
+    rng = np.random.default_rng(0)
+    heads, state = make_heads(attn_heads, pool_norm, rng)
+    x = head_features(rng)
+
+    (_, value), _ = run_heads(eqx.nn.inference_mode(heads), state, x, dtype)
+
+    expected = jax.vmap(lambda x: unfolded_value(heads, state, x))(x)
+    assert value.shape == (8, 1) and value.dtype == jnp.float32
+    np.testing.assert_allclose(value, expected, atol=tolerance, rtol=tolerance)
+
+
+def test_the_value_head_options_default_to_katagos_pooled_heads():
+    # without them, the heads have nothing more, the value's hidden layer takes the mean and
+    # maximum, and every parameter is drawn as before: with them, the others are the same
+    def net(**options):
+        net, _ = make_variant("pooled heads", **options)
+        assert isinstance(net.heads, PooledHeads)
+        return net
+
+    plain, attention = net(), net(value_attn_heads=2, value_pool_norm=True)
+
+    heads = plain.heads
+    assert isinstance(heads, PooledHeads) and isinstance(attention.heads, PooledHeads)
+    assert heads.value_attn_conv is None and heads.value_attn_norm is None
+    assert heads.value_pool_norm is None
+    assert heads.value_hidden.in_features == 2 * 3
+    assert attention.heads.value_hidden.in_features == (2 + 2) * 3
+
+    def shared(net):
+        return eqx.tree_at(
+            lambda n: (
+                n.heads.value_attn_conv,
+                n.heads.value_attn_norm,
+                n.heads.value_pool_norm,
+                n.heads.value_hidden,
+            ),
+            net,
+            (None, None, None, None),
+            is_leaf=lambda x: x is None,
+        )
+
+    for a, b in zip(
+        jax.tree.leaves(shared(plain)), jax.tree.leaves(shared(attention)), strict=True
+    ):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_value_head_options_belong_to_the_pooled_heads():
+    for options in ({"value_attn_heads": 2}, {"value_pool_norm": True}):
+        with pytest.raises(ValueError, match="pooled"):
+            make_variant("global pooling", **options)
+
+
+@pytest.mark.parametrize("norm", ["fixed", "ws"])
+def test_fixed_scales_refuse_to_normalize_the_pooled_features(norm):
+    with pytest.raises(ValueError, match="value_pool_norm"):
+        make_variant("pooled heads", norm=norm, value_pool_norm=True)
+
+
+def board_symmetries():
+    """The 8 symmetries of a square board, as maps of (..., height, width) arrays."""
+    return [
+        lambda a, turns=turns, transpose=transpose: jnp.rot90(
+            jnp.swapaxes(a, -1, -2) if transpose else a, turns, axes=(-2, -1)
+        )
+        for transpose in (False, True)
+        for turns in range(4)
+    ]
+
+
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize("attn_heads, pool_norm", [(0, False), (4, True)])
+def test_pooled_heads_are_equivariant_to_the_boards_symmetries(
+    attn_heads, pool_norm, inference
+):
+    # the value (and the pass logit) the same, the squares' logits moved with the board, under
+    # each of its 8 symmetries; in training too, where the batch's statistics are of every square.
+    # Up to the rounding of sums over the squares in another order, which the pooled features'
+    # BatchNorm, dividing by their spread over a batch of 8, magnifies to about 1e-5
+    rng = np.random.default_rng(0)
+    heads, state = make_heads(attn_heads, pool_norm, rng)
+    if inference:
+        heads = eqx.nn.inference_mode(heads)
+    x = head_features(rng)
+    (policy, value), _ = run_heads(heads, state, x)
+    squares = policy[:, :64].reshape(-1, 8, 8)
+
+    for symmetry in board_symmetries():
+        (moved_policy, moved_value), _ = run_heads(heads, state, symmetry(x))
+        np.testing.assert_allclose(moved_value, value, atol=5e-5, rtol=0)
+        np.testing.assert_allclose(
+            moved_policy[:, :64].reshape(-1, 8, 8),
+            symmetry(squares),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        np.testing.assert_allclose(
+            moved_policy[:, 64], policy[:, 64], atol=1e-5, rtol=1e-5
+        )
+
+
+def test_attention_pooling_trains_on_the_attention_maps_shape_not_their_scale():
+    # gradients finite, and reaching every new parameter but the logits' offsets, which the
+    # softmax ignores; under BatchNorm the logits' convolution's scale changes nothing either (but
+    # through BatchNorm's epsilon, against the logits' variance of about 0.3)
+    rng = np.random.default_rng(0)
+    heads, state = make_heads(4, True, rng)
+    x = head_features(rng, batch_size=16)
+    cotangent = jnp.asarray(rng.normal(size=(16, 1)), jnp.float32)
+
+    @eqx.filter_jit
+    def loss_and_grads(heads):
+        def loss(heads):
+            (policy, value), _ = run_heads(heads, state, x)
+            return jnp.sum(value * cotangent) + jnp.mean(policy**2)
+
+        return eqx.filter_value_and_grad(loss)(heads)
+
+    _, grads = loss_and_grads(heads)
+
+    assert all(np.all(np.isfinite(g)) for g in jax.tree.leaves(grads))
+    assert grads.value_attn_conv is not None and grads.value_attn_norm is not None
+    assert grads.value_pool_norm is not None
+    for g in (
+        grads.value_attn_conv.weight,
+        grads.value_attn_norm.weight,
+        grads.value_pool_norm.weight,
+        grads.value_pool_norm.bias,
+    ):
+        assert np.abs(g).max() > 1e-4
+    scale = np.abs(grads.value_attn_norm.weight).max()
+    np.testing.assert_allclose(grads.value_attn_norm.bias, 0, atol=1e-5 * scale)
+
+    assert heads.value_attn_conv is not None
+    scaled = eqx.tree_at(
+        lambda h: h.value_attn_conv.weight, heads, 7 * heads.value_attn_conv.weight
+    )
+    (_, value), _ = run_heads(heads, state, x)
+    (_, value_scaled), _ = run_heads(scaled, state, x)
+    np.testing.assert_allclose(value_scaled, value, atol=2e-4, rtol=0)

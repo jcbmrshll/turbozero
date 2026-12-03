@@ -270,6 +270,8 @@ def extract(network, state) -> Program:
     heads = network.heads
     if not isinstance(heads, PooledHeads):
         raise TypeError("only pooled heads are native")
+    if heads.value_attn_conv is not None or heads.value_pool_norm is not None:
+        raise TypeError("value_attn_heads and value_pool_norm aren't native yet")
     parts = [
         conv_norm(heads.policy_conv, heads.policy_norm),
         conv_norm(heads.policy_pool_conv, heads.policy_pool_norm),
