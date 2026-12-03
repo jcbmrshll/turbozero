@@ -67,6 +67,19 @@ class AZResnetConfig:
             features pooled over the board. Only for games whose actions are the board's squares,
             row by row, then a pass
         head_channels: the pooled heads' channels
+        value_policy_pool: the pooled heads' value also pools its channels weighted by the policy:
+            the softmax of the square logits over the legal squares (`legal_mask_fn`'s), the
+            features of the moves the policy expects to be played, next to the uniform mean and
+            max over the board. On a pass turn, with no legal square, those are 0. The three
+            pools are batch-normalized together before the hidden layer (`value_pool_norm`)
+        value_pool_norm: with `value_policy_pool`, BatchNorm of the pooled features before the
+            value's hidden layer (needs norm="batch"): the max is several times the mean's scale
+        value_policy_stop_grad: the value's policy weights pass no gradient to the policy: the
+            value loss trains the policy logits only with end-to-end weights (False)
+        legal_mask_fn: the legal squares, (height, width) bool, of a single input as the network
+            takes it, for `value_policy_pool`: the policy logits of illegal squares are
+            unconstrained, since the loss masks them only after the network. Not settable in a
+            spec: an application passes its own in
         value_hidden_size: width of the value head's hidden layer (AlphaZero's: 256)
         inference_dtype: dtype the network computes in, in inference mode (see `eqx.nn.inference_mode`),
             e.g. "bfloat16" for faster self-play
@@ -133,6 +146,10 @@ class AZResnetConfig:
     pool_channels: int = 32
     heads: Literal["alphazero", "pooled"] = "alphazero"
     head_channels: int = 32
+    value_policy_pool: bool = False
+    value_pool_norm: bool = True
+    value_policy_stop_grad: bool = False
+    legal_mask_fn: Callable[[jax.Array], jax.Array] | None = None
     value_hidden_size: int = 256
     inference_dtype: str = "float32"
     train_dtype: str = "float32"
@@ -1010,8 +1027,11 @@ class PooledHeads(eqx.Module):
     pass_linear: eqx.nn.Linear
     value_conv: eqx.nn.Conv2d
     value_norm: Norm
+    value_pool_norm: eqx.nn.BatchNorm | None
     value_hidden: eqx.nn.Linear
     value_linear: eqx.nn.Linear
+    value_policy_pool: bool = eqx.field(static=True)
+    value_policy_stop_grad: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -1022,8 +1042,17 @@ class PooledHeads(eqx.Module):
         key: jax.Array,
         make_norm: NormMaker,
         stats: Stats,
+        value_policy_pool: bool = False,
+        value_pool_norm: eqx.nn.BatchNorm | None = None,
+        value_policy_stop_grad: bool = False,
     ):
+        """`value_policy_pool`, `value_policy_stop_grad`: see `AZResnetConfig`'s;
+        `value_pool_norm` the normalization of the value's pooled features, 3 * `head_channels`
+        of them (with `value_policy_pool`)."""
         keys = jax.random.split(key, 8)
+        self.value_policy_pool = value_policy_pool
+        self.value_policy_stop_grad = value_policy_stop_grad
+        self.value_pool_norm = value_pool_norm
         self.policy_conv = conv(channels, head_channels, 1, keys[0])
         self.policy_norm = make_norm(head_channels, stats, 1)
         self.policy_pool_conv = conv(channels, head_channels, 1, keys[1])
@@ -1038,13 +1067,21 @@ class PooledHeads(eqx.Module):
         self.value_conv = conv(channels, head_channels, 1, keys[5])
         self.value_norm = make_norm(head_channels, stats, 1)
         self.value_hidden = eqx.nn.Linear(
-            2 * head_channels, value_hidden_size, key=keys[6]
+            (3 if value_policy_pool else 2) * head_channels,
+            value_hidden_size,
+            key=keys[6],
         )
         self.value_linear = eqx.nn.Linear(value_hidden_size, 1, key=keys[7])
 
     def __call__(
-        self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
+        self,
+        x: jax.Array,
+        state: eqx.nn.State,
+        dtype: jnp.dtype,
+        legal_squares: jax.Array | None = None,
     ) -> tuple[tuple[jax.Array, jax.Array], eqx.nn.State]:
+        """`legal_squares`, (height, width) bool: the squares `value_policy_pool` weights by the
+        policy over (needed with it)."""
         # the three convolutions of the trunk's output as one (as cpu_net.py's)
         (policy, pooled, value), state = conv_norms(
             [self.policy_conv, self.policy_pool_conv, self.value_conv],
@@ -1059,8 +1096,32 @@ class PooledHeads(eqx.Module):
         squares = self.policy_square_conv(policy.astype(jnp.float32)).reshape(-1)
         policy = jnp.concatenate([squares, self.pass_linear(pooled)])
 
-        value = board_pool(jax.nn.relu(value))
-        value = jax.nn.relu(self.value_hidden(value))
+        value = jax.nn.relu(value)
+        features = board_pool(value)
+        if self.value_policy_pool:
+            assert legal_squares is not None, (
+                "value_policy_pool needs the legal squares"
+            )
+            legal = legal_squares.reshape(-1)
+            # the policy over the legal squares; none on a pass turn, where a softmax over
+            # nothing but masked logits would be uniform (and its gradient garbage)
+            weights = jnp.where(
+                legal.any(), jax.nn.softmax(jnp.where(legal, squares, -1e9)), 0.0
+            )
+            if self.value_policy_stop_grad:
+                weights = jax.lax.stop_gradient(weights)
+            channels = value.reshape(value.shape[0], -1).astype(jnp.float32)
+            features = jnp.concatenate([features, channels @ weights])
+            if self.value_pool_norm is not None:
+                features, state = norm_act(
+                    self.value_pool_norm,
+                    features.reshape(-1, 1, 1),
+                    state,
+                    jnp.dtype(jnp.float32),
+                    relu=False,
+                )
+                features = features.reshape(-1)
+        value = jax.nn.relu(self.value_hidden(features))
         value = jnp.tanh(self.value_linear(value))
         return (policy, value), state
 
@@ -1078,6 +1139,7 @@ class AZResnet(eqx.Module):
     blocks: list[Block]
     final_norm: Norm | None
     heads: AlphaZeroHeads | PooledHeads
+    legal_mask_fn: Callable[[jax.Array], jax.Array] | None = eqx.field(static=True)
     inference: bool
     inference_dtype: str = eqx.field(static=True)
     train_dtype: str = eqx.field(static=True)
@@ -1209,6 +1271,14 @@ class AZResnet(eqx.Module):
                     "the pooled heads output a logit per square and one to pass: "
                     f"{height * width + 1} actions, not {config.policy_head_out_size}"
                 )
+            if config.value_policy_pool and config.legal_mask_fn is None:
+                raise ValueError("value_policy_pool needs the game's legal_mask_fn")
+            if (
+                config.value_policy_pool
+                and config.value_pool_norm
+                and config.norm != "batch"
+            ):
+                raise ValueError('value_pool_norm is BatchNorm: needs norm="batch"')
             self.heads = PooledHeads(
                 channels,
                 config.head_channels,
@@ -1216,7 +1286,15 @@ class AZResnet(eqx.Module):
                 key=heads_key,
                 make_norm=make_norm,
                 stats=stats[-1],
+                value_policy_pool=config.value_policy_pool,
+                value_pool_norm=batch_norm(3 * config.head_channels, config.bn_momentum)
+                if config.value_policy_pool and config.value_pool_norm
+                else None,
+                value_policy_stop_grad=config.value_policy_stop_grad,
             )
+        if config.value_policy_pool and config.heads != "pooled":
+            raise ValueError('value_policy_pool is heads="pooled"\'s option')
+        self.legal_mask_fn = config.legal_mask_fn if config.value_policy_pool else None
         self.inference = False
         self.inference_dtype = config.inference_dtype
         self.train_dtype = config.train_dtype
@@ -1234,6 +1312,7 @@ class AZResnet(eqx.Module):
             if self.parity_bias is not None
             else None
         )
+        legal = None if self.legal_mask_fn is None else self.legal_mask_fn(x)
         # inputs are channels-last (and may be e.g. boolean), equinox convolutions are channels-first
         x = jnp.moveaxis(x, -1, 0).astype(dtype)
         # initial conv layer
@@ -1271,4 +1350,6 @@ class AZResnet(eqx.Module):
 
         if self.final_norm is not None:
             x, state = norm_act(self.final_norm, x, state, dtype)
+        if isinstance(self.heads, PooledHeads):
+            return self.heads(x, state, dtype, legal)
         return self.heads(x, state, dtype)

@@ -13,9 +13,11 @@ from core.networks.azresnet import (
     FixedScale,
     GroupNorm,
     Norm,
+    PooledHeads,
     PreActConvNeXt,
     ResidualBlock,
     batch_norm,
+    board_pool,
     conv,
     conv_norm,
     conv_norms,
@@ -460,15 +462,31 @@ PRE_VARIANTS["mixed convnext"] = {
 }
 
 
+def empty_squares(x: jax.Array) -> jax.Array:
+    """A stand-in for a game's legal squares (`AZResnetConfig.legal_mask_fn`): the empty ones."""
+    return ~x.any(-1)
+
+
+# the pooled heads with the value also pooled by the policy (`AZResnetConfig.value_policy_pool`),
+# which needs BatchNorm
+POLICY_POOLED = {
+    "policy-pooled value": {
+        **VARIANTS["pooled heads"],
+        "value_policy_pool": True,
+        "legal_mask_fn": empty_squares,
+    },
+}
+
+
 def make_variant(name: str, **options):
-    variant = {**VARIANTS, **PRE_VARIANTS}[name]
+    variant = {**VARIANTS, **PRE_VARIANTS, **POLICY_POOLED}[name]
     config = AZResnetConfig(policy_head_out_size=10, **{**variant, **options})
     return eqx.nn.make_with_state(AZResnet)(
         config, INPUT_SHAPE, key=jax.random.PRNGKey(0)
     )
 
 
-@pytest.mark.parametrize("name", VARIANTS)
+@pytest.mark.parametrize("name", [*VARIANTS, *POLICY_POOLED])
 @pytest.mark.parametrize("dtype, tolerance", [("float32", 1e-4), ("bfloat16", 5e-2)])
 def test_inference_matches_training_on_the_batch_a_variant_trained_on(
     name, dtype, tolerance
@@ -658,7 +676,7 @@ def test_residual_stats_grow_with_depth():
     assert np.all(np.diff(moments) > 0.5) and np.all(np.diff(variances) > 0.2)
 
 
-@pytest.mark.parametrize("name", [*VARIANTS, *PRE_VARIANTS])
+@pytest.mark.parametrize("name", [*VARIANTS, *PRE_VARIANTS, *POLICY_POOLED])
 def test_pre_activation_batch_norm_infers_as_it_trained_on_its_batch(name):
     # BatchNorm before each convolution: after one training step, inference on the same batch
     # gives the outputs training did, as in the post-activation layout
@@ -1100,3 +1118,124 @@ def test_parity_bias_lets_a_small_network_learn_board_parity():
 
     assert test_mse(True) < 0.05
     assert test_mse(False) > 0.7
+
+
+def policy_pooled_heads(stop_grad: bool = False):
+    net, state = make_variant("policy-pooled value", value_policy_stop_grad=stop_grad)
+    assert isinstance(net.heads, PooledHeads)
+    assert net.heads.value_pool_norm is not None
+    return net, net.heads, state
+
+
+def head_inputs(rng: np.random.Generator, channels: int = 4):
+    """Trunk features for the heads, (channels, 3, 3), and some legal squares, (3, 3)."""
+    features = rng.normal(size=(channels, 3, 3)).astype(np.float32)
+    legal = np.array([[1, 0, 1], [0, 0, 1], [1, 0, 0]], bool)
+    return jnp.asarray(features), jnp.asarray(legal)
+
+
+def test_the_policy_pooled_value_pools_by_the_softmax_over_the_legal_squares():
+    # before training, the pooled features' BatchNorm infers as the identity: the value is the
+    # hidden layer of [mean, max, value channels weighted by the legal squares' softmax]
+    _, heads, state = policy_pooled_heads()
+    heads = eqx.nn.inference_mode(heads)
+    x, legal = head_inputs(np.random.default_rng(0))
+    f32 = jnp.dtype(jnp.float32)
+
+    (policy, value), _ = heads(x, state, f32, legal)
+
+    (_, _, channels), _ = conv_norms(
+        [heads.policy_conv, heads.policy_pool_conv, heads.value_conv],
+        [heads.policy_norm, heads.policy_pool_norm, heads.value_norm],
+        x,
+        state,
+        f32,
+    )
+    channels = jax.nn.relu(channels)
+    logits = np.asarray(policy[:9])
+    weights = np.where(legal.reshape(-1), np.exp(logits - logits.max()), 0.0)
+    weights /= weights.sum()
+    features = jnp.concatenate(
+        [board_pool(channels), channels.reshape(3, -1) @ weights]
+    )
+    expected = jnp.tanh(heads.value_linear(jax.nn.relu(heads.value_hidden(features))))
+    np.testing.assert_allclose(value, expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("quarter_turns", range(4))
+@pytest.mark.parametrize("transpose", [False, True])
+def test_the_policy_pooled_value_is_the_same_under_the_boards_symmetries(
+    quarter_turns, transpose
+):
+    # the pools are over the squares, whatever their order: moving the features and the legal
+    # squares together leaves the value as it was, and moves the square logits with them
+    _, heads, state = policy_pooled_heads()
+    rng = np.random.default_rng(1)
+    norm = heads.value_pool_norm
+    assert norm is not None
+    state = with_statistics(norm, state, *random_statistics(rng, 9))
+    heads = eqx.nn.inference_mode(heads)
+    x, legal = head_inputs(rng)
+    f32 = jnp.dtype(jnp.float32)
+
+    def moved(a, axes):
+        if transpose:
+            a = jnp.swapaxes(a, *axes)
+        return jnp.rot90(a, quarter_turns, axes=axes)
+
+    (policy, value), _ = heads(x, state, f32, legal)
+    (moved_policy, moved_value), _ = heads(
+        moved(x, (1, 2)), state, f32, moved(legal, (0, 1))
+    )
+
+    np.testing.assert_allclose(moved_value, value, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        moved_policy[:9],
+        moved(policy[:9].reshape(3, 3), (0, 1)).reshape(-1),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+
+def value_grads(net, state, x):
+    def value_sum(params):
+        model = eqx.combine(params, static)
+        (_, value), _ = apply_nn(model, state, x)
+        return value.sum()
+
+    params, static = eqx.partition(net, eqx.is_inexact_array)
+    return jax.grad(value_sum)(params)
+
+
+@pytest.mark.parametrize("stop_grad", [False, True])
+def test_the_value_trains_the_policy_logits_only_end_to_end(stop_grad):
+    net, _, state = policy_pooled_heads(stop_grad)
+    grads = value_grads(net, state, observations(np.random.default_rng(0), 8))
+
+    square_grad = grads.heads.policy_square_conv.weight
+    assert bool(jnp.all(square_grad == 0)) == stop_grad
+
+
+def test_a_pass_turn_pools_nothing_by_the_policy_and_stays_finite():
+    # every square taken: no legal square, so the policy pool is 0 and its gradient finite
+    net, _, state = policy_pooled_heads()
+    x = jnp.ones((4, *INPUT_SHAPE), bool)
+
+    (policy, value), _ = apply_nn(net, state, x)
+    grads = value_grads(net, state, x)
+
+    assert jnp.isfinite(policy).all() and jnp.isfinite(value).all()
+    assert all(jnp.isfinite(g).all() for g in jax.tree.leaves(grads))
+    # no legal square to pool over: the logits get no gradient from the value
+    assert (grads.heads.policy_square_conv.weight == 0).all()
+
+
+def test_value_policy_pool_needs_a_legal_mask_and_batch_norm():
+    with pytest.raises(ValueError, match="legal_mask_fn"):
+        make_variant("policy-pooled value", legal_mask_fn=None)
+    with pytest.raises(ValueError, match="norm"):
+        make_variant("policy-pooled value", norm="layer")
+    with pytest.raises(ValueError, match="pooled"):
+        make_variant("policy-pooled value", heads="alphazero")
+    net, _ = make_variant("policy-pooled value", norm="layer", value_pool_norm=False)
+    assert isinstance(net.heads, PooledHeads) and net.heads.value_pool_norm is None

@@ -1,3 +1,4 @@
+import functools
 import sys
 from pathlib import Path
 from typing import Any
@@ -11,12 +12,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
+from engine_set import EngineSet
 from game import (
     PASS,
     RAY_TAPS,
     SYMMETRY_TRANSFORM_FNS,
     WEIGHT_DECAY,
     env,
+    legal_squares_from_obs,
     load_checkpoint,
     make_network,
     make_optimizer,
@@ -27,6 +30,7 @@ from gated_scan import GatedScan
 
 from core.memory.replay_memory import BaseExperience
 from core.networks.azresnet import AZResnet, Depthwise, PreActConvNeXt
+from core.networks.utils import apply_nn
 from core.training.train import with_hyperparams
 
 
@@ -344,3 +348,85 @@ def test_position_groups_split_by_empties_and_side_to_move():
     assert members(31) == {"midgame", "white"}
     assert members(40) == {"late", "black"}
     assert members(44) == {"endgame", "black"}
+
+
+@functools.cache
+def whole_games(games=64, plies=70):
+    """Observations and legal actions of every position of `games` random games to their end,
+    passes included."""
+
+    def ply(states, key):
+        logits = jnp.where(states.legal_action_mask, 0.0, -jnp.inf)
+        actions = jax.random.categorical(key, logits)
+        live = ~states.terminated
+        return jax.vmap(env.step)(states, actions), (
+            states.observation,
+            states.legal_action_mask,
+            live,
+        )
+
+    states = jax.vmap(env.init)(jax.random.split(jax.random.PRNGKey(0), games))
+    _, (obs, legal, live) = jax.lax.scan(
+        ply, states, jax.random.split(jax.random.PRNGKey(1), plies)
+    )
+    live = np.asarray(live)
+    return np.asarray(obs)[live], np.asarray(legal)[live]
+
+
+def test_legal_squares_from_obs_are_the_environments():
+    obs, legal = whole_games()
+    assert (legal[:, PASS]).any(), "no pass turn among the games"
+
+    squares = jax.jit(jax.vmap(legal_squares_from_obs))(obs)
+
+    np.testing.assert_array_equal(np.asarray(squares).reshape(-1, 64), legal[:, :PASS])
+
+
+ENGINE_SET = Path.home() / ".cache/turbozero/othello/engine-sets/nr26-evals-29k.npz"
+
+
+@pytest.mark.skipif(
+    not ENGINE_SET.exists(), reason="the engine-labelled set isn't here"
+)
+def test_legal_squares_from_obs_are_the_engine_sets():
+    positions = EngineSet.load(ENGINE_SET)
+
+    squares = jax.jit(jax.vmap(legal_squares_from_obs))(positions.obs)
+
+    np.testing.assert_array_equal(
+        np.asarray(squares).reshape(-1, 64), positions.legal[:, :PASS]
+    )
+
+
+BENCH_NET = (
+    "resnet:2x32,pool_every=2,heads=pooled,pool_channels=8,layout=pre,block=convnext,"
+    "expand=2,scan=rays,parity=true"
+)
+
+
+@pytest.mark.parametrize("stop_grad", ["true", "false"])
+def test_the_bench_net_with_a_policy_pooled_value_trains_on_pass_turns(stop_grad):
+    network, state = make_network(
+        f"{BENCH_NET},value_policy_pool=true,value_policy_stop_grad={stop_grad}"
+    )
+    assert isinstance(network, AZResnet)
+    assert network.legal_mask_fn is legal_squares_from_obs
+    obs, legal = whole_games()
+    # some pass turns among the batch
+    batch = jnp.concatenate([obs[legal[:, PASS]][:4], obs[~legal[:, PASS]][:28]])
+    assert len(batch) == 32
+
+    def loss(params):
+        (policy, value), _ = apply_nn(eqx.combine(params, static), state, batch)
+        return jnp.square(value).mean() + jnp.square(policy).mean()
+
+    params, static = eqx.partition(network, eqx.is_inexact_array)
+    value, grads = jax.jit(jax.value_and_grad(loss))(params)
+
+    assert jnp.isfinite(value)
+    assert all(jnp.isfinite(g).all() for g in jax.tree.leaves(grads))
+
+
+def test_only_a_policy_pooled_value_takes_the_legal_squares():
+    network, _ = make_network(BENCH_NET)
+    assert isinstance(network, AZResnet) and network.legal_mask_fn is None

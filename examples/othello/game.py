@@ -62,6 +62,31 @@ def state_to_nn_input(state):
     return state.observation
 
 
+def _shift(x: jax.Array, dy: int, dx: int) -> jax.Array:
+    """`x` (8, 8) moved `dy` rows and `dx` columns, False shifted in: out[r, c] = x[r - dy, c - dx]."""
+    x = jnp.pad(x, ((max(dy, 0), max(-dy, 0)), (max(dx, 0), max(-dx, 0))))
+    return x[max(-dy, 0) : 8 + max(-dy, 0), max(-dx, 0) : 8 + max(-dx, 0)]
+
+
+def legal_squares_from_obs(obs: jax.Array) -> jax.Array:
+    """The player to move's legal squares, (8, 8) bool, from the network's input (8, 8, 2): their
+    discs, then the opponent's. The same squares as `state.legal_action_mask[:64]`, by shifts of
+    the whole board (the bitboard method) rather than the environment's gathers along rays: a few
+    fused element-wise kernels, cheap enough to run inside the network (see
+    `AZResnetConfig.value_policy_pool`)."""
+    me, opp = obs[..., 0] != 0, obs[..., 1] != 0
+    empty = ~(me | opp)
+    legal = jnp.zeros_like(me)
+    for dy, dx in ((dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx):
+        # runs of opponent discs starting next to one of mine, grown away from it a square at a
+        # time (at most 6 long), and the empty square just past one
+        run = _shift(me, dy, dx) & opp
+        for _ in range(5):
+            run |= _shift(run, dy, dx) & opp
+        legal |= _shift(run, dy, dx) & empty
+    return legal
+
+
 def square(action: int) -> str:
     """The name of an action's square, e.g. 19 -> "d3", or "pass"."""
     return "pass" if action == PASS else "abcdefgh"[action % 8] + str(action // 8 + 1)
@@ -228,7 +253,8 @@ def network_options(net: str) -> tuple[str, dict]:
     """`net` without its Othello settings, and those settings as configuration options: the
     depthwise filters' taps by name, dw_taps=rays (see DW_TAPS), and the gated scan along the rays
     in their place, scan=rays, with its scan_length=STEPS (7) and scan_gates=CHANNELS (8) (see
-    `gated_scan.GatedScan`)."""
+    `gated_scan.GatedScan`); and with value_policy_pool=true, the legal squares it masks the
+    policy with (`legal_squares_from_obs`)."""
     kept, options, scan = [], {}, {}
     for setting in net.split(","):
         name, _, value = setting.partition("=")
@@ -246,6 +272,8 @@ def network_options(net: str) -> tuple[str, dict]:
             scan[name.removeprefix("scan_")] = int(value)
         else:
             kept.append(setting)
+            if setting == "value_policy_pool=true":
+                options["legal_mask_fn"] = legal_squares_from_obs
     if scan:
         if "steps" not in scan:
             raise ValueError("scan_length and scan_gates are scan=rays's options")
