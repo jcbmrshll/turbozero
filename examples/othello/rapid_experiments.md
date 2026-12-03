@@ -7,7 +7,7 @@ RTX 5080. The recipe is the scan4x32 one from the chess-bias investigation, on a
 
 ```
 uv run --extra cuda examples/othello/train.py \
-  --net resnet:2x32,pool_every=2,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,scan=rays,parity=true \
+  --net resnet:2x32,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true \
   --envs 4096 --holdout-envs 128 --advance-every 33 --traversal-steps 8 --selfplay-cycles 4125 \
   --sims 128 --playout-cap 0.25:32 --tree-factor 4 \
   --sampling-moves 20 --dirichlet-alpha 0.3 --dirichlet-epsilon 0.25 --standard-starts 0 \
@@ -35,6 +35,12 @@ first run of a configuration compiles.
   | 4x32 |    13.4 |               ~75 |
 
   2x16 is only 1.2x faster than 2x32 at half the width, and 4x32 is 1.5x slower.
+- **`pool_every=1,pool_film=true,orbit_bias=true,value_pool_norm=true`.** Against the bench's
+  earlier net (`pool_every=2`, none of the three), paired by seed over two seeds, epochs 95-119:
+  engine top1 +0.70 points, value MSE -0.014, value sign +1.3 points, expected regret -0.09,
+  regret -0.08, at +0.34 s an epoch (40.5k parameters against 37.0k). Better on every engine
+  metric in both seeds. Most of the top1 gain is FiLM and the orbit bias's, most of the value
+  gain `value_pool_norm`'s, and the two add up. Compare new arms against this net.
 - **`--solve-empties 18`.** The deepest the solver can go at no cost. Its solves run while the
   next epoch plays and trains. On 20 threads an epoch's solves take 3.6 s at 18 empties, but
   9.3 s at 19, more than 2x32's 8.8 s epoch. Re-tune it if the net, `--sims` or the thread count

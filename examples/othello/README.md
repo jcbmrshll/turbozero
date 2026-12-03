@@ -137,6 +137,22 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   last-move advantage flips with `empties % 2`, which CNNs otherwise take hundreds of
   epochs to infer from the `(my_discs, opp_discs)` planes, leaving a ~`±0.08` Black/White
   value bias until they do. Supported in JAX, CPU search, and ONNX export.
+- `value_pool_norm=true` (`heads=pooled`): BatchNorm on the value head's pooled features
+  (each value channel's mean and maximum) before its hidden layer, since the means and maximums
+  come in at very different scales. In play it is an affine map that folds into the hidden layer.
+- `pool_film=true` (`block=convnext` with `pool_every`): the pooled channels also scale each
+  block's hidden channels, `h * (1 + tanh(gamma(pooled))) + bias`, with gamma starting at zero
+  so the network starts as it would without it. Per board and channel, so in play it folds into
+  the expand convolution.
+- `orbit_bias=true`: a learned per-channel bias for each orbit of the board's squares under
+  its 8 symmetries (10 on 8x8: corners, X-squares, C-squares, the centre, ...), added to the
+  stem output. It tells apart squares that the convolutions see alike away from the edges,
+  without breaking the symmetries. A constant map, so it folds into the stem.
+
+  On the scan 2x32 bench (`rapid_experiments.md`), `pool_every=1` with all three against
+  `pool_every=2` with none, paired by seed over two seeds: engine top1 +0.7 points, value MSE
+  -0.014, value sign +1.3 points, expected regret -0.09. CPU search and ONNX export don't
+  support these three options yet.
 
   On the 5080, `norm=channel,layout=pre` costs 4% of self-play and 10% of a train step
   against BatchNorm (8x128), and 10-13% of CPU play in bf16; `layer`, `group` and `rms`
