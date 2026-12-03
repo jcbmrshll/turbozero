@@ -129,22 +129,29 @@ EIGHT_WAYS = tuple((a, b) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b)
 
 
 @pytest.mark.parametrize(
-    "steps, length, board, offset",
+    "steps, length, board, offset, signed",
     [
-        (EIGHT_WAYS, 7, (8, 8), 2.0),
+        (EIGHT_WAYS, 7, (8, 8), 2.0, 0),
+        # signed gates, some of them negative (offset -0.3), and all of them signed
+        (EIGHT_WAYS, 7, (8, 8), -0.3, 2),
+        (EIGHT_WAYS, 7, (8, 8), -0.3, 3),
         # nearly closed gates, and so closed that their products underflow
-        (EIGHT_WAYS, 7, (8, 8), -4.0),
-        (EIGHT_WAYS, 7, (8, 8), -60.0),
+        (EIGHT_WAYS, 7, (8, 8), -4.0, 0),
+        (EIGHT_WAYS, 7, (8, 8), -60.0, 0),
+        (EIGHT_WAYS, 7, (8, 8), -60.0, 1),
         # a grid that isn't square, lines longer than it, one way only
-        (((0, 1), (1, 1)), 6, (3, 5), 0.0),
+        (((0, 1), (1, 1)), 6, (3, 5), 0.0, 0),
+        (((0, 1), (1, 1)), 6, (3, 5), 0.0, 1),
         # steps that skip squares, and two that reach one square by different paths
-        (((1, 2), (0, 1), (0, 2)), 4, (6, 7), 1.0),
+        (((1, 2), (0, 1), (0, 2)), 4, (6, 7), 1.0, 0),
+        (((1, 2), (0, 1), (0, 2)), 4, (6, 7), -1.0, 3),
         # no square between any two: nothing is gated
-        (((0, 1), (-1, 0)), 1, (4, 4), 2.0),
+        (((0, 1), (-1, 0)), 1, (4, 4), 2.0, 0),
+        (((0, 1), (-1, 0)), 1, (4, 4), 2.0, 3),
     ],
 )
 def test_a_gated_scan_is_its_unrolled_definition_with_its_gradients(
-    steps, length, board, offset
+    steps, length, board, offset, signed
 ):
     rng = np.random.default_rng(0)
     scan, state = eqx.nn.make_with_state(GatedScan)(
@@ -152,11 +159,17 @@ def test_a_gated_scan_is_its_unrolled_definition_with_its_gradients(
         steps,
         length,
         3,
+        signed,
         key=jax.random.PRNGKey(0),
         make_norm=norm_maker(),
         stats=(1.0, 1.0),
     )
     scan = eqx.tree_at(lambda s: s.gate_norm.bias, scan, jnp.full((3,), offset))
+    if signed and -1 < offset < 0:
+        gates, _ = eqx.nn.inference_mode(scan).gates(
+            jnp.asarray(rng.normal(size=(6, *board)), jnp.float32), state, jnp.float32
+        )
+        assert (gates[-signed:] < 0).any() and (gates[-signed:] > 0).any()
     params, static = eqx.partition(scan, eqx.is_inexact_array)
     x = jnp.asarray(rng.normal(size=(3, 6, *board)), jnp.float32)
     cotangent = jnp.asarray(rng.normal(size=x.shape), jnp.float32)
@@ -327,8 +340,10 @@ def test_a_gated_scan_returns_float32_whatever_its_dtype():
     assert y.dtype == jnp.float32
 
 
-def test_gates_start_open_by_their_norms_offset_alone():
-    # one learned offset to the gate logits, the norm's, starting at GATE_OFFSET
+@pytest.mark.parametrize("signed", [0, 1, 2])
+def test_gates_start_open_by_their_norms_offset_alone(signed):
+    # one learned offset to the gate logits, the norm's, starting at GATE_OFFSET; signed gates
+    # start at the same gate
     from gated_scan import GATE_OFFSET
 
     scan, state = eqx.nn.make_with_state(GatedScan)(
@@ -336,6 +351,7 @@ def test_gates_start_open_by_their_norms_offset_alone():
         EIGHT_WAYS,
         3,
         2,
+        signed,
         key=jax.random.PRNGKey(0),
         make_norm=norm_maker(),
         stats=(1.0, 1.0),
@@ -424,11 +440,19 @@ def test_a_converted_checkpoint_computes_as_the_old_layout_did(tmp_path):
             np.testing.assert_allclose(a, b, atol=2e-5)
 
 
-def definition64(steps, length, board, x, logits, weight):
+def definition64(steps, length, board, x, logits, weight, signed=0):
     """The scan of a batch laid out as the kernels take it, (batch, squares, channels), by its
-    definition, in float64: each tap's weight times the gates between."""
+    definition, in float64: each tap's weight times the gates between, the last `signed` gate
+    channels tanh's."""
     height, width = board
-    gates = jax.nn.sigmoid(logits)
+    count = logits.shape[-1]
+    gates = jnp.concatenate(
+        [
+            jax.nn.sigmoid(logits[..., : count - signed]),
+            jnp.tanh(logits[..., count - signed :]),
+        ],
+        axis=-1,
+    )
     group = x.shape[-1] // logits.shape[-1]
     y = weight[:, 0] * x
     for d, (dy, dx) in enumerate(steps):
@@ -455,41 +479,103 @@ KERNEL_CASES = [
 ]
 
 
-@pytest.mark.parametrize("steps, length, board", KERNEL_CASES)
-def test_the_kernels_are_the_scans_definition_with_its_gradients(steps, length, board):
-    # in Pallas's interpreter, against the definition in float64, gate logits from -12 to 12:
-    # where a gate is near 1 its logit's gradient keeps its digits
-    from gated_scan_kernel import Config, backward, forward
+@pytest.mark.parametrize(
+    "steps, length, board, gates, signed, xla",
+    [(*case, 2, 0, False) for case in KERNEL_CASES]
+    # 8 gate channels, as Othello's, none, half and all of them signed; the kernels and XLA's
+    + [
+        (EIGHT_WAYS, 7, (8, 8), 8, signed, xla)
+        for signed in (0, 4, 8)
+        for xla in (False, True)
+    ]
+    + [(*case, 2, 1, xla) for case in KERNEL_CASES[1:] for xla in (False, True)],
+)
+def test_the_kernels_are_the_scans_definition_with_its_gradients(
+    steps, length, board, gates, signed, xla
+):
+    # in Pallas's interpreter (or as XLA's ops), against the definition in float64, gate logits
+    # from -12 to 12: where a gate is near 1 (or -1) its logit's gradient keeps its digits
+    from gated_scan import scan_backward, scan_forward
+    from gated_scan_kernel import Config
 
     rng = np.random.default_rng(0)
-    batch, channels, gates = 3, 8, 2
+    batch, channels = 3, max(8, 2 * gates)
     squares, taps = board[0] * board[1], 1 + len(steps) * length
     x = rng.normal(size=(batch, squares, channels))
     logits = rng.uniform(-12, 12, size=(batch, squares, gates))
     weight = rng.normal(size=(channels, taps))
     ybar = rng.normal(size=x.shape)
-    config = Config(steps, length, *board, interpret=True)
+    config = Config(steps, length, *board, interpret=not xla, signed=signed)
 
     def f32(a):
         return jnp.asarray(a, jnp.float32)
 
-    y = forward(config, f32(x), f32(logits), f32(weight))
-    grads = backward(config, f32(x), f32(logits), f32(weight), f32(ybar))
+    y = scan_forward(f32(x), f32(logits), f32(weight), config=config)
+    grads = scan_backward(f32(x), f32(logits), f32(weight), f32(ybar), config=config)
     with jax.enable_x64(True):
         args = [jnp.asarray(a, jnp.float64) for a in (x, logits, weight)]
         expected, pull = jax.vjp(
-            lambda x, z, w: definition64(steps, length, board, x, z, w), *args
+            lambda x, z, w: definition64(steps, length, board, x, z, w, signed), *args
         )
         expected_grads = pull(jnp.asarray(ybar, jnp.float64))
         expected = np.asarray(expected)
         expected_grads = [np.asarray(g) for g in expected_grads]
 
     np.testing.assert_allclose(y, expected, rtol=1e-5, atol=1e-5)
-    for actual, wanted in zip(grads, expected_grads, strict=True):
+    # the logits' relative to each element, down to a millionth of the largest; x's and the
+    # weights', sums of many signed terms in float32, down to a hundredth of it
+    for actual, wanted, floor in zip(
+        grads, expected_grads, (1e-2, 1e-6, 1e-2), strict=True
+    ):
         assert actual.dtype == jnp.float32
-        # relative to each element, down to a millionth of the largest
-        scale = np.abs(wanted) + 1e-6 * np.abs(wanted).max()
+        scale = np.abs(wanted) + floor * np.abs(wanted).max()
         assert np.max(np.abs(np.asarray(actual) - wanted) / scale) < 1e-4
+
+
+def test_the_float64_definition_has_the_finite_differences_gradients():
+    # the reference above, signed gates both ways, by central differences
+    from jax.test_util import check_grads
+
+    rng = np.random.default_rng(0)
+    steps, length, board = ((0, 1), (1, 1), (-1, 0)), 3, (3, 4)
+    squares, taps = 12, 1 + 3 * 3
+    with jax.enable_x64(True):
+        x = jnp.asarray(rng.normal(size=(2, squares, 4)))
+        logits = jnp.asarray(rng.uniform(-3, 3, size=(2, squares, 2)))
+        weight = jnp.asarray(rng.normal(size=(4, taps)))
+        check_grads(
+            lambda x, z, w: definition64(
+                steps, length, board, jnp.asarray(x), jnp.asarray(z), jnp.asarray(w), 1
+            ),
+            (x, logits, weight),
+            order=1,
+            modes=("rev",),
+            eps=1e-5,
+            atol=1e-7,
+            rtol=1e-7,
+        )
+
+
+def test_signed_gates_slopes_keep_their_digits_near_one():
+    # tanh's 1 - g^2 rounds to 0 in float32 from |z| = 9 on; the slope is 4 e^(-2|z|) there
+    from gated_scan_kernel import activate, slope
+
+    z = jnp.asarray([[-30.0, -9.0, -0.5, 0.0, 0.5, 9.0, 30.0]], jnp.float32).T
+    z = jnp.concatenate([z, z], axis=1)  # a sigmoid gate, a signed one
+    gates = activate(z, 1)
+    with jax.enable_x64(True):
+        z64 = np.asarray(z, np.float64)
+        wanted = np.stack(
+            [
+                np.exp(-np.abs(z64[:, 0])) / (1 + np.exp(-np.abs(z64[:, 0]))) ** 2,
+                1 / np.cosh(z64[:, 1]) ** 2,
+            ],
+            axis=1,
+        )
+    np.testing.assert_allclose(gates[:, 1], np.tanh(z64[:, 1]), rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(slope(z, gates, 1), wanted, rtol=1e-5)
+    autodiff = jax.vmap(jax.grad(lambda z: activate(z, 1).sum()))(z)
+    np.testing.assert_allclose(autodiff, wanted, rtol=1e-5)
 
 
 SMALL_SCAN = (
@@ -498,7 +584,7 @@ SMALL_SCAN = (
 )
 
 
-def network_gradients(remat: bool, micro_batches: int):
+def network_gradients(remat: bool, micro_batches: int, spec: str = SMALL_SCAN):
     """A small scanned network's loss gradients and outputs, its batch in `micro_batches`
     summed in a scan as train.py's --grad-accum does, its blocks rematerialized as --remat."""
     from game import make_network
@@ -508,7 +594,7 @@ def network_gradients(remat: bool, micro_batches: int):
     sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
     from bench_nets import random_batch
 
-    network, state = make_network(SMALL_SCAN, remat=remat)
+    network, state = make_network(spec, remat=remat)
     batch = random_batch(np.random.default_rng(0), 8)
     params, static = eqx.partition(network, eqx.is_inexact_array)
 
@@ -533,16 +619,23 @@ def network_gradients(remat: bool, micro_batches: int):
     return jax.tree.leaves(run(params, micro))
 
 
-@pytest.mark.parametrize("remat, micro_batches", [(False, 1), (True, 2)])
+@pytest.mark.parametrize(
+    "remat, micro_batches, spec",
+    [
+        (False, 1, SMALL_SCAN),
+        (True, 2, SMALL_SCAN),
+        (False, 1, SMALL_SCAN + ",scan_signed_gates=1"),
+    ],
+)
 def test_a_network_trains_on_the_kernels_as_on_xlas_ops(
-    monkeypatch, remat, micro_batches
+    monkeypatch, remat, micro_batches, spec
 ):
     import gated_scan as scan_module
 
     monkeypatch.setattr(scan_module, "KERNEL", "xla")
-    expected = network_gradients(remat, micro_batches)
+    expected = network_gradients(remat, micro_batches, spec)
     monkeypatch.setattr(scan_module, "KERNEL", "interpret")
-    actual = network_gradients(remat, micro_batches)
+    actual = network_gradients(remat, micro_batches, spec)
 
     for a, b in zip(actual, expected, strict=True):
         np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5)

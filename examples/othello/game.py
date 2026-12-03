@@ -227,7 +227,8 @@ DW_TAPS = {"rays": RAY_TAPS}
 def network_options(net: str) -> tuple[str, dict]:
     """`net` without its Othello settings, and those settings as configuration options: the
     depthwise filters' taps by name, dw_taps=rays (see DW_TAPS), and the gated scan along the rays
-    in their place, scan=rays, with its scan_length=STEPS (7) and scan_gates=CHANNELS (8) (see
+    in their place, scan=rays, with its scan_length=STEPS (7), scan_gates=CHANNELS (8) and
+    scan_signed_gates=CHANNELS (0), the last gate channels that are tanh's (see
     `gated_scan.GatedScan`)."""
     kept, options, scan = [], {}, {}
     for setting in net.split(","):
@@ -242,13 +243,15 @@ def network_options(net: str) -> tuple[str, dict]:
             if value != "rays":
                 raise ValueError(f"scan is rays, not {value!r}")
             scan["steps"] = DIRECTIONS
-        elif name in ("scan_length", "scan_gates"):
+        elif name in ("scan_length", "scan_gates", "scan_signed_gates"):
             scan[name.removeprefix("scan_")] = int(value)
         else:
             kept.append(setting)
     if scan:
         if "steps" not in scan:
-            raise ValueError("scan_length and scan_gates are scan=rays's options")
+            raise ValueError(
+                "scan_length, scan_gates and scan_signed_gates are scan=rays's options"
+            )
         options["mixer"] = scan_mixer(**scan)
     return ",".join(kept), options
 

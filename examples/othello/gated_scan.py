@@ -22,7 +22,8 @@ from core.networks.azresnet import Norm, NormMaker, Stats, conv, conv_norm
 # Othello's 8 directions, the lines along which a move flips discs
 DIRECTIONS = tuple((dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx)
 
-# the gate logits' initial offset: gates start at sigmoid(2), about 0.88
+# the gate logits' initial offset: gates start at sigmoid(2), about 0.88 (signed gates at the
+# offset whose tanh that is)
 GATE_OFFSET = 2.0
 
 # How the scan runs: "kernel", as `gated_scan_kernel`'s kernels where they compile (CUDA GPUs)
@@ -35,11 +36,16 @@ FLOAT32 = jnp.dtype(jnp.float32)
 
 
 def scan_mixer(
-    steps: tuple[tuple[int, int], ...], length: int = 7, gates: int = 8
+    steps: tuple[tuple[int, int], ...],
+    length: int = 7,
+    gates: int = 8,
+    signed_gates: int = 0,
 ) -> functools.partial:
-    """Makes the ConvNeXt blocks' `GatedScan`s of `steps`, `length` and `gates`, as
-    `AZResnetConfig.mixer`."""
-    return functools.partial(GatedScan, steps=steps, length=length, gates=gates)
+    """Makes the ConvNeXt blocks' `GatedScan`s of `steps`, `length`, `gates` and
+    `signed_gates`, as `AZResnetConfig.mixer`."""
+    return functools.partial(
+        GatedScan, steps=steps, length=length, gates=gates, signed_gates=signed_gates
+    )
 
 
 class GatedScan(eqx.Module):
@@ -51,15 +57,18 @@ class GatedScan(eqx.Module):
     w[c, d, k] * g[p + d] ... g[p + (k - 1) d] * x[c, p + k d].
     A gate is in (0, 1), a sigmoid of a 1x1 convolution of the input, normalized, so a line can
     stop at a square, e.g. an empty one (a selective scan along lines, as VMamba's along rows and
-    columns). `gates` gate channels, each shared by a group of consecutive channels. Gates start
-    near 1, the normalization's offset at `GATE_OFFSET`: the filter starts close to the plain
-    filter along the lines."""
+    columns). `gates` gate channels, each shared by a group of consecutive channels. The last
+    `signed_gates` of them are tanh's instead, in (-1, 1): a line's product of them can flip sign
+    at each square, counting along it, which gates in (0, 1) can't (Grazzi et al. 2025). Gates
+    start near 1, the normalization's offset at `GATE_OFFSET` (a signed gate's at the offset that
+    starts it at the same gate): the filter starts close to the plain filter along the lines."""
 
     weight: jax.Array
     gate_conv: eqx.nn.Conv2d
     gate_norm: Norm
     steps: tuple[tuple[int, int], ...] = eqx.field(static=True)
     length: int = eqx.field(static=True)
+    signed_gates: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -67,6 +76,7 @@ class GatedScan(eqx.Module):
         steps: tuple[tuple[int, int], ...],
         length: int,
         gates: int,
+        signed_gates: int = 0,
         *,
         key: jax.Array,
         make_norm: NormMaker,
@@ -74,9 +84,12 @@ class GatedScan(eqx.Module):
     ):
         if channels % gates:
             raise ValueError(f"{gates} gates don't divide {channels} channels")
+        if not 0 <= signed_gates <= gates:
+            raise ValueError(f"{signed_gates} signed gates of {gates}")
         keys = jax.random.split(key, 2)
         self.steps = tuple((int(dy), int(dx)) for dy, dx in steps)
         self.length = length
+        self.signed_gates = signed_gates
         taps = 1 + len(steps) * length
         bound = 1 / math.sqrt(taps)
         self.weight = jax.random.uniform(
@@ -84,8 +97,12 @@ class GatedScan(eqx.Module):
         )
         self.gate_conv = conv(channels, gates, 1, keys[1])
         norm = make_norm(gates, stats, 1)
+        signed_offset = math.atanh(1 / (1 + math.exp(-GATE_OFFSET)))
+        offsets = [GATE_OFFSET] * (gates - signed_gates) + [
+            signed_offset
+        ] * signed_gates
         self.gate_norm = eqx.tree_at(
-            lambda n: n.bias, norm, jnp.full((gates,), GATE_OFFSET)
+            lambda n: n.bias, norm, jnp.asarray(offsets, jnp.float32)
         )
 
     @property
@@ -104,7 +121,7 @@ class GatedScan(eqx.Module):
     ) -> tuple[jax.Array, eqx.nn.State]:
         """Each gate channel's gate at each square, (gates, height, width), float32."""
         logits, state = self.gate_logits(x, state, dtype)
-        return jax.nn.sigmoid(logits), state
+        return gated_scan_kernel.activate(logits, self.signed_gates, axis=0), state
 
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
@@ -118,7 +135,12 @@ class GatedScan(eqx.Module):
         logits, state = self.gate_logits(x, state, dtype)
         if KERNEL != "xla" and gated_scan_kernel.supported(channels, logits.shape[0]):
             config = gated_scan_kernel.Config(
-                self.steps, self.length, height, width, KERNEL == "interpret"
+                self.steps,
+                self.length,
+                height,
+                width,
+                KERNEL == "interpret",
+                self.signed_gates,
             )
             flat = x.reshape(channels, -1).T[None]
             z = logits.reshape(logits.shape[0], -1).T[None]
@@ -126,7 +148,10 @@ class GatedScan(eqx.Module):
             return y[0].T.reshape(x.shape), state
         narrow = self.gate_norm.inference and jnp.dtype(dtype) != jnp.float32
         factors = jnp.dtype(dtype) if narrow else FLOAT32
-        return xla_scan(self.steps, self.length, x, logits, self.weight, factors), state
+        y = xla_scan(
+            self.steps, self.length, x, logits, self.weight, factors, self.signed_gates
+        )
+        return y, state
 
 
 def xla_scan(
@@ -136,6 +161,7 @@ def xla_scan(
     logits: jax.Array,
     weight: jax.Array,
     factors: jnp.dtype = FLOAT32,
+    signed: int = 0,
 ) -> jax.Array:
     """`GatedScan`'s sum along the lines as XLA's ops, float32: x (channels, height, width), the
     gates' logits (gates, height, width), weight (channels, taps). Each path's product of gates
@@ -149,10 +175,27 @@ def xla_scan(
     the line sum's factors are rounded to them and summed in float32: on a GPU the paths'
     product then runs on tensor cores and the line sum reads half the bytes, 8-13% off a forward
     pass on an L40S. The outputs stay about as close to float32's as bfloat16's were (a trained
-    9x64's mean value error 0.0079 against 0.0075, engine-set metrics within 0.001)."""
+    9x64's mean value error 0.0079 against 0.0075, engine-set metrics within 0.001).
+
+    With `signed` gates (see `GatedScan`), which a log can't take, each path's product is the
+    product of its gates, multiplied out in float32 (at most `length` - 1 of them), and their
+    derivatives are `gated_scan_kernel.slope`'s."""
     channels, height, width = x.shape
     gates, squares = logits.shape[0], height * width
     shape = (steps, length, height, width)
+    group = channels // gates
+    rows = to_rows(shape, weight.astype(factors).reshape(gates, group, -1))
+    xs = x.astype(factors).reshape(gates, group, squares)
+    if signed:
+        g = gated_scan_kernel.activate(logits.reshape(gates, squares), signed, axis=0)
+        # a column of ones past the squares, where shorter paths' slots point
+        g = jnp.concatenate([g, jnp.ones((gates, 1), g.dtype)], axis=1)
+        table = path_squares(*shape)
+        through = g[:, table[:, 0]]
+        for s in range(1, table.shape[1]):
+            through = through * g[:, table[:, s]]
+        y = line_sum(shape, rows, through.astype(factors), xs)
+        return y.reshape(x.shape)
     between = scan_lines(*shape).between
     log_gates = jax.nn.log_sigmoid(logits.reshape(gates, squares))
     if factors != jnp.float32:
@@ -166,10 +209,26 @@ def xla_scan(
     else:
         paths = jnp.einsum("eq,gq->ge", between, log_gates, precision="highest")
     through = jnp.exp(paths).astype(factors)
-    group = channels // gates
-    rows = to_rows(shape, weight.astype(factors).reshape(gates, group, -1))
-    y = line_sum(shape, rows, through, x.astype(factors).reshape(gates, group, squares))
+    y = line_sum(shape, rows, through, xs)
     return y.reshape(x.shape)
+
+
+@functools.cache
+def path_squares(
+    steps: tuple[tuple[int, int], ...], length: int, height: int, width: int
+) -> np.ndarray:
+    """(paths, most squares a path passes): the squares each of `scan_lines`' paths passes,
+    each as often as it does, padded with the index one past the squares."""
+    between = scan_lines(steps, length, height, width).between
+    passed = [
+        np.repeat(np.arange(between.shape[1]), row.astype(int)) for row in between
+    ]
+    table = np.full(
+        (len(passed), max([1, *map(len, passed)])), height * width, np.int32
+    )
+    for e, squares in enumerate(passed):
+        table[e, : len(squares)] = squares
+    return table
 
 
 def xla_batched(
@@ -190,6 +249,7 @@ def xla_batched(
                 x.T.reshape(channels, *board),
                 logits.T.reshape(-1, *board),
                 weight,
+                signed=config.signed,
             )
             .reshape(channels, -1)
             .T

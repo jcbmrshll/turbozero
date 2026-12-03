@@ -252,6 +252,8 @@ class Graph:
         square filtered. Only lines on the board are computed, as rows of channels, (batch, lines,
         channels), longest first: those still running at a step are the first rows, so a step
         pads the sums of the step before."""
+        if scan.signed_gates:
+            raise TypeError("no ONNX gated scan with signed gates")
         weight = np.asarray(scan.weight, np.float32)
         if scale is not None:
             weight = weight * scale[:, None]

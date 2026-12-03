@@ -66,6 +66,59 @@ class Config(NamedTuple):
     height: int
     width: int
     interpret: bool
+    signed: int = 0  # the last gate channels that are signed (see `activate`)
+
+
+def activate(logits: jax.Array, signed: int, axis: int = -1) -> jax.Array:
+    """The gates of `logits`, their gate channels along `axis`: sigmoids in (0, 1), but the last
+    `signed` of them tanh's in (-1, 1), so that a product along a line can flip sign at each
+    square it passes (parity). Its derivative is `slope`'s, keeping its digits near |g| = 1."""
+    if not signed:
+        return jax.nn.sigmoid(logits)
+    return signed_gates(logits, signed, axis)
+
+
+def split_signed(a: jax.Array, signed: int, axis: int) -> tuple[jax.Array, jax.Array]:
+    """`a`'s sigmoid gate channels and its signed ones, along `axis`."""
+    count = a.shape[axis]
+    return (
+        jax.lax.slice_in_dim(a, 0, count - signed, axis=axis),
+        jax.lax.slice_in_dim(a, count - signed, count, axis=axis),
+    )
+
+
+def signed_gates_primal(logits: jax.Array, signed: int, axis: int) -> jax.Array:
+    plain, tanh = split_signed(logits, signed, axis)
+    return jnp.concatenate([jax.nn.sigmoid(plain), jnp.tanh(tanh)], axis=axis)
+
+
+signed_gates = jax.custom_jvp(signed_gates_primal, nondiff_argnums=(1, 2))
+
+
+@signed_gates.defjvp
+def signed_gates_jvp(signed, axis, primals, tangents):
+    (logits,), (dz,) = primals, tangents
+    gates = signed_gates_primal(logits, signed, axis)
+    return gates, dz * slope(logits, gates, signed, axis)
+
+
+def slope(
+    logits: jax.Array, gates: jax.Array, signed: int, axis: int = -1
+) -> jax.Array:
+    """The gates' derivatives by their logits, from the logits: g sigmoid(-z) for a sigmoid's
+    (1 - g loses g (1 - g)'s digits where the gate is near 1), 4 sigmoid(2z) sigmoid(-2z) for a
+    tanh's (1 - g^2 loses them likewise near |g| = 1)."""
+    if not signed:
+        return gates * jax.nn.sigmoid(-logits)
+    plain_z, tanh_z = split_signed(logits, signed, axis)
+    plain_g, _ = split_signed(gates, signed, axis)
+    return jnp.concatenate(
+        [
+            plain_g * jax.nn.sigmoid(-plain_z),
+            4.0 * jax.nn.sigmoid(2.0 * tanh_z) * jax.nn.sigmoid(-2.0 * tanh_z),
+        ],
+        axis=axis,
+    )
 
 
 def tap(config: Config, direction: int, k: int) -> int:
@@ -280,7 +333,7 @@ def forward(
         config,
         False,
         split(x, groups),
-        jax.nn.sigmoid(logits),
+        activate(logits, config.signed),
         taps_first(weight, groups),
         jnp.dtype(jnp.float32),
     )
@@ -297,14 +350,17 @@ def backward(
     """`forward`'s cotangents of x, the logits and the weights (summed over the batch), from
     the output's, `ybar`."""
     groups = logits.shape[-1]
-    # the gates and their slopes from the logits, not from each other: 1 - g loses g (1 - g)'s
-    # digits where the gate is near 1, sigmoid(-z) keeps them
-    gates = jax.nn.sigmoid(logits)
+    # the gates and their slopes from the logits, not from each other (see `slope`). The kernels
+    # multiply by the gates as they are, whatever their signs
+    gates = activate(logits, config.signed)
     w = taps_first(weight, groups)
     u = split(ybar.astype(jnp.float32), groups)
     xbar = scan_call(config, True, u, gates, w, x.dtype).reshape(x.shape)
     gbar, wbar = grad_call(config, split(x, groups), gates, w, u)
-    logits_bar = gbar * gates * jax.nn.sigmoid(-logits)
+    if config.signed:
+        logits_bar = gbar * slope(logits, gates, config.signed)
+    else:
+        logits_bar = gbar * gates * jax.nn.sigmoid(-logits)
     wbar = wbar.reshape(weight.shape[1], -1).T.astype(weight.dtype)
     return xbar, logits_bar, wbar
 
