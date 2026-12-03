@@ -55,6 +55,8 @@ class AZResnetConfig:
         mixer: the ConvNeXt blocks' step between squares instead of a depthwise filter: makes one,
             as mixer(channels, key=, make_norm=, stats=) (see `Mixer`). Not settable in a spec:
             an application passes its own in
+        mixer_blocks: the blocks that have `mixer`, a slice of them, e.g. slice(0, 1) only the
+            first; the others have the depthwise filter. None: every block. Not settable in a spec
         pool_every: every `pool_every`-th basic block (counting those inside bottleneck blocks) has
             KataGo's global pooling bias: `pool_channels` of its first convolution's channels are
             pooled over the board (mean and max), and a linear map of them biases the others, which
@@ -129,6 +131,7 @@ class AZResnetConfig:
     dw_kernel: int = 7
     dw_taps: tuple[tuple[int, int], ...] | None = None
     mixer: Callable[..., "Mixer"] | None = None
+    mixer_blocks: slice | None = None
     pool_every: int = 0
     pool_channels: int = 32
     heads: Literal["alphazero", "pooled"] = "alphazero"
@@ -1045,6 +1048,7 @@ class AZResnet(eqx.Module):
             if not pre:
                 raise ValueError('block="convnext" needs layout="pre"')
             taps = config.dw_taps or square_taps(config.dw_kernel)
+            mixed = set(range(config.num_blocks)[config.mixer_blocks or slice(None)])
             self.blocks = [
                 PreActConvNeXt(
                     channels,
@@ -1057,7 +1061,7 @@ class AZResnet(eqx.Module):
                     expand_norm=expand_norm,
                     project_norm=project_norm,
                     mixer=None
-                    if config.mixer is None
+                    if config.mixer is None or i not in mixed
                     else config.mixer(
                         channels,
                         key=jax.random.fold_in(k, 2),
@@ -1065,8 +1069,8 @@ class AZResnet(eqx.Module):
                         stats=block_stats,
                     ),
                 )
-                for pool, k, block_stats in zip(
-                    pool_channels, block_keys, stats[:-1], strict=True
+                for i, (pool, k, block_stats) in enumerate(
+                    zip(pool_channels, block_keys, stats[:-1], strict=True)
                 )
             ]
         elif config.block == "basic":

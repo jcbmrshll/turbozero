@@ -22,7 +22,9 @@ from core.networks.utils import BATCH_AXIS, apply_nn
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
-from gated_scan import GatedScan, scan_mixer
+from gated_scan import GatedScan, RaySSM, scan_mixer
+
+from core.training.train import weight_decay_mask
 
 
 def gated_scan(gate: float, channels: int = 2, length: int = 3):
@@ -354,3 +356,87 @@ def test_a_converted_checkpoint_computes_as_the_old_layout_did(tmp_path):
         actual, _ = apply_nn(mode(converted), new_state, x)
         for a, b in zip(actual, expected, strict=True):
             np.testing.assert_allclose(a, b, atol=2e-5)
+
+
+@pytest.mark.parametrize(
+    "exact, board, offset",
+    [
+        (1, (8, 8), 2.0),
+        (0, (8, 8), 0.0),
+        (2, (8, 8), -4.0),
+        (1, (8, 8), -60.0),  # gate products underflow
+        (1, (3, 5), 1.0),  # a grid that isn't square
+    ],
+)
+def test_the_recurrent_scan_is_a_gated_scan_of_geometric_weights_with_its_gradients(
+    exact, board, offset
+):
+    # every gradient too, the parameters' through the gated scan's weights they make
+    rng = np.random.default_rng(0)
+    ssm, state = eqx.nn.make_with_state(RaySSM)(
+        6,
+        EIGHT_WAYS,
+        exact,
+        3,
+        key=jax.random.PRNGKey(0),
+        make_norm=norm_maker(),
+        stats=(1.0, 1.0),
+    )
+    rates = rng.uniform(-1.5, 2.5, ssm.rate.shape)  # past 1 and negative too
+    ssm = eqx.tree_at(
+        lambda s: (s.rate, s.gate_norm.bias),
+        ssm,
+        (jnp.asarray(rates, jnp.float32), jnp.full((3,), offset)),
+    )
+    length = max(board) - 1  # to the edge
+    scan = eqx.nn.make_with_state(GatedScan)(
+        6,
+        EIGHT_WAYS,
+        length,
+        3,
+        key=jax.random.PRNGKey(1),
+        make_norm=norm_maker(),
+        stats=(1.0, 1.0),
+    )[0]
+    params, static = eqx.partition(ssm, eqx.is_inexact_array)
+    x = jnp.asarray(rng.normal(size=(3, 6, *board)), jnp.float32)
+    cotangent = jnp.asarray(rng.normal(size=x.shape), jnp.float32)
+
+    def as_gated_scan(ssm, x, state, dtype):
+        gated = eqx.tree_at(
+            lambda g: (g.weight, g.gate_conv, g.gate_norm),
+            scan,
+            (ssm.line_weights(length), ssm.gate_conv, ssm.gate_norm),
+        )
+        return gated(x, state, dtype)
+
+    def outputs_and_gradients(call):
+        def batched(params, x):
+            ssm = eqx.combine(params, static)
+            fresh = jax.tree.map(lambda a: a, state)
+            return jax.vmap(
+                lambda x: call(ssm, x, fresh, jnp.dtype(jnp.float32))[0],
+                axis_name=BATCH_AXIS,
+            )(x)
+
+        y, pull = jax.jit(lambda p, x: jax.vjp(batched, p, x))(params, x)
+        return jax.tree.leaves((y, pull(cotangent)))
+
+    actual = outputs_and_gradients(RaySSM.__call__)
+    expected = outputs_and_gradients(as_gated_scan)
+    for a, b in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
+
+
+def test_weight_decay_leaves_the_recurrent_scans_rates_alone():
+    ssm = RaySSM(
+        8,
+        EIGHT_WAYS,
+        1,
+        2,
+        key=jax.random.PRNGKey(0),
+        make_norm=norm_maker(),
+        stats=(1.0, 1.0),
+    )
+    mask = weight_decay_mask(eqx.filter(ssm, eqx.is_inexact_array))
+    assert mask.weight and mask.tail and not mask.rate

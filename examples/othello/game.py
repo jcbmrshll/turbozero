@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from gated_scan import DIRECTIONS, scan_mixer
+from gated_scan import DIRECTIONS, scan_mixer, ssm_mixer
 from othello_env import Othello
 
 from core.evaluators.alphazero import AlphaZero
@@ -226,10 +226,15 @@ DW_TAPS = {"rays": RAY_TAPS}
 
 def network_options(net: str) -> tuple[str, dict]:
     """`net` without its Othello settings, and those settings as configuration options: the
-    depthwise filters' taps by name, dw_taps=rays (see DW_TAPS), and the gated scan along the rays
-    in their place, scan=rays, with its scan_length=STEPS (7) and scan_gates=CHANNELS (8) (see
-    `gated_scan.GatedScan`)."""
+    depthwise filters' taps by name, dw_taps=rays (see DW_TAPS), and in their place either the
+    gated scan along the rays, scan=rays, with its scan_length=STEPS (7) (see
+    `gated_scan.GatedScan`), or its recurrent form to the board's edge, scan=ssm, with its
+    scan_exact=STEPS (1) (see `gated_scan.RaySSM`); both with scan_gates=CHANNELS (8). By
+    default every block scans; scan_blocks=I or a slice START:STOP[:STEP] of the blocks picks
+    some, the others keeping their depthwise filters, e.g. scan_blocks=:1,dw_taps=rays only the
+    first block scans and the rest filter along the rays."""
     kept, options, scan = [], {}, {}
+    kind = None
     for setting in net.split(","):
         name, _, value = setting.partition("=")
         if name == "dw_taps":
@@ -239,18 +244,34 @@ def network_options(net: str) -> tuple[str, dict]:
                 )
             options["dw_taps"] = DW_TAPS[value]
         elif name == "scan":
-            if value != "rays":
-                raise ValueError(f"scan is rays, not {value!r}")
-            scan["steps"] = DIRECTIONS
-        elif name in ("scan_length", "scan_gates"):
+            if value not in ("rays", "ssm"):
+                raise ValueError(f"scan is rays or ssm, not {value!r}")
+            kind = value
+        elif name in ("scan_length", "scan_exact", "scan_gates"):
             scan[name.removeprefix("scan_")] = int(value)
+        elif name == "scan_blocks":
+            options["mixer_blocks"] = block_slice(value)
         else:
             kept.append(setting)
-    if scan:
-        if "steps" not in scan:
-            raise ValueError("scan_length and scan_gates are scan=rays's options")
-        options["mixer"] = scan_mixer(**scan)
+    if kind is None and (scan or "mixer_blocks" in options):
+        raise ValueError(
+            "scan_length, scan_exact, scan_gates and scan_blocks need scan=rays or scan=ssm"
+        )
+    if kind == "rays" and "exact" in scan or kind == "ssm" and "length" in scan:
+        raise ValueError("scan_length is scan=rays's option, scan_exact scan=ssm's")
+    if kind == "rays":
+        options["mixer"] = scan_mixer(DIRECTIONS, **scan)
+    elif kind == "ssm":
+        options["mixer"] = ssm_mixer(DIRECTIONS, **scan)
     return ",".join(kept), options
+
+
+def block_slice(text: str) -> slice:
+    """A spec's blocks: one, "I", or a slice of them, "START:STOP[:STEP]" as Python's."""
+    if ":" not in text:
+        i = int(text)
+        return slice(i, i + 1 or None)
+    return slice(*(int(part) if part else None for part in text.split(":")))
 
 
 def make_network(

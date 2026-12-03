@@ -23,7 +23,7 @@ from game import (
     make_position_groups,
     position_states,
 )
-from gated_scan import GatedScan
+from gated_scan import GatedScan, RaySSM
 
 from core.memory.replay_memory import BaseExperience
 from core.networks.azresnet import AZResnet, Depthwise, PreActConvNeXt
@@ -290,6 +290,48 @@ def test_a_spec_names_the_gated_scan_along_the_rays():
     assert policy.shape == (3, 65) and value.shape == (3, 1)
     with pytest.raises(ValueError, match="scan=rays"):
         make_network(RAY_NET + ",scan_gates=2")
+
+
+def test_a_spec_names_the_recurrent_scan_along_the_rays():
+    network, state = make_network(
+        RAY_NET.replace("dw_taps=rays", "scan=ssm,scan_exact=2,scan_gates=2")
+    )
+    assert isinstance(network, AZResnet)
+    for block in network.blocks:
+        assert isinstance(block, PreActConvNeXt) and isinstance(block.dw, RaySSM)
+        assert block.dw.exact == 2 and block.dw.gate_conv.out_channels == 2
+    obs = jnp.zeros((3, 8, 8, 2), bool)
+    (policy, value), _ = jax.vmap(lambda o: network(o, state), axis_name="batch")(obs)
+    assert policy.shape == (3, 65) and value.shape == (3, 1)
+    with pytest.raises(ValueError, match="scan_exact"):
+        make_network(RAY_NET + ",scan=rays,scan_exact=2")
+
+
+@pytest.mark.parametrize(
+    "blocks, scanned",
+    [
+        ("0", [0]),
+        ("1", [1]),
+        ("-1", [2]),
+        (":2", [0, 1]),
+        ("1::2", [1]),
+        ("::2", [0, 2]),
+    ],
+)
+def test_scan_blocks_picks_the_blocks_that_scan(blocks, scanned):
+    net = (
+        RAY_NET.replace("resnet:2x8", "resnet:3x8") + f",scan=rays,scan_blocks={blocks}"
+    )
+    network, _ = make_network(net)
+    assert isinstance(network, AZResnet)
+    for i, block in enumerate(network.blocks):
+        assert isinstance(block, PreActConvNeXt)
+        if i in scanned:
+            assert isinstance(block.dw, GatedScan)
+        else:
+            assert isinstance(block.dw, Depthwise) and block.dw.taps == RAY_TAPS
+    with pytest.raises(ValueError, match="need scan"):
+        make_network(RAY_NET + ",scan_blocks=0")
 
 
 def played_positions(moves=6, games=4):

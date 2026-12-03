@@ -284,3 +284,135 @@ def line_sum_bwd(shape: tuple, saved: tuple, ybar: jax.Array):
 
 
 line_sum.defvjp(line_sum_fwd, line_sum_bwd)
+
+
+def ssm_mixer(
+    steps: tuple[tuple[int, int], ...], exact: int = 1, gates: int = 8
+) -> functools.partial:
+    """Makes the ConvNeXt blocks' `RaySSM`s of `steps`, `exact` and `gates`, as
+    `AZResnetConfig.mixer`."""
+    return functools.partial(RaySSM, steps=steps, exact=exact, gates=gates)
+
+
+class RaySSM(eqx.Module):
+    """A `GatedScan` to the board's edge whose weights beyond the `exact` nearest taps each way
+    fall off geometrically, by a learned rate for each channel and direction:
+    w[c, d, k] = tail[c, d] * rate[c, d] ** (k - exact - 1) for k > exact.
+    Its sum along each line is then a linear recurrence, a selective state space model along the
+    rays with one state per channel and direction, h[p] = x[p + d] + rate g[p + d] h[p + d], and
+    y[c, p] gets tail[c, d] times the gates of the `exact` squares passed times h[p + exact d].
+    That is O(board) work per square where `GatedScan` does O(board^2), with no table of paths.
+
+    The rates start at 1, the taps' weights level along the lines as `GatedScan`'s start, and
+    aren't kept below 1: trained gated scans grow their far taps past their near ones to make up
+    for the gates' fading. They're stored flat, 1-D, so weight decay leaves them alone as it does
+    the gates' offsets (see `core.training.train.weight_decay_mask`): it would shorten every
+    line. `exact` 1 is the 3x3 filter exact; 0 puts the neighbours on the recurrence too."""
+
+    weight: jax.Array
+    tail: jax.Array
+    rate: jax.Array
+    gate_conv: eqx.nn.Conv2d
+    gate_norm: Norm
+    steps: tuple[tuple[int, int], ...] = eqx.field(static=True)
+    exact: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        channels: int,
+        steps: tuple[tuple[int, int], ...],
+        exact: int,
+        gates: int,
+        *,
+        key: jax.Array,
+        make_norm: NormMaker,
+        stats: Stats,
+    ):
+        if channels % gates:
+            raise ValueError(f"{gates} gates don't divide {channels} channels")
+        keys = jax.random.split(key, 3)
+        self.steps = tuple((int(dy), int(dx)) for dy, dx in steps)
+        self.exact = exact
+        bound = 1 / math.sqrt(1 + len(steps) * (exact + 1))
+        self.weight = jax.random.uniform(
+            keys[0], (channels, 1 + len(steps) * exact), minval=-bound, maxval=bound
+        )
+        self.tail = jax.random.uniform(
+            keys[1], (channels, len(steps)), minval=-bound, maxval=bound
+        )
+        self.rate = jnp.ones((channels * len(steps),))
+        self.gate_conv = conv(channels, gates, 1, keys[2])
+        norm = make_norm(gates, stats, 1)
+        self.gate_norm = eqx.tree_at(
+            lambda n: n.bias, norm, jnp.full((gates,), GATE_OFFSET)
+        )
+
+    @property
+    def kernel_size(self) -> int:
+        """An 8x8 board's whole lines."""
+        return 15
+
+    def gates(
+        self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
+    ) -> tuple[jax.Array, eqx.nn.State]:
+        """Each gate channel's gate at each square, (gates, height, width), float32."""
+        g, state = conv_norm(self.gate_conv, self.gate_norm, x, state, dtype)
+        return jax.nn.sigmoid(g.astype(jnp.float32)), state
+
+    def line_weights(self, length: int = 7) -> jax.Array:
+        """The weights of the `GatedScan` of `length` along `steps` this computes,
+        (channels, 1 + len(steps) * length)."""
+        channels, n, e = self.tail.shape[0], len(self.steps), self.exact
+        near = self.weight[:, 1:].reshape(channels, n, e)
+        rates = self.rate.reshape(channels, n, 1)
+        far = self.tail[:, :, None] * rates ** jnp.arange(max(length - e, 0))
+        lines = jnp.concatenate([near, far], axis=2)[:, :, :length]
+        return jnp.concatenate([self.weight[:, :1], lines.reshape(channels, -1)], 1)
+
+    def __call__(
+        self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
+    ) -> tuple[jax.Array, eqx.nn.State]:
+        """Applies the scan to `x`, in float32 as `GatedScan`. Elementwise products of shifted
+        boards only, each line's recurrence in log2(board) steps of a parallel scan (see
+        `line_scan`), which XLA fuses into a few kernels."""
+        channels = x.shape[0]
+        g, state = self.gates(x, state, dtype)
+        g = jnp.repeat(g, channels // g.shape[0], axis=0)
+        x = x.astype(jnp.float32)
+        weight, tail = self.weight.astype(jnp.float32), self.tail.astype(jnp.float32)
+        rates = self.rate.astype(jnp.float32).reshape(channels, -1, 1, 1)
+        y = weight[:, 0, None, None] * x
+        for d, (dy, dx) in enumerate(self.steps):
+            through = jnp.ones_like(x)  # the gates of the squares passed
+            for k in range(1, self.exact + 1):
+                w = weight[:, 1 + d * self.exact + k - 1, None, None]
+                y = y + w * through * shift(x, k * dy, k * dx)
+                through = through * shift(g, k * dy, k * dx)
+            h = line_scan(shift(x, dy, dx), rates[:, d] * shift(g, dy, dx), dy, dx)
+            e = self.exact
+            y = y + tail[:, d, None, None] * through * shift(h, e * dy, e * dx)
+        return y, state
+
+
+def shift(a: jax.Array, dy: int, dx: int) -> jax.Array:
+    """(..., height, width) `a` moved so each square holds the one (dy, dx) from it, zero past the
+    edge: out[..., i, j] = a[..., i + dy, j + dx]."""
+    height, width = a.shape[-2:]
+    if abs(dy) >= height or abs(dx) >= width:
+        return jnp.zeros_like(a)
+    pad = [(0, 0)] * (a.ndim - 2)
+    a = jnp.pad(a, [*pad, (max(-dy, 0), max(dy, 0)), (max(-dx, 0), max(dx, 0))])
+    return a[..., max(dy, 0) : max(dy, 0) + height, max(dx, 0) : max(dx, 0) + width]
+
+
+def line_scan(u: jax.Array, v: jax.Array, dy: int, dx: int) -> jax.Array:
+    """h with h[p] = u[p] + v[p] h[p + (dy, dx)] along each line to the board's edge, of
+    (..., height, width) `u` and `v`: by doubling, h = u + v shift(h, m) becomes
+    h = (u + v shift(u, m)) + v shift(v, m) shift(h, 2m), until the shift leaves the board."""
+    height, width = u.shape[-2:]
+    m = 1
+    while m * abs(dy) < height and m * abs(dx) < width:
+        u = u + v * shift(u, m * dy, m * dx)
+        v = v * shift(v, m * dy, m * dx)
+        m *= 2
+    return u
