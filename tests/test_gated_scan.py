@@ -182,9 +182,13 @@ def test_a_gated_scan_is_its_unrolled_definition_with_its_gradients(
         np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
 
 
-def test_a_gated_scans_matrix_products_ask_for_full_float32():
+def test_a_gated_scans_matrix_products_ask_for_full_float32(monkeypatch):
     # a GPU computes float32 matrix products with 10-bit mantissas unless asked not to, which
-    # tests on the CPU can't see: the scan was 1e-3 off there
+    # tests on the CPU can't see: the scan was 1e-3 off there. XLA's ops, as on a GPU the
+    # kernels don't take (the kernels have no matrix products)
+    import gated_scan as scan_module
+
+    monkeypatch.setattr(scan_module, "KERNEL", "xla")
     scan, state = gated_scan(0.5)
     params, static = eqx.partition(scan, eqx.is_inexact_array)
     x = jnp.ones((2, 5, 5))
@@ -354,3 +358,165 @@ def test_a_converted_checkpoint_computes_as_the_old_layout_did(tmp_path):
         actual, _ = apply_nn(mode(converted), new_state, x)
         for a, b in zip(actual, expected, strict=True):
             np.testing.assert_allclose(a, b, atol=2e-5)
+
+
+def definition64(steps, length, board, x, logits, weight):
+    """The scan of a batch laid out as the kernels take it, (batch, squares, channels), by its
+    definition, in float64: each tap's weight times the gates between."""
+    height, width = board
+    gates = jax.nn.sigmoid(logits)
+    group = x.shape[-1] // logits.shape[-1]
+    y = weight[:, 0] * x
+    for d, (dy, dx) in enumerate(steps):
+        for p in range(height * width):
+            row, col = divmod(p, width)
+            through = jnp.ones_like(gates[:, p])
+            for k in range(1, length + 1):
+                r, c = row + k * dy, col + k * dx
+                if not (0 <= r < height and 0 <= c < width):
+                    break
+                q = r * width + c
+                tap = weight[:, 1 + d * length + k - 1] * x[:, q]
+                y = y.at[:, p].add(jnp.repeat(through, group, axis=-1) * tap)
+                through = through * gates[:, q]
+    return y
+
+
+KERNEL_CASES = [
+    (EIGHT_WAYS, 7, (8, 8)),
+    # boards and step counts that aren't powers of two, lines longer than the board
+    (((0, 1), (1, 1)), 6, (3, 5)),
+    # steps that skip squares
+    (((1, 2), (0, 1), (0, 2)), 4, (6, 7)),
+]
+
+
+@pytest.mark.parametrize("steps, length, board", KERNEL_CASES)
+def test_the_kernels_are_the_scans_definition_with_its_gradients(steps, length, board):
+    # in Pallas's interpreter, against the definition in float64, gate logits from -12 to 12:
+    # where a gate is near 1 its logit's gradient keeps its digits
+    from gated_scan_kernel import Config, backward, forward
+
+    rng = np.random.default_rng(0)
+    batch, channels, gates = 3, 8, 2
+    squares, taps = board[0] * board[1], 1 + len(steps) * length
+    x = rng.normal(size=(batch, squares, channels))
+    logits = rng.uniform(-12, 12, size=(batch, squares, gates))
+    weight = rng.normal(size=(channels, taps))
+    ybar = rng.normal(size=x.shape)
+    config = Config(steps, length, *board, interpret=True)
+
+    def f32(a):
+        return jnp.asarray(a, jnp.float32)
+
+    y = forward(config, f32(x), f32(logits), f32(weight))
+    grads = backward(config, f32(x), f32(logits), f32(weight), f32(ybar))
+    with jax.enable_x64(True):
+        args = [jnp.asarray(a, jnp.float64) for a in (x, logits, weight)]
+        expected, pull = jax.vjp(
+            lambda x, z, w: definition64(steps, length, board, x, z, w), *args
+        )
+        expected_grads = pull(jnp.asarray(ybar, jnp.float64))
+        expected = np.asarray(expected)
+        expected_grads = [np.asarray(g) for g in expected_grads]
+
+    np.testing.assert_allclose(y, expected, rtol=1e-5, atol=1e-5)
+    for actual, wanted in zip(grads, expected_grads, strict=True):
+        assert actual.dtype == jnp.float32
+        # relative to each element, down to a millionth of the largest
+        scale = np.abs(wanted) + 1e-6 * np.abs(wanted).max()
+        assert np.max(np.abs(np.asarray(actual) - wanted) / scale) < 1e-4
+
+
+SMALL_SCAN = (
+    "resnet:2x16,pool_every=1,heads=pooled,pool_channels=4,head_channels=8,layout=pre,"
+    "block=convnext,expand=2,scan=rays,scan_gates=2,scan_length=2"
+)
+
+
+def network_gradients(remat: bool, micro_batches: int):
+    """A small scanned network's loss gradients and outputs, its batch in `micro_batches`
+    summed in a scan as train.py's --grad-accum does, its blocks rematerialized as --remat."""
+    from game import make_network
+
+    from core.training.loss_fns import az_default_loss_fn
+
+    sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
+    from bench_nets import random_batch
+
+    network, state = make_network(SMALL_SCAN, remat=remat)
+    batch = random_batch(np.random.default_rng(0), 8)
+    params, static = eqx.partition(network, eqx.is_inexact_array)
+
+    def loss(params, micro):
+        value, _ = az_default_loss_fn(eqx.combine(params, static), state, micro)
+        return value
+
+    micro = jax.tree.map(lambda a: a.reshape(micro_batches, -1, *a.shape[1:]), batch)
+
+    @jax.jit
+    def run(params, micro):
+        def step(total, m):
+            return jax.tree.map(jnp.add, total, jax.grad(loss)(params, m)), None
+
+        zero = jax.tree.map(jnp.zeros_like, params)
+        grads, _ = jax.lax.scan(step, zero, micro)
+        inference, _ = apply_nn(
+            eqx.nn.inference_mode(network), state, batch.observation_nn
+        )
+        return grads, inference
+
+    return jax.tree.leaves(run(params, micro))
+
+
+@pytest.mark.parametrize("remat, micro_batches", [(False, 1), (True, 2)])
+def test_a_network_trains_on_the_kernels_as_on_xlas_ops(
+    monkeypatch, remat, micro_batches
+):
+    import gated_scan as scan_module
+
+    monkeypatch.setattr(scan_module, "KERNEL", "xla")
+    expected = network_gradients(remat, micro_batches)
+    monkeypatch.setattr(scan_module, "KERNEL", "interpret")
+    actual = network_gradients(remat, micro_batches)
+
+    for a, b in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5)
+
+
+def test_the_kernels_under_any_vmap_are_the_scan(monkeypatch):
+    # vmapped twice, with weights vmapped too, and gradients vmapped (each board's own)
+    import gated_scan as scan_module
+
+    rng = np.random.default_rng(0)
+    scan, state = eqx.nn.make_with_state(GatedScan)(
+        4,
+        EIGHT_WAYS,
+        2,
+        2,
+        key=jax.random.PRNGKey(0),
+        make_norm=norm_maker(),
+        stats=(1.0, 1.0),
+    )
+    scan = eqx.nn.inference_mode(scan)
+    x = jnp.asarray(rng.normal(size=(2, 3, 4, 4, 4)), jnp.float32)
+    weights = jnp.asarray(rng.normal(size=(2, *scan.weight.shape)), jnp.float32)
+
+    def apply(weight, x):
+        s = eqx.tree_at(lambda s: s.weight, scan, weight)
+        return s(x, state, jnp.dtype(jnp.float32))[0]
+
+    def run():
+        twice = jax.vmap(jax.vmap(apply, (None, 0)), (None, 0))(scan.weight, x)
+        weighted = jax.vmap(jax.vmap(apply, (None, 0)))(weights, x)
+        per_board = jax.vmap(jax.grad(lambda w, x: apply(w, x).sum()), (None, 0))(
+            scan.weight, x[0]
+        )
+        return twice, weighted, per_board
+
+    monkeypatch.setattr(scan_module, "KERNEL", "xla")
+    expected = run()
+    monkeypatch.setattr(scan_module, "KERNEL", "interpret")
+    actual = run()
+    for a, b in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
