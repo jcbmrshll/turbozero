@@ -347,8 +347,8 @@ struct Scratch {
     std::vector<ExpandInput, Aligned<ExpandInput>> expand_in;
     std::vector<Input1, Aligned<Input1>> project_in;
     Residuals project_rest;  // `NET_SPLIT1`
-    // a gated scan's gates: each square's, (64, gates); spread over their channels, then the trunk,
-    // both by vectors of channels (see `scan_gates`), (2, channels / W, 64, W)
+    // a gated scan's gates: each square's, (64, gates); in the scan's layout, then the trunk copied
+    // by vectors of channels (see `scan_gates`), (2, channels / W, 64, W)
     std::vector<float, Aligned<float>> gates, gate_x;
     int patterns[10 * 8];  // `stem`'s rows' patterns of discs
     int parity = 0;  // 0 if the board's disc count is even, 1 if odd
@@ -1966,11 +1966,19 @@ NET_INLINE void ray_filter_row(const Depthwise& d, const float* x, int C, int ch
 // these layouts (`scan_gates` writes them):
 // - SCAN_BLOCKED: the trunk copied and the gates spread over their channels, both by vectors of
 //   channels, (C / W, 64, W);
-// - SCAN_DIRECT: the trunk as it is, (64, C), C = SCAN_DIRECT_CHANNELS, and the gates by gate
-//   channel, (G, 64), each gate broadcast over a vector of channels (a gate of W channels or more);
-// - SCAN_SPREAD: the trunk as it is, the gates spread over their channels, (64, C).
-enum { SCAN_BLOCKED, SCAN_DIRECT, SCAN_SPREAD };
-constexpr int SCAN_DIRECT_CHANNELS = 64;
+// - SCAN_DIRECT: the trunk as it is, (64, C), and the gates by gate channel, (G, 64), each gate
+//   broadcast over a vector of channels (a gate of W channels or more);
+// - SCAN_SPREAD: the trunk as it is, the gates spread over their channels, (64, C);
+// - SCAN_BROADCAST: the trunk copied as for SCAN_BLOCKED, and the gates by gate channel, each
+//   broadcast to a vector a square, (G, 64, W) (a gate of W channels or more).
+// STRIDE is the floats from one square's vector to the next's, W for a copied trunk, else C: a
+// constant, so each tap's offset is one (a stride known only at run time cost Zen 5 46% of the scan
+// in address arithmetic), and each width read in place is its own kernel (see `scan_layout`).
+enum { SCAN_BLOCKED, SCAN_DIRECT, SCAN_SPREAD, SCAN_BROADCAST };
+// (SCAN_BROADCAST tested only on AVX2, the one ISA `scan_layout` picks it on: tested on AVX-512 too,
+// GCC's gate code for a 9x64 cost it 3% in MCTS)
+constexpr bool scan_trunk_copied(int layout) { return layout == SCAN_BLOCKED || (NET_ISA == 1 && layout == SCAN_BROADCAST); }
+
 // the lengths the scan is compiled for (see `mix`)
 inline bool scan_length_compiled(int length) { return length == 4 || length == 7; }
 
@@ -1981,10 +1989,9 @@ constexpr int scan_steps(int y, int x, int dy, int dx, int n) {
 }
 
 // direction D's sums of row Y's outputs I0 to I0 + NI - 1, into acc (output i at acc[i])
-template <int N, int Y, int D, int I0, int NI, int LAYOUT>
+template <int N, int Y, int D, int I0, int NI, int LAYOUT, int STRIDE>
 NET_INLINE void scan_direction(F* acc, const float* x, const float* g, const float* w) {
     constexpr int dy = SCAN_DY[D], dx = SCAN_DX[D];
-    constexpr int stride = LAYOUT == SCAN_BLOCKED ? W : SCAN_DIRECT_CHANNELS;
     F s[NI];
     NET_UNROLL for (int k = N; k >= 1; k--) {
         const F wk = Lanes::load(w + (1 + D * N + k - 1) * W);
@@ -1992,8 +1999,8 @@ NET_INLINE void scan_direction(F* acc, const float* x, const float* g, const flo
             const int i = I0 + j, L = scan_steps(Y, i, dy, dx, N);
             if (k > L) continue;
             const int sq = (Y + k * dy) * 8 + i + k * dx;
-            const F xk = Lanes::load(x + sq * stride);
-            auto gate = [&] { return LAYOUT == SCAN_DIRECT ? Lanes::set1(g[sq]) : Lanes::load(g + sq * stride); };
+            const F xk = Lanes::load(x + sq * STRIDE);
+            auto gate = [&] { return LAYOUT == SCAN_DIRECT ? Lanes::set1(g[sq]) : Lanes::load(g + sq * STRIDE); };
             if (k == L && k == 1) {
                 acc[i] = Lanes::fma(wk, xk, acc[i]);
             } else if (k == L) {
@@ -2011,55 +2018,65 @@ NET_INLINE void scan_direction(F* acc, const float* x, const float* g, const flo
 // AVX2's 16 registers hold a row's 8 sums and 4 directions' partial sums; the others' 32, 8 of each
 constexpr int SCAN_CHAINS = NET_ISA == 1 ? 4 : 8;
 
-template <int N, int Y, int D, int LAYOUT>
+template <int N, int Y, int D, int LAYOUT, int STRIDE>
 NET_INLINE void scan_direction_row(F* acc, const float* x, const float* g, const float* w) {
-    scan_direction<N, Y, D, 0, SCAN_CHAINS, LAYOUT>(acc, x, g, w);
-    if (SCAN_CHAINS < 8) scan_direction<N, Y, D, SCAN_CHAINS % 8, 8 - SCAN_CHAINS, LAYOUT>(acc, x, g, w);
+    scan_direction<N, Y, D, 0, SCAN_CHAINS, LAYOUT, STRIDE>(acc, x, g, w);
+    if (SCAN_CHAINS < 8) scan_direction<N, Y, D, SCAN_CHAINS % 8, 8 - SCAN_CHAINS, LAYOUT, STRIDE>(acc, x, g, w);
 }
 
 // row Y's outputs, CV vectors of channels from `ch`, into acc (vector c's output i at acc[8c + i]),
 // from the trunk `x` and the gates `g` in LAYOUT
-template <int N, int Y, int CV, int LAYOUT>
+template <int N, int Y, int CV, int LAYOUT, int STRIDE>
 NET_INLINE void scan_row(const Depthwise& d, const float* x, const float* g, int ch, F* acc) {
-    constexpr int T = 1 + 8 * N, stride = LAYOUT == SCAN_BLOCKED ? W : SCAN_DIRECT_CHANNELS;
+    constexpr int T = 1 + 8 * N;
     const int size = (int)d.bias.size() / d.gates;  // channels a gate
     NET_UNROLL for (int c = 0; c < CV; c++) {
         const int at = ch + c * W;
         const float* w = d.scan_w.data() + (size_t)at * T;
-        const float* xc = LAYOUT == SCAN_BLOCKED ? x + (size_t)at * SQUARES : x + at;
-        const float* gc = LAYOUT == SCAN_BLOCKED ? g + (size_t)at * SQUARES : LAYOUT == SCAN_DIRECT ? g + (at / size) * SQUARES : g + at;
+        const float* xc = scan_trunk_copied(LAYOUT) ? x + (size_t)at * SQUARES : x + at;
+        const float* gc = LAYOUT == SCAN_BLOCKED     ? g + (size_t)at * SQUARES
+                          : LAYOUT == SCAN_DIRECT    ? g + (size_t)(at / size) * SQUARES
+                          : LAYOUT == SCAN_BROADCAST ? g + (size_t)(at / size) * SQUARES * W
+                                                     : g + at;
         F* a = acc + 8 * c;
         const F w0 = Lanes::load(w);
-        NET_UNROLL for (int i = 0; i < 8; i++) a[i] = Lanes::fma(w0, Lanes::load(xc + (Y * 8 + i) * stride), a[i]);
-        scan_direction_row<N, Y, 0, LAYOUT>(a, xc, gc, w);
-        scan_direction_row<N, Y, 1, LAYOUT>(a, xc, gc, w);
-        scan_direction_row<N, Y, 2, LAYOUT>(a, xc, gc, w);
-        scan_direction_row<N, Y, 3, LAYOUT>(a, xc, gc, w);
-        scan_direction_row<N, Y, 4, LAYOUT>(a, xc, gc, w);
-        scan_direction_row<N, Y, 5, LAYOUT>(a, xc, gc, w);
-        scan_direction_row<N, Y, 6, LAYOUT>(a, xc, gc, w);
-        scan_direction_row<N, Y, 7, LAYOUT>(a, xc, gc, w);
+        NET_UNROLL for (int i = 0; i < 8; i++) a[i] = Lanes::fma(w0, Lanes::load(xc + (Y * 8 + i) * STRIDE), a[i]);
+        scan_direction_row<N, Y, 0, LAYOUT, STRIDE>(a, xc, gc, w);
+        scan_direction_row<N, Y, 1, LAYOUT, STRIDE>(a, xc, gc, w);
+        scan_direction_row<N, Y, 2, LAYOUT, STRIDE>(a, xc, gc, w);
+        scan_direction_row<N, Y, 3, LAYOUT, STRIDE>(a, xc, gc, w);
+        scan_direction_row<N, Y, 4, LAYOUT, STRIDE>(a, xc, gc, w);
+        scan_direction_row<N, Y, 5, LAYOUT, STRIDE>(a, xc, gc, w);
+        scan_direction_row<N, Y, 6, LAYOUT, STRIDE>(a, xc, gc, w);
+        scan_direction_row<N, Y, 7, LAYOUT, STRIDE>(a, xc, gc, w);
     }
 }
 
-template <int N, int CV, int LAYOUT>
+template <int N, int CV, int LAYOUT, int STRIDE>
 NET_INLINE void scan_row_n(const Depthwise& d, const float* x, const float* g, int ch, int y, F* acc) {
     switch (y) {
-        case 0: scan_row<N, 0, CV, LAYOUT>(d, x, g, ch, acc); break;
-        case 1: scan_row<N, 1, CV, LAYOUT>(d, x, g, ch, acc); break;
-        case 2: scan_row<N, 2, CV, LAYOUT>(d, x, g, ch, acc); break;
-        case 3: scan_row<N, 3, CV, LAYOUT>(d, x, g, ch, acc); break;
-        case 4: scan_row<N, 4, CV, LAYOUT>(d, x, g, ch, acc); break;
-        case 5: scan_row<N, 5, CV, LAYOUT>(d, x, g, ch, acc); break;
-        case 6: scan_row<N, 6, CV, LAYOUT>(d, x, g, ch, acc); break;
-        default: scan_row<N, 7, CV, LAYOUT>(d, x, g, ch, acc); break;
+        case 0: scan_row<N, 0, CV, LAYOUT, STRIDE>(d, x, g, ch, acc); break;
+        case 1: scan_row<N, 1, CV, LAYOUT, STRIDE>(d, x, g, ch, acc); break;
+        case 2: scan_row<N, 2, CV, LAYOUT, STRIDE>(d, x, g, ch, acc); break;
+        case 3: scan_row<N, 3, CV, LAYOUT, STRIDE>(d, x, g, ch, acc); break;
+        case 4: scan_row<N, 4, CV, LAYOUT, STRIDE>(d, x, g, ch, acc); break;
+        case 5: scan_row<N, 5, CV, LAYOUT, STRIDE>(d, x, g, ch, acc); break;
+        case 6: scan_row<N, 6, CV, LAYOUT, STRIDE>(d, x, g, ch, acc); break;
+        default: scan_row<N, 7, CV, LAYOUT, STRIDE>(d, x, g, ch, acc); break;
     }
 }
 
-// the layout `scan_gates` writes for `d` on C channels (see `SCAN_BLOCKED`)
+// The layout `scan_gates` writes for `d` on C channels (see `SCAN_BLOCKED`). The trunk is read in
+// place only at the widths `scan` compiles that for, each a large unrolled kernel a length (about 1.3
+// s of compile time a level); a 9x96 read in place (SCAN_SPREAD) was no faster than SCAN_BLOCKED on
+// Zen 5. Gates of a vector of channels or more: AVX-512's and NEON's fmas take a broadcast operand
+// (`{1to16}`, by element), so SCAN_DIRECT; AVX2's don't, and a broadcast at each use cost its scan
+// 11-13% (Zen 5), more than broadcasting each gate once beforehand, SCAN_BROADCAST, at any width.
 inline int scan_layout(const Depthwise& d, int C) {
-    if (C != SCAN_DIRECT_CHANNELS) return SCAN_BLOCKED;
-    return (C / d.gates) % W == 0 ? SCAN_DIRECT : SCAN_SPREAD;
+    const bool vector_gates = (C / d.gates) % W == 0;
+    if (NET_ISA == 1 && vector_gates) return SCAN_BROADCAST;
+    if (C == 64) return vector_gates ? SCAN_DIRECT : SCAN_SPREAD;
+    return C == 128 && vector_gates ? SCAN_DIRECT : SCAN_BLOCKED;
 }
 
 // sigmoid(z) = 1 / (1 + exp(-z)), exp by 2^n (n = round(-z log2 e)) times a polynomial of the rest
@@ -2120,7 +2137,7 @@ inline void sigmoid(float* v, int n) {
 }
 
 // `d`'s gates' sums of the trunk `x`, (64, C), gate_w x + gate_b, to `gates`, (64, G), and for
-// SCAN_BLOCKED the trunk copied to `xb` (see `SCAN_BLOCKED`): W sums at a time (squares by gate
+// a copied trunk (`scan_trunk_copied`) the trunk copied to `xb`: W sums at a time (squares by gate
 // channels, in order), each a vector of channels' products, then the vectors' lanes summed
 // (`Lanes::reduce`)
 template <int G>
@@ -2129,7 +2146,7 @@ inline void gate_sums(const Depthwise& d, const float* x, int C, float* gates, f
     // registers: 16 sums (AVX2: 8), S G a multiple of W for `Lanes::reduce`
     constexpr int sums = NET_ISA == 1 ? 8 : 16, S = G >= sums ? 1 : sums / G;
     static_assert(S * G % W == 0);
-    const bool blocked = scan_layout(d, C) == SCAN_BLOCKED;
+    const bool blocked = scan_trunk_copied(scan_layout(d, C));
     const float* gate_w = d.gate_w.data();
     for (int sq0 = 0; sq0 < SQUARES; sq0 += S) {
         F acc[S * G];
@@ -2158,8 +2175,8 @@ inline void gate_sums(const Depthwise& d, const float* x, int C, float* gates, f
 }
 
 // The first block's gates' sums from the discs, as `fold_disc_gates` tabled them: a square's 3 rows'
-// patterns (`stem`'s `rows`) each look up G sums, added to the constants'. For SCAN_BLOCKED the trunk
-// `x` copied to `xb` as `gate_sums` does.
+// patterns (`stem`'s `rows`) each look up G sums, added to the constants'. For a copied trunk
+// (`scan_trunk_copied`) `x` copied to `xb` as `gate_sums` does.
 template <int G>
 inline void disc_gate_sums(const Depthwise& d, const int* rows, int parity, const float* x, int C, float* gates,
                            float* xb) {
@@ -2189,7 +2206,7 @@ inline void disc_gate_sums(const Depthwise& d, const int* rows, int parity, cons
 #endif
         NET_UNROLL for (int o = 0; o < G; o++) out[o] = ((constant[o] + r0[o]) + r1[o]) + r2[o];
     }
-    if (scan_layout(d, C) == SCAN_BLOCKED)
+    if (scan_trunk_copied(scan_layout(d, C)))
         for (int sq = 0; sq < SQUARES; sq++)
             for (int i = 0; i < C; i += W) Lanes::store(xb + (size_t)i * SQUARES + sq * W, Lanes::load(x + (size_t)sq * C + i));
 }
@@ -2200,6 +2217,14 @@ inline void finish_gates(const Depthwise& d, int C, float* gates, float* g) {
     constexpr int n = SQUARES * G;
     const int size = C / G, layout = scan_layout(d, C);
     sigmoid(gates, n);
+#if NET_ISA == 1  // (the only ISA `scan_layout` picks it on)
+    if (layout == SCAN_BROADCAST) {
+        // by gate channel, a vector a square, (G, 64, W) (no faster by permutes in registers)
+        for (int sq = 0; sq < SQUARES; sq++)
+            NET_UNROLL for (int o = 0; o < G; o++) Lanes::store(g + ((size_t)o * SQUARES + sq) * W, Lanes::set1(gates[sq * G + o]));
+        return;
+    }
+#endif
     if (layout == SCAN_DIRECT) {
         // by gate channel, (G, 64)
         if constexpr (G == 1) std::memcpy(g, gates, SQUARES * sizeof(float));
@@ -2241,7 +2266,7 @@ inline void finish_gates(const Depthwise& d, int C, float* gates, float* g) {
 
 
 // `d`'s gates of the trunk `x`, (64, C), sigmoid(gate_w x + gate_b), to `g` in `scan_layout`'s layout,
-// `gates` the sums, (64, gates), and for SCAN_BLOCKED the trunk copied to `xb`; from the discs' rows'
+// `gates` the sums, (64, gates), and for a copied trunk (`scan_trunk_copied`) the trunk copied to `xb`; from the discs' rows'
 // patterns `rows` instead when `d` has `disc_gates`
 template <int G>
 inline void scan_gates_of(const Depthwise& d, const float* x, const int* rows, int parity, int C, float* gates,
@@ -2263,7 +2288,7 @@ inline void scan_gates(const Depthwise& d, const float* x, const int* rows, int 
 }
 
 // `CV` vectors of channels from `ch` of `depthwise`'s, each sum adding its taps in their order
-template <int CV, int N, int LAYOUT, class Store>
+template <int CV, int N, int LAYOUT, int STRIDE, class Store>
 NET_INLINE void depthwise_vectors(const Depthwise& d, const float* x, const float* g, int C, int P, int ch, float* pooled,
                                   Store& store) {
     const int taps = (int)d.dy.size();
@@ -2278,7 +2303,7 @@ NET_INLINE void depthwise_vectors(const Depthwise& d, const float* x, const floa
     for (int y = 0; y < 8; y++) {
         F acc[8 * CV];
         NET_UNROLL for (int c = 0; c < CV; c++) NET_UNROLL for (int i = 0; i < 8; i++) acc[8 * c + i] = bias[c];
-        if constexpr (N > 0) scan_row_n<N, CV, LAYOUT>(d, LAYOUT == SCAN_BLOCKED ? g + (size_t)C * SQUARES : x, g, ch, y, acc);
+        if constexpr (N > 0) scan_row_n<N, CV, LAYOUT, STRIDE>(d, scan_trunk_copied(LAYOUT) ? g + (size_t)C * SQUARES : x, g, ch, y, acc);
         else if (d.rays) ray_filter_row<CV>(d, x, C, ch, y, acc);
         else for (int t = 0; t < taps; t++) {
             const int yy = y + d.dy[t], dx = d.dx[t];
@@ -2336,29 +2361,36 @@ constexpr int SCAN_VECTORS = NET_SCAN_VECTORS;
 #define NET_DEPTHWISE_ATTRIBUTES
 #endif
 
-template <int N, int LAYOUT, class Store>
+template <int N, int LAYOUT, int STRIDE, class Store>
 NET_DEPTHWISE_ATTRIBUTES inline void depthwise(const Depthwise& d, const float* x, const float* g, int C, int P, float* pooled,
                                                Store store) {
     constexpr int CV = N > 0 ? SCAN_VECTORS : DEPTHWISE_VECTORS;
     int ch = 0;
-    for (; ch + CV * W <= C; ch += CV * W) depthwise_vectors<CV, N, LAYOUT>(d, x, g, C, P, ch, pooled, store);
+    for (; ch + CV * W <= C; ch += CV * W) depthwise_vectors<CV, N, LAYOUT, STRIDE>(d, x, g, C, P, ch, pooled, store);
     if constexpr (CV > 1)  // (with one vector at a time a second copy of the unrolled filter would never run)
-        for (; ch < C; ch += W) depthwise_vectors<1, N, LAYOUT>(d, x, g, C, P, ch, pooled, store);
+        for (; ch < C; ch += W) depthwise_vectors<1, N, LAYOUT, STRIDE>(d, x, g, C, P, ch, pooled, store);
 }
 
 // `depthwise`, or `d`'s gated scan (`Depthwise::scan`) from `scan_gates`'s output `g`
 template <int N, class Store>
 inline void scan(const Depthwise& d, const float* x, const float* g, int C, int P, float* pooled, Store store) {
     switch (scan_layout(d, C)) {
-        case SCAN_DIRECT: return depthwise<N, SCAN_DIRECT>(d, x, g, C, P, pooled, store);
-        case SCAN_SPREAD: return depthwise<N, SCAN_SPREAD>(d, x, g, C, P, pooled, store);
-        default: return depthwise<N, SCAN_BLOCKED>(d, x, g, C, P, pooled, store);
+        // only the layouts `scan_layout` picks on this ISA, at its widths
+#if NET_ISA == 1
+        case SCAN_BROADCAST: return depthwise<N, SCAN_BROADCAST, W>(d, x, g, C, P, pooled, store);
+#else
+        case SCAN_DIRECT:
+            if (C == 128) return depthwise<N, SCAN_DIRECT, 128>(d, x, g, C, P, pooled, store);
+            return depthwise<N, SCAN_DIRECT, 64>(d, x, g, C, P, pooled, store);
+#endif
+        case SCAN_SPREAD: return depthwise<N, SCAN_SPREAD, 64>(d, x, g, C, P, pooled, store);
+        default: return depthwise<N, SCAN_BLOCKED, W>(d, x, g, C, P, pooled, store);
     }
 }
 
 template <class Store>
 inline void mix(const Depthwise& d, const float* x, const float* g, int C, int P, float* pooled, Store store) {
-    if (!d.scan) return depthwise<0, 0>(d, x, g, C, P, pooled, store);
+    if (!d.scan) return depthwise<0, 0, 0>(d, x, g, C, P, pooled, store);
     // the lengths compiled (`scan_length_compiled`): each is a large unrolled kernel
     switch (d.length) {
         case 4: return scan<4>(d, x, g, C, P, pooled, store);

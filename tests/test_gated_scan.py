@@ -3,12 +3,14 @@ and in a network."""
 
 import sys
 from pathlib import Path
+from typing import cast
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.core import ShapedArray
 from test_azresnet import make_variant, observations
 
 from core.networks.azresnet import (
@@ -22,7 +24,7 @@ from core.networks.utils import BATCH_AXIS, apply_nn
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
-from gated_scan import GatedScan, scan_mixer
+from gated_scan import OPEN, GatedScan, scan_lines, scan_mixer
 
 
 def gated_scan(gate: float, channels: int = 2, length: int = 3):
@@ -182,28 +184,59 @@ def test_a_gated_scan_is_its_unrolled_definition_with_its_gradients(
         np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
 
 
-def test_a_gated_scans_matrix_products_ask_for_full_float32(monkeypatch):
+def test_a_gated_scan_multiplies_no_open_term_by_gates():
+    # the terms with no square between (the center tap and the adjacent squares) have slots of
+    # their own, which slot_sum doesn't multiply by a gate product, and no path of their own
+    lines = scan_lines(EIGHT_WAYS, 7, 8, 8)
+    for table in (lines.forward, lines.backward):
+        live = table.mask > 0
+        opened, gated = live & (table.path == OPEN), live & (table.path != OPEN)
+        assert (
+            opened.sum() == 64 + 4 * 8 * 7 + 4 * 7 * 7
+        )  # center, orthogonal, diagonal
+        assert not (opened.any(axis=0) & gated.any(axis=0)).any()
+        assert opened.any(axis=0).sum() == 9
+    assert (lines.open_taps.path == OPEN)[lines.open_taps.mask > 0].all()
+    assert (lines.gated_taps.path != OPEN)[lines.gated_taps.mask > 0].all()
+    assert (lines.between.sum(axis=1) > 0).all()
+
+
+def operand_dtypes(eqn) -> set:
+    """The dtypes of a jaxpr equation's operands."""
+    return {cast(ShapedArray, v.aval).dtype for v in eqn.invars}
+
+
+@pytest.mark.parametrize(
+    "inference, dtype", [(True, "float32"), (False, "float32"), (False, "bfloat16")]
+)
+def test_a_gated_scans_matrix_products_ask_for_full_float32(
+    monkeypatch, inference, dtype
+):
     # a GPU computes float32 matrix products with 10-bit mantissas unless asked not to, which
-    # tests on the CPU can't see: the scan was 1e-3 off there. XLA's ops, as on a GPU the
-    # kernels don't take (the kernels have no matrix products)
+    # tests on the CPU can't see: the scan was 1e-3 off there. Training at bfloat16 too. XLA's
+    # ops, as on a GPU the kernels don't take (the kernels have no matrix products)
     import gated_scan as scan_module
 
     monkeypatch.setattr(scan_module, "KERNEL", "xla")
     scan, state = gated_scan(0.5)
+    scan = eqx.nn.inference_mode(scan, inference)
     params, static = eqx.partition(scan, eqx.is_inexact_array)
-    x = jnp.ones((2, 5, 5))
+    x = jnp.ones((3, 2, 5, 5))
 
     def forward_and_backward(params, x):
         def apply(params, x):
             fresh = jax.tree.map(lambda a: a, state)
             scan = eqx.combine(params, static)
-            return scan(x, fresh, jnp.dtype(jnp.float32))[0]
+            # a batch, for training's BatchNorm
+            return jax.vmap(
+                lambda x: scan(x, fresh, jnp.dtype(dtype))[0], axis_name=BATCH_AXIS
+            )(x)
 
         y, pull = jax.vjp(apply, params, x)
         return pull(y)
 
     products = [
-        eqn.params["precision"]
+        eqn
         for eqn in jax.make_jaxpr(forward_and_backward)(params, x).eqns
         if eqn.primitive.name == "dot_general"
     ]
@@ -212,7 +245,38 @@ def test_a_gated_scans_matrix_products_ask_for_full_float32(monkeypatch):
         len(products) >= 3
     )  # the paths' gates, their transpose, and the taps' weights
     highest = jax.lax.Precision.HIGHEST
-    assert all(p is not None and set(p) == {highest} for p in products)
+    for eqn in products:
+        precision = eqn.params["precision"]
+        assert precision is not None and set(precision) == {highest}
+        assert operand_dtypes(eqn) == {jnp.dtype(jnp.float32)}
+
+
+def test_a_gated_scan_infers_at_bfloat16_from_bfloat16_factors_summed_in_float32(
+    monkeypatch,
+):
+    # self-play's inference as XLA's ops: the paths' product and the line sum take bfloat16
+    # factors (on a GPU, tensor cores and half the bytes), their sums float32, close to
+    # float32's outputs
+    import gated_scan as scan_module
+
+    monkeypatch.setattr(scan_module, "KERNEL", "xla")
+    scan, state = gated_scan(0.5)
+    x = jnp.asarray(np.random.default_rng(0).normal(size=(2, 5, 5)), jnp.float32)
+    bf16 = jnp.dtype(jnp.bfloat16)
+
+    products = [
+        eqn
+        for eqn in jax.make_jaxpr(lambda x: scan(x, state, bf16)[0])(x).eqns
+        if eqn.primitive.name == "dot_general"
+    ]
+    (paths,) = products
+    assert operand_dtypes(paths) == {bf16}
+    assert paths.params["preferred_element_type"] == jnp.float32
+
+    y, _ = scan(x, state, bf16)
+    expected, _ = scan(x, state, jnp.dtype(jnp.float32))
+    assert y.dtype == jnp.float32
+    np.testing.assert_allclose(y, expected, rtol=0.02, atol=0.02)
 
 
 # a scan along rows and columns of a test network's 3 x 3 inputs, 2 gate channels of its 6
