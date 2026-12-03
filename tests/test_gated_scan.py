@@ -22,7 +22,7 @@ from core.networks.utils import BATCH_AXIS, apply_nn
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
-from gated_scan import GatedScan, scan_mixer
+from gated_scan import OPEN, GatedScan, scan_lines, scan_mixer
 
 
 def gated_scan(gate: float, channels: int = 2, length: int = 3):
@@ -180,6 +180,23 @@ def test_a_gated_scan_is_its_unrolled_definition_with_its_gradients(
     expected = outputs_and_gradients(unrolled_scan)
     for a, b in zip(actual, expected, strict=True):
         np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
+
+
+def test_a_gated_scan_multiplies_no_open_term_by_gates():
+    # the terms with no square between (the center tap and the adjacent squares) have slots of
+    # their own, which slot_sum doesn't multiply by a gate product, and no path of their own
+    lines = scan_lines(EIGHT_WAYS, 7, 8, 8)
+    for table in (lines.forward, lines.backward):
+        live = table.mask > 0
+        opened, gated = live & (table.path == OPEN), live & (table.path != OPEN)
+        assert (
+            opened.sum() == 64 + 4 * 8 * 7 + 4 * 7 * 7
+        )  # center, orthogonal, diagonal
+        assert not (opened.any(axis=0) & gated.any(axis=0)).any()
+        assert opened.any(axis=0).sum() == 9
+    assert (lines.open_taps.path == OPEN)[lines.open_taps.mask > 0].all()
+    assert (lines.gated_taps.path != OPEN)[lines.gated_taps.mask > 0].all()
+    assert (lines.between.sum(axis=1) > 0).all()
 
 
 def test_a_gated_scans_matrix_products_ask_for_full_float32():
