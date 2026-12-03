@@ -2409,23 +2409,19 @@ inline void convnext_block(const Block& b, Scratch& s, float* x, int C) {
     NET_STAGE("project");
 }
 
-// The stem's convolution of the board, `obs`, (2, 8, 8), its discs 0 or 1, to `out`, (64, c.cout): each
+// The stem's convolution directly from bitboards `(me, opp)` to `out`, (64, c.cout): each
 // square's sums are those of its 3 rows of 3 squares' discs' weights, looked up (`stem_table`): the
 // integers the convolution summed directly would give, scaled as the other convolutions' are.
-inline void stem(const Conv& c, const float* obs, float* out, int* rows = nullptr,
-                 const std::vector<float>* bias_parity = nullptr, int* parity = nullptr) {
-    // each side's discs, a bit a square
-    uint64_t discs[2] = {0, 0};
-    for (int p = 0; p < 2; p++)
-        for (int sq = 0; sq < SQUARES; sq += W) discs[p] |= Lanes::bits(obs + p * SQUARES + sq) << sq;
-    const int odd = __builtin_popcountll(discs[0] ^ discs[1]) & 1;
+inline void stem_bits(const Conv& c, uint64_t me, uint64_t opp, float* out, int* rows = nullptr,
+                      const std::vector<float>* bias_parity = nullptr, int* parity = nullptr) {
+    const int odd = __builtin_popcountll(me ^ opp) & 1;
     if (parity) *parity = odd;
     // each square's 3 squares of its row, the one it's centred on: 6 bits as `stem_table` takes them;
     // and rows of none above and below the board
     int patterns[10][8] = {};
     for (int y = 0; y < 8; y++) {
         // the row's discs, from bit 1 (bit 0 and 9 off the board)
-        const int mine = (int)((discs[0] >> (8 * y)) & 0xff) << 1, theirs = (int)((discs[1] >> (8 * y)) & 0xff) << 1;
+        const int mine = (int)((me >> (8 * y)) & 0xff) << 1, theirs = (int)((opp >> (8 * y)) & 0xff) << 1;
         for (int x = 0; x < 8; x++) patterns[y + 1][x] = ((mine >> x) & 7) | ((theirs >> x) & 7) << 3;
     }
     if (rows) std::memcpy(rows, patterns, sizeof(patterns));
@@ -2435,12 +2431,22 @@ inline void stem(const Conv& c, const float* obs, float* out, int* rows = nullpt
     const int16_t* table = c.table.data();
     for (int sq = 0; sq < SQUARES; sq++) {
         const int y = sq / 8, x = sq % 8;
-        const int16_t* rows[3];
-        for (int dy = 0; dy < 3; dy++) rows[dy] = table + ((size_t)dy * 64 + patterns[y + dy][x]) * C;
+        const int16_t* r[3];
+        for (int dy = 0; dy < 3; dy++) r[dy] = table + ((size_t)dy * 64 + patterns[y + dy][x]) * C;
         for (int i = 0; i < C; i += W)
-            Lanes::store(out + sq * C + i, Lanes::fma(Lanes::widen(rows[0] + i, rows[1] + i, rows[2] + i),
+            Lanes::store(out + sq * C + i, Lanes::fma(Lanes::widen(r[0] + i, r[1] + i, r[2] + i),
                                                       Lanes::load(scale + i), Lanes::load(bias + i)));
     }
+}
+
+// The stem's convolution of the board, `obs`, (2, 8, 8), its discs 0 or 1, to `out`, (64, c.cout).
+inline void stem(const Conv& c, const float* obs, float* out, int* rows = nullptr,
+                 const std::vector<float>* bias_parity = nullptr, int* parity = nullptr) {
+    // each side's discs, a bit a square
+    uint64_t discs[2] = {0, 0};
+    for (int p = 0; p < 2; p++)
+        for (int sq = 0; sq < SQUARES; sq += W) discs[p] |= Lanes::bits(obs + p * SQUARES + sq) << sq;
+    stem_bits(c, discs[0], discs[1], out, rows, bias_parity, parity);
 }
 
 // the heads' float work, from the head convolution's output `h`, (64, 3 * head_channels)
@@ -2464,14 +2470,12 @@ inline void heads(const Net& n, float* h, float* logits, float* value) {
     NET_STAGE("head pass and value");
 }
 
-// One position: `obs`, (2, 8, 8) channels-first, the mover's discs then the opponent's, to (65)
-// policy logits and a value.
-inline void forward(const Net& n, Scratch& s, const float* obs, float* logits, float* value) {
+// Trunk and heads after `stem` / `stem_bits` has written `s.x`.
+inline void forward_trunk(const Net& n, Scratch& s, float* logits, float* value) {
     const int C = n.channels;
     float* x = s.x.data();
     float* y = s.y.data();
     Activation* padded = s.padded.data();
-    stem(n.stem, obs, x, s.patterns, n.stem_bias_parity, &s.parity);
     NET_STAGE("stem");
     // what takes the trunk's output next: the next block's first convolution, or the heads'
     auto next = [&](size_t i) -> const Conv& { return i < n.blocks.size() ? n.blocks[i].conv1 : n.head; };
@@ -2517,8 +2521,24 @@ inline void forward(const Net& n, Scratch& s, const float* obs, float* logits, f
     heads(n, h, logits, value);
 }
 
+// One position: `obs`, (2, 8, 8) channels-first, the mover's discs then the opponent's, to (65)
+// policy logits and a value.
+inline void forward(const Net& n, Scratch& s, const float* obs, float* logits, float* value) {
+    stem(n.stem, obs, s.x.data(), s.patterns, n.stem_bias_parity, &s.parity);
+    forward_trunk(n, s, logits, value);
+}
+
+// One position directly from `(me, opp)` bitboards, skipping float expansion and bit repacking.
+inline void forward_bits(const Net& n, Scratch& s, uint64_t me, uint64_t opp, float* logits, float* value) {
+    stem_bits(n.stem, me, opp, s.x.data(), s.patterns, n.stem_bias_parity, &s.parity);
+    forward_trunk(n, s, logits, value);
+}
+
 #else
 inline void forward(const Net&, Scratch&, const float*, float*, float*) {
+    throw std::runtime_error("the native network needs AVX2, AVX-512 VNNI or NEON's dot product");
+}
+inline void forward_bits(const Net&, Scratch&, uint64_t, uint64_t, float*, float*) {
     throw std::runtime_error("the native network needs AVX2, AVX-512 VNNI or NEON's dot product");
 }
 #endif
