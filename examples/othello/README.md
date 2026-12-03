@@ -162,8 +162,11 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   stream grows multiplicatively with depth, and at 4x64, 68 minutes, it lost to
   BatchNorm in direct games by 49 ±12 Elo at 128 visits (`fixed` and `rms` about 110).
 
-The default, `resnet:6x128,pool_every=2,heads=pooled,parity=true` (`DEFAULT_NET` in `game.py`), has
-both kinds of global pooling and the stem parity bias. Trained for 50 epochs at 64 sims a move, then searching
+The default, `resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true`
+(`DEFAULT_NET` in `game.py`), has both kinds of global pooling, the stem parity and orbit biases, and
+the normalized pooled value features (`pool_film` needs ConvNeXt blocks). The three were screened on
+the scan 2x32 bench, not at this size; the evidence below is for the earlier default,
+`resnet:6x128,pool_every=2,heads=pooled,parity=true`. Trained for 50 epochs at 64 sims a move, then searching
 1000 iterations a move against Edax level 8 (512 games), `resnet:10x128` with the same
 pooling scored 0.73 in two seeds, where the plain `resnet:10x128` scored 0.57 to 0.61 in
 three, in the same training time (about 47 minutes). The pooled 6 × 128 scored 0.71, in

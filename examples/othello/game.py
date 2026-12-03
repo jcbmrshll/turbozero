@@ -201,12 +201,13 @@ MAX_DEPTH = 128
 PLAY_PRIOR_TEMPERATURE = 2.0
 
 # the network every script here defaults to: a ResNet of 6 blocks of 128 channels with
-# KataGo's global pooling (in every 2nd block and in the policy and value heads) and an
-# explicit disc-count parity bias in the stem. Pooling beat the AlphaZero paper's plain
-# ResNet, resnet:6x128 before, against Edax and on the engine-labelled set, and parity=true
-# removes the parity-blindness value bias without waiting hundreds of epochs to learn
-# empties % 2 from the board planes (see README.md)
-DEFAULT_NET = "resnet:6x128,pool_every=2,heads=pooled,parity=true"
+# KataGo's global pooling (in every block and in the policy and value heads), an explicit
+# disc-count parity bias and a symmetry-orbit bias in the stem, and normalized pooled value
+# features. Pooling beat the AlphaZero paper's plain ResNet, resnet:6x128 before, against
+# Edax and on the engine-labelled set, and parity=true removes the parity-blindness value
+# bias without waiting hundreds of epochs to learn empties % 2 from the board planes;
+# pool_every=1, orbit_bias and value_pool_norm won on the scan 2x32 bench (see README.md)
+DEFAULT_NET = "resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true"
 
 # Othello's lines: from a square, 7 squares each way along its row, its column and its two
 # diagonals, the lines along which a move flips discs. With them as a depthwise filter's taps, every
@@ -337,6 +338,7 @@ def load_checkpoint(path: str, net: str, inference_dtype: str = "float32"):
             raise ValueError(
                 f"{path} doesn't hold a {net} network: pass the --net its run trained "
                 f"with (before {DEFAULT_NET} became the default, runs trained "
+                "resnet:6x128,pool_every=2,heads=pooled,parity=true, and before that "
                 "resnet:6x128)"
             ) from e
     return network, (params, network_state)
