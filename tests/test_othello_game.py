@@ -292,6 +292,22 @@ def test_a_spec_names_the_gated_scan_along_the_rays():
         make_network(RAY_NET + ",scan_gates=2")
 
 
+def test_a_spec_ties_the_scans_taps_by_the_boards_symmetries():
+    spec = RAY_NET.replace("dw_taps=rays", "scan=rays")
+    untied, _ = make_network(spec)
+    tied, _ = make_network(spec + ",scan_sym=true")
+    assert isinstance(untied, AZResnet) and isinstance(tied, AZResnet)
+    for a, b in zip(untied.blocks, tied.blocks, strict=True):
+        assert isinstance(a, PreActConvNeXt) and isinstance(a.dw, GatedScan)
+        assert isinstance(b, PreActConvNeXt) and isinstance(b.dw, GatedScan)
+        channels = a.dw.weight.shape[0]
+        assert a.dw.weight.shape == (channels, 57)
+        assert b.dw.weight.shape == (channels, 15)  # centre, 7 orthogonal, 7 diagonal
+        assert b.dw.tap_weights().shape == (channels, 57)
+    with pytest.raises(ValueError, match="true or false"):
+        make_network(spec + ",scan_sym=yes")
+
+
 def played_positions(moves=6, games=4):
     """Real states after `moves` random legal moves from the standard start, `games` of them."""
     keys = jax.random.split(jax.random.PRNGKey(0), games)

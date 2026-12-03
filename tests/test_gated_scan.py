@@ -22,7 +22,7 @@ from core.networks.utils import BATCH_AXIS, apply_nn
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
-from gated_scan import GatedScan, scan_mixer
+from gated_scan import GatedScan, scan_mixer, symmetric_taps
 
 
 def gated_scan(gate: float, channels: int = 2, length: int = 3):
@@ -55,13 +55,12 @@ def gated_scan(gate: float, channels: int = 2, length: int = 3):
 def line_filter(scan: GatedScan, gate: float) -> Depthwise:
     """The depthwise filter a scan whose gates are all `gate` computes: the tap at distance k
     along a line weighs gate^(k - 1)."""
-    taps, weights = [(0, 0)], [scan.weight[:, 0]]
+    w = scan.tap_weights()
+    taps, weights = [(0, 0)], [w[:, 0]]
     for d, (dy, dx) in enumerate(scan.steps):
         for k in range(1, scan.length + 1):
             taps.append((k * dy, k * dx))
-            weights.append(
-                scan.weight[:, 1 + d * scan.length + k - 1] * gate ** (k - 1)
-            )
+            weights.append(w[:, 1 + d * scan.length + k - 1] * gate ** (k - 1))
     dw = Depthwise(scan.weight.shape[0], tuple(taps), key=jax.random.PRNGKey(0))
     return eqx.tree_at(lambda d: d.weight, dw, jnp.stack(weights, axis=1))
 
@@ -112,11 +111,12 @@ def unrolled_scan(scan: GatedScan, x, state, dtype):
     def shifted(a, dy, dx):
         return a[:, n + dy : n + dy + height, n + dx : n + dx + width]
 
-    y = scan.weight[:, 0, None, None] * xf
+    w = scan.tap_weights()
+    y = w[:, 0, None, None] * xf
     for d, (dy, dx) in enumerate(scan.steps):
         through = jnp.ones_like(xf)
         for k in range(1, scan.length + 1):
-            tap = scan.weight[:, 1 + d * scan.length + k - 1, None, None]
+            tap = w[:, 1 + d * scan.length + k - 1, None, None]
             y = y + tap * through * shifted(xp, k * dy, k * dx)
             if k < scan.length:
                 through = through * shifted(gp, k * dy, k * dx)
@@ -126,6 +126,7 @@ def unrolled_scan(scan: GatedScan, x, state, dtype):
 EIGHT_WAYS = tuple((a, b) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b)
 
 
+@pytest.mark.parametrize("symmetric", [False, True])
 @pytest.mark.parametrize(
     "steps, length, board, offset",
     [
@@ -142,7 +143,7 @@ EIGHT_WAYS = tuple((a, b) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b)
     ],
 )
 def test_a_gated_scan_is_its_unrolled_definition_with_its_gradients(
-    steps, length, board, offset
+    steps, length, board, offset, symmetric
 ):
     rng = np.random.default_rng(0)
     scan, state = eqx.nn.make_with_state(GatedScan)(
@@ -150,6 +151,7 @@ def test_a_gated_scan_is_its_unrolled_definition_with_its_gradients(
         steps,
         length,
         3,
+        symmetric,
         key=jax.random.PRNGKey(0),
         make_norm=norm_maker(),
         stats=(1.0, 1.0),
@@ -180,6 +182,59 @@ def test_a_gated_scan_is_its_unrolled_definition_with_its_gradients(
     expected = outputs_and_gradients(unrolled_scan)
     for a, b in zip(actual, expected, strict=True):
         np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-5)
+
+
+def test_symmetric_taps_share_a_weight_along_lines_the_boards_symmetries_swap():
+    shared = symmetric_taps(EIGHT_WAYS, 7)
+    assert len(shared) == 57 and max(shared) + 1 == 15
+    for d, (dy, dx) in enumerate(EIGHT_WAYS):
+        for e, (ey, ex) in enumerate(EIGHT_WAYS):
+            # both straight or both diagonal
+            same = abs(dy) + abs(dx) == abs(ey) + abs(ex)
+            for k in range(7):
+                for j in range(7):
+                    tied = shared[1 + d * 7 + k] == shared[1 + e * 7 + j]
+                    assert tied == (same and k == j)
+    assert shared[0] not in shared[1:]
+
+
+def test_a_symmetric_scan_commutes_with_the_boards_symmetries():
+    # its gates a 1x1 convolution of the input, its taps' weights tied: rotating or reflecting
+    # the board before the scan is the same as after
+    scan, state = eqx.nn.make_with_state(GatedScan)(
+        4,
+        EIGHT_WAYS,
+        7,
+        2,
+        True,
+        key=jax.random.PRNGKey(0),
+        make_norm=norm_maker(),
+        stats=(1.0, 1.0),
+    )
+    rng = np.random.default_rng(0)
+    scan = eqx.tree_at(
+        lambda s: (s.weight, s.gate_conv.weight, s.gate_norm.bias),
+        scan,
+        (
+            jnp.asarray(rng.normal(size=scan.weight.shape), jnp.float32),
+            jnp.asarray(rng.normal(size=scan.gate_conv.weight.shape), jnp.float32),
+            jnp.zeros((2,)),
+        ),
+    )
+    scan = eqx.nn.inference_mode(scan)
+    x = jnp.asarray(rng.normal(size=(4, 8, 8)), jnp.float32)
+    f32 = jnp.dtype(jnp.float32)
+    y, _ = scan(x, state, f32)
+    for turns in range(4):
+        for flip in (False, True):
+
+            def moved(a, turns=turns, flip=flip):
+                a = jnp.rot90(a, turns, axes=(1, 2))
+                return jnp.flip(a, axis=2) if flip else a
+
+            np.testing.assert_allclose(
+                scan(moved(x), state, f32)[0], moved(y), rtol=1e-5, atol=1e-5
+            )
 
 
 def test_a_gated_scans_matrix_products_ask_for_full_float32():
