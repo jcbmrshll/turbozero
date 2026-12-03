@@ -4,7 +4,8 @@ A GPU thread holds one board's channel and walks the lines of the board itself, 
 unrolled: along each direction, each output square's taps are summed by Horner's scheme from
 the far end, s = w[k] x[k] + g[k] s, as the CPU network does (`cpu_net.h`'s `scan_direction`),
 so no product of gates is formed and nothing the size of (squares, taps) exists outside the
-thread. The backward pass saves only the inputs and the gate logits; its three cotangents come
+thread. Each direction reads one gate axis's gates (`Config.axes`), so splitting the gates by
+direction costs no arithmetic. The backward pass saves only the inputs and the gate logits; its three cotangents come
 from two kernels: the input's is the same scan walking each line the other way, and the gates'
 and weights' come from one more walk of the lines. The weights' sum over the batch is done
 inside the kernel, a chunk of boards at a time: the kernels take a whole batch (`gated_scan`'s
@@ -59,9 +60,11 @@ def scan_lines(steps: tuple[tuple[int, int], ...], height: int, width: int) -> L
 
 
 class Config(NamedTuple):
-    """What the kernels are compiled for, beside the arrays' shapes."""
+    """What the kernels are compiled for, beside the arrays' shapes: `axes`, each step's gate
+    axis, which of the gates' axes (see `forward`) gates the lines along it."""
 
     steps: tuple[tuple[int, int], ...]
+    axes: tuple[int, ...]
     length: int
     height: int
     width: int
@@ -89,20 +92,21 @@ def scan_body(config: Config, reverse: bool, x_ref, g_ref, w_ref, y_ref) -> None
     def x_at(s):
         return x_ref[:, s].astype(jnp.float32)
 
-    def g_at(s):
-        return g_ref[:, s][:, :, None]
+    def g_at(a, s):
+        return g_ref[:, s, a][:, :, None]
 
     def w_at(t):
         return w_ref[t][None]
 
     acc = [w_at(0) * x_at(s) for s in range(lines.squares)]
     for d, runs in enumerate(lines.steps):
+        a = config.axes[d]
         w = [w_at(tap(config, d, k)) for k in range(1, config.length + 1)]
         for line in runs:
             line = line[::-1] if reverse else line
             n = len(line)
             xs = [x_at(s) for s in line]
-            gs = [None] + [g_at(s) for s in line[1:-1]]
+            gs = [None] + [g_at(a, s) for s in line[1:-1]]
             for i in range(n - 1):
                 reach = min(config.length, n - 1 - i)
                 h = w[reach - 1] * xs[i + reach]
@@ -114,11 +118,12 @@ def scan_body(config: Config, reverse: bool, x_ref, g_ref, w_ref, y_ref) -> None
 
 
 def grad_body(config: Config, boards: int, chunks: int, refs) -> None:
-    """The gates' cotangents (summed over each gate's channels) and the weights' partial
-    cotangents of the scan, `chunks` chunks of `boards` boards in turn."""
+    """The gates' cotangents (summed over each gate's channels, each axis's its own) and the
+    weights' partial cotangents of the scan, `chunks` chunks of `boards` boards in turn."""
     x_ref, g_ref, w_ref, u_ref, gbar_ref, wbar_ref = refs
     lines = scan_lines(config.steps, config.height, config.width)
     taps = 1 + len(config.steps) * config.length
+    axis_count = g_ref.shape[2]
 
     def chunk(c, wacc):
         rows = pl.ds(c * boards, boards)
@@ -126,8 +131,8 @@ def grad_body(config: Config, boards: int, chunks: int, refs) -> None:
         def x_at(s):
             return x_ref[rows, s].astype(jnp.float32)
 
-        def g_at(s):
-            return g_ref[rows, s][:, :, None]
+        def g_at(a, s):
+            return g_ref[rows, s, a][:, :, None]
 
         def u_at(s):
             return u_ref[rows, s]
@@ -135,13 +140,15 @@ def grad_body(config: Config, boards: int, chunks: int, refs) -> None:
         wacc = list(wacc)
         for s in range(lines.squares):
             wacc[0] = wacc[0] + u_at(s) * x_at(s)
-        gacc: list[Any] = [None] * lines.squares
+        # each axis's, each square's
+        gacc: list[list[Any]] = [[None] * lines.squares for _ in range(axis_count)]
         for d, runs in enumerate(lines.steps):
+            a = config.axes[d]
             w = [w_ref[tap(config, d, k)][None] for k in range(1, config.length + 1)]
             for line in runs:
                 n = len(line)
                 xs = [x_at(s) for s in line]
-                gs = [None] + [g_at(s) for s in line[1:-1]]
+                gs = [None] + [g_at(a, s) for s in line[1:-1]]
                 us = [u_at(s) for s in line[:-1]]
                 for i in range(n - 1):
                     reach = min(config.length, n - 1 - i)
@@ -159,13 +166,17 @@ def grad_body(config: Config, boards: int, chunks: int, refs) -> None:
                         if k < reach:
                             s = line[i + k]
                             term = e * h[k + 1]
-                            gacc[s] = term if gacc[s] is None else gacc[s] + term
+                            old = gacc[a][s]
+                            gacc[a][s] = term if old is None else old + term
                             e = e * gs[i + k]
-        for s in range(lines.squares):
-            if gacc[s] is None:
-                gbar_ref[rows, s] = jnp.zeros((boards, gbar_ref.shape[2]), jnp.float32)
-            else:
-                gbar_ref[rows, s] = jnp.sum(gacc[s], axis=2)
+        for a in range(axis_count):
+            for s in range(lines.squares):
+                if gacc[a][s] is None:
+                    gbar_ref[rows, s, a] = jnp.zeros(
+                        (boards, gbar_ref.shape[3]), jnp.float32
+                    )
+                else:
+                    gbar_ref[rows, s, a] = jnp.sum(gacc[a][s], axis=2)
         return tuple(wacc)
 
     zero = jnp.zeros((boards, *w_ref.shape[1:]), jnp.float32)
@@ -190,8 +201,8 @@ def scan_call(
     weight: jax.Array,
     dtype: jnp.dtype,
 ) -> jax.Array:
-    """The scan of x (batch, squares, gates, group) by `gates` (batch, squares, gates) and
-    `weight` (taps, gates, group), or its transpose, `dtype`."""
+    """The scan of x (batch, squares, gates, group) by `gates` (batch, squares, axes, gates)
+    and `weight` (taps, gates, group), or its transpose, `dtype`."""
     batch, squares, groups, group = x.shape
     boards = board_block(batch, groups * group)
     return pl.pallas_call(
@@ -200,7 +211,7 @@ def scan_call(
         grid=(batch // boards,),
         in_specs=[
             pl.BlockSpec((boards, squares, groups, group), lambda i: (i, 0, 0, 0)),
-            pl.BlockSpec((boards, squares, groups), lambda i: (i, 0, 0)),
+            pl.BlockSpec((boards, squares, *gates.shape[2:]), lambda i: (i, 0, 0, 0)),
             pl.BlockSpec(weight.shape, lambda i: (0, 0, 0)),
         ],
         out_specs=pl.BlockSpec(
@@ -221,7 +232,8 @@ def grad_call(
     weight: jax.Array,
     ybar: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """The gates' cotangents (batch, squares, gates) and the weights' (taps, gates, group)."""
+    """The gates' cotangents (batch, squares, axes, gates) and the weights' (taps, gates,
+    group)."""
     batch, squares, groups, group = x.shape
     taps = weight.shape[0]
     boards = board_block(batch, groups * group)
@@ -243,12 +255,12 @@ def grad_call(
         grid=(blocks,),
         in_specs=[
             pl.BlockSpec((block, squares, groups, group), lambda i: (i, 0, 0, 0)),
-            pl.BlockSpec((block, squares, groups), lambda i: (i, 0, 0)),
+            pl.BlockSpec((block, squares, *gates.shape[2:]), lambda i: (i, 0, 0, 0)),
             pl.BlockSpec(weight.shape, lambda i: (0, 0, 0)),
             pl.BlockSpec((block, squares, groups, group), lambda i: (i, 0, 0, 0)),
         ],
         out_specs=(
-            pl.BlockSpec((block, squares, groups), lambda i: (i, 0, 0)),
+            pl.BlockSpec((block, squares, *gates.shape[2:]), lambda i: (i, 0, 0, 0)),
             pl.BlockSpec((1, taps, groups, group), lambda i: (i, 0, 0, 0)),
         ),
         compiler_params=plgpu.CompilerParams(
@@ -274,7 +286,8 @@ def forward(
     config: Config, x: jax.Array, logits: jax.Array, weight: jax.Array
 ) -> jax.Array:
     """The scan of a batch, float32: x (batch, squares, channels), the gates' logits (batch,
-    squares, gates), weight (channels, taps)."""
+    squares, axes, gates), weight (channels, taps): the lines along step d gated by axis
+    `config.axes[d]`'s."""
     groups = logits.shape[-1]
     y = scan_call(
         config,
@@ -309,11 +322,13 @@ def backward(
     return xbar, logits_bar, wbar
 
 
-def supported(channels: int, gates: int) -> bool:
-    """Whether the kernels take this many channels and gates: Triton's blocks are powers of
-    two."""
+def supported(channels: int, gates: int, axes: int) -> bool:
+    """Whether the kernels take this many channels, gates (an axis's) and gate axes: Triton's
+    blocks are powers of two."""
 
     def power_of_two(n: int) -> bool:
         return n > 0 and n & (n - 1) == 0
 
-    return power_of_two(gates) and power_of_two(channels // gates)
+    return (
+        power_of_two(gates) and power_of_two(channels // gates) and power_of_two(axes)
+    )

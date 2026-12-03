@@ -195,6 +195,8 @@ def extract(network, state) -> Program:
         """A gated scan, the BatchNorm after it of `scale`, its directions in the C++'s order."""
         if sorted(dw.steps) != sorted(SCAN_DIRECTIONS):
             raise TypeError(f"no native gated scan along {dw.steps}")
+        if dw.axis_gates != 1:
+            raise TypeError("no native gated scan with gates split by direction")
         n = dw.length
         w = f32(dw.weight)
         order = [dw.steps.index(d) for d in SCAN_DIRECTIONS]
