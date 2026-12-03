@@ -16,6 +16,8 @@ from core.networks.azresnet import (
     PreActConvNeXt,
     ResidualBlock,
     batch_norm,
+    board_orbits,
+    board_pool,
     conv,
     conv_norm,
     conv_norms,
@@ -1100,3 +1102,260 @@ def test_parity_bias_lets_a_small_network_learn_board_parity():
 
     assert test_mse(True) < 0.05
     assert test_mse(False) > 0.7
+
+
+# a ConvNeXt trunk on an 8x8 board with every block's global pooling, FiLM and the orbit bias
+FILM_ORBIT = {
+    "num_blocks": 2,
+    "num_channels": 8,
+    "block": "convnext",
+    "expand": 2,
+    "dw_kernel": 3,
+    "pool_every": 1,
+    "pool_channels": 2,
+    "heads": "pooled",
+    "head_channels": 4,
+    "layout": "pre",
+    "parity": True,
+    "pool_film": True,
+    "orbit_bias": True,
+}
+
+
+def make_board_net(**options):
+    config = AZResnetConfig(policy_head_out_size=65, **{**FILM_ORBIT, **options})
+    return eqx.nn.make_with_state(AZResnet)(
+        config, (8, 8, 2), key=jax.random.PRNGKey(0)
+    )
+
+
+def board_symmetries():
+    """The 8 symmetries of a square board, each a map of arrays whose last two axes are it."""
+
+    def symmetry(turns, transpose):
+        def image(a):
+            a = jnp.swapaxes(a, -2, -1) if transpose else a
+            return jnp.rot90(a, turns, axes=(-2, -1))
+
+        return image
+
+    return [symmetry(k, t) for t in (False, True) for k in range(4)]
+
+
+def symmetrized(a: jax.Array) -> jax.Array:
+    """The mean of `a`'s images under the board's symmetries, over its last two axes."""
+    return jnp.mean(jnp.stack([image(a) for image in board_symmetries()]), axis=0)
+
+
+def symmetric_net(net: AZResnet, seed: int = 0) -> AZResnet:
+    """`net` with every parameter random, nothing starting at zero, and its 3x3 kernels (the
+    stem's, the depthwise filters') symmetric: a network that commutes with the board's
+    symmetries, as far as its pooling and per-square layers do."""
+    params, static = eqx.partition(net, eqx.is_inexact_array)
+    leaves, tree = jax.tree.flatten(params)
+    keys = jax.random.split(jax.random.PRNGKey(seed), len(leaves))
+    leaves = [0.5 * jax.random.normal(k, x.shape) for k, x in zip(keys, leaves)]
+    net = eqx.combine(jax.tree.unflatten(tree, leaves), static)
+    net = eqx.tree_at(
+        lambda n: n.stem_conv.weight, net, symmetrized(net.stem_conv.weight)
+    )
+    weights = []
+    for block in net.blocks:
+        assert isinstance(block, PreActConvNeXt) and isinstance(block.dw, Depthwise)
+        kernel = symmetrized(block.dw.dense()[:, 0])
+        weights.append(
+            jnp.stack([kernel[:, dy + 1, dx + 1] for dy, dx in block.dw.taps], 1)
+        )
+    return eqx.tree_at(lambda n: [b.dw.weight for b in n.blocks], net, weights)
+
+
+def film_layers(net: AZResnet) -> list[eqx.nn.Linear]:
+    """Each block's FiLM scales' linear map (see `AZResnetConfig.pool_film`)."""
+    layers = []
+    for block in net.blocks:
+        assert isinstance(block, PreActConvNeXt) and block.pool_gamma is not None
+        layers.append(block.pool_gamma)
+    return layers
+
+
+def test_orbits_of_the_board_are_its_symmetries_classes():
+    orbit = board_orbits(8, 8)
+    assert orbit.max() + 1 == 10
+    for image in board_symmetries():
+        np.testing.assert_array_equal(np.asarray(image(jnp.asarray(orbit))), orbit)
+    # every square of an orbit is the image of every other under some symmetry
+    squares = np.indices((8, 8)).reshape(2, -1).T
+    for i, j in squares:
+        marked = jnp.zeros((8, 8)).at[i, j].set(1)
+        reached = sum(image(marked) for image in board_symmetries()) > 0
+        np.testing.assert_array_equal(np.asarray(reached), orbit == orbit[i, j])
+    # an X-square and a centre square, both clear of the stem's padding, apart
+    assert orbit[1, 1] != orbit[3, 3]
+    assert [int(board_orbits(n, n).max()) + 1 for n in (3, 4, 5, 6, 7)] == [
+        3,
+        3,
+        6,
+        6,
+        10,
+    ]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"orbit_bias": False},
+        {"pool_film": False},
+        {"pool_film": False, "orbit_bias": False},
+    ],
+)
+def test_a_symmetric_net_commutes_with_the_board_symmetries(options):
+    # with symmetric 3x3 kernels, every other layer is per square or pooled over the board, so
+    # the policy over the squares moves with the board and the value and pass don't: FiLM and the
+    # orbit bias, with random weights, keep it so
+    net, state = make_board_net(**options)
+    net = symmetric_net(net)
+    x = np.random.default_rng(0).random((4, 8, 8, 2)) < 0.4
+
+    @eqx.filter_jit
+    def outputs(net, x):
+        return apply_nn(net, state, x)[0]
+
+    policy, value = outputs(net, jnp.asarray(x))
+    for image in board_symmetries():
+        moved = jnp.moveaxis(image(jnp.moveaxis(jnp.asarray(x), -1, 0)), 0, -1)
+        moved_policy, moved_value = outputs(net, moved)
+        squares = policy[:, :64].reshape(-1, 8, 8)
+        np.testing.assert_allclose(
+            moved_policy[:, :64].reshape(-1, 8, 8), image(squares), atol=1e-4
+        )
+        np.testing.assert_allclose(moved_policy[:, 64], policy[:, 64], atol=1e-4)
+        np.testing.assert_allclose(moved_value, value, atol=1e-5)
+
+
+def test_the_symmetry_check_sees_film_and_the_orbit_bias_and_an_untied_bias():
+    # the check above has teeth: random FiLM and orbit weights change the outputs, and a bias
+    # per square instead of per orbit breaks the symmetry
+    net, state = make_board_net()
+    net = symmetric_net(net)
+    x = jnp.asarray(np.random.default_rng(0).random((4, 8, 8, 2)) < 0.4)
+    policy, _ = apply_nn(net, state, x)[0]
+    for where in (
+        lambda n: n.orbit_bias,
+        lambda n: [b.pool_gamma.weight for b in n.blocks],
+    ):
+        zeroed_net = eqx.tree_at(where, net, replace_fn=jnp.zeros_like)
+        other, _ = apply_nn(zeroed_net, state, x)[0]
+        assert float(jnp.abs(other - policy).max()) > 1e-2
+
+    untied = jnp.asarray(np.random.default_rng(1).normal(size=(64 * 8,)), jnp.float32)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            "core.networks.azresnet.board_orbits",
+            lambda h, w: np.arange(h * w).reshape(h, w),
+        )
+        broken = eqx.tree_at(lambda n: n.orbit_bias, net, untied)
+        policy, _ = apply_nn(broken, state, x)[0]
+        turned, _ = apply_nn(broken, state, jnp.rot90(x, 1, axes=(1, 2)))[0]
+    squares = policy[:, :64].reshape(-1, 8, 8)
+    assert (
+        float(
+            jnp.abs(
+                turned[:, :64].reshape(-1, 8, 8) - jnp.rot90(squares, 1, axes=(1, 2))
+            ).max()
+        )
+        > 1e-2
+    )
+
+
+@pytest.mark.parametrize("options", [{"pool_film": True}, {"orbit_bias": True}])
+def test_film_and_the_orbit_bias_start_as_the_network_without_them(options):
+    # the same key, the same parameters otherwise: the FiLM scales start at exactly 1 and the
+    # orbit bias at 0, so the outputs, and training's first step, are the same
+    without, state = make_board_net(pool_film=False, orbit_bias=False)
+    net, _ = make_board_net(**{"pool_film": False, "orbit_bias": False, **options})
+    x = jnp.asarray(np.random.default_rng(0).random((4, 8, 8, 2)) < 0.4)
+    for a, b in zip(
+        apply_nn(net, state, x)[0], apply_nn(without, state, x)[0], strict=True
+    ):
+        np.testing.assert_array_equal(a, b)
+    assert without.orbit_bias is None
+    assert all(
+        isinstance(b, PreActConvNeXt) and b.pool_gamma is None for b in without.blocks
+    )
+    if options.get("pool_film"):
+        assert all(not g.weight.any() and g.bias is None for g in film_layers(net))
+    else:
+        assert net.orbit_bias is not None
+        assert net.orbit_bias.shape == (10 * 8,) and not net.orbit_bias.any()
+
+
+def loss_of(net, state, x):
+    (policy, value), _ = apply_nn(net, state, x)
+    return jnp.mean(jax.nn.log_softmax(policy)[:, 27]) + jnp.mean(value**2 + value)
+
+
+def test_the_film_scales_and_the_orbit_bias_have_gradients():
+    net, state = make_board_net()
+    # the project norm's scale starts at zero, which holds back every gradient inside the
+    # blocks for the first step; past it, the zero FiLM weights have one (tanh'(0) = 1)
+    net = eqx.tree_at(
+        lambda n: [b.project_norm.weight for b in n.blocks],
+        net,
+        replace_fn=jnp.ones_like,
+    )
+    x = jnp.asarray(np.random.default_rng(0).random((8, 8, 8, 2)) < 0.4)
+    grads = eqx.filter_grad(loss_of)(net, state, x)
+    for block in grads.blocks:
+        assert float(jnp.abs(block.pool_gamma.weight).max()) > 1e-4
+    orbit = grads.orbit_bias.reshape(10, 8)
+    assert float(jnp.abs(orbit).max()) > 1e-4
+    # centered over the board: moving every orbit's bias alike is a direction of no change
+    np.testing.assert_allclose(orbit.sum(axis=0), 0, atol=1e-6)
+
+
+def test_film_folds_into_the_expand_convolution_in_inference():
+    # per board, (1 + tanh(gamma)) scales the expand convolution with its BatchNorm folded in,
+    # and its offset, and the pooling bias adds to that offset: one affine map per board
+    net, state = make_board_net()
+    net = symmetric_net(net, seed=3)
+    x = jnp.asarray(np.random.default_rng(0).random((8, 8, 8, 2)) < 0.4)
+    _, state = apply_nn(net, state, x)
+    assert state is not None
+    net = eqx.nn.inference_mode(net)
+    block = net.blocks[1]
+    assert isinstance(block, PreActConvNeXt) and isinstance(block.dw, Depthwise)
+    gamma, linear = block.pool_gamma, block.pool_linear
+    expand_norm, project_norm = block.expand_norm, block.project_norm
+    assert gamma is not None and linear is not None
+    assert isinstance(expand_norm, eqx.nn.BatchNorm) and project_norm is not None
+    f32 = jnp.dtype("float32")
+    trunk = jnp.asarray(np.random.default_rng(1).normal(size=(8, 8, 8)), jnp.float32)
+
+    y, _ = norm_act(block.norm, block.dw(trunk, f32), state, f32, relu=False)
+    pooled = board_pool(y[-block.pool_channels :])
+    gain = 1 + jnp.tanh(gamma(pooled))
+    scale, offset = inference_affine(expand_norm, state)
+    weight = block.expand.weight[:, :, 0, 0] * (scale * gain)[:, None]
+    bias = offset * gain + linear(pooled)
+    h = jax.nn.relu(jnp.einsum("oc,chw->ohw", weight, y) + bias.reshape(-1, 1, 1))
+    out, _ = conv_norm(block.project, project_norm, h, state, f32)
+
+    np.testing.assert_allclose(block(trunk, state, f32)[0], trunk + out, atol=1e-5)
+
+
+def test_film_needs_a_convnext_trunk_with_pooling():
+    with pytest.raises(ValueError, match="pool_film"):
+        make_board_net(pool_every=0)
+    with pytest.raises(ValueError, match="pool_film"):
+        make_board_net(
+            block="basic", expand_norm=None, project_norm=None, stem_norm=None
+        )
+
+
+def test_the_orbit_bias_needs_a_square_board():
+    config = AZResnetConfig(
+        policy_head_out_size=10, **{**FILM_ORBIT, "heads": "alphazero"}
+    )
+    with pytest.raises(ValueError, match="square"):
+        eqx.nn.make_with_state(AZResnet)(config, (3, 4, 2), key=jax.random.PRNGKey(0))

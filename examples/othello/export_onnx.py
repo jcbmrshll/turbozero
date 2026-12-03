@@ -338,6 +338,8 @@ class Graph:
                 f"no export of ConvNeXt blocks with a {type(block.dw).__name__}: only with a "
                 "depthwise filter or a gated scan"
             )
+        if block.pool_gamma is not None:
+            raise TypeError("no export of FiLM pooling (pool_film) yet")
         scale = bias = None
         if isinstance(block.norm, eqx.nn.BatchNorm):
             scale, offset = inference_affine(block.norm, state)
@@ -397,6 +399,8 @@ def to_onnx(network: AZResnet, state: eqx.nn.State) -> onnx.ModelProto:
     if it has any)."""
     if not isinstance(network.heads, PooledHeads):
         raise TypeError("only pooled heads export")
+    if network.orbit_bias is not None:
+        raise TypeError("no export of the orbit stem bias (orbit_bias) yet")
     graph = Graph()
     x = "input"
     if network.stem_norm is None:

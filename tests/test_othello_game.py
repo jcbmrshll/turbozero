@@ -344,3 +344,47 @@ def test_position_groups_split_by_empties_and_side_to_move():
     assert members(31) == {"midgame", "white"}
     assert members(40) == {"late", "black"}
     assert members(44) == {"endgame", "black"}
+
+
+BENCH_FILM_ORBIT = (
+    "resnet:2x32,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,"
+    "expand=2,scan=rays,parity=true,pool_film=true,orbit_bias=true"
+)
+
+
+def test_the_bench_net_with_film_and_the_orbit_bias_trains():
+    # the rapid bench's scan 2x32 with them both: the FiLM weights, at zero, and the orbit bias
+    # move in a few AdamW steps, and only the FiLM weights are decayed
+    network, state = make_network(BENCH_FILM_ORBIT)
+    assert isinstance(network, AZResnet) and network.orbit_bias is not None
+    params, static = eqx.partition(network, eqx.is_inexact_array)
+    optimizer = make_optimizer(1e-3)
+    opt_state = optimizer.init(params)
+    obs = jnp.asarray(np.random.default_rng(0).random((16, 8, 8, 2)) < 0.4)
+    target = jax.nn.one_hot(jnp.arange(16) % 65, 65)
+
+    @jax.jit
+    def step(params, state, opt_state):
+        def loss(params):
+            (policy, value), state_ = jax.vmap(
+                lambda o: eqx.combine(params, static)(o, state),
+                axis_name="batch",
+                out_axes=(0, None),
+            )(obs)
+            ce = -jnp.mean(jnp.sum(target * jax.nn.log_softmax(policy), -1))
+            return ce + jnp.mean((value - 0.5) ** 2), state_
+
+        (value, state), grads = jax.value_and_grad(loss, has_aux=True)(params)
+        updates, opt_state = optimizer.update(grads, opt_state, params)
+        return eqx.apply_updates(params, updates), state, opt_state, value
+
+    losses = []
+    for _ in range(5):
+        params, state, opt_state, value = step(params, state, opt_state)
+        losses.append(float(value))
+    assert all(np.isfinite(losses)) and losses[-1] < losses[0]
+    for block in params.blocks:
+        gamma = block.pool_gamma.weight
+        assert gamma.shape == (64, 16) and float(jnp.abs(gamma).max()) > 1e-4
+    assert float(jnp.abs(params.orbit_bias).max()) > 1e-4
+    assert params.orbit_bias.ndim == 1
