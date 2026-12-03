@@ -39,6 +39,31 @@
       ]
     },
     {
+      "title": "Value by margin",
+      "rows": [
+        [
+          {
+            "type": "view",
+            "module": "value_by_margin.js",
+            "props": {
+              "stream": "value_by_margin"
+            }
+          }
+        ],
+        [
+          {
+            "type": "chart",
+            "title": "Headline",
+            "metrics": [
+              "engine_value_mse",
+              "engine_top1"
+            ],
+            "split": true
+          }
+        ]
+      ]
+    },
+    {
       "title": "Health",
       "rows": [
         [
