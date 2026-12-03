@@ -12,6 +12,7 @@ import numpy as np
 import optax
 from gated_scan import DIRECTIONS, scan_mixer
 from othello_env import Othello
+from ray_gated_attn import rgsa_mixer
 
 from core.evaluators.alphazero import AlphaZero
 from core.evaluators.mcts.action_selection import FPU, LOSS_FPU, PUCTSelector
@@ -228,11 +229,17 @@ def network_options(net: str) -> tuple[str, dict]:
     """`net` without its Othello settings, and those settings as configuration options: the
     depthwise filters' taps by name, dw_taps=rays (see DW_TAPS), and the gated scan along the rays
     in their place, scan=rays, with its scan_length=STEPS (7) and scan_gates=CHANNELS (8) (see
-    `gated_scan.GatedScan`)."""
-    kept, options, scan = [], {}, {}
+    `gated_scan.GatedScan`). Ray-gated attention, rgsa_blocks=all or rgsa_blocks=I (block I,
+    from 0) or START:STOP, takes those blocks' filters' or scans' place, with rgsa_heads=HEADS (4)
+    (see `ray_gated_attn.RayGatedAttention`)."""
+    kept, options, scan, rgsa = [], {}, {}, {}
     for setting in net.split(","):
         name, _, value = setting.partition("=")
-        if name == "dw_taps":
+        if name == "rgsa_blocks":
+            rgsa["blocks"] = slice(None) if value == "all" else block_slice(value)
+        elif name == "rgsa_heads":
+            rgsa["heads"] = int(value)
+        elif name == "dw_taps":
             if value not in DW_TAPS:
                 raise ValueError(
                     f"dw_taps is one of {', '.join(DW_TAPS)}, not {value!r}"
@@ -250,7 +257,24 @@ def network_options(net: str) -> tuple[str, dict]:
         if "steps" not in scan:
             raise ValueError("scan_length and scan_gates are scan=rays's options")
         options["mixer"] = scan_mixer(**scan)
+    if rgsa:
+        if "blocks" not in rgsa:
+            raise ValueError("rgsa_heads is rgsa_blocks's option")
+        depth = int(net.partition(":")[2].split(",")[0].split("x")[0])
+        chosen = set(range(depth)[rgsa["blocks"]])
+        attention = rgsa_mixer(rgsa.get("heads", 4))
+        options["mixer"] = tuple(
+            attention if i in chosen else options.get("mixer") for i in range(depth)
+        )
     return ",".join(kept), options
+
+
+def block_slice(text: str) -> slice:
+    """A spec's blocks: one, "I", or a slice of them, "START:STOP[:STEP]" as Python's."""
+    if ":" not in text:
+        i = int(text)
+        return slice(i, i + 1 or None)
+    return slice(*(int(part) if part else None for part in text.split(":")))
 
 
 def make_network(

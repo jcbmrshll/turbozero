@@ -53,8 +53,9 @@ class AZResnetConfig:
             filtered (see `Depthwise`): a sparse filter of long reach, e.g. along chosen lines.
             Not settable in a spec: an application names its own sets and passes them in
         mixer: the ConvNeXt blocks' step between squares instead of a depthwise filter: makes one,
-            as mixer(channels, key=, make_norm=, stats=) (see `Mixer`). Not settable in a spec:
-            an application passes its own in
+            as mixer(channels, key=, make_norm=, stats=) (see `Mixer`); or a tuple of them, one a
+            block, None for a block that keeps its depthwise filter. Not settable in a spec: an
+            application passes its own in
         pool_every: every `pool_every`-th basic block (counting those inside bottleneck blocks) has
             KataGo's global pooling bias: `pool_channels` of its first convolution's channels are
             pooled over the board (mean and max), and a linear map of them biases the others, which
@@ -128,7 +129,9 @@ class AZResnetConfig:
     project_norm: bool | None = None
     dw_kernel: int = 7
     dw_taps: tuple[tuple[int, int], ...] | None = None
-    mixer: Callable[..., "Mixer"] | None = None
+    mixer: Callable[..., "Mixer"] | tuple[Callable[..., "Mixer"] | None, ...] | None = (
+        None
+    )
     pool_every: int = 0
     pool_channels: int = 32
     heads: Literal["alphazero", "pooled"] = "alphazero"
@@ -1146,6 +1149,15 @@ class AZResnet(eqx.Module):
             if not pre:
                 raise ValueError('block="convnext" needs layout="pre"')
             taps = config.dw_taps or square_taps(config.dw_kernel)
+            mixers = (
+                config.mixer
+                if isinstance(config.mixer, tuple)
+                else (config.mixer,) * config.num_blocks
+            )
+            if len(mixers) != config.num_blocks:
+                raise ValueError(
+                    f"{len(mixers)} mixers for {config.num_blocks} blocks: one a block"
+                )
             self.blocks = [
                 PreActConvNeXt(
                     channels,
@@ -1158,16 +1170,16 @@ class AZResnet(eqx.Module):
                     expand_norm=expand_norm,
                     project_norm=project_norm,
                     mixer=None
-                    if config.mixer is None
-                    else config.mixer(
+                    if mixer is None
+                    else mixer(
                         channels,
                         key=jax.random.fold_in(k, 2),
                         make_norm=make_norm,
                         stats=block_stats,
                     ),
                 )
-                for pool, k, block_stats in zip(
-                    pool_channels, block_keys, stats[:-1], strict=True
+                for mixer, pool, k, block_stats in zip(
+                    mixers, pool_channels, block_keys, stats[:-1], strict=True
                 )
             ]
         elif config.block == "basic":

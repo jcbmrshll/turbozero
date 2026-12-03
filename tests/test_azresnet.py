@@ -980,6 +980,17 @@ def test_the_mixer_takes_the_depthwise_filters_place():
         assert isinstance(block, PreActConvNeXt) and isinstance(block.dw, NormedFilter)
 
 
+def test_a_tuple_of_mixers_gives_each_block_its_own():
+    net, state = make_variant("mixed convnext", mixer=(None, NormedFilter))
+    kinds = [type(b.dw) if isinstance(b, PreActConvNeXt) else None for b in net.blocks]
+    assert kinds == [Depthwise, NormedFilter]
+    obs = observations(np.random.default_rng(0), 3)
+    (policy, _), _ = jax.vmap(lambda o: net(o, state), axis_name=BATCH_AXIS)(obs)
+    assert policy.shape == (3, 10)
+    with pytest.raises(ValueError, match="one a block"):
+        make_variant("mixed convnext", mixer=(NormedFilter,))
+
+
 def test_the_mixer_belongs_to_convnext_blocks():
     with pytest.raises(ValueError, match="convnext"):
         make_variant("global pooling", mixer=NormedFilter)
