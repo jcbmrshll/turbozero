@@ -799,6 +799,12 @@ positions with 20 empty squares or fewer. They leave out positions whose moves t
 play, and are reported for all of them and in halves (`opening`, 36-51 empty squares; `midgame`,
 21-35).
 
+The network sees each position in one of the board's 8 symmetries, chosen by a hash of its
+discs, so the same position always gets the same one, and each symmetry gets about an eighth of
+the set. The set's XOT openings are stored in one orientation (f5 is always the first move), so
+as stored the bottom-right half of the board would always hold the earlier moves, and f5 would
+never be a move to find. The file keeps the positions as stored.
+
 Scoring takes a forward pass over the positions, about 20 ms for 5000 on the GPU.
 `--engine-set PATH` scores on another set, and `--validate-every N` sets the cadence (0
 for never). Without a set at the default path, `~/.cache/turbozero/othello/engine-sets/nr26-evals-29k.npz`,

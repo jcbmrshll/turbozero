@@ -138,6 +138,18 @@ def make_position_groups() -> dict:
     }
 
 
+def symmetry_actions(quarter_turns: int, transpose: bool) -> np.ndarray:
+    """(65,) the action each action of a symmetry's image comes from: under an optional
+    transpose, then `quarter_turns` quarter turns, image[..., a] = original[..., result[a]]
+    for a 65-action array, and for a board's 64 squares too. Pass maps to itself."""
+    # idxs[r, c] is the square that ends up at (r, c)
+    idxs = np.arange(64).reshape(8, 8)
+    if transpose:
+        idxs = idxs.T
+    idxs = np.rot90(idxs, quarter_turns, axes=(0, 1))
+    return np.append(idxs.flatten(), PASS)
+
+
 def make_symmetry_transform_fn(quarter_turns: int, transpose: bool):
     """A DataTransformFn that maps a training sample through one of the board's symmetries
     (an optional transpose, then `quarter_turns` quarter turns). Othello's rules don't
@@ -145,12 +157,7 @@ def make_symmetry_transform_fn(quarter_turns: int, transpose: bool):
     sample it takes from the replay buffer. The policy mask and weights are mapped to match
     the observation's board planes: only the first 64 actions are board squares, the 65th
     (pass) stays where it is."""
-    # idxs[r, c] is the square that ends up at (r, c)
-    idxs = np.arange(64).reshape(8, 8)
-    if transpose:
-        idxs = idxs.T
-    idxs = np.rot90(idxs, quarter_turns, axes=(0, 1))
-    action_ids = np.append(idxs.flatten(), PASS)
+    action_ids = symmetry_actions(quarter_turns, transpose)
 
     def transform_fn(experience: BaseExperience) -> BaseExperience:
         obs = experience.observation_nn
