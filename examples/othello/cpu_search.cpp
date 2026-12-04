@@ -2635,7 +2635,18 @@ int net_set_scan(net::Net* n, int block, int length, int gates, const float* w, 
 }
 
 // The policy's last 1x1 convolution, `square_w` (head_channels).
-void net_set_heads(net::Net* n, const float* square_w) { n->square_w.assign(square_w, square_w + n->head_channels); }
+void net_set_heads(net::Net* n, const float* square_w) {
+    n->square_w.assign(square_w, square_w + n->head_channels);
+    net::prepare_fast(*n);
+}
+
+// Optional calibrated per-channel trunk absmax, `x_absmax` (rows, channels), where rows == blocks + 1.
+int net_set_x_absmax(net::Net* n, int rows, const float* x_absmax) {
+    if (rows != (int)n->blocks.size() + 1 || n->channels <= 0) return -1;
+    n->x_absmax.assign(x_absmax, x_absmax + (size_t)rows * n->channels);
+    net::prepare_fast(*n);
+    return 0;
+}
 
 // What of the network is too big for the native forward's buffers, or null if none is (`net::too_big`).
 const char* net_check(const net::Net* n) { return net::too_big(*n); }
