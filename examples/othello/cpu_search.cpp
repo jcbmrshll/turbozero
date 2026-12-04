@@ -2536,14 +2536,23 @@ int net_set_stem(net::Net* n, int cout, const int16_t* q, const float* scale, co
     net::stem_table(c, q);
     c.scale.assign(scale, scale + cout);
     c.bias.assign(bias, bias + cout);
-    net::update_stem_parity(*n);
+    net::update_stem_bias(*n);
     return 0;
 }
 
 // Per-channel stem bias scaled by disc-count parity (-1 even, +1 odd), (channels).
 void net_set_parity_bias(net::Net* n, const float* bias) {
     n->parity_bias.assign(bias, bias + n->channels);
-    net::update_stem_parity(*n);
+    net::update_stem_bias(*n);
+}
+
+// The stem's bias by each square's orbit under the board's symmetries (`net::ORBIT`), (orbits,
+// channels), added after the parity's; not under a normalization of the stem.
+int net_set_orbit_bias(net::Net* n, int orbits, const float* bias) {
+    if (orbits != net::ORBITS || n->stem_norm.type != net::NORM_NONE) return -1;
+    n->orbit_bias.assign(bias, bias + (size_t)orbits * n->channels);
+    net::update_stem_bias(*n);
+    return 0;
 }
 
 // A normalization (see `net::Norm`): "stem", "final", a block's "norm1" or "norm2", or the heads'
@@ -2567,15 +2576,16 @@ int net_set_norm(net::Net* n, const char* where, int block, int type, int channe
         norm->c.assign(c, c + channels);
     }
     norm->eps = eps;
-    if (name == "stem") net::update_stem_parity(*n);
+    if (name == "stem") net::update_stem_bias(*n);
     return 0;
 }
 
-// A linear layer, `w` (out, in): a block's "pool", or the heads' "pool", "pass", "value_hidden" or
-// "value_out".
+// A linear layer, `w` (out, in): a block's "pool" or "pool_gamma" (FiLM), or the heads' "pool", "pass",
+// "value_hidden" or "value_out".
 int net_set_linear(net::Net* n, const char* where, int block, int in, int out, const float* w, const float* b) {
     std::string name(where);
     net::Linear* l = block >= 0 && name == "pool" ? &n->blocks.at(block).pool
+                     : block >= 0 && name == "pool_gamma" ? &n->blocks.at(block).pool_gamma
                      : name == "pool"             ? &n->pool_linear
                      : name == "pass"             ? &n->pass_linear
                      : name == "value_hidden"     ? &n->value_hidden

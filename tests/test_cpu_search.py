@@ -1500,6 +1500,120 @@ def test_parity_bias_matches_across_jax_onnx_float_and_native(spec, tmp_path):
     assert np.abs(flip_logits - got_logits).mean() > 1e-2
 
 
+COMBO_2X32 = (
+    "resnet:2x32,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,"
+    "scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true"
+)
+# the stem's orbit bias, FiLM pooling and the pooled value features' norm, each alone on a
+# gated-scan net (its first block's gates folded from the discs), then all of them with parity
+# (the rapid bench's 2x32), and the post layout's orbit bias, as DEFAULT_NET's, smaller
+STACK_SPECS = [
+    "resnet:2x32,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,scan=rays,value_pool_norm=true",
+    "resnet:2x32,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,scan=rays,orbit_bias=true",
+    "resnet:2x32,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,scan=rays,pool_film=true",
+    COMBO_2X32,
+    "resnet:2x32,pool_every=1,heads=pooled,pool_channels=8,head_channels=16,parity=true,orbit_bias=true,value_pool_norm=true",
+]
+
+
+def stack_network(spec: str):
+    """`random_network(spec)` with its value's last layer scaled down, so that the values are off
+    tanh's saturation, where any two would agree."""
+    import equinox as eqx
+
+    model, state = random_network(spec)
+    weight = model.heads.value_linear.weight
+    return eqx.tree_at(
+        lambda m: m.heads.value_linear.weight, model, 0.02 * weight
+    ), state
+
+
+@pytest.mark.parametrize("spec", STACK_SPECS + ["DEFAULT_NET"])
+def test_the_new_stem_film_and_value_options_match_across_jax_onnx_and_float(spec):
+    import cpu_net
+    from cpu_search import ort_eval, ort_session
+    from export_onnx import to_onnx
+    from game import DEFAULT_NET
+
+    from core.networks.azresnet import board_orbits
+    from core.networks.utils import apply_nn
+
+    assert np.array_equal(cpu_net.BOARD_ORBITS, board_orbits(8, 8).reshape(-1))
+    model, state = stack_network(DEFAULT_NET if spec == "DEFAULT_NET" else spec)
+    x = (np.random.default_rng(0).random((16, 2, 8, 8)) < 0.3).astype(np.float32)
+    (logits, values), _ = apply_nn(model, state, jnp.moveaxis(x, 1, -1))
+    logits, values = np.asarray(logits), np.asarray(values).reshape(-1)
+    assert np.abs(values).max() < 0.9
+    ort = ort_eval(ort_session(to_onnx(model, state).SerializeToString(), 1))(x)
+    program = cpu_net.extract(model, state)
+    for got_logits, got_values in (ort, cpu_net.float_forward(program, x)):
+        # relative to the logits' scale (6x128's reach 30)
+        tolerance = 1e-5 * max(1.0, float(np.abs(logits).max()))
+        np.testing.assert_allclose(got_logits, logits, atol=tolerance)
+        np.testing.assert_allclose(got_values, values, atol=1e-5)
+
+
+@pytest.mark.parametrize("level", ["v4", "v3-vnni", "v3", "arm-i8mm", "arm-dotprod"])
+@pytest.mark.parametrize("spec", STACK_SPECS)
+def test_the_native_network_computes_the_new_stem_film_and_value_options(
+    spec, level, tmp_path, monkeypatch
+):
+    import cpu_net
+
+    lib = library(level, monkeypatch)
+    rng = np.random.default_rng(0)
+    x = (rng.random((48, 2, 8, 8)) < 0.3).astype(np.float32)
+    odd = np.count_nonzero(x, axis=(1, 2, 3)) & 1
+    assert odd.any() and not odd.all()
+    program, quantized = cpu_net.quantize(cpu_net.extract(*stack_network(spec)), x)
+    cpu_net.save(tmp_path / "net.npz", program, quantized)
+    loaded, loaded_q = cpu_net.load(tmp_path / "net.npz")
+    for name in ("parity_bias", "orbit_bias"):
+        want, got = getattr(program, name), getattr(loaded, name)
+        assert (want is None) == (got is None)
+        assert want is None or np.array_equal(want, got)
+    for b, got in zip(program.blocks, loaded.blocks, strict=True):
+        assert isinstance(b, cpu_net.ConvNeXtBlock) == isinstance(
+            got, cpu_net.ConvNeXtBlock
+        )
+        if isinstance(b, cpu_net.ConvNeXtBlock):
+            assert isinstance(got, cpu_net.ConvNeXtBlock)
+            assert (b.pool_gamma is None) == (got.pool_gamma is None)
+            if b.pool_gamma is not None:
+                assert got.pool_gamma is not None
+                assert np.array_equal(b.pool_gamma.w, got.pool_gamma.w)
+    want_logits, want_values = cpu_net.int8_forward(loaded, loaded_q, x)
+    native = cpu_net.NativeNet(loaded, loaded_q, lib)
+    logits, values = native.forward(x, threads=2)
+    for parity in (0, 1):  # even boards and odd ones, each their own folded constants
+        on = odd == parity
+        np.testing.assert_allclose(logits[on], want_logits[on], atol=2e-2)
+        np.testing.assert_allclose(values[on], want_values[on], atol=1e-3)
+        assert np.abs(logits[on] - want_logits[on]).mean() < 1e-3
+    # each option takes effect natively, as int8_forward has it: the orbit bias negated, and the
+    # FiLM scales 50 times as far from 1 (with the original's quantization)
+    changed = []
+    if loaded.orbit_bias is not None:
+        changed.append(
+            cpu_net.dataclasses.replace(loaded, orbit_bias=-loaded.orbit_bias)
+        )
+    if any(getattr(b, "pool_gamma", None) is not None for b in loaded.blocks):
+        blocks = []
+        for b in loaded.blocks:
+            if isinstance(b, cpu_net.ConvNeXtBlock) and b.pool_gamma is not None:
+                gamma = cpu_net.Linear(50 * b.pool_gamma.w, b.pool_gamma.b)
+                b = cpu_net.dataclasses.replace(b, pool_gamma=gamma)
+            blocks.append(b)
+        changed.append(cpu_net.dataclasses.replace(loaded, blocks=blocks))
+    for other in changed:
+        other_logits, _ = cpu_net.NativeNet(other, loaded_q, lib).forward(x)
+        want_other, _ = cpu_net.int8_forward(other, loaded_q, x)
+        moved = np.abs(other_logits - logits).mean()
+        np.testing.assert_allclose(other_logits, want_other, atol=2e-2)
+        assert 100 * np.abs(other_logits - want_other).mean() < moved
+        assert moved > 1e-3
+
+
 @pytest.mark.parametrize(
     "level", ["v4", "v3-vnni", "v3", "v3-7bit", "arm-i8mm", "arm-dotprod"]
 )
@@ -1578,13 +1692,16 @@ def test_a_network_too_big_for_the_native_buffers_is_refused():
         cpu_net.NativeNet(*cpu_net.quantize(program, x))
 
 
-def test_an_engine_of_the_native_network_searches_as_a_batch_of_one():
+# and the engine's positions from bitboards (`net::forward_bits`) as `forward`'s floats, with the
+# stem's parity and orbit biases folded into the first block's gates
+@pytest.mark.parametrize("spec", [NATIVE_SPECS[1], COMBO_2X32])
+def test_an_engine_of_the_native_network_searches_as_a_batch_of_one(spec):
     import cpu_net
     from cpu_search import Engine, Search
 
     if not native_supported():
         pytest.skip("needs AVX2 or NEON's dot product")
-    program = cpu_net.extract(*random_network(NATIVE_SPECS[1]))
+    program = cpu_net.extract(*random_network(spec))
     x = (np.random.default_rng(0).random((48, 2, 8, 8)) < 0.3).astype(np.float32)
     network = cpu_net.NativeNet(*cpu_net.quantize(program, x))
     reference, native = Search(), Search()
