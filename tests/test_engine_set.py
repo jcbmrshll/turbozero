@@ -124,9 +124,11 @@ def test_filtered_positions_are_those_the_network_decides_in_halves():
     filtered = s.scored_positions(filtered=True)
 
     assert filtered.scores.dtype == np.float32
-    np.testing.assert_array_equal(filtered.observations, s.obs[[0, 1, 3]])
-    np.testing.assert_array_equal(filtered.scores, s.scores[[0, 1, 3]])
-    np.testing.assert_array_equal(filtered.legal, s.legal[[0, 1, 3]])
+    # each in its symmetry, as every position is
+    seen = s.symmetrized()
+    np.testing.assert_array_equal(filtered.observations, seen.obs[[0, 1, 3]])
+    np.testing.assert_array_equal(filtered.scores, seen.scores[[0, 1, 3]])
+    np.testing.assert_array_equal(filtered.legal, seen.legal[[0, 1, 3]])
     np.testing.assert_array_equal(filtered.clusters, s.game[[0, 1, 3]])
     assert {k: v.tolist() for k, v in filtered.groups.items()} == {
         "opening": [True, False, False],
@@ -138,6 +140,189 @@ def test_filtered_positions_are_those_the_network_decides_in_halves():
         "opening",
         "midgame",
     ]
+
+
+def real_set(seed: int = 0, games: int = 6) -> EngineSet:
+    """A set of the positions of random games, each legal move scored at random, with a position
+    whose only move is a pass."""
+    rng = random.Random(seed)
+    positions = [
+        p
+        for _ in range(games)
+        for p in label_positions.game_positions(random_game(rng))
+    ]
+    # neither player has a move: a1 against c3
+    stuck = np.zeros((8, 8, 2), bool)
+    stuck[0, 0, 0] = stuck[2, 2, 1] = True
+    positions.append((stuck, legal_mask([engine_set.PASS])))
+    obs = np.stack([o for o, _ in positions])
+    legal = np.stack([m for _, m in positions])
+    n = len(obs)
+    scores = np.where(
+        legal, np.random.default_rng(seed).integers(-64, 65, (n, 65)), ILLEGAL
+    )
+    empties = (64 - obs.sum(axis=(1, 2, 3))).astype(np.int8)
+    return EngineSet(
+        obs=obs,
+        legal=legal,
+        scores=scores.astype(np.int16),
+        depth=empties,
+        exact=np.ones(n, bool),
+        labeller=np.zeros(n, np.int8),
+        labeller_names=["random"],
+        source=np.zeros(n, np.int8),
+        source_names=["random"],
+        source_descriptions=["random games"],
+        game=np.arange(n, dtype=np.int64) // 61,
+        empties=empties,
+    )
+
+
+def board_legal(obs: np.ndarray) -> np.ndarray:
+    """(65,) the legal actions of an (8, 8, 2) observation by the rules: a pass when there's no
+    move."""
+    bits = 1 << np.arange(64, dtype=object)
+    me, opp = (int((obs[..., i].reshape(64) * bits).sum()) for i in (0, 1))
+    moves = Board.at(me, opp, "b").legal()
+    return legal_mask(moves or [engine_set.PASS])
+
+
+@pytest.mark.parametrize("index", range(8))
+def test_each_symmetry_keeps_positions_legal_with_their_scores(monkeypatch, index):
+    s = real_set()
+    for o, m in zip(s.obs, s.legal, strict=True):
+        np.testing.assert_array_equal(board_legal(o), m)
+    monkeypatch.setattr(
+        engine_set, "symmetry_indices", lambda obs: np.full(len(obs), index)
+    )
+
+    seen = s.symmetrized()
+    positions = s.scored_positions()
+
+    np.testing.assert_array_equal(positions.observations, seen.obs)
+    np.testing.assert_array_equal(positions.legal, seen.legal)
+    np.testing.assert_array_equal(positions.scores, seen.scores)
+    if index:
+        assert (seen.obs != s.obs).any()
+    for o, m in zip(seen.obs, seen.legal, strict=True):
+        np.testing.assert_array_equal(board_legal(o), m)
+    np.testing.assert_array_equal(seen.scores != ILLEGAL, seen.legal)
+    # pass stays pass, with its score
+    np.testing.assert_array_equal(
+        seen.legal[:, engine_set.PASS], s.legal[:, engine_set.PASS]
+    )
+    np.testing.assert_array_equal(
+        seen.scores[:, engine_set.PASS], s.scores[:, engine_set.PASS]
+    )
+    # the same position, so the same discs, empty squares and scores, moved with their squares
+    np.testing.assert_array_equal(seen.obs.sum(axis=(1, 2)), s.obs.sum(axis=(1, 2)))
+    np.testing.assert_array_equal(64 - seen.obs.sum(axis=(1, 2, 3)), s.empties)
+    np.testing.assert_array_equal(
+        np.sort(seen.scores, axis=1), np.sort(s.scores, axis=1)
+    )
+    best = np.sort(np.where(s.legal, s.scores, -1000), axis=1)
+    seen_best = np.sort(np.where(seen.legal, seen.scores, -1000), axis=1)
+    np.testing.assert_array_equal(seen_best[:, -1], best[:, -1])
+    np.testing.assert_array_equal(seen_best[:, -2], best[:, -2])
+    for field in ("depth", "exact", "labeller", "source", "game", "empties"):
+        np.testing.assert_array_equal(getattr(seen, field), getattr(s, field))
+    # a square's disc and its action's score land on the same square
+    actions = engine_set.SYMMETRY_ACTIONS[index]
+    flat, seen_flat = s.obs.reshape(len(s), 64, 2), seen.obs.reshape(len(s), 64, 2)
+    np.testing.assert_array_equal(seen_flat, flat[:, actions[:64]])
+    np.testing.assert_array_equal(seen.scores, s.scores[:, actions])
+
+
+def test_symmetries_are_trainings():
+    import jax.numpy as jnp
+    from game import make_symmetry_transform_fn
+
+    from core.memory.replay_memory import BaseExperience
+
+    s = real_set(games=2)
+    for index, (turns, transpose) in enumerate(engine_set.SYMMETRIES):
+        image = make_symmetry_transform_fn(turns, transpose)(
+            BaseExperience(
+                reward=jnp.zeros((len(s), 2)),
+                policy_weights=jnp.asarray(s.scores, jnp.float32),
+                policy_mask=jnp.asarray(s.legal),
+                observation_nn=jnp.asarray(s.obs),
+                cur_player_id=jnp.zeros(len(s), jnp.int32),
+                search_value=jnp.zeros(len(s)),
+            )
+        )
+        actions = engine_set.SYMMETRY_ACTIONS[index]
+        np.testing.assert_array_equal(
+            image.observation_nn.reshape(len(s), 64, 2),
+            s.obs.reshape(len(s), 64, 2)[:, actions[:64]],
+        )
+        np.testing.assert_array_equal(image.policy_mask, s.legal[:, actions])
+        np.testing.assert_array_equal(image.policy_weights, s.scores[:, actions])
+    assert engine_set.SYMMETRIES[0] == (0, False)
+    assert len({tuple(a) for a in engine_set.SYMMETRY_ACTIONS}) == 8
+
+
+def test_a_position_keeps_its_symmetry_wherever_it_is():
+    s = real_set()
+    indices = engine_set.symmetry_indices(s.obs)
+    order = np.random.default_rng(1).permutation(len(s))
+    keep = np.random.default_rng(2).random(len(s)) < 0.3
+
+    np.testing.assert_array_equal(
+        engine_set.symmetry_indices(s.obs[order]), indices[order]
+    )
+    np.testing.assert_array_equal(
+        engine_set.symmetry_indices(s.obs[keep]), indices[keep]
+    )
+    np.testing.assert_array_equal(
+        s.subset(keep).symmetrized().obs, s.symmetrized().obs[keep]
+    )
+    filtered = s.scored_positions(filtered=True)
+    in_phase = s.scored_positions(symmetrize=False, filtered=True)
+    np.testing.assert_array_equal(
+        engine_set.symmetry_indices(in_phase.observations),
+        indices[np.isin(s.empties, range(21, 52))],
+    )
+    np.testing.assert_array_equal(
+        filtered.observations,
+        s.symmetrized().obs[(s.empties >= 21) & (s.empties <= 51)],
+    )
+    # a hash of the discs, the same on every machine: the start position's is pinned
+    start = label_positions.game_positions([19])[0][0][None]
+    assert engine_set.symmetry_indices(start).tolist() == [START_SYMMETRY]
+
+
+# the standard start position's symmetry (blake2b of its packed discs)
+START_SYMMETRY = 2
+
+
+def test_symmetries_come_about_equally_often():
+    rng = np.random.default_rng(0)
+    obs = np.stack([board_obs(int(n), rng) for n in rng.integers(8, 60, 8000)])
+
+    counts = np.bincount(engine_set.symmetry_indices(obs), minlength=8)
+
+    # 1000 each, give or take about 30
+    assert counts.min() > 880 and counts.max() < 1120
+
+
+def test_scoring_leaves_the_set_as_stored(tmp_path):
+    s = real_set(games=2)
+    stored = {k: v.copy() for k, v in s.__dict__.items() if isinstance(v, np.ndarray)}
+
+    s.scored_positions()
+    unchanged = s.scored_positions(symmetrize=False)
+    s.save(tmp_path / "set.npz")
+    EngineSet.load(tmp_path / "set.npz").save(tmp_path / "again.npz")
+
+    for k, v in stored.items():
+        np.testing.assert_array_equal(getattr(s, k), v)
+    np.testing.assert_array_equal(unchanged.observations, s.obs)
+    np.testing.assert_array_equal(unchanged.legal, s.legal)
+    with np.load(tmp_path / "set.npz") as a, np.load(tmp_path / "again.npz") as b:
+        assert set(a.files) == set(b.files)
+        for k in a.files:
+            np.testing.assert_array_equal(a[k], b[k])
 
 
 @pytest.mark.parametrize(

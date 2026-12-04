@@ -5,6 +5,11 @@ trains, with `core.training.validation.ScoredPositionsValidator`). Networks are 
 position, by game phase (`PHASES`), and score_engine_set.py also on the positions they decide,
 between the XOT opening and the exact solver, as filtered_* (`FILTERED_PHASES`).
 
+Networks see each position in one of the board's 8 symmetries (`symmetry_indices`), chosen by
+hashing its discs. The sets' positions come from XOT openings stored in one orientation (f5 is
+always the first move): as stored, f5 would never be a move to find, and the bottom-right half of
+the board would always hold the earlier moves. The file keeps the positions as stored.
+
 A set is an .npz of numpy arrays:
 - obs: (N, 16) uint8, each position's (8, 8, 2) observation (as the network takes it: the
   player to move's discs, then the opponent's), bit-packed (np.packbits)
@@ -22,13 +27,14 @@ A set is an .npz of numpy arrays:
 - empties: (N,) int8, empty squares
 """
 
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from engines import CACHE_DIR
-from game import PASS
+from game import PASS, symmetry_actions
 
 from core.training.validation import ScoredPositions
 
@@ -45,6 +51,11 @@ PHASES = {"opening": (40, 51), "midgame": (25, 39), "endgame": (1, 24)}
 # XOT opening's to the exact solver's (which plays and labels positions with 20 empty squares or
 # fewer), in halves; the filtered metrics are over these positions only
 FILTERED_PHASES = {"opening": (36, 51), "midgame": (21, 35)}
+# the board's 8 symmetries as (quarter turns, transpose), as game.make_symmetry_transform_fn
+# takes them, by index: the identity first
+SYMMETRIES = [(turns, transpose) for transpose in (False, True) for turns in range(4)]
+# (8, 65): the action each symmetry's image takes from (see game.symmetry_actions)
+SYMMETRY_ACTIONS = np.stack([symmetry_actions(*s) for s in SYMMETRIES])
 
 
 @dataclass(frozen=True)
@@ -161,12 +172,31 @@ class EngineSet:
             groups[name] = (self.empties >= lo) & (self.empties <= hi)
         return groups
 
+    def symmetrized(self) -> "EngineSet":
+        """The set with each position mapped through its symmetry of `symmetry_indices`: its
+        discs, legal actions and scores together."""
+        actions = SYMMETRY_ACTIONS[symmetry_indices(self.obs)]
+        obs = np.take_along_axis(
+            self.obs.reshape(len(self), 64, 2), actions[:, :64, None], axis=1
+        )
+        return EngineSet(
+            **{
+                **self.__dict__,
+                "obs": obs.reshape(self.obs.shape),
+                "legal": np.take_along_axis(self.legal, actions, axis=1),
+                "scores": np.take_along_axis(self.scores, actions, axis=1),
+            }
+        )
+
     def scored_positions(
-        self, by_source: bool = False, filtered: bool = False
+        self, by_source: bool = False, filtered: bool = False, symmetrize: bool = True
     ) -> ScoredPositions:
         """The positions and scores to measure networks on, with the groups of `groups`, clustered
         by game: every position, by `PHASES`; with `filtered`, only those of a phase of
-        `FILTERED_PHASES`."""
+        `FILTERED_PHASES`. With `symmetrize`, each in its symmetry (see `symmetrized`), else as
+        stored."""
+        if symmetrize:
+            return self.symmetrized().scored_positions(by_source, filtered, False)
         phases = FILTERED_PHASES if filtered else PHASES
         groups = self.groups(by_source, phases)
         keep = (
@@ -200,6 +230,27 @@ class EngineSet:
                 )
             },
         }
+
+
+def symmetry_indices(obs: np.ndarray) -> np.ndarray:
+    """Each position's symmetry, an index of `SYMMETRIES`, from a hash of its discs: the same
+    position always gets the same one, wherever it is in a set or subset, and the 8 come about
+    equally often.
+
+    Args:
+        obs: (N, 8, 8, 2) bool
+
+    Returns:
+        np.ndarray: (N,) int, 0 to 7
+    """
+    packed = np.packbits(np.asarray(obs, bool).reshape(len(obs), -1), axis=1)
+    return np.array(
+        [
+            hashlib.blake2b(row.tobytes(), digest_size=1).digest()[0] % 8
+            for row in packed
+        ],
+        dtype=np.int64,
+    )
 
 
 def selectable(obs: np.ndarray, legal: np.ndarray) -> np.ndarray:

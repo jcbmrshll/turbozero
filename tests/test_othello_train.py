@@ -405,6 +405,17 @@ def test_the_headroom_probe_searches_the_engine_set_as_self_play_does(
     # positions keep their phases, as the engine validator's, and their games
     assert headroom.group_names == engine.group_names
     assert headroom.num_clusters == 3
+    # each in its symmetry, as the engine validator sees it, searched from that board
+    seen = (
+        tiny_set(np.random.default_rng(0))
+        .scored_positions()
+        .subset(np.array([0, 2, 3]))
+    )
+    np.testing.assert_array_equal(headroom.observations[:3], seen.observations)
+    np.testing.assert_array_equal(headroom.legal[:3], seen.legal)
+    np.testing.assert_array_equal(headroom.scores[:3], seen.scores)
+    np.testing.assert_array_equal(headroom.states.observation, headroom.observations)
+    np.testing.assert_array_equal(headroom.states.legal_action_mask, headroom.legal)
 
 
 def headroom_probe(monkeypatch, tmp_path, *flags):
