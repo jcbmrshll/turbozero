@@ -6,8 +6,9 @@ The graph is written by hand from the network's layers: its input is a float32 b
 channels-first observations, (batch, 2, 8, 8), its outputs the policy logits, (batch, 65), and the
 value, (batch, 1). BatchNorm, and the norm-free networks' fixed scales, are folded into the
 convolutions, as in the network's inference mode (see `core.networks.azresnet.conv_norm`); the other
-normalizations (LayerNorm, GroupNorm, RMSNorm) follow them. ConvNeXt blocks export with a
-depthwise filter or a gated scan, without their other options.
+normalizations (LayerNorm, GroupNorm, RMSNorm) follow them, but the pooled value features'
+BatchNorm (`value_pool_norm`) folds into the hidden layer after it. ConvNeXt blocks export with a
+depthwise filter or a gated scan, and FiLM pooling (`pool_film`), without their other options.
 """
 
 import argparse
@@ -163,10 +164,13 @@ class Graph:
             raise TypeError(f"no normalization before a convolution: {norm!r}")
         return self.relu(self.group_norm(norm, x))
 
-    def linear(self, layer: eqx.nn.Linear, x: str) -> str:
-        inputs = [x, self.weight(np.asarray(layer.weight, np.float32))]
-        if layer.bias is not None:
-            inputs.append(self.weight(np.asarray(layer.bias, np.float32)))
+    def linear(self, layer: eqx.nn.Linear, x: str, weight=None, bias=None) -> str:
+        """`layer`, with `weight` and `bias` if given in place of its own."""
+        weight = layer.weight if weight is None else weight
+        bias = layer.bias if bias is None else bias
+        inputs = [x, self.weight(np.asarray(weight, np.float32))]
+        if bias is not None:
+            inputs.append(self.weight(np.asarray(bias, np.float32)))
         return self.node("Gemm", *inputs, transB=1)
 
     def board_pool(self, x: str) -> str:
@@ -338,8 +342,6 @@ class Graph:
                 f"no export of ConvNeXt blocks with a {type(block.dw).__name__}: only with a "
                 "depthwise filter or a gated scan"
             )
-        if block.pool_gamma is not None:
-            raise TypeError("no export of FiLM pooling (pool_film) yet")
         scale = bias = None
         if isinstance(block.norm, eqx.nn.BatchNorm):
             scale, offset = inference_affine(block.norm, state)
@@ -368,6 +370,11 @@ class Graph:
             pooled = self.board_pool(
                 self.slice_channels(y, channels - block.pool_channels, channels)
             )
+            if block.pool_gamma is not None:
+                # FiLM: h * (1 + tanh(pool_gamma(pooled)))
+                gamma = self.node("Tanh", self.linear(block.pool_gamma, pooled))
+                film = self.add(gamma, self.weight(np.array(1, np.float32), "one"))
+                h = self.node("Mul", h, self.board_bias(film))
             h = self.add(h, self.board_bias(self.linear(block.pool_linear, pooled)))
         h = self.relu(h)
         if block.project_norm is None:
@@ -389,7 +396,20 @@ class Graph:
         )
         value = self.conv_norm(heads.value_conv, heads.value_norm, state, x)
         value = self.board_pool(self.relu(value))
-        value = self.relu(self.linear(heads.value_hidden, value))
+        weight = bias = None
+        if heads.value_pool_norm is not None:
+            # an affine map of the pooled features, folded into the hidden layer
+            if not isinstance(heads.value_pool_norm, eqx.nn.BatchNorm):
+                raise TypeError(
+                    f"no export of value_pool_norm's {heads.value_pool_norm!r}"
+                )
+            scale, offset = inference_affine(heads.value_pool_norm, state)
+            w = np.asarray(heads.value_hidden.weight, np.float64)
+            weight = w * np.asarray(scale, np.float64)[None, :]
+            bias = np.asarray(heads.value_hidden.bias, np.float64) + w @ np.asarray(
+                offset, np.float64
+            )
+        value = self.relu(self.linear(heads.value_hidden, value, weight, bias))
         value = self.node("Tanh", self.linear(heads.value_linear, value))
         return policy, value
 
@@ -399,10 +419,6 @@ def to_onnx(network: AZResnet, state: eqx.nn.State) -> onnx.ModelProto:
     if it has any)."""
     if not isinstance(network.heads, PooledHeads):
         raise TypeError("only pooled heads export")
-    if network.heads.value_pool_norm is not None:
-        raise TypeError("no export of the pooled-feature norm (value_pool_norm) yet")
-    if network.orbit_bias is not None:
-        raise TypeError("no export of the orbit stem bias (orbit_bias) yet")
     graph = Graph()
     x = "input"
     if network.stem_norm is None:
@@ -411,6 +427,9 @@ def to_onnx(network: AZResnet, state: eqx.nn.State) -> onnx.ModelProto:
         x = graph.conv_norm(network.stem_conv, network.stem_norm, state, x)
     if network.parity_bias is not None:
         x = graph.parity_bias(x, "input", network.parity_bias)
+    if network.orbit_bias is not None:
+        orbit = np.asarray(network.orbit_map(SIDE, SIDE), np.float32)
+        x = graph.add(x, graph.weight(orbit[None], "orbit_bias"))
     if network.stem_norm is not None and network.final_norm is None:
         # the pre-activation trunk starts from the normalized stem as it is
         x = graph.relu(x)

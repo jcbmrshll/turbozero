@@ -84,10 +84,11 @@ class Scan:
 
 @dataclass
 class ConvNeXtBlock:
-    """ConvNeXt's block (see `core.networks.azresnet.PreActConvNeXt`): x + project(relu(expand(y) +
-    pool)), y = dw(x) + dw_bias, a depthwise filter of the trunk with its BatchNorm folded in;
-    `pool` biases the hidden channels from the last `pool_channels` of y. BatchNorms after expand
-    and project fold into them. The depthwise filter stays in float."""
+    """ConvNeXt's block (see `core.networks.azresnet.PreActConvNeXt`): x + project(relu(expand(y) *
+    film + pool)), y = dw(x) + dw_bias, a depthwise filter of the trunk with its BatchNorm folded
+    in; `pool` biases the hidden channels from the last `pool_channels` of y, and with
+    `pool_gamma` they're scaled first, film = 1 + tanh(pool_gamma(pooled)). BatchNorms after
+    expand and project fold into them. The depthwise filter stays in float."""
 
     taps: np.ndarray  # (taps, 2): each tap's (dy, dx), in order of dy, then dx
     dw: np.ndarray  # (channels, taps)
@@ -97,6 +98,9 @@ class ConvNeXtBlock:
     pool_channels: int = 0
     pool: Linear | None = None
     scan: Scan | None = None  # in place of the taps
+    # FiLM (`pool_film`): the pooled channels scale the hidden ones too, before `pool`'s bias,
+    # by 1 + tanh(pool_gamma(pooled))
+    pool_gamma: Linear | None = None
 
 
 @dataclass
@@ -126,15 +130,37 @@ class Program:
     inputs: dict[str, tuple[float, int]] = field(default_factory=dict)
     # learned per-channel stem bias scaled by disc-count parity (-1 even, +1 odd)
     parity_bias: np.ndarray | None = None
+    # (orbits, channels): the stem's bias of each square's orbit under the board's symmetries
+    # (`BOARD_ORBITS`), each channel's mean over the board taken out already (see
+    # `AZResnet.orbit_map`); added after the parity's
+    orbit_bias: np.ndarray | None = None
 
 
 def f32(x) -> np.ndarray:
     return np.asarray(x, np.float32)
 
 
+def board_orbits() -> np.ndarray:
+    """(64), each square's orbit under the board's 8 symmetries, as
+    `core.networks.azresnet.board_orbits(8, 8)` numbers them (here without JAX): its unordered
+    pair of distances to the nearest edge across rows and across columns, in order of the
+    smaller, then the larger, 0 to 9 (`cpu_net.h`'s `ORBIT`)."""
+    rows, cols = np.indices((8, 8))
+    a, b = np.minimum(rows, 7 - rows), np.minimum(cols, 7 - cols)
+    _, orbit = np.unique(np.minimum(a, b) * 8 + np.maximum(a, b), return_inverse=True)
+    return orbit.reshape(-1)
+
+
+BOARD_ORBITS = board_orbits()
+
+
 def extract(network, state) -> Program:
-    """The layers of `network`, an `AZResnet` of basic blocks and pooled heads in inference mode, with
-    its `state` (BatchNorm's)."""
+    """Extracts the layers of `network`, an `AZResnet` of basic or ConvNeXt blocks and pooled heads
+    in inference mode, with its `state` (BatchNorm's). The pooled value features' BatchNorm
+    (`value_pool_norm`) folds into the value's hidden layer; the orbit bias is kept by orbit,
+    centred as the network adds it, for the C++ to fold into the stem's bias and the first
+    block's disc gates; FiLM's scales are computed once a board and fold into the expand's scale
+    and bias there."""
     import equinox as eqx
     from gated_scan import GatedScan
 
@@ -208,8 +234,7 @@ def extract(network, state) -> Program:
         )
 
     def convnext(block, pool: Linear | None) -> ConvNeXtBlock:
-        if block.pool_gamma is not None:
-            raise TypeError("no native FiLM pooling (pool_film) yet")
+        film = linear(block.pool_gamma) if block.pool_gamma is not None else None
         gated = isinstance(block.dw, GatedScan)
         if not (gated or isinstance(block.dw, Depthwise)):
             raise TypeError(
@@ -228,6 +253,7 @@ def extract(network, state) -> Program:
                 pool_channels=block.pool_channels,
                 pool=pool,
                 scan=scan(block.dw, scale),
+                pool_gamma=film,
             )
         order = sorted(range(len(block.dw.taps)), key=lambda t: block.dw.taps[t])
         return ConvNeXtBlock(
@@ -238,10 +264,22 @@ def extract(network, state) -> Program:
             project=folded(block.project, block.project_norm),
             pool_channels=block.pool_channels,
             pool=pool,
+            pool_gamma=film,
         )
 
+    orbit_bias = None
     if network.orbit_bias is not None:
-        raise TypeError("no native orbit stem bias (orbit_bias) yet")
+        if network.final_norm is None and not isinstance(
+            network.stem_norm, eqx.nn.BatchNorm | FixedScale
+        ):
+            # the bias would come after the stem's per-square normalization
+            raise TypeError(
+                f"no native orbit_bias after the stem's {network.stem_norm!r}"
+            )
+        # each orbit's column of the network's own map, centred as it adds it
+        board = f32(network.orbit_map(8, 8)).reshape(-1, 64).T
+        orbits = int(BOARD_ORBITS.max()) + 1
+        orbit_bias = board[[int(np.argmax(BOARD_ORBITS == o)) for o in range(orbits)]]
     pre = network.final_norm is not None
     if pre:
         # the pre-activation trunk starts from the stem as it is, or normalized (folded in)
@@ -274,8 +312,17 @@ def extract(network, state) -> Program:
     heads = network.heads
     if not isinstance(heads, PooledHeads):
         raise TypeError("only pooled heads are native")
+    value_hidden = linear(heads.value_hidden)
     if heads.value_pool_norm is not None:
-        raise TypeError("no native pooled-feature norm (value_pool_norm) yet")
+        # an affine map of the pooled features, folded into the hidden layer after it
+        if not isinstance(heads.value_pool_norm, eqx.nn.BatchNorm):
+            raise unsupported(heads.value_pool_norm)
+        scale, offset = inference_affine(heads.value_pool_norm, state)
+        w = value_hidden.w.astype(np.float64)
+        value_hidden = Linear(
+            f32(w * np.asarray(scale, np.float64)[None, :]),
+            f32(value_hidden.b + w @ np.asarray(offset, np.float64)),
+        )
     parts = [
         conv_norm(heads.policy_conv, heads.policy_norm),
         conv_norm(heads.policy_pool_conv, heads.policy_pool_norm),
@@ -298,12 +345,13 @@ def extract(network, state) -> Program:
         value_norm=parts[2][1],
         pool_linear=linear(heads.policy_pool_linear),
         pass_linear=linear(heads.pass_linear),
-        value_hidden=linear(heads.value_hidden),
+        value_hidden=value_hidden,
         value_out=linear(heads.value_linear),
         square_w=f32(heads.policy_square_conv.weight).reshape(-1),
         parity_bias=f32(network.parity_bias)
         if network.parity_bias is not None
         else None,
+        orbit_bias=orbit_bias,
     )
 
 
@@ -408,6 +456,8 @@ def forward(
     if p.parity_bias is not None:
         odd = (np.count_nonzero(observations, axis=(1, 2, 3)) & 1).astype(np.float32)
         x = x + (2.0 * odd - 1.0)[:, None, None, None] * p.parity_bias
+    if p.orbit_bias is not None:
+        x = x + p.orbit_bias[BOARD_ORBITS].reshape(8, 8, -1)
     if not p.pre:
         x = np.maximum(x, 0)
     for i, b in enumerate(p.blocks):
@@ -417,6 +467,9 @@ def forward(
             if b.pool_channels:
                 assert b.pool is not None
                 pooled = board_pool(y[..., -b.pool_channels :])
+                if b.pool_gamma is not None:
+                    film = 1 + np.tanh(dense(b.pool_gamma, pooled))
+                    h = h * film[:, None, None, :]
                 h = h + dense(b.pool, pooled)[:, None, None, :]
             x = x + apply(f"{i}.project", b.project, np.maximum(h, 0))
             continue
@@ -711,6 +764,8 @@ def save(path: Path, p: Program, q: dict[str, QuantizedConv]) -> None:
     }
     if p.parity_bias is not None:
         arrays["parity_bias"] = p.parity_bias
+    if p.orbit_bias is not None:
+        arrays["orbit_bias"] = p.orbit_bias
 
     def put(name, value):
         if isinstance(value, Conv):
@@ -746,7 +801,7 @@ def save(path: Path, p: Program, q: dict[str, QuantizedConv]) -> None:
                 arrays[f"b{i}.scan_w"] = b.scan.w
                 arrays[f"b{i}.scan_gate_w"] = b.scan.gate_w
                 arrays[f"b{i}.scan_gate_b"] = b.scan.gate_b
-            for part in ("expand", "project", "pool"):
+            for part in ("expand", "project", "pool", "pool_gamma"):
                 if getattr(b, part) is not None:
                     put(f"b{i}.{part}", getattr(b, part))
             continue
@@ -801,6 +856,7 @@ def load(path: Path) -> tuple[Program, dict[str, QuantizedConv]]:
                 )
                 if f"b{i}.scan_w" in a
                 else None,
+                linear(f"b{i}.pool_gamma") if f"b{i}.pool_gamma.w" in a else None,
             )
         return Block(
             conv(f"b{i}.conv1"),
@@ -829,6 +885,7 @@ def load(path: Path) -> tuple[Program, dict[str, QuantizedConv]]:
         value_out=linear("value_out"),
         square_w=a["square_w"],
         parity_bias=a.get("parity_bias", None),
+        orbit_bias=a.get("orbit_bias", None),
     )
     names = {k[2:].rsplit(".", 1)[0] for k in a.files if k.startswith("q.")}
     quantized = {
@@ -926,6 +983,10 @@ class NativeNet:
         norm("stem", 0, p.stem_norm, p.channels)
         if p.parity_bias is not None:
             lib.net_set_parity_bias(self.handle, ptr(p.parity_bias))
+        if p.orbit_bias is not None and lib.net_set_orbit_bias(
+            self.handle, len(p.orbit_bias), ptr(p.orbit_bias)
+        ):
+            raise ValueError(f"the C++ can't take the orbit bias: {p.orbit_bias.shape}")
         for i, b in enumerate(p.blocks):
             if isinstance(b, ConvNeXtBlock) and b.scan is not None:
                 sc = b.scan
@@ -956,6 +1017,8 @@ class NativeNet:
                 conv("project", i, q[f"{i}.project"])
                 if b.pool is not None:
                     linear("pool", i, b.pool)
+                if b.pool_gamma is not None:
+                    linear("pool_gamma", i, b.pool_gamma)
                 continue
             conv("conv1", i, q[f"{i}.conv1"])
             conv("conv2", i, q[f"{i}.conv2"])

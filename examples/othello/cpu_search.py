@@ -171,6 +171,7 @@ def load_library() -> ctypes.CDLL:
             ],
         ),
         "net_set_parity_bias": (None, [ctypes.c_void_p, floats]),
+        "net_set_orbit_bias": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_int, floats]),
         "net_set_norm": (
             ctypes.c_int,
             [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
