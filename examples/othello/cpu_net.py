@@ -134,6 +134,9 @@ class Program:
     # (`BOARD_ORBITS`), each channel's mean over the board taken out already (see
     # `AZResnet.orbit_map`); added after the parity's
     orbit_bias: np.ndarray | None = None
+    # optional calibrated (blocks + 1, channels) per-channel absmax of trunk x before each block
+    # and before final_norm, used by the AVX-512 int16 residual fast path
+    x_absmax: np.ndarray | None = None
 
 
 def f32(x) -> np.ndarray:
@@ -461,6 +464,7 @@ def forward(
     if not p.pre:
         x = np.maximum(x, 0)
     for i, b in enumerate(p.blocks):
+        record(f"trunk.{i}", x)
         if isinstance(b, ConvNeXtBlock):
             y = depthwise(b, x)
             h = apply(f"{i}.expand", b.expand, y)
@@ -487,6 +491,7 @@ def forward(
             y = np.maximum(y, 0)
         y = apply(f"{i}.conv2", b.conv2, y)
         x = x + y if p.pre else np.maximum(x + normalize(b.norm2, y), 0)
+    record("trunk.final", x)
     if p.pre:
         x = normalize(p.final_norm, x, relu=True)
     h = p.head_channels
@@ -742,13 +747,52 @@ def bias_corrected(
         corrected[name] = dataclasses.replace(qc, bias=f32(qc.bias - delta))
         return out - delta
 
+    x_absmax = np.zeros((len(p.blocks) + 1, p.channels), np.float32)
+    project_freq: dict[int, np.ndarray] = {}
+
     def record(name, x):
         if name == "value":
             shift[:] = x.mean(0, dtype=np.float64) - means[name]
+        elif name == "trunk.final":
+            x_absmax[-1] = np.maximum(x_absmax[-1], np.abs(x).max(axis=(0, 1, 2)))
+        elif name.startswith("trunk."):
+            idx = int(name.split(".", 1)[1])
+            x_absmax[idx] = np.maximum(x_absmax[idx], np.abs(x).max(axis=(0, 1, 2)))
+        elif name.endswith(".project"):
+            idx = int(name.split(".", 1)[0])
+            project_freq[idx] = (x > 0).sum(axis=(0, 1, 2))
 
     forward(p, positions, conv, record)
     value_out = Linear(p.value_out.w, f32(p.value_out.b - shift))
-    return dataclasses.replace(p, value_out=value_out), corrected
+    blocks = list(p.blocks)
+    for i, b in enumerate(blocks):
+        if isinstance(b, ConvNeXtBlock) and i in project_freq:
+            # Sort hidden channels by ascending activation frequency (lossless permutation)
+            # to maximize 4-channel group sparsity in the sparse project kernel.
+            order = np.argsort(project_freq[i], kind="stable")
+            blocks[i] = dataclasses.replace(
+                b,
+                expand=Conv(b.expand.w[order], b.expand.b[order]),
+                project=Conv(b.project.w[:, order], b.project.b),
+                pool=Linear(b.pool.w[order], b.pool.b[order])
+                if b.pool is not None
+                else None,
+                pool_gamma=Linear(b.pool_gamma.w[order], b.pool_gamma.b[order])
+                if b.pool_gamma is not None
+                else None,
+            )
+            qe = corrected[f"{i}.expand"]
+            corrected[f"{i}.expand"] = dataclasses.replace(
+                qe, q=qe.q[order], scale=qe.scale[order], bias=qe.bias[order]
+            )
+            qp = corrected[f"{i}.project"]
+            corrected[f"{i}.project"] = dataclasses.replace(
+                qp, q=qp.q[:, order], inverse=qp.inverse[order]
+            )
+    return (
+        dataclasses.replace(p, blocks=blocks, value_out=value_out, x_absmax=x_absmax),
+        corrected,
+    )
 
 
 def int8_forward(p: Program, q: dict[str, QuantizedConv], observations: np.ndarray):
@@ -766,6 +810,8 @@ def save(path: Path, p: Program, q: dict[str, QuantizedConv]) -> None:
         arrays["parity_bias"] = p.parity_bias
     if p.orbit_bias is not None:
         arrays["orbit_bias"] = p.orbit_bias
+    if p.x_absmax is not None:
+        arrays["x_absmax"] = p.x_absmax
 
     def put(name, value):
         if isinstance(value, Conv):
@@ -886,6 +932,7 @@ def load(path: Path) -> tuple[Program, dict[str, QuantizedConv]]:
         square_w=a["square_w"],
         parity_bias=a.get("parity_bias", None),
         orbit_bias=a.get("orbit_bias", None),
+        x_absmax=a.get("x_absmax", None),
     )
     names = {k[2:].rsplit(".", 1)[0] for k in a.files if k.startswith("q.")}
     quantized = {
@@ -1037,6 +1084,10 @@ class NativeNet:
         linear("value_out", -1, p.value_out)
         conv("head", 0, q["head"])
         lib.net_set_heads(self.handle, ptr(p.square_w))
+        if p.x_absmax is not None and lib.net_set_x_absmax(
+            self.handle, len(p.x_absmax), ptr(p.x_absmax)
+        ):
+            raise ValueError(f"the C++ can't take x_absmax: {p.x_absmax.shape}")
         if too_big := lib.net_check(self.handle):
             raise ValueError(f"too big for the native network: {too_big.decode()}")
 

@@ -1885,3 +1885,49 @@ def test_a_net_player_on_a_clock_reserves_its_tree_after_its_first_search():
     ):
         unreserved.move("b", 2.0)
         assert not unreserved.reserved
+
+
+def test_fast64_scan_calibrated_and_dynamic_fallback(tmp_path, monkeypatch):
+    import dataclasses
+
+    import cpu_net
+    from cpu_search import Engine, Search, SearchSettings
+
+    spec = (
+        "resnet:2x64,pool_every=1,heads=pooled,pool_channels=16,layout=pre,"
+        "block=convnext,expand=2,scan=rays,parity=true,pool_film=true,"
+        "orbit_bias=true,value_pool_norm=true"
+    )
+    lib = library("v4", monkeypatch)
+    rng = np.random.default_rng(7)
+    x = (rng.random((64, 2, 8, 8)) < 0.3).astype(np.float32)
+    program, quantized = cpu_net.quantize(cpu_net.extract(*random_network(spec)), x)
+    assert program.x_absmax is not None
+    assert program.x_absmax.shape == (len(program.blocks) + 1, program.channels)
+
+    # Round-trip save/load preserves x_absmax, and omitting it falls back cleanly.
+    cpu_net.save(tmp_path / "cal.npz", program, quantized)
+    loaded, loaded_q = cpu_net.load(tmp_path / "cal.npz")
+    assert loaded.x_absmax is not None
+    assert np.array_equal(loaded.x_absmax, program.x_absmax)
+
+    want_logits, want_values = cpu_net.int8_forward(loaded, loaded_q, x)
+    for variant in (loaded, dataclasses.replace(loaded, x_absmax=None)):
+        net = cpu_net.NativeNet(variant, loaded_q, lib)
+        logits1, values1 = net.forward(x, threads=1)
+        logits3, values3 = net.forward(x, threads=3)
+        assert np.array_equal(logits1, logits3) and np.array_equal(values1, values3)
+        np.testing.assert_allclose(logits1, want_logits, atol=2e-2)
+        np.testing.assert_allclose(values1, want_values, atol=2e-2)
+        assert np.abs(logits1 - want_logits).mean() < 2e-3
+
+    # End-to-end multithreaded MCTS search via Engine.native
+    net = cpu_net.NativeNet(loaded, loaded_q, lib)
+    engine = Engine.native(net, threads=2, batch=1)
+    search = Search(
+        SearchSettings(batch=1, virtual_loss="visit", random_symmetry=True, reuse=True),
+        seed=1,
+    )
+    engine.search(search, visits=40)
+    assert search.total_visits() == 40
+    assert search.best_action() in np.flatnonzero(search.legal())
