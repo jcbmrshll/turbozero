@@ -310,7 +310,7 @@ class Trainer:
 
     def search(
         self,
-        keys: jax.Array,
+        key: jax.Array,
         state: CollectionState,
         started: jax.Array,
         params: Any,
@@ -327,10 +327,10 @@ class Trainer:
         """
 
         def search_env(
-            keys: jax.Array, state: CollectionState, started: jax.Array
+            key: jax.Array, state: CollectionState, started: jax.Array
         ) -> tuple[CollectionState, jax.Array]:
             starting = state.cycles == 0
-            key = jnp.where(starting, keys[started], state.key)
+            key = jnp.where(starting, jax.random.fold_in(key, started), state.key)
             evaluate_key = jax.random.split(key)[1]
             eval_state = self.evaluator.start_search(
                 evaluate_key, state.eval_state, active=starting
@@ -359,7 +359,7 @@ class Trainer:
             )
             return state, started + starting
 
-        return jax.vmap(search_env)(keys, state, started)
+        return jax.vmap(search_env)(key, state, started)
 
     # `self` is static, hashing by identity. `state` is donated: it holds the
     # replay buffer, so self-play updates it in place rather than in a copy
@@ -386,13 +386,12 @@ class Trainer:
             return state
         play_every = self.play_every
         batch = key.shape[0]
-        keys = jax.vmap(lambda k: jax.random.split(k, num_cycles))(key)
 
         def search_and_play(
             _: jax.Array, carry: tuple[CollectionState, jax.Array]
         ) -> tuple[CollectionState, jax.Array]:
             state, started = carry
-            state, started = self.search(keys, state, started, params, play_every)
+            state, started = self.search(key, state, started, params, play_every)
             state, (done, action, ended) = jax.vmap(
                 lambda s: self.play_move(s, params)
             )(state)
@@ -426,7 +425,7 @@ class Trainer:
         )
         if num_cycles % play_every:
             state, started = self.search(
-                keys, state, started, params, num_cycles % play_every
+                key, state, started, params, num_cycles % play_every
             )
         return state
 

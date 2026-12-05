@@ -34,12 +34,12 @@ def fixed_length_input(state):
     return jnp.stack([state.step, state.current_player]).astype(jnp.float32)
 
 
-def collect_cycle(trainer: Trainer, keys, state, started, params=None):
+def collect_cycle(trainer: Trainer, key, state, started, params=None):
     """A self-play cycle in every environment, as `Trainer.collect` runs them with an
     `play_every` of 1, but moving the evaluators' states on under vmap: a search starts
     if the last move was played, runs a cycle, and the move is played if its search is
     done."""
-    state, started = trainer.search(keys, state, started, params, 1)
+    state, started = trainer.search(key, state, started, params, 1)
     state, (done, action, ended) = jax.vmap(lambda s: trainer.play_move(s, params))(
         state
     )
@@ -57,7 +57,7 @@ class Collector:
         self.trainer = trainer
         self.step = jax.jit(
             lambda key, state: collect_cycle(
-                trainer, key[:, None], state, jnp.zeros(1, dtype=jnp.int32)
+                trainer, key, state, jnp.zeros(1, dtype=jnp.int32)
             )[0]
         )
 
@@ -618,15 +618,15 @@ def test_playing_moves_leaves_an_environment_whose_search_is_not_done_as_it_is(e
     jax.tree.map(np.testing.assert_array_equal, played, state)
 
 
-def test_each_move_starting_in_a_call_takes_the_calls_next_key(env):
+def test_each_search_starting_in_a_call_folds_in_its_count(env):
     trainer, state = budget_collection(env, [1, 3], play_every=1)
     keys = jax.random.split(jax.random.PRNGKey(1), trainer.batch_size)
 
     state = trainer.collect(keys, state, None, 6)
 
-    # of the 6 cycles' keys, the first's 6th move took the 6th, and the second's 2nd the 2nd
-    np.testing.assert_array_equal(state.key[0], jax.random.split(keys[0], 6)[5])
-    np.testing.assert_array_equal(state.key[1], jax.random.split(keys[1], 6)[1])
+    # the first's 6th search took its key with 5 folded in, and the second's 2nd with 1
+    np.testing.assert_array_equal(state.key[0], jax.random.fold_in(keys[0], 5))
+    np.testing.assert_array_equal(state.key[1], jax.random.fold_in(keys[1], 1))
 
 
 def test_self_plays_compute_is_given_in_moves_or_cycles(env):
@@ -704,11 +704,10 @@ def test_self_play_move_on_only_the_trees_of_the_moves_played(env, moves_at_once
     cycles = 3 * trainer.evaluator.search_cycles()
     collected = trainer.collect(keys, jax.tree.map(jnp.copy, state), None, cycles)
 
-    cycle_keys = jax.vmap(lambda k: jax.random.split(k, cycles))(keys)
     collect = jax.jit(partial(collect_cycle, trainer))
     started = jnp.zeros(5, dtype=jnp.int32)
     for _ in range(cycles):
-        state, started = collect(cycle_keys, state, started)
+        state, started = collect(keys, state, started)
     assert 0 < int(collected.moves.sum()) and int(collected.episodes.sum()) > 0
     jax.tree.map(np.testing.assert_array_equal, collected, state)
 
