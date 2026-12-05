@@ -2648,6 +2648,15 @@ int net_set_x_absmax(net::Net* n, int rows, const float* x_absmax) {
     return 0;
 }
 
+// Optional calibrated per-channel largest partial sum of each block's gated scan, `scan_absmax`
+// (blocks, channels).
+int net_set_scan_absmax(net::Net* n, int rows, const float* scan_absmax) {
+    if (rows != (int)n->blocks.size() || n->channels <= 0) return -1;
+    n->scan_absmax.assign(scan_absmax, scan_absmax + (size_t)rows * n->channels);
+    net::prepare_fast(*n);
+    return 0;
+}
+
 // What of the network is too big for the native forward's buffers, or null if none is (`net::too_big`).
 const char* net_check(const net::Net* n) { return net::too_big(*n); }
 

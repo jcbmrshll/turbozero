@@ -1887,6 +1887,23 @@ def test_a_net_player_on_a_clock_reserves_its_tree_after_its_first_search():
         assert not unreserved.reserved
 
 
+def test_scan_partials_absmax_bounds_the_scan():
+    import cpu_net
+
+    spec = (
+        "resnet:1x16,heads=pooled,head_channels=4,layout=pre,block=convnext,scan=rays"
+    )
+    program = cpu_net.extract(*random_network(spec))
+    (block,) = program.blocks
+    assert isinstance(block, cpu_net.ConvNeXtBlock) and block.scan is not None
+    x = np.random.default_rng(3).normal(size=(8, 8, 8, 16)).astype(np.float32)
+    largest = cpu_net.scan_partials_absmax(block, x)
+    # the whole sum is one of the partial sums; none can pass every weight at the largest input
+    total = np.abs(cpu_net.gated_scan(block, x) - block.dw_bias).max(axis=(0, 1, 2))
+    assert np.all(largest >= total * (1 - 1e-5))
+    assert np.all(largest <= np.abs(block.scan.w).sum(1) * np.abs(x).max() * (1 + 1e-5))
+
+
 def test_fast64_scan_calibrated_and_dynamic_fallback(tmp_path, monkeypatch):
     import dataclasses
 
@@ -1904,15 +1921,22 @@ def test_fast64_scan_calibrated_and_dynamic_fallback(tmp_path, monkeypatch):
     program, quantized = cpu_net.quantize(cpu_net.extract(*random_network(spec)), x)
     assert program.x_absmax is not None
     assert program.x_absmax.shape == (len(program.blocks) + 1, program.channels)
+    assert program.scan_absmax is not None
+    assert program.scan_absmax.shape == (len(program.blocks), program.channels)
 
-    # Round-trip save/load preserves x_absmax, and omitting it falls back cleanly.
+    # Round-trip save/load preserves the calibration, and omitting it falls back cleanly.
     cpu_net.save(tmp_path / "cal.npz", program, quantized)
     loaded, loaded_q = cpu_net.load(tmp_path / "cal.npz")
-    assert loaded.x_absmax is not None
+    assert loaded.x_absmax is not None and loaded.scan_absmax is not None
     assert np.array_equal(loaded.x_absmax, program.x_absmax)
+    assert np.array_equal(loaded.scan_absmax, program.scan_absmax)
 
     want_logits, want_values = cpu_net.int8_forward(loaded, loaded_q, x)
-    for variant in (loaded, dataclasses.replace(loaded, x_absmax=None)):
+    for variant in (
+        loaded,
+        dataclasses.replace(loaded, scan_absmax=None),
+        dataclasses.replace(loaded, x_absmax=None, scan_absmax=None),
+    ):
         net = cpu_net.NativeNet(variant, loaded_q, lib)
         logits1, values1 = net.forward(x, threads=1)
         logits3, values3 = net.forward(x, threads=3)
