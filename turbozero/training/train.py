@@ -85,14 +85,13 @@ class Trainer:
     def __init__(
         self,
         batch_size: int,
+        collection_cycles_per_epoch: int,
         evaluator: Evaluator,
         memory_buffer: EpisodeReplayBuffer,
         max_episode_steps: int,
         env_step_fn: EnvStepFn,
         env_init_fn: EnvInitFn,
         state_to_nn_input_fn: StateToNNInputFn,
-        collection_steps_per_epoch: int | None = None,
-        collection_cycles_per_epoch: int | None = None,
         num_sampling_moves: int | None = None,
         random_move_prob: float = 0.0,
         episode_metrics_fn: Callable[[jax.Array], dict[str, jax.Array]] | None = None,
@@ -103,6 +102,10 @@ class Trainer:
         """
         Args:
             batch_size: self-play's environments
+            collection_cycles_per_epoch: self-play's compute per environment
+                each epoch, in search cycles (see `collect`), e.g. 100 full
+                searches are 100 * `evaluator.search_cycles()`. A multiple of
+                `play_every`, so that every epoch ends as moves are played
             evaluator: self-play's search
             memory_buffer: the replay buffer
             max_episode_steps: episodes still running after this many steps are
@@ -112,14 +115,6 @@ class Trainer:
             env_init_fn: key -> (env_state, metadata)
             state_to_nn_input_fn: an environment state as the network's input,
                 stored in the replay buffer
-            collection_steps_per_epoch: self-play's compute per environment
-                each epoch, in moves: as many search cycles as this many moves'
-                searches take at most. Give this or `collection_cycles_per_epoch`
-            collection_cycles_per_epoch: self-play's compute per environment
-                each epoch, in search cycles (see `collect`). A multiple of
-                `play_every` keeps every epoch's searches in step: otherwise each
-                epoch ends with a shorter chunk of cycles, whose searches the next
-                epoch's first play plays late, and with the next epoch's weights
             num_sampling_moves: (optional) play the evaluator's move for the
                 first `num_sampling_moves` moves of an episode, then the action
                 with the highest policy weight (ties broken at random). With
@@ -162,23 +157,6 @@ class Trainer:
         self.batch_size = batch_size
         self.memory_buffer = memory_buffer
         self.evaluator = evaluator
-        if (collection_steps_per_epoch is None) == (
-            collection_cycles_per_epoch is None
-        ):
-            raise ValueError(
-                "give one of collection_steps_per_epoch and collection_cycles_per_epoch"
-            )
-        if collection_cycles_per_epoch is None:
-            assert collection_steps_per_epoch is not None
-            collection_cycles_per_epoch = (
-                collection_steps_per_epoch * evaluator.search_cycles()
-            )
-        if collection_cycles_per_epoch < 0:
-            raise ValueError(
-                f"self-play's compute can't be negative, got "
-                f"{collection_cycles_per_epoch} cycles"
-            )
-        self.collection_cycles_per_epoch = collection_cycles_per_epoch
         if (
             play_every is None
             and isinstance(evaluator, MCTS)
@@ -189,6 +167,9 @@ class Trainer:
             play_every = evaluator.search_cycles()
         assert play_every >= 1
         self.play_every = play_every
+        assert collection_cycles_per_epoch >= 0
+        assert collection_cycles_per_epoch % play_every == 0
+        self.collection_cycles_per_epoch = collection_cycles_per_epoch
         assert moves_at_once >= 1
         self.moves_at_once = moves_at_once
         self.num_sampling_moves = num_sampling_moves
@@ -371,9 +352,9 @@ class Trainer:
         params: Any,
         num_cycles: int,
     ) -> CollectionState:
-        """Runs `num_cycles` cycles of self-play in every environment, with the
-        network's (parameters, network state) `params`. `state` is donated:
-        its arrays are deleted.
+        """Runs `num_cycles` cycles of self-play in every environment, a
+        multiple of `play_every`, with the network's (parameters, network
+        state) `params`. `state` is donated: its arrays are deleted.
 
         Every environment runs its search a cycle at a time (`search`), and
         every `play_every` cycles those whose searches are done play their
@@ -382,10 +363,8 @@ class Trainer:
         take a full search's cycles (`Evaluator.search_cycles`) and the default
         `play_every`, every environment plays a move per full search's cycles.
         """
-        if num_cycles == 0:
-            return state
         play_every = self.play_every
-        batch = key.shape[0]
+        assert num_cycles % play_every == 0
 
         def search_and_play(
             _: jax.Array, carry: tuple[CollectionState, jax.Array]
@@ -417,16 +396,12 @@ class Trainer:
 
         # loops within a loop rather than a lax.cond every cycle, through which
         # XLA would copy the whole state (the trees and the replay buffer)
-        state, started = jax.lax.fori_loop(
+        state, _ = jax.lax.fori_loop(
             0,
             num_cycles // play_every,
             search_and_play,
-            (state, jnp.zeros(batch, dtype=jnp.int32)),
+            (state, jnp.zeros(key.shape[0], dtype=jnp.int32)),
         )
-        if num_cycles % play_every:
-            state, started = self.search(
-                key, state, started, params, num_cycles % play_every
-            )
         return state
 
     def collection_metrics(

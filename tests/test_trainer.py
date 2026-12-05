@@ -25,8 +25,9 @@ from turbozero.memory.replay_memory import EpisodeReplayBuffer
 from turbozero.training.train import CollectionStats, Trainer
 
 # self-play cycles per epoch: of first-legal play, more than an episode of the test
-# environment's 3 moves, so that the first epoch finishes episodes
-CYCLES = 4
+# environment's 3 moves, so that the first epoch finishes episodes; whole chunks of the
+# tests' every 1 to 4 cycles between plays
+CYCLES = 12
 
 
 def fixed_length_input(state):
@@ -629,31 +630,11 @@ def test_each_search_starting_in_a_call_folds_in_its_count(env):
     np.testing.assert_array_equal(state.key[1], jax.random.fold_in(keys[1], 1))
 
 
-def test_self_plays_compute_is_given_in_moves_or_cycles(env):
-    evaluator = tiny_mcts(env, num_iterations=2)
-    # moves' compute: as many cycles as their searches take, 3 each
-    in_moves = make_trainer(
-        env,
-        evaluator=evaluator,
-        collection_cycles_per_epoch=None,
-        collection_steps_per_epoch=CYCLES,
-    )
-    assert in_moves.collection_cycles_per_epoch == CYCLES * 3
-    in_cycles = make_trainer(env, evaluator=evaluator, collection_cycles_per_epoch=7)
-    assert in_cycles.collection_cycles_per_epoch == 7
-
-
-@pytest.mark.parametrize(
-    "compute",
-    [
-        {"collection_cycles_per_epoch": None},
-        {"collection_steps_per_epoch": 12},
-        {"collection_cycles_per_epoch": -1},
-    ],
-)
-def test_self_plays_compute_is_given_once(env, compute):
-    with pytest.raises(ValueError):
-        make_trainer(env, **compute)
+@pytest.mark.parametrize("cycles", [-3, 4])
+def test_epochs_are_whole_chunks_of_cycles_between_plays(env, cycles):
+    # 3 cycles between plays: a full search's
+    with pytest.raises(AssertionError):
+        make_trainer(env, evaluator=tiny_mcts(env), collection_cycles_per_epoch=cycles)
 
 
 def uneven_search_collection(env, play_every=1, **kwargs):
