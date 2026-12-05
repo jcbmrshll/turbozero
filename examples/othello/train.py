@@ -978,6 +978,9 @@ def main():
                     **engine_set.describe(),
                 },
                 prior_temperature=PLAY_PRIOR_TEMPERATURE,
+                # the best_square and value_by_margin rows, for the run page's views
+                board=(8, 8),
+                max_margin=64,
             )
         ]
         if engine_set is not None

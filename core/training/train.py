@@ -2468,10 +2468,12 @@ class Trainer:
         group_suffixes = tuple(
             f"_{g}" for g in getattr(v, "group_names", ()) if g != "all"
         )
+        # the headline scalars: not each group's, nor a validator's rows (e.g. best_square)
         keys = [
             k
-            for k in avg_out
+            for k, value in avg_out.items()
             if not any(k.endswith(suffix) for suffix in group_suffixes)
+            and getattr(value, "shape", None) == ()
         ]
         metrics: dict[str, Any] = {}
         for k in keys:
