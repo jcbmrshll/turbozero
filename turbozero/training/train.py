@@ -185,9 +185,10 @@ class Trainer:
                 running statistics take the micro-batches' mean
             measure_fn: (optional) measures the network, e.g. by its episodes
                 against a fixed opponent: called every `measure_every` epochs,
-                from the first, with the (parameters, network state) self-play
-                played that epoch, before the epoch's training, it returns
-                metrics by name, which are logged as they're named
+                from the first, with the (parameters, network state) the epoch
+                trained, which the next epoch's self-play plays (unchanged if it
+                didn't train), it returns metrics by name, which are logged as
+                they're named
             measure_every: epochs between measurements
         """
         self.env_step_fn = env_step_fn
@@ -695,7 +696,7 @@ class Trainer:
            `train_steps_per_epoch` steps (`train_epoch`), and their metrics
            are logged
         3. every `measure_every` epochs, `measure_fn`'s metrics of the weights
-           self-play played are logged
+           the epoch trained, which the next epoch plays, are logged
         4. `epoch_seconds`, the epoch's wall time, is logged
         """
         init_key, key = jax.random.split(jax.random.PRNGKey(seed))
@@ -708,13 +709,12 @@ class Trainer:
         )
         for epoch in range(num_epochs):
             started = time.perf_counter()
-            params = (train_state.params, train_state.nn_state)
             before = CollectionStats.of(collection_state)
             collect_key, key = jax.random.split(key)
             collection_state = self.collect(
                 jax.random.split(collect_key, self.batch_size),
                 collection_state,
-                params,
+                (train_state.params, train_state.nn_state),
                 self.collection_cycles_per_epoch,
             )
             metrics = self.collection_metrics(before, collection_state)
@@ -735,6 +735,7 @@ class Trainer:
                     flush=True,
                 )
             if self.measure_fn is not None and epoch % self.measure_every == 0:
+                params = (train_state.params, train_state.nn_state)
                 self.log_metrics(self.measure_fn(params), epoch)
             self.log_metrics({"epoch_seconds": time.perf_counter() - started}, epoch)
         return collection_state, train_state

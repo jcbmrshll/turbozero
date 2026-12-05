@@ -1057,7 +1057,9 @@ def test_each_epoch_plays_trains_and_measures(env, fake_loop, capsys):
     assert len(measure.calls) == 2
 
 
-def test_self_play_and_the_measurement_use_the_networks_weights(env, fake_loop):
+def test_each_epoch_measures_the_weights_it_trained_which_the_next_plays(
+    env, fake_loop
+):
     measure = FakeMeasure()
     trainer = make_trainer(env, measure_fn=measure)
     calls = fake_loop(trainer)
@@ -1065,24 +1067,28 @@ def test_self_play_and_the_measurement_use_the_networks_weights(env, fake_loop):
     _, train_state = trainer.train_loop(seed=0, num_epochs=3)
 
     collects, trains = of_kind(calls, "collect"), of_kind(calls, "train")
-    # each epoch's measurement is of the weights its self-play played
-    for c, params in zip(collects, measure.calls, strict=True):
-        assert params is c.params
-    # each epoch plays the weights the last one trained
+    # each epoch's measurement is of the weights it trained, the last epoch's too
+    for params, t in zip(measure.calls, trains, strict=True):
+        assert params[0] is t.result.params
+    # which the next epoch's self-play plays; the first plays the initial weights
     assert leaves_equal(collects[0].params[0], initial_train_state(trainer).params)
-    for c, t in zip(collects[1:], trains, strict=False):
-        assert c.params[0] is t.result.params
+    for c, params in zip(collects[1:], measure.calls, strict=False):
+        assert c.params[0] is params[0]
     assert train_state is trains[-1].result
 
 
 def test_an_epoch_whose_buffer_cant_sample_a_batch_doesnt_train(env, fake_loop, capsys):
-    trainer = make_trainer(env)
+    measure = FakeMeasure()
+    trainer = make_trainer(env, measure_fn=measure)
     calls = fake_loop(trainer, can_train=False)
 
     _, train_state = trainer.train_loop(seed=0, num_epochs=2)
 
     assert [c.kind for c in calls] == ["collect", "collect"]
-    assert leaves_equal(train_state, initial_train_state(trainer))
+    initial = initial_train_state(trainer)
+    assert leaves_equal(train_state, initial)
+    # nothing trained: the measurements are of the initial weights
+    assert all(leaves_equal(p[0], initial.params) for p in measure.calls)
     assert "epoch 0: the replay buffer can't sample a batch yet" in (
         capsys.readouterr().out
     )
