@@ -292,6 +292,8 @@ struct Net {
     Linear pool_linear, pass_linear, value_hidden, value_out;
     std::vector<float> square_w;  // (head_channels)
     std::vector<float> x_absmax;  // optional calibrated (blocks + 1, channels) per-channel absmax of trunk x
+    // optional calibrated (blocks, channels) largest partial sum of each block's gated scan, bias left out
+    std::vector<float> scan_absmax;
 #if NET_ISA == 2
     struct FastScan64Block {
         bool has_pool = false, has_film = false;
@@ -2909,13 +2911,13 @@ NET_INLINE void scan_dir_i16(__m512i* acc, const int16_t* x_row, const int16_t* 
                 const ptrdiff_t off = y_off + (ptrdiff_t)(i + k * dx) * 64;
                 const __m512i wx = _mm512_mulhrs_epi16(wk, _mm512_load_si512(x_row + off));
                 if (k == L && k == 1) {
-                    acc[i] = _mm512_add_epi16(acc[i], wx);
+                    acc[i] = _mm512_adds_epi16(acc[i], wx);
                 } else if (k == L) {
                     s[i] = wx;
                 } else if (k > 1) {
-                    s[i] = _mm512_add_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx);
+                    s[i] = _mm512_adds_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx);
                 } else {
-                    acc[i] = _mm512_add_epi16(acc[i], _mm512_add_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx));
+                    acc[i] = _mm512_adds_epi16(acc[i], _mm512_adds_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx));
                 }
             }
         }
@@ -3816,8 +3818,16 @@ inline void prepare_fast(Net& n) {
     auto& fn = n.fast64;
     fn.blocks.resize(nblocks);
     fn.calibrated = (n.x_absmax.size() == (nblocks + 1) * 64);
+    const bool scan_calibrated = fn.calibrated && n.scan_absmax.size() == nblocks * 64;
 
     constexpr float MARGIN = 1.35f;
+    // With `scan_absmax`, each channel's scan sums count in steps up to SCAN_GAIN times finer than
+    // its weights' L1 norm (the worst case) needs, the largest calibration sum SCAN_HEADROOM below
+    // int16's limit (past it they saturate). At the L1 steps, 0.1-0.5 of the expand's uint8 step
+    // on late scan 9x64 nets, the expand's second rounding of the coarse sums shifted each channel's
+    // input by a constant of its own: value bias -0.003 to -0.008 and value MAE +4-19% over the
+    // Python reference (`int8_forward`) on two such nets
+    constexpr float SCAN_GAIN = 16.0f, SCAN_HEADROOM = 2.0f;
     std::vector<std::array<float, 64>> cal_xmax(nblocks + 1);
     if (fn.calibrated) {
         for (size_t i = 0; i <= nblocks; i++)
@@ -3895,9 +3905,19 @@ inline void prepare_fast(Net& n) {
 
         for (int s = 0; s < 64; s++) {
             const int c = fast64::p32_orig(s);
-            float l1 = 0.0f;
-            for (int t = 0; t < 57; t++) l1 += std::fabs(sw(c, t));
-            const float wsc = std::max(l1, 1e-6f) / 32767.0f;
+            float l1 = 0.0f, largest_w = 0.0f;
+            for (int t = 0; t < 57; t++) {
+                l1 += std::fabs(sw(c, t));
+                largest_w = std::max(largest_w, std::fabs(sw(c, t)));
+            }
+            float wsc = std::max(l1, 1e-6f) / 32767.0f;
+            if (scan_calibrated) {
+                // a count's value at the worst case's steps, and the share of int16 the sums reach
+                const float used = n.scan_absmax[i * 64 + c] * SCAN_HEADROOM / (fb.x_scale_orig[c] * wsc * 32768.0f * 32767.0f);
+                // no weight past 32767 steps
+                const float most = std::min(SCAN_GAIN, std::max(l1, 1e-6f) / std::max(largest_w, 1e-12f));
+                wsc /= std::clamp(used > 0.0f ? 1.0f / used : most, 1.0f, std::max(most, 1.0f));
+            }
             fb.scan_w_scale_p[s] = wsc * 32768.0f;
             fb.scan_bias_p[s] = b.dw.bias[c];
             fb.exp_inv_p[s] = b.expand.inverse[c];

@@ -184,6 +184,7 @@ def load_library() -> ctypes.CDLL:
         ),
         "net_set_heads": (None, [ctypes.c_void_p, floats]),
         "net_set_x_absmax": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_int, floats]),
+        "net_set_scan_absmax": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_int, floats]),
         "net_check": (ctypes.c_char_p, [ctypes.c_void_p]),
         "net_set_depthwise": (
             ctypes.c_int,

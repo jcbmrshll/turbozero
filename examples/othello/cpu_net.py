@@ -137,6 +137,10 @@ class Program:
     # optional calibrated (blocks + 1, channels) per-channel absmax of trunk x before each block
     # and before final_norm, used by the AVX-512 int16 residual fast path
     x_absmax: np.ndarray | None = None
+    # optional calibrated (blocks, channels) largest magnitude of any partial sum of each block's
+    # gated scan (`scan_partials_absmax`), with which that path gives the scan's int16 sums finer
+    # steps than its weights' worst case allows
+    scan_absmax: np.ndarray | None = None
 
 
 def f32(x) -> np.ndarray:
@@ -408,6 +412,37 @@ def gated_scan(b: ConvNeXtBlock, x: np.ndarray) -> np.ndarray:
             )
             through = through * shifted(gp, k * dy, k * dx)
     return f32(out)
+
+
+def scan_partials_absmax(b: ConvNeXtBlock, x: np.ndarray) -> np.ndarray:
+    """(channels) the largest magnitude of any partial sum the fast path's int16 scan holds on
+    (n, 8, 8, channels) features, its bias left out: the square's own term, each direction's sums
+    from its far end inward (`scan_dir_i16`'s order), and the running total."""
+    assert b.scan is not None
+    sc, n = b.scan, b.scan.length
+    gates = sigmoid(x @ sc.gate_w.T + sc.gate_b)
+    gates = np.repeat(gates, x.shape[-1] // gates.shape[-1], axis=-1)
+    pad = ((0, 0), (n, n), (n, n), (0, 0))
+    xp, gp = np.pad(x, pad), np.pad(gates, pad)
+
+    def shifted(a, dy, dx):
+        return a[:, n + dy : n + dy + 8, n + dx : n + dx + 8]
+
+    def most(a):
+        return np.abs(a).max(axis=(0, 1, 2))
+
+    total = sc.w[:, 0] * x
+    largest = most(total)
+    for d, (dy, dx) in enumerate(SCAN_DIRECTIONS):
+        s = np.zeros_like(x)
+        for k in range(n, 0, -1):
+            s = shifted(gp, k * dy, k * dx) * s + sc.w[:, 1 + d * n + k - 1] * shifted(
+                xp, k * dy, k * dx
+            )
+            largest = np.maximum(largest, most(s))
+        total = total + s
+        largest = np.maximum(largest, most(total))
+    return f32(largest)
 
 
 def depthwise(b: ConvNeXtBlock, x: np.ndarray) -> np.ndarray:
@@ -748,6 +783,11 @@ def bias_corrected(
         return out - delta
 
     x_absmax = np.zeros((len(p.blocks) + 1, p.channels), np.float32)
+    scan_blocks = [
+        b for b in p.blocks if isinstance(b, ConvNeXtBlock) and b.scan is not None
+    ]
+    scans = len(scan_blocks) == len(p.blocks)
+    scan_absmax = np.zeros((len(p.blocks), p.channels), np.float32)
     project_freq: dict[int, np.ndarray] = {}
 
     def record(name, x):
@@ -758,6 +798,8 @@ def bias_corrected(
         elif name.startswith("trunk."):
             idx = int(name.split(".", 1)[1])
             x_absmax[idx] = np.maximum(x_absmax[idx], np.abs(x).max(axis=(0, 1, 2)))
+            if scans:
+                scan_absmax[idx] = scan_partials_absmax(scan_blocks[idx], x)
         elif name.endswith(".project"):
             idx = int(name.split(".", 1)[0])
             project_freq[idx] = (x > 0).sum(axis=(0, 1, 2))
@@ -790,7 +832,13 @@ def bias_corrected(
                 qp, q=qp.q[:, order], inverse=qp.inverse[order]
             )
     return (
-        dataclasses.replace(p, blocks=blocks, value_out=value_out, x_absmax=x_absmax),
+        dataclasses.replace(
+            p,
+            blocks=blocks,
+            value_out=value_out,
+            x_absmax=x_absmax,
+            scan_absmax=scan_absmax if scans else None,
+        ),
         corrected,
     )
 
@@ -812,6 +860,8 @@ def save(path: Path, p: Program, q: dict[str, QuantizedConv]) -> None:
         arrays["orbit_bias"] = p.orbit_bias
     if p.x_absmax is not None:
         arrays["x_absmax"] = p.x_absmax
+    if p.scan_absmax is not None:
+        arrays["scan_absmax"] = p.scan_absmax
 
     def put(name, value):
         if isinstance(value, Conv):
@@ -933,6 +983,7 @@ def load(path: Path) -> tuple[Program, dict[str, QuantizedConv]]:
         parity_bias=a.get("parity_bias", None),
         orbit_bias=a.get("orbit_bias", None),
         x_absmax=a.get("x_absmax", None),
+        scan_absmax=a.get("scan_absmax", None),
     )
     names = {k[2:].rsplit(".", 1)[0] for k in a.files if k.startswith("q.")}
     quantized = {
@@ -1088,6 +1139,10 @@ class NativeNet:
             self.handle, len(p.x_absmax), ptr(p.x_absmax)
         ):
             raise ValueError(f"the C++ can't take x_absmax: {p.x_absmax.shape}")
+        if p.scan_absmax is not None and lib.net_set_scan_absmax(
+            self.handle, len(p.scan_absmax), ptr(p.scan_absmax)
+        ):
+            raise ValueError(f"the C++ can't take scan_absmax: {p.scan_absmax.shape}")
         if too_big := lib.net_check(self.handle):
             raise ValueError(f"too big for the native network: {too_big.decode()}")
 
