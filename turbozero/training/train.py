@@ -85,13 +85,14 @@ class Trainer:
     def __init__(
         self,
         batch_size: int,
-        collection_cycles_per_epoch: int,
         evaluator: Evaluator,
         memory_buffer: EpisodeReplayBuffer,
         max_episode_steps: int,
         env_step_fn: EnvStepFn,
         env_init_fn: EnvInitFn,
         state_to_nn_input_fn: StateToNNInputFn,
+        collection_steps_per_epoch: int | None = None,
+        collection_cycles_per_epoch: int | None = None,
         num_sampling_moves: int | None = None,
         random_move_prob: float = 0.0,
         episode_metrics_fn: Callable[[jax.Array], dict[str, jax.Array]] | None = None,
@@ -102,9 +103,6 @@ class Trainer:
         """
         Args:
             batch_size: self-play's environments
-            collection_cycles_per_epoch: each epoch's self-play, in search
-                cycles per environment (see `collect`), e.g. 100 full searches
-                are 100 * `evaluator.search_cycles()`
             evaluator: self-play's search
             memory_buffer: the replay buffer
             max_episode_steps: episodes still running after this many steps are
@@ -114,6 +112,14 @@ class Trainer:
             env_init_fn: key -> (env_state, metadata)
             state_to_nn_input_fn: an environment state as the network's input,
                 stored in the replay buffer
+            collection_steps_per_epoch: self-play's compute per environment
+                each epoch, in moves: as many search cycles as this many moves'
+                searches take at most. Give this or `collection_cycles_per_epoch`
+            collection_cycles_per_epoch: self-play's compute per environment
+                each epoch, in search cycles (see `collect`). A multiple of
+                `play_every` keeps every epoch's searches in step: otherwise each
+                epoch ends with a shorter chunk of cycles, whose searches the next
+                epoch's first play plays late, and with the next epoch's weights
             num_sampling_moves: (optional) play the evaluator's move for the
                 first `num_sampling_moves` moves of an episode, then the action
                 with the highest policy weight (ties broken at random). With
@@ -154,9 +160,25 @@ class Trainer:
         self.state_to_nn_input_fn = state_to_nn_input_fn
         self.data_transform_fns = data_transform_fns
         self.batch_size = batch_size
-        self.collection_cycles_per_epoch = collection_cycles_per_epoch
         self.memory_buffer = memory_buffer
         self.evaluator = evaluator
+        if (collection_steps_per_epoch is None) == (
+            collection_cycles_per_epoch is None
+        ):
+            raise ValueError(
+                "give one of collection_steps_per_epoch and collection_cycles_per_epoch"
+            )
+        if collection_cycles_per_epoch is None:
+            assert collection_steps_per_epoch is not None
+            collection_cycles_per_epoch = (
+                collection_steps_per_epoch * evaluator.search_cycles()
+            )
+        if collection_cycles_per_epoch < 0:
+            raise ValueError(
+                f"self-play's compute can't be negative, got "
+                f"{collection_cycles_per_epoch} cycles"
+            )
+        self.collection_cycles_per_epoch = collection_cycles_per_epoch
         if (
             play_every is None
             and isinstance(evaluator, MCTS)

@@ -629,6 +629,33 @@ def test_each_move_starting_in_a_call_takes_the_calls_next_key(env):
     np.testing.assert_array_equal(state.key[1], jax.random.split(keys[1], 6)[1])
 
 
+def test_self_plays_compute_is_given_in_moves_or_cycles(env):
+    evaluator = tiny_mcts(env, num_iterations=2)
+    # moves' compute: as many cycles as their searches take, 3 each
+    in_moves = make_trainer(
+        env,
+        evaluator=evaluator,
+        collection_cycles_per_epoch=None,
+        collection_steps_per_epoch=CYCLES,
+    )
+    assert in_moves.collection_cycles_per_epoch == CYCLES * 3
+    in_cycles = make_trainer(env, evaluator=evaluator, collection_cycles_per_epoch=7)
+    assert in_cycles.collection_cycles_per_epoch == 7
+
+
+@pytest.mark.parametrize(
+    "compute",
+    [
+        {"collection_cycles_per_epoch": None},
+        {"collection_steps_per_epoch": 12},
+        {"collection_cycles_per_epoch": -1},
+    ],
+)
+def test_self_plays_compute_is_given_once(env, compute):
+    with pytest.raises(ValueError):
+        make_trainer(env, **compute)
+
+
 def uneven_search_collection(env, play_every=1, **kwargs):
     """A trainer whose MCTS self-play searches take 2 or 4 cycles (a playout cap), in trees of
     10 nodes, and plays the moves of those done every `play_every` cycles; and its
