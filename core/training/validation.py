@@ -7,6 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+import seaglass
 from jax.typing import ArrayLike
 
 from core.common import two_player_game
@@ -185,6 +186,64 @@ def best_action_sums(
     }
 
 
+def margin_sums(
+    legal: ArrayLike,
+    scores: ArrayLike,
+    value: ArrayLike,
+    top1: ArrayLike,
+    max_margin: int = 64,
+) -> dict[str, np.ndarray]:
+    """Sums by the engine's margin between its best and second-best action, of how a
+    network's value tracks the truth z (the sign of the best score) and how often its first
+    choice is best: what `core/monitoring/views/value_by_margin.js` buckets. Positions with
+    fewer than two legal actions have no margin and are left out.
+
+    Args:
+        legal: (N, A) bool, legal actions
+        scores: (N, A) the engine's scores, higher better (ignored where illegal), in whole
+            units (Othello's discs): margins are rounded to bins of 1
+        value: (N,) the network's values
+        top1: (N,) whether its first choice is one of the best (`top1` of
+            `scored_position_columns`)
+        max_margin: the last bin, which holds every margin from it up
+
+    Returns:
+        (max_margin + 1,) each, by bin: `margin`, each bin's lowest margin (0, 1, ...), `n`
+        positions, the sums `sum_v`, `sum_v2`, `sum_z`, `sum_z2`, `sum_se`, `sum_se2` of v,
+        v^2, z, z^2, (v - z)^2 and (v - z)^4, `top1`, `decided` (z != 0) and `sign_ok` (of
+        those, sign(v) == z)
+    """
+    legal = np.asarray(legal, bool)
+    scores = np.where(legal, np.asarray(scores, np.float64), -np.inf)
+    top2 = -np.sort(-scores, axis=1)[:, :2]
+    has_margin = legal.sum(1) >= 2
+    margin = np.where(has_margin, top2[:, 0] - top2[:, 1], 0.0)
+    idx = np.minimum(np.rint(margin), max_margin).astype(int)[has_margin]
+    v = np.asarray(value, np.float64)[has_margin]
+    z = np.sign(top2[has_margin, 0])
+    se = (v - z) ** 2
+    decided = z != 0
+
+    def per_bin(x: np.ndarray) -> np.ndarray:
+        return np.bincount(
+            idx, weights=np.asarray(x, np.float64), minlength=max_margin + 1
+        )
+
+    return {
+        "margin": np.arange(max_margin + 1, dtype=np.float64),
+        "n": per_bin(np.ones_like(v)),
+        "sum_v": per_bin(v),
+        "sum_v2": per_bin(v**2),
+        "sum_z": per_bin(z),
+        "sum_z2": per_bin(z**2),
+        "sum_se": per_bin(se),
+        "sum_se2": per_bin(se**2),
+        "top1": per_bin(np.asarray(top1, np.float64)[has_margin]),
+        "decided": per_bin(decided),
+        "sign_ok": per_bin(decided & (np.sign(v) == z)),
+    }
+
+
 def scored_position_metrics(
     logits: ArrayLike,
     value: ArrayLike,
@@ -229,7 +288,11 @@ class ScoredPositionsValidator:
     """Scores a network against an engine on fixed positions (see `ScoredPositions` and
     `scored_position_metrics`): one forward pass over them, no games, so it's cheap enough to
     run every epoch. A `Trainer` validator: called with the weights, it returns
-    `<name>_<metric>` for all positions and `<name>_<metric>_<group>` for each group."""
+    `<name>_<metric>` for all positions and `<name>_<metric>_<group>` for each group, and with
+    `board`, a `best_square` row: the sums `best_action_sums` takes of top1 and the value's
+    squared error, by the engine's best square (what `core/monitoring/views/best_square.js`
+    draws), and with `max_margin`, a `value_by_margin` row (`margin_sums`, for
+    `core/monitoring/views/value_by_margin.js`)."""
 
     def __init__(
         self,
@@ -239,6 +302,8 @@ class ScoredPositionsValidator:
         name: str = "engine",
         config: dict | None = None,
         prior_temperature: float = 1.0,
+        board: tuple[int, int] | None = None,
+        max_margin: int | None = None,
     ):
         """
         Args:
@@ -255,8 +320,16 @@ class ScoredPositionsValidator:
             prior_temperature: the temperature of the prior `result_change` is measured under
                 (see `scored_position_metrics`): the one the play search flattens the policy
                 with, so that it measures the prior the search starts from
+            board: (optional) (rows, cols) of a board whose squares are the first rows * cols
+                actions (any further ones, e.g. a pass, are left out): logs the `best_square`
+                row too
+            max_margin: (optional) logs the `value_by_margin` row too, its margins binned
+                0, 1, ..., max_margin (the last bin every margin from it up)
         """
         self.name = name
+        self.board = board
+        self.max_margin = max_margin
+        rows = board is not None or max_margin is not None
         n = len(positions.legal)
         # padded to whole batches; the padding belongs to no group
         padded = -(-n // batch_size) * batch_size
@@ -269,6 +342,14 @@ class ScoredPositionsValidator:
         self.observations = pad(positions.observations)
         self.legal = pad(positions.legal)
         self.scores = pad(positions.scores)
+        if board is not None and board[0] * board[1] > positions.legal.shape[1]:
+            raise ValueError(
+                f"board {board} has {board[0] * board[1]} squares, more than the "
+                f"{positions.legal.shape[1]} actions"
+            )
+        if rows:
+            self._unpadded_legal = np.asarray(positions.legal, bool)
+            self._unpadded_scores = np.asarray(positions.scores)
         self.group_names = ["all", *positions.groups]
         groups = np.stack([np.ones(n, bool), *positions.groups.values()])
         self.groups = jnp.asarray(
@@ -292,9 +373,23 @@ class ScoredPositionsValidator:
             )
             logits = logits.reshape(-1, logits.shape[-1])
             value = value.reshape(-1)
-            return scored_position_metrics(
-                logits, value, legal, scores, groups, prior_temperature
+            if not rows:
+                table = scored_position_metrics(
+                    logits, value, legal, scores, groups, prior_temperature
+                )
+                return table, None
+            # scored_position_metrics, keeping the columns the rows sum
+            values, weights = scored_position_columns(
+                logits, value, legal, scores, prior_temperature
             )
+            w = jnp.asarray(groups, jnp.float32)[:, :, None] * weights
+            table = (w * values).sum(1) / jnp.maximum(w.sum(1), 1)
+            columns = (
+                values[:, METRICS.index("top1")],
+                values[:, METRICS.index("value_mse")],
+                value,
+            )
+            return table, columns
 
         self._evaluate = evaluate
 
@@ -304,21 +399,46 @@ class ScoredPositionsValidator:
             "positions": self.num_positions,
             "groups": self.group_names[1:],
             "prior_temperature": self.prior_temperature,
+            **({"board": list(self.board)} if self.board is not None else {}),
+            **({"max_margin": self.max_margin} if self.max_margin is not None else {}),
             **self.extra_config,
         }
 
-    def __call__(self, params: Any) -> dict[str, jax.Array]:
-        """The metrics of the network with `params`, its (parameters, network state)."""
-        table = self._evaluate(
+    def __call__(self, params: Any) -> dict[str, Any]:
+        """The metrics of the network with `params`, its (parameters, network state), and
+        with `board` and `max_margin`, the `best_square` and `value_by_margin` rows
+        (`seaglass.Row`s)."""
+        table, columns = self._evaluate(
             params, self.observations, self.legal, self.scores, self.groups
         )
-        return {
+        out: dict[str, Any] = {
             f"{self.name}_{metric}" + ("" if group == "all" else f"_{group}"): table[
                 g, m
             ]
             for g, group in enumerate(self.group_names)
             for m, metric in enumerate(METRICS)
         }
+        if columns is None:
+            return out
+        top1, sq_err, value = (np.asarray(c)[: self.num_positions] for c in columns)
+        if self.board is not None:
+            squares = self.board[0] * self.board[1]
+            sums = best_action_sums(
+                self._unpadded_legal, self._unpadded_scores, top1, sq_err
+            )
+            out["best_square"] = seaglass.Row(
+                size=list(self.board), **{k: v[:squares] for k, v in sums.items()}
+            )
+        if self.max_margin is not None:
+            sums = margin_sums(
+                self._unpadded_legal,
+                self._unpadded_scores,
+                value,
+                top1,
+                self.max_margin,
+            )
+            out["value_by_margin"] = seaglass.Row(**sums)
+        return out
 
 
 class TwoPlayerValidator:
