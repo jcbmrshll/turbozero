@@ -1982,8 +1982,7 @@ def test_fast64_scan_sums_keep_headroom_past_calibration(monkeypatch):
     assert program.scan_absmax is not None
     want_logits, want_values = cpu_net.int8_forward(program, quantized, x)
     # sums 3.5x the calibration's largest, as positions past it reach: within SCAN_HEADROOM (4),
-    # neither wrapped (the gated chain) nor saturated (the total). On late scan 9x64 nets, search
-    # leaves reach 2.6x, positions of random games 2.8x
+    # none wraps. On late scan 9x64 nets, search leaves reach 2.6x, positions of random games 2.8x
     shrunk = dataclasses.replace(program, scan_absmax=program.scan_absmax / 3.5)
     logits, values = cpu_net.NativeNet(shrunk, quantized, lib).forward(x, threads=1)
     np.testing.assert_allclose(logits, want_logits, atol=1e-2)

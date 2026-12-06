@@ -2896,9 +2896,8 @@ __attribute__((noinline)) inline void disc_gates_i16(const Net::FastScan64Block&
     }
 }
 
-// The gated chain's adds wrap (vpaddw: on Zen 4 saturating vpaddsw shares FP0/1 with vpmulhrsw,
-// and every step of the chain costing a saturating add took about 9% of the search's speed there);
-// prepare_fast's SCAN_HEADROOM keeps them inside int16. The total, the largest sum, saturates.
+// The sums wrap (vpaddw: on Zen 4 saturating vpaddsw shares FP0/1 with vpmulhrsw, and saturating
+// adds cost about 8% of the search's speed there); prepare_fast's SCAN_HEADROOM keeps them inside int16.
 template <int Y, int D, bool FLIP>
 NET_INLINE void scan_dir_i16(__m512i* acc, const int16_t* x_row, const int16_t* g_row, const int16_t (*w)[32]) {
     constexpr int dy = SCAN_DY[D], dx = SCAN_DX[D];
@@ -2914,13 +2913,13 @@ NET_INLINE void scan_dir_i16(__m512i* acc, const int16_t* x_row, const int16_t* 
                 const ptrdiff_t off = y_off + (ptrdiff_t)(i + k * dx) * 64;
                 const __m512i wx = _mm512_mulhrs_epi16(wk, _mm512_load_si512(x_row + off));
                 if (k == L && k == 1) {
-                    acc[i] = _mm512_adds_epi16(acc[i], wx);
+                    acc[i] = _mm512_add_epi16(acc[i], wx);
                 } else if (k == L) {
                     s[i] = wx;
                 } else if (k > 1) {
                     s[i] = _mm512_add_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx);
                 } else {
-                    acc[i] = _mm512_adds_epi16(acc[i], _mm512_add_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx));
+                    acc[i] = _mm512_add_epi16(acc[i], _mm512_add_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx));
                 }
             }
         }
@@ -3826,7 +3825,7 @@ inline void prepare_fast(Net& n) {
     constexpr float MARGIN = 1.35f;
     // With `scan_absmax`, each channel's scan sums count in steps up to SCAN_GAIN times finer than
     // its weights' L1 norm (the worst case) needs, the largest calibration sum SCAN_HEADROOM below
-    // int16's limit, past which the gated chain's sums wrap (`scan_dir_i16`). On late scan 9x64 nets
+    // int16's limit, past which the sums wrap (`scan_dir_i16`). On late scan 9x64 nets
     // calibrated on 4000 search leaves, millions of search leaves reach 2.6x that sum (the total;
     // the chain's, 1.8x), positions of random games 2.8x (2.2x); a headroom of 2 was no more
     // accurate. At the L1 steps, 0.1-0.5 of the expand's uint8 step on late scan 9x64 nets, the
