@@ -1955,3 +1955,36 @@ def test_fast64_scan_calibrated_and_dynamic_fallback(tmp_path, monkeypatch):
     engine.search(search, visits=40)
     assert search.total_visits() == 40
     assert search.best_action() in np.flatnonzero(search.legal())
+
+
+def test_fast64_scan_sums_keep_headroom_past_calibration(monkeypatch):
+    import dataclasses
+
+    import cpu_net
+
+    spec = (
+        "resnet:2x64,pool_every=1,heads=pooled,pool_channels=16,layout=pre,"
+        "block=convnext,expand=2,scan=rays"
+    )
+    lib = library("v4", monkeypatch)
+    rng = np.random.default_rng(7)
+    x = (rng.random((64, 2, 8, 8)) < 0.3).astype(np.float32)
+    program = cpu_net.extract(*random_network(spec))
+    # scan taps of one sign and gates near 1, so that the sums near their worst case (the weights'
+    # L1 norm) and the calibration, not SCAN_GAIN, sets their steps
+    blocks = []
+    for b in program.blocks:
+        assert isinstance(b, cpu_net.ConvNeXtBlock) and b.scan is not None
+        scan = dataclasses.replace(b.scan, w=np.abs(b.scan.w), gate_b=b.scan.gate_b + 6)
+        blocks.append(dataclasses.replace(b, scan=scan))
+    program = dataclasses.replace(program, blocks=blocks)
+    program, quantized = cpu_net.quantize(program, x)
+    assert program.scan_absmax is not None
+    want_logits, want_values = cpu_net.int8_forward(program, quantized, x)
+    # sums 3.5x the calibration's largest, as positions past it reach: within SCAN_HEADROOM (4),
+    # neither wrapped (the gated chain) nor saturated (the total). On late scan 9x64 nets, search
+    # leaves reach 2.6x, positions of random games 2.8x
+    shrunk = dataclasses.replace(program, scan_absmax=program.scan_absmax / 3.5)
+    logits, values = cpu_net.NativeNet(shrunk, quantized, lib).forward(x, threads=1)
+    np.testing.assert_allclose(logits, want_logits, atol=1e-2)
+    np.testing.assert_allclose(values, want_values, atol=1e-2)

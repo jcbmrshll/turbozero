@@ -2896,6 +2896,9 @@ __attribute__((noinline)) inline void disc_gates_i16(const Net::FastScan64Block&
     }
 }
 
+// The gated chain's adds wrap (vpaddw: on Zen 4 saturating vpaddsw shares FP0/1 with vpmulhrsw,
+// and every step of the chain costing a saturating add took about 9% of the search's speed there);
+// prepare_fast's SCAN_HEADROOM keeps them inside int16. The total, the largest sum, saturates.
 template <int Y, int D, bool FLIP>
 NET_INLINE void scan_dir_i16(__m512i* acc, const int16_t* x_row, const int16_t* g_row, const int16_t (*w)[32]) {
     constexpr int dy = SCAN_DY[D], dx = SCAN_DX[D];
@@ -2915,9 +2918,9 @@ NET_INLINE void scan_dir_i16(__m512i* acc, const int16_t* x_row, const int16_t* 
                 } else if (k == L) {
                     s[i] = wx;
                 } else if (k > 1) {
-                    s[i] = _mm512_adds_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx);
+                    s[i] = _mm512_add_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx);
                 } else {
-                    acc[i] = _mm512_adds_epi16(acc[i], _mm512_adds_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx));
+                    acc[i] = _mm512_adds_epi16(acc[i], _mm512_add_epi16(_mm512_mulhrs_epi16(s[i], _mm512_load_si512(g_row + off)), wx));
                 }
             }
         }
@@ -3823,11 +3826,14 @@ inline void prepare_fast(Net& n) {
     constexpr float MARGIN = 1.35f;
     // With `scan_absmax`, each channel's scan sums count in steps up to SCAN_GAIN times finer than
     // its weights' L1 norm (the worst case) needs, the largest calibration sum SCAN_HEADROOM below
-    // int16's limit (past it they saturate). At the L1 steps, 0.1-0.5 of the expand's uint8 step
-    // on late scan 9x64 nets, the expand's second rounding of the coarse sums shifted each channel's
-    // input by a constant of its own: value bias -0.003 to -0.008 and value MAE +4-19% over the
-    // Python reference (`int8_forward`) on two such nets
-    constexpr float SCAN_GAIN = 16.0f, SCAN_HEADROOM = 2.0f;
+    // int16's limit, past which the gated chain's sums wrap (`scan_dir_i16`). On late scan 9x64 nets
+    // calibrated on 4000 search leaves, millions of search leaves reach 2.6x that sum (the total;
+    // the chain's, 1.8x), positions of random games 2.8x (2.2x); a headroom of 2 was no more
+    // accurate. At the L1 steps, 0.1-0.5 of the expand's uint8 step on late scan 9x64 nets, the
+    // expand's second rounding of the coarse sums shifted each channel's input by a constant of its
+    // own: value bias -0.003 to -0.008 and value MAE +4-19% over the Python reference
+    // (`int8_forward`) on two such nets
+    constexpr float SCAN_GAIN = 16.0f, SCAN_HEADROOM = 4.0f;
     std::vector<std::array<float, 64>> cal_xmax(nblocks + 1);
     if (fn.calibrated) {
         for (size_t i = 0; i <= nblocks; i++)
