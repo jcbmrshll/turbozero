@@ -353,8 +353,13 @@ def job_files(spec: MatchSpec) -> list[str]:
         raise SystemExit(
             f"not under {CACHE_DIR}, so a cloud host can't have them: {outside}"
         )
-    if spec.starts.startswith("file:"):
-        raise SystemExit("cloud matches start from xot or random starts")
+    kind, _, path = spec.starts.partition(":")
+    if kind == "file":
+        if path.startswith("/"):
+            raise SystemExit(
+                f"a cloud match's starts file goes in {CACHE_DIR}, named relative to it"
+            )
+        files = sorted({*files, path})
     return files
 
 
@@ -909,7 +914,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="xot-balanced (default: held-out XOT openings whose starts are valued even), "
         "xot-heldout (every XOT opening no engine-labelled set takes positions from, as matches "
         "before 2026-11-24), xot (every XOT opening, as matches before 2026-11-21), random:N or "
-        "file:PATH",
+        "file:PATH (a relative PATH is in the othello cache, where cloud hosts get it too)",
     )
     p.add_argument("--seed", type=int)
     p.add_argument(

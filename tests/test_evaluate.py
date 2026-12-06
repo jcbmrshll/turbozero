@@ -327,6 +327,25 @@ def test_a_cloud_host_gets_the_solver_only_for_games_stopped_at_a_depth():
     assert any(f.endswith("target/release/cli") for f in evaluate.referee_files())
 
 
+def test_a_cloud_host_gets_a_starts_file_named_in_the_cache():
+    a = PlayerSpec({"kind": "engine"}, {}, "a", ("engines/a/bin",))
+    b = PlayerSpec({"kind": "engine"}, {}, "b", ("engines/b/bin",))
+    spec = MatchSpec(a, b, openings=1, starts="file:starts/s.txt")
+    assert "starts/s.txt" in evaluate.job_files(spec)
+    with pytest.raises(SystemExit):
+        evaluate.job_files(MatchSpec(a, b, openings=1, starts="file:/tmp/s.txt"))
+
+
+def test_file_starts_are_read_from_the_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(eval_games, "CACHE_DIR", tmp_path)
+    (tmp_path / "s.txt").write_text(
+        "---------------------------O*------*O---------------------------*\n"
+    )
+    a, b = fake("a", {"level": 1}, threads=1), fake("b", {"level": 2}, threads=1)
+    (opening,) = MatchSpec(a, b, openings=1, starts="file:s.txt").choose_openings()
+    assert opening.start is not None and opening.start.color == "b"
+
+
 def test_a_matchs_id_is_its_setup_and_where_its_played():
     a, b = fake("a", {"level": 1}, threads=1), fake("b", {"level": 2}, threads=1)
     spec = MatchSpec(a, b, openings=4)

@@ -56,6 +56,12 @@ PASS = 64
 XOT_STARTS = ("xot", "xot-heldout", "xot-balanced")
 
 
+def starts_path(value: str) -> str:
+    """Where `file:` starts are: a relative path is in `CACHE_DIR`, which cloud hosts get a copy
+    of (`evaluate.job_files`), so the match is the same wherever it's played."""
+    return value if value.startswith("/") else str(CACHE_DIR / value)
+
+
 @dataclass(frozen=True)
 class Opening:
     """Where a pair of games starts: `label` for the record, the opening's `moves` from `start`
@@ -182,7 +188,7 @@ class MatchSpec:
                 random_start(int(value), rng).playable() for _ in range(self.openings)
             ]
         elif kind == "file":
-            found = load_starts(value, self.match_type, self.since)
+            found = load_starts(starts_path(value), self.match_type, self.since)
             if len(found) < self.openings:
                 raise ValueError(
                     f"{value} has {len(found)} starts, not {self.openings}"
