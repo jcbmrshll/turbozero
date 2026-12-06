@@ -284,7 +284,10 @@ class MCTS(Evaluator):
 
     def trains_on(self, state: MCTSTree) -> jax.Array:
         """Whether the search in `state` makes a training position: unless it's a fast one
-        (see `PlayoutCap`)."""
+        (see `PlayoutCap`). Without a cap every search does, whatever `fast` a state saved by a
+        capped run (e.g. a branch's) holds."""
+        if self.playout_cap is None:
+            return jnp.ones_like(state.fast)
         return ~state.fast
 
     def start_search(
