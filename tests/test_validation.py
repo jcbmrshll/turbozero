@@ -15,6 +15,7 @@ from core.training.validation import (
     best_action_sums,
     cluster_index,
     clustered_means,
+    margin_sums,
     scored_position_metrics,
 )
 from core.types import StepMetadata
@@ -154,6 +155,47 @@ def test_the_validator_batches_and_pads_without_changing_the_metrics(batch_size)
     for i, m in enumerate(METRICS):
         np.testing.assert_allclose(metrics[f"edax_{m}"], table[0, i], rtol=1e-5)
         np.testing.assert_allclose(metrics[f"edax_{m}_odd"], table[1, i], rtol=1e-5)
+
+
+def test_the_validator_with_a_board_logs_the_best_square_row_beside_the_same_metrics():
+    # 3 actions: a 1x2 board and a pass, which the row leaves out
+    positions = make_positions(np.random.default_rng(3), 9)
+    net, state = eqx.nn.make_with_state(Echo)()
+    params = (eqx.filter(net, eqx.is_inexact_array), state)
+    plain = ScoredPositionsValidator(positions, net, batch_size=4)(params)
+    validator = ScoredPositionsValidator(positions, net, batch_size=4, board=(1, 2))
+
+    metrics = validator(params)
+
+    row = metrics.pop("best_square").fields
+    assert set(metrics) == set(plain)
+    for k in plain:
+        np.testing.assert_allclose(metrics[k], plain[k], rtol=1e-6)
+    obs = positions.observations
+    logits = np.where(positions.legal, obs[:, :3], -np.inf)
+    best = np.where(positions.legal, positions.scores, -np.inf).max(1)
+    picked = positions.scores[np.arange(9), logits.argmax(1)]
+    sums = best_action_sums(
+        positions.legal,
+        positions.scores,
+        (picked == best).astype(np.float64),
+        (obs[:, 3] - np.sign(best)) ** 2,
+    )
+    assert row["size"] == [1, 2]
+    for k in ("n", "top1", "sum_se", "sum_se2"):
+        np.testing.assert_allclose(row[k], sums[k][:2], rtol=1e-5)
+    assert validator.get_config()["board"] == [1, 2]
+    margins = ScoredPositionsValidator(positions, net, batch_size=4, max_margin=5)(
+        params
+    )["value_by_margin"].fields
+    expected = margin_sums(
+        positions.legal, positions.scores, obs[:, 3], picked == best, 5
+    )
+    assert set(margins) == set(expected)
+    for k in expected:
+        np.testing.assert_allclose(margins[k], expected[k], rtol=1e-5, atol=1e-6)
+    with pytest.raises(ValueError, match="squares"):
+        ScoredPositionsValidator(positions, net, board=(2, 2))
 
 
 def test_the_validator_measures_the_parameters_it_is_given():
@@ -482,3 +524,23 @@ def test_best_action_sums_split_ties_and_skip_illegal_actions():
     np.testing.assert_allclose(sums["top1"], [1.0, 0.0, 1.0])
     np.testing.assert_allclose(sums["sum_se"], [1.5, 1.0, 1.0])
     np.testing.assert_allclose(sums["sum_se2"], [2.25, 2.0, 1.0])
+
+
+def test_margin_sums_bin_by_best_minus_second_and_skip_forced_positions():
+    legal = np.array([[1, 1, 1], [1, 1, 0], [1, 0, 0], [1, 1, 1]], bool)
+    # margins 3 (won), 0 (a tie for best, a draw), none (one legal move), 9 -> the last bin
+    scores = np.array(
+        [[4.0, 1.0, -2.0], [0.0, 0.0, 50.0], [7.0, 0.0, 0.0], [-1.0, -10.0, -12.0]]
+    )
+    value = np.array([0.5, -0.2, 0.9, -1.0])
+    top1 = np.array([1.0, 0.0, 1.0, 1.0])
+    sums = margin_sums(legal, scores, value, top1, max_margin=4)
+    np.testing.assert_allclose(sums["margin"], [0, 1, 2, 3, 4])
+    np.testing.assert_allclose(sums["n"], [1, 0, 0, 1, 1])
+    np.testing.assert_allclose(sums["sum_v"], [-0.2, 0, 0, 0.5, -1.0])
+    np.testing.assert_allclose(sums["sum_z"], [0, 0, 0, 1, -1])
+    np.testing.assert_allclose(sums["sum_se"], [0.04, 0, 0, 0.25, 0])
+    np.testing.assert_allclose(sums["sum_se2"], [0.0016, 0, 0, 0.0625, 0])
+    np.testing.assert_allclose(sums["top1"], [0, 0, 0, 1, 1])
+    np.testing.assert_allclose(sums["decided"], [0, 0, 0, 1, 1])
+    np.testing.assert_allclose(sums["sign_ok"], [0, 0, 0, 1, 1])
