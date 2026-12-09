@@ -37,7 +37,7 @@ from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import BaseExperience, EpisodeReplayBuffer
 from core.monitoring import DECLARED
 from core.networks.azresnet import batch_norm
-from core.networks.utils import apply_nn
+from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.training.endgame_solve import EndgameSolve, Solved
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import (
@@ -489,7 +489,11 @@ def test_config_records_the_loss_validators_and_injected_hyperparameters(env, tm
         "eps": 1e-8,
         "eps_root": 0.0,
     }
-    assert config["loss_fn"] == {"name": "az_default_loss_fn", "value_weight": 0.5}
+    assert config["loss_fn"] == {
+        "name": "az_default_loss_fn",
+        "value_weight": 0.5,
+        "score_weight": 0.02,
+    }
     assert config["validators"] == [{"name": "positions"}]
     assert (config["average_epochs"], config["grad_accum_steps"]) == (4.0, 2)
     assert (config["nn"], config["max_episode_steps"]) == ("MLP", 8)
@@ -2140,7 +2144,7 @@ def solving_trainer(env, ckpt_dir, **kwargs):
         endgame_solve=EndgameSolve(
             depth_fn=lambda state: 10 - state.step,
             solve_depth=8,
-            solve_fn=lambda positions: np.zeros((len(positions.step), 2)),
+            solve_fn=lambda positions: {"reward": np.zeros((len(positions.step), 2))},
             slots=2,
             stop_depths=(8, 8),
         ),
@@ -2179,9 +2183,9 @@ def test_games_waiting_for_solves_are_solved_during_self_play_and_labelled_after
         # on the solver's thread
         solved.append(np.array(pending.added))
         return Solved(
-            np.ones((2, 2, 2), np.float32),
+            {"reward": np.ones((2, 2, 2), np.float32)},
             np.array([1, 0], np.int32),
-            np.ones((1, 2), np.float32),
+            {"reward": np.ones((1, 2), np.float32)},
             np.array([True]),
         )
 
@@ -2230,7 +2234,10 @@ def labelling_fakes(trainer, monkeypatch, written_by_label, first_written=0):
         counts = np.asarray(pending.added - pending.labelled)
         games = np.zeros((counts.sum(), 2), np.float32)
         return Solved(
-            np.zeros((2, 2, 2), np.float32), counts, games, np.ones(len(games), bool)
+            {"reward": np.zeros((2, 2, 2), np.float32)},
+            counts,
+            {"reward": games},
+            np.ones(len(games), bool),
         )
 
     def label_solved(state, results, counts):
@@ -3278,3 +3285,58 @@ def test_long_average_persists_across_resume_and_branches_from_old_states(
     branched = t_branch.branch(str(tmp_path / "old_trunk"))
     assert branched.long_average is not None
     assert leaves_equal(branched.long_average, old_out.average)
+
+
+class OutcomeMLP(eqx.Module):
+    """`MLP` with outcome heads (see `AZResnet.__call__`'s `train_outputs`): win/draw/loss
+    logits, whose p_win - p_loss is its value, and a score head over `score_bins`."""
+
+    hidden: eqx.nn.Linear
+    policy: eqx.nn.Linear
+    wdl: eqx.nn.Linear
+    score: eqx.nn.Linear
+    score_bins: tuple[float, ...] = eqx.field(static=True)
+
+    def __init__(self, in_size: int, num_actions: int, *, key: jax.Array):
+        keys = jax.random.split(key, 4)
+        self.hidden = eqx.nn.Linear(in_size, 8, key=keys[0])
+        self.policy = eqx.nn.Linear(8, num_actions, key=keys[1])
+        self.wdl = eqx.nn.Linear(8, 3, key=keys[2])
+        self.score = eqx.nn.Linear(8, 3, key=keys[3])
+        self.score_bins = (-1.0, 0.0, 1.0)
+
+    def __call__(self, x: jax.Array, train_outputs: bool = False):
+        h = jax.nn.relu(self.hidden(x.reshape(-1).astype(jnp.float32)))
+        wdl = self.wdl(h)
+        p = jax.nn.softmax(wdl)
+        value = (p[0] - p[2])[None]
+        if not train_outputs:
+            return self.policy(h), value
+        return self.policy(h), value, {"wdl": wdl, "score": self.score(h)}
+
+
+def test_the_held_out_games_measure_the_outcome_heads_calibration(env, tmp_path):
+    trainer = held_out_trainer(
+        env,
+        tmp_path,
+        network=(OutcomeMLP(2, env.num_actions, key=jax.random.PRNGKey(0)), None),
+        score_targets=True,
+        score_thresholds=(0.0, 1.0),
+    )
+    position = replace(
+        one_position(env), score=jnp.array([1.0, -1.0]), cur_player_id=jnp.array(0)
+    )
+    state = buffer_of(trainer, position, np.ones((2, 8), bool))
+    params = eqx.filter(trainer.nn, eqx.is_inexact_array)
+
+    metrics = trainer.holdout_metrics(jax.random.PRNGKey(0), state, (params, None))
+
+    # the held-out positions: the one position, its player to move winning by 1
+    nn: Any = trainer.nn
+    (_, _, outputs), _ = apply_nn_with_outputs(nn, None, position.observation_nn[None])
+    p = jax.nn.softmax(outputs["wdl"][0])
+    np.testing.assert_allclose(metrics["heldout_wdl_loss"], -jnp.log(p[0]), rtol=1e-5)
+    np.testing.assert_allclose(metrics["heldout_wdl_rate_win"], 1.0)
+    q = jax.nn.softmax(outputs["score"][0])
+    np.testing.assert_allclose(metrics["heldout_score_ge1_bias"], q[2] - 1.0, rtol=1e-5)
+    np.testing.assert_allclose(metrics["heldout_score_cdf_positions"], 8)

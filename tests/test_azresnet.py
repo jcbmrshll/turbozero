@@ -1,3 +1,5 @@
+from typing import Literal
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -29,7 +31,7 @@ from core.networks.azresnet import (
     square_taps,
 )
 from core.networks.azresnet import batch_norms as train_batch_norms
-from core.networks.utils import BATCH_AXIS, apply_nn
+from core.networks.utils import BATCH_AXIS, apply_nn, apply_nn_with_outputs
 
 INPUT_SHAPE = (3, 3, 2)
 
@@ -1409,14 +1411,14 @@ def test_the_value_pool_norm_normalizes_the_pooled_features_by_their_running_ave
     heads = eqx.nn.inference_mode(heads)
     x = jnp.asarray(rng.normal(size=(6, 8, 8)), jnp.float32)
 
-    (_, value), _ = heads(x, state, jnp.dtype("float32"))
+    (_, value, _), _ = heads(x, state, jnp.dtype("float32"))
 
     channels = jax.nn.relu(heads.value_norm(heads.value_conv(x), state)[0])
     channels = channels.reshape(4, -1)
     pooled = jnp.concatenate([channels.mean(axis=1), channels.max(axis=1)])
     assert isinstance(heads.value_pool_norm, eqx.nn.BatchNorm)
     pooled = heads.value_pool_norm(pooled, state)[0]
-    expected = jnp.tanh(heads.value_linear(jax.nn.relu(heads.value_hidden(pooled))))
+    expected = heads.value_linear(jax.nn.relu(heads.value_hidden(pooled)))
     np.testing.assert_allclose(value, expected, atol=1e-5, rtol=1e-5)
 
 
@@ -1458,3 +1460,122 @@ def test_the_value_pool_norm_belongs_to_the_pooled_heads():
 def test_fixed_scales_refuse_to_normalize_the_pooled_value_features(norm):
     with pytest.raises(ValueError, match="value_pool_norm"):
         make_variant("pooled heads", norm=norm, value_pool_norm=True)
+
+
+OUTCOME_HEADS: dict[Literal["alphazero", "pooled"], dict] = {
+    "alphazero": {},
+    "pooled": {"pool_every": 1, "pool_channels": 2},
+}
+
+
+def outcome_network(heads: Literal["alphazero", "pooled"], **options):
+    """A small network of `heads` on a 3x3 board (10 actions: 9 squares and a pass)."""
+    config = AZResnetConfig(
+        policy_head_out_size=10,
+        num_blocks=1,
+        num_channels=4,
+        heads=heads,
+        head_channels=2,
+        value_hidden_size=8,
+        **OUTCOME_HEADS[heads],
+        **options,
+    )
+    return eqx.nn.make_with_state(AZResnet)(
+        config, INPUT_SHAPE, key=jax.random.PRNGKey(0)
+    )
+
+
+@pytest.mark.parametrize("heads", list(OUTCOME_HEADS))
+@pytest.mark.parametrize("draw_value", [0.0, 0.5])
+def test_a_wdl_value_is_the_win_less_the_loss_and_the_draws_worth(heads, draw_value):
+    net, state = outcome_network(heads, value_head="wdl", draw_value=draw_value)
+    x = jnp.asarray(observations(np.random.default_rng(0)))
+    (logits, value, outputs), _ = apply_nn_with_outputs(
+        eqx.nn.inference_mode(net), state, x
+    )
+    (plain_logits, plain_value), _ = apply_nn(eqx.nn.inference_mode(net), state, x)
+
+    assert value.shape == (len(x), 1) and outputs["wdl"].shape == (len(x), 3)
+    assert "score" not in outputs
+    p = jax.nn.softmax(outputs["wdl"], axis=-1)
+    np.testing.assert_allclose(
+        value[:, 0], p[:, 0] - p[:, 2] + draw_value * p[:, 1], rtol=1e-6
+    )
+    np.testing.assert_array_equal(plain_value, value)
+    np.testing.assert_array_equal(plain_logits, logits)
+
+
+@pytest.mark.parametrize("heads", list(OUTCOME_HEADS))
+def test_outcome_heads_leave_the_rest_of_the_network_as_it_starts(heads):
+    bins = (-2.0, 0.0, 2.0)
+    plain, _ = outcome_network(heads)
+    wdl, _ = outcome_network(heads, value_head="wdl", score_bins=bins)
+    assert plain.heads.score_linear is None
+    assert wdl.heads.score_linear is not None
+    assert wdl.heads.score_linear.out_features == len(bins)
+    assert (
+        plain.heads.value_linear.out_features,
+        wdl.heads.value_linear.out_features,
+    ) == (
+        1,
+        3,
+    )
+
+    def others(net):
+        return eqx.filter(
+            eqx.tree_at(
+                lambda n: (n.heads.value_linear, n.heads.score_linear),
+                net,
+                (None, None),
+                is_leaf=lambda x: x is None,
+            ),
+            eqx.is_inexact_array,
+        )
+
+    for a, b in zip(
+        jax.tree.leaves(others(plain)), jax.tree.leaves(others(wdl)), strict=True
+    ):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_a_score_head_reads_the_value_heads_hidden_layer():
+    net, state = outcome_network("pooled", score_bins=(-1.0, 0.0, 1.0, 2.0))
+    score_linear = net.heads.score_linear
+    assert score_linear is not None and score_linear.bias is not None
+    # the value's output made the score head's first: on the same hidden layer, the same logit
+    value_linear = eqx.tree_at(
+        lambda l: (l.weight, l.bias),
+        net.heads.value_linear,
+        (score_linear.weight[:1], score_linear.bias[:1]),
+    )
+    net = eqx.nn.inference_mode(
+        eqx.tree_at(lambda n: n.heads.value_linear, net, value_linear)
+    )
+    x = jnp.asarray(observations(np.random.default_rng(1)))
+    (_, value, outputs), _ = apply_nn_with_outputs(net, state, x)
+    # a tanh value, and logits for each score
+    assert "wdl" not in outputs and outputs["score"].shape == (len(x), 4)
+    np.testing.assert_allclose(value[:, 0], jnp.tanh(outputs["score"][:, 0]), rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"value_head": "tanh", "draw_value": 0.5}, "draw_value"),
+        ({"score_bins": (1.0, 0.0)}, "increasing"),
+        ({"score_bins": (0.0, 0.0, 1.0)}, "increasing"),
+    ],
+)
+def test_outcome_heads_refuse_settings_that_mean_nothing(options, message):
+    with pytest.raises(ValueError, match=message):
+        outcome_network("pooled", **options)
+
+
+def test_a_spec_names_the_value_head_but_not_the_score_bins():
+    from core.networks.spec import network_config
+
+    config = network_config("resnet:2x8,value_head=wdl,draw_value=0.25", 10)
+    assert isinstance(config, AZResnetConfig)
+    assert (config.value_head, config.draw_value) == ("wdl", 0.25)
+    with pytest.raises(ValueError, match="spec"):
+        network_config("resnet:2x8,score_bins=1", 10)

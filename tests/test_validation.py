@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from core.evaluators.evaluator import EvalOutput, Evaluator
+from core.training.calibration import score_cdf_calibration, wdl_calibration
 from core.training.selfplay_data import KL_FLOOR
 from core.training.validation import (
     METRICS,
@@ -482,3 +483,68 @@ def test_best_action_sums_split_ties_and_skip_illegal_actions():
     np.testing.assert_allclose(sums["top1"], [1.0, 0.0, 1.0])
     np.testing.assert_allclose(sums["sum_se"], [1.5, 1.0, 1.0])
     np.testing.assert_allclose(sums["sum_se2"], [2.25, 2.0, 1.0])
+
+
+class OutcomeEcho(eqx.Module):
+    """`Echo` with outcome heads: its input's next 3 entries are the logits of a win, a draw and
+    a loss, and the 3 after those its score head's logits over `score_bins`."""
+
+    scale: jax.Array
+    score_bins: tuple[float, ...] = eqx.field(static=True)
+
+    def __init__(self):
+        self.scale = jnp.ones(())
+        self.score_bins = (-2.0, 0.0, 2.0)
+
+    def __call__(self, x, state, train_outputs=False):
+        x = x * self.scale
+        logits, value = x[:3], x[3:4]
+        if not train_outputs:
+            return (logits, value), state
+        return (logits, value, {"wdl": x[4:7], "score": x[7:10]}), state
+
+
+def test_the_validator_calibrates_outcome_heads_on_the_exact_positions():
+    rng = np.random.default_rng(3)
+    n = 8
+    legal = np.ones((n, 3), bool)
+    # each position's best action: a win by 2, a draw or a loss by 2
+    best = np.array([2, 0, -2, 2, 2, 0, -2, -2], np.float32)
+    scores = np.stack([best, best - 2, best - 4], -1)
+    observations = rng.normal(size=(n, 10)).astype(np.float32)
+    exact = np.array([True] * 6 + [False] * 2)
+    groups = {"odd": np.arange(n) % 2 == 1}
+    positions = ScoredPositions(observations, legal, scores, groups, exact=exact)
+    net, state = eqx.nn.make_with_state(OutcomeEcho)()
+    validator = ScoredPositionsValidator(
+        positions, net, batch_size=4, score_thresholds=(0.0, 2.0)
+    )
+
+    metrics = validator((eqx.filter(net, eqx.is_inexact_array), state))
+
+    on = exact
+    want = wdl_calibration(
+        jax.nn.softmax(observations[on, 4:7]),
+        jnp.asarray(best[on]),
+        jnp.ones(int(on.sum())),
+    )
+    for name, value in want.items():
+        np.testing.assert_allclose(metrics[f"engine_exact_{name}"], value, rtol=1e-5)
+    odd = exact & groups["odd"]
+    want_odd = score_cdf_calibration(
+        jnp.asarray(observations[odd, 7:10]),
+        (-2.0, 0.0, 2.0),
+        jnp.asarray(best[odd]),
+        jnp.ones(int(odd.sum())),
+        (0.0, 2.0),
+    )
+    for name, value in want_odd.items():
+        np.testing.assert_allclose(
+            metrics[f"engine_exact_{name}_odd"], value, rtol=1e-5
+        )
+    # a network without outcome heads has none
+    echo, echo_state = eqx.nn.make_with_state(Echo)()
+    plain = ScoredPositionsValidator(positions, echo)(
+        (eqx.filter(echo, eqx.is_inexact_array), echo_state)
+    )
+    assert not any("exact" in name for name in plain)

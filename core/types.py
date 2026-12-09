@@ -20,6 +20,9 @@ class StepMetadata:
         terminated: whether the environment is terminated
         cur_player_id: current player id
         step: step number
+        scores: (optional) for a game with a final score (e.g. Othello's disc margin), each
+            player's score once it has terminated: the targets of a score head (see `Trainer`'s
+            `score_targets`)
     """
 
     rewards: jax.Array
@@ -27,6 +30,7 @@ class StepMetadata:
     terminated: jax.Array
     cur_player_id: jax.Array
     step: jax.Array
+    scores: jax.Array | None = None
 
 
 @jax.tree_util.register_dataclass

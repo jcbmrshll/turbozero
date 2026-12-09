@@ -210,6 +210,7 @@ class EngineSet:
             scores=self.scores[keep].astype(np.float32),
             groups={name: group[keep] for name, group in groups.items()},
             clusters=self.game[keep],
+            exact=self.exact[keep],
         )
 
     def describe(self) -> dict:

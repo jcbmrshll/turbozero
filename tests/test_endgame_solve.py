@@ -29,13 +29,13 @@ def mover_wins(positions):
     player = np.asarray(positions.current_player)
     results = np.full((len(player), 2), -1.0, dtype=np.float32)
     results[np.arange(len(player)), player] = 1.0
-    return results
+    return {"reward": results}
 
 
 def by_step(positions):
     """A fake solver whose result says which position was solved: step / 16 for player 0."""
     step = np.asarray(positions.step, dtype=np.float32) / 16
-    return np.stack([step, -step], axis=-1)
+    return {"reward": np.stack([step, -step], axis=-1)}
 
 
 def endgame_solve(
@@ -156,9 +156,9 @@ def test_a_solve_reports_each_games_result_from_the_oldest(
     solved = trainer.endgame_solve.solve(jax.tree.map(np.asarray, state.pending))
 
     np.testing.assert_array_equal(solved.counts, [2])
-    np.testing.assert_array_equal(solved.solves, [[-1.0, 1.0]] * 2)
+    np.testing.assert_array_equal(solved.solves["reward"], [[-1.0, 1.0]] * 2)
     # by slot: the 2nd game's in slot 1, the 3rd's in slot 0
-    np.testing.assert_array_equal(solved.results[0], [[-1.0, 1.0]] * 2)
+    np.testing.assert_array_equal(solved.results["reward"][0], [[-1.0, 1.0]] * 2)
 
 
 def test_a_game_finding_every_slot_full_plays_on(
@@ -571,3 +571,77 @@ def test_balance_parity_labels_every_game_once(
     assert set(steps[~whole]) <= {STOP, STOP + 1}
     state = solve_and_label(collect.trainer, state)
     assert int(state.episodes.sum()) == int(whole.sum())
+
+
+def scored_collector(make_collector, env, scripted, tmp_path, **kwargs):
+    """`collector` of a trainer that stores the games' final scores (`score_targets`)."""
+    return make_collector(
+        env,
+        scripted.first_legal,
+        max_episode_steps=16,
+        ckpt_dir=tmp_path,
+        endgame_solve=endgame_solve(**kwargs),
+        score_targets=True,
+    )
+
+
+def with_margins(solve_fn, margin=6.0):
+    """`solve_fn` that also gives the final scores: `margin` for each winner."""
+
+    def solve(positions):
+        solved = solve_fn(positions)
+        return {**solved, "score": margin * solved["reward"]}
+
+    return solve
+
+
+def test_a_game_played_to_its_end_gives_its_positions_its_final_scores(
+    fixed_length_env, make_collector, scripted, tmp_path
+):
+    env = fixed_length_env(length=LENGTH, scores=(10.0, -10.0))
+    collect = make_collector(
+        env,
+        scripted.first_legal,
+        max_episode_steps=16,
+        ckpt_dir=tmp_path,
+        score_targets=True,
+    )
+    state = collect(LENGTH)
+
+    buffer = state.buffer_state.buffer
+    assert buffer.score is not None
+    np.testing.assert_array_equal(buffer.score[0, :LENGTH], [[10.0, -10.0]] * LENGTH)
+    # the next game's first position, stored before its end, has no score yet
+    state = collect(LENGTH + 1)
+    assert np.isnan(np.asarray(state.buffer_state.buffer.score)[0, LENGTH]).all()
+
+
+def test_an_exact_solve_gives_its_positions_its_final_scores(
+    fixed_length_env, make_collector, scripted, tmp_path
+):
+    env = fixed_length_env(length=LENGTH, scores=(10.0, -10.0))
+    collect = scored_collector(
+        make_collector, env, scripted, tmp_path, solve_fn=with_margins(mover_wins)
+    )
+
+    state = solve_and_label(collect.trainer, collect(STOP + 1))
+
+    # player 1 is to move at the stop, and wins by 6
+    np.testing.assert_array_equal(
+        state.buffer_state.buffer.score[0, : STOP + 1], [[-6.0, 6.0]] * (STOP + 1)
+    )
+    np.testing.assert_array_equal(
+        state.buffer_state.buffer.reward[0, : STOP + 1], [[-1.0, 1.0]] * (STOP + 1)
+    )
+
+
+def test_a_result_only_solve_leaves_its_positions_scores_unknown(
+    fixed_length_env, make_collector, scripted, tmp_path
+):
+    env = fixed_length_env(length=LENGTH, scores=(10.0, -10.0))
+    collect = scored_collector(make_collector, env, scripted, tmp_path)
+
+    state = solve_and_label(collect.trainer, collect(STOP + 1))
+
+    assert len(sampleable(state)) == STOP + 1
+    assert np.isnan(np.asarray(state.buffer_state.buffer.score)[0, : STOP + 1]).all()

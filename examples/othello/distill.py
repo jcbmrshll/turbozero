@@ -79,9 +79,11 @@ def load_positions(path: str, environments: np.ndarray | None = None) -> BaseExp
         valid = leaf(".populated") & leaf(".has_reward")
         if environments is not None:
             valid &= environments[:, None]
+        # the optional fields (e.g. `score`) only from a buffer that stores them
         fields: dict[str, Any] = {
             field.name: leaf(f".buffer.{field.name}")[valid]
             for field in dataclasses.fields(BaseExperience)
+            if f".buffer_state.buffer.{field.name}" in index
         }
         return BaseExperience(**fields)
 

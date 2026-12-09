@@ -381,7 +381,12 @@ class Graph:
             return self.add(x, self.conv(block.project, h))
         return self.add(x, self.conv_norm(block.project, block.project_norm, state, h))
 
-    def heads(self, heads: PooledHeads, state: eqx.nn.State, x: str) -> tuple[str, str]:
+    def heads(
+        self, heads: PooledHeads, state: eqx.nn.State, x: str, draw_value: float = 0.0
+    ) -> tuple[str, str, dict[str, str]]:
+        """The policy logits, the value, and by name the outcome heads' logits: a win/draw/loss
+        value head's ("wdl", from which the value is p_win - p_loss + draw_value * p_draw) and a
+        score head's ("score")."""
         policy = self.conv_norm(heads.policy_conv, heads.policy_norm, state, x)
         pooled = self.conv_norm(
             heads.policy_pool_conv, heads.policy_pool_norm, state, x
@@ -409,14 +414,27 @@ class Graph:
             bias = np.asarray(heads.value_hidden.bias, np.float64) + w @ np.asarray(
                 offset, np.float64
             )
-        value = self.relu(self.linear(heads.value_hidden, value, weight, bias))
-        value = self.node("Tanh", self.linear(heads.value_linear, value))
-        return policy, value
+        hidden = self.relu(self.linear(heads.value_hidden, value, weight, bias))
+        out = self.linear(heads.value_linear, hidden)
+        outputs = {}
+        if heads.value_linear.out_features == 3:
+            outputs["wdl"] = out
+            worth = np.array([[1.0], [draw_value], [-1.0]], np.float32)
+            value = self.node(
+                "MatMul", self.node("Softmax", out, axis=1), self.weight(worth)
+            )
+        else:
+            value = self.node("Tanh", out)
+        if heads.score_linear is not None:
+            outputs["score"] = self.linear(heads.score_linear, hidden)
+        return policy, value, outputs
 
 
 def to_onnx(network: AZResnet, state: eqx.nn.State) -> onnx.ModelProto:
     """The ONNX graph of `network`, of basic or ConvNeXt blocks and pooled heads, with its `state` (BatchNorm's,
-    if it has any)."""
+    if it has any): outputs "policy" and "value", and with outcome heads their logits, "wdl"
+    (batch, 3) of a win, a draw and a loss and "score" (batch, bins) of the final margins (see
+    `AZResnetConfig.value_head` and `score_bins`)."""
     if not isinstance(network.heads, PooledHeads):
         raise TypeError("only pooled heads export")
     graph = Graph()
@@ -444,9 +462,12 @@ def to_onnx(network: AZResnet, state: eqx.nn.State) -> onnx.ModelProto:
             raise TypeError(f"no export of {type(block).__name__}")
     if network.final_norm is not None:
         x = graph.norm_relu(network.final_norm, state, x)
-    policy, value = graph.heads(network.heads, state, x)
+    policy, value, outputs = graph.heads(network.heads, state, x, network.draw_value)
     graph.nodes.append(helper.make_node("Identity", [policy], ["policy"]))
     graph.nodes.append(helper.make_node("Identity", [value], ["value"]))
+    for name, output in outputs.items():
+        graph.nodes.append(helper.make_node("Identity", [output], [name]))
+    widths = {"wdl": 3, "score": len(network.score_bins or ())}
     model = helper.make_model(
         helper.make_graph(
             graph.nodes,
@@ -461,6 +482,12 @@ def to_onnx(network: AZResnet, state: eqx.nn.State) -> onnx.ModelProto:
                     "policy", TensorProto.FLOAT, ["batch", 65]
                 ),
                 helper.make_tensor_value_info("value", TensorProto.FLOAT, ["batch", 1]),
+                *(
+                    helper.make_tensor_value_info(
+                        name, TensorProto.FLOAT, ["batch", widths[name]]
+                    )
+                    for name in outputs
+                ),
             ],
             graph.weights,
         ),

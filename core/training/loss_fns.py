@@ -1,12 +1,34 @@
+from collections.abc import Sequence
 from typing import Any
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 
 from core.memory.replay_memory import BaseExperience
-from core.networks.utils import apply_nn
+from core.networks.utils import apply_nn_with_outputs
+
+
+def wdl_target(result: jax.Array) -> jax.Array:
+    """(..., 3) the one-hot win, draw and loss of `result`s (...), a game's reward for a player:
+    a win above 0, a draw at 0, a loss below."""
+    return jnp.stack([result > 0, result == 0, result < 0], axis=-1).astype(jnp.float32)
+
+
+def score_target(bins: Sequence[float], target: jax.Array) -> jax.Array:
+    """(..., bins) the distribution over the score head's `bins` (increasing, see
+    `core.networks.azresnet.AZResnetConfig.score_bins`) it trains toward for `target` scores
+    (...): all on the bin equal to a score, or for one between two bins, shared between them in
+    proportion to its nearness to each; all on the nearest end for one beyond them. A NaN score
+    (unknown) gets NaNs."""
+    values = jnp.asarray(np.asarray(bins, np.float32))
+    # each bin's share is its hat function: 1 there, falling to 0 at its neighbours
+    shares = jax.vmap(lambda column: jnp.interp(target, values, column), out_axes=-1)(
+        jnp.eye(len(values), dtype=jnp.float32)
+    )
+    return jnp.where(jnp.isnan(target)[..., None], jnp.nan, shares)
 
 
 def az_default_loss_fn(
@@ -15,6 +37,7 @@ def az_default_loss_fn(
     experience: BaseExperience,
     *,
     value_weight: float = 0.5,
+    score_weight: float = 0.02,
 ) -> tuple[jax.Array, tuple[dict, eqx.nn.State | None]]:
     """Implements the default AlphaZero loss function.
 
@@ -27,21 +50,38 @@ def az_default_loss_fn(
 
     The target value is the episode's outcome for the player to move.
 
+    A network whose value head predicts the result (`AZResnetConfig.value_head="wdl"`) trains
+    its logits of a win, a draw and a loss on the outcome's (see `wdl_target`) by cross-entropy
+    instead, weighted 2 * value_weight: at an even value it then pulls the value as hard as the
+    tanh head's loss does, and unlike the tanh head's its pull doesn't fade as the prediction
+    saturates. Logged as `wdl_loss`, unweighted; `value_loss` stays the l2 loss of its value, p_win -
+    p_loss, as for the tanh head.
+
+    A network with a score head (`AZResnetConfig.score_bins`) also trains it on the game's final
+    score for the player to move (the experience's `score`, see `Trainer`'s `score_targets`):
+    `score_weight` times the cross-entropy of its distribution with the score's bins (see
+    `score_target`), averaged over the positions whose score is known (not NaN, e.g. a position
+    labelled by a win/draw/loss endgame solve). KataGo's score belief's weight is 0.02. Logged as
+    `score_loss`, unweighted, `score_error`, its expected score's mean absolute error, and
+    `score_known`, the fraction of the batch with a known score.
+
     Args:
         nn: the neural network (an equinox module, see core.networks.utils.apply_nn), differentiated with respect to its floating point arrays
         nn_state: state of the neural network (e.g. BatchNorm statistics), None for stateless networks
         experience: experience sampled from replay buffer
             - stores the observation, target policy, target value
+        value_weight: the value loss's weight (see above)
+        score_weight: the score head's loss's weight (see above)
 
     Returns:
         Tuple[jax.Array, Tuple[dict, Optional[eqx.nn.State]]]: (loss, (aux_metrics, nn_state))
             - loss: total loss
-            - aux_metrics: auxiliary metrics (policy_loss, value_loss)
+            - aux_metrics: auxiliary metrics (policy_loss, value_loss, and those of the heads above)
             - nn_state: updated state of the neural network
     """
 
-    # get predictions
-    (pred_policy, pred_value), nn_state = apply_nn(
+    # get predictions, and the logits training needs besides
+    (pred_policy, pred_value, outputs), nn_state = apply_nn_with_outputs(
         nn, nn_state, experience.observation_nn
     )
 
@@ -56,9 +96,8 @@ def az_default_loss_fn(
     ).mean()
     # select appropriate value from experience.reward
     current_player = experience.cur_player_id
-    target_value = experience.reward[
-        jnp.arange(experience.reward.shape[0]), current_player
-    ]
+    rows = jnp.arange(experience.reward.shape[0])
+    target_value = experience.reward[rows, current_player]
     # compute MSE value loss
     # (N,) or (N, 1) values to (N,), a batch of one included
     value_loss = optax.l2_loss(
@@ -77,12 +116,43 @@ def az_default_loss_fn(
         .mean()
     )
 
-    # total loss (value_loss is 0.5 * MSE, so 2 * value_weight weights MSE by value_weight)
-    loss = policy_loss + (2.0 * value_weight) * value_loss
     aux_metrics = {
         "policy_loss": policy_loss,
         "value_loss": value_loss,
         "policy_target_entropy": target_entropy,
         "policy_kl": policy_loss - target_entropy,
     }
+    # total loss (value_loss is 0.5 * MSE, so 2 * value_weight weights MSE by value_weight)
+    if "wdl" in outputs:
+        wdl_loss = optax.softmax_cross_entropy(
+            outputs["wdl"].astype(jnp.float32), wdl_target(target_value)
+        ).mean()
+        aux_metrics["wdl_loss"] = wdl_loss
+        loss = policy_loss + (2.0 * value_weight) * wdl_loss
+    else:
+        loss = policy_loss + (2.0 * value_weight) * value_loss
+
+    if "score" in outputs:
+        if experience.score is None:
+            raise ValueError(
+                "a score head trains on the experiences' scores: a replay buffer of "
+                "score_targets (see Trainer)"
+            )
+        bins = nn.score_bins
+        target_score = experience.score[rows, current_player]
+        known = ~jnp.isnan(target_score)
+        logits = outputs["score"].astype(jnp.float32)
+        per_position = optax.softmax_cross_entropy(
+            logits, jnp.nan_to_num(score_target(bins, target_score))
+        )
+        count = jnp.maximum(known.sum(), 1)
+        score_loss = jnp.where(known, per_position, 0.0).sum() / count
+        expected = jax.nn.softmax(logits, axis=-1) @ jnp.asarray(bins, jnp.float32)
+        reachable = jnp.clip(target_score, bins[0], bins[-1])
+        aux_metrics["score_loss"] = score_loss
+        aux_metrics["score_error"] = (
+            jnp.where(known, jnp.abs(expected - reachable), 0.0).sum() / count
+        )
+        aux_metrics["score_known"] = known.mean()
+        loss = loss + score_weight * score_loss
     return loss, (aux_metrics, nn_state)

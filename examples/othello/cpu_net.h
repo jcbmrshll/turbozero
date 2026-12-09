@@ -289,7 +289,11 @@ struct Net {
     // the heads' three 1x1 convolutions in one, to 3 * head_channels: policy, its pooled part, value
     Conv head;
     Norm policy_norm, pool_norm, value_norm;
+    // value_out: 1 output, the value's tanh; or 3, the logits of a win, a draw and a loss (see
+    // `head_value`)
     Linear pool_linear, pass_linear, value_hidden, value_out;
+    // what a draw is worth to a win/draw/loss value head
+    float draw_value = 0.0f;
     std::vector<float> square_w;  // (head_channels)
     std::vector<float> x_absmax;  // optional calibrated (blocks + 1, channels) per-channel absmax of trunk x
     // optional calibrated (blocks, channels) largest partial sum of each block's gated scan, bias left out
@@ -2623,6 +2627,15 @@ inline void stem(const Conv& c, const float* obs, float* out, int* rows = nullpt
     stem_bits(c, discs[0], discs[1], out, rows, square_bias, orbits, parity);
 }
 
+// The value from the value head's outputs `out`: tanh of its one, or from three, the logits of a
+// win, a draw and a loss, p_win - p_loss + draw_value * p_draw.
+inline float head_value(const Net& n, const float* out) {
+    if (n.value_out.out != 3) return std::tanh(out[0]);
+    const float top = std::max(out[0], std::max(out[1], out[2]));
+    const float win = std::exp(out[0] - top), draw = std::exp(out[1] - top), loss = std::exp(out[2] - top);
+    return (win - loss + n.draw_value * draw) / (win + draw + loss);
+}
+
 // the heads' float work, from the head convolution's output `h`, (64, 3 * head_channels)
 inline void heads(const Net& n, float* h, float* logits, float* value) {
     const int H = n.head_channels, H3 = 3 * H;
@@ -2640,7 +2653,7 @@ inline void heads(const Net& n, float* h, float* logits, float* value) {
     linear(n.value_hidden, pooled, hidden);
     relu(hidden, n.value_hidden.out);
     linear(n.value_out, hidden, out);
-    *value = std::tanh(out[0]);
+    *value = head_value(n, out);
     NET_STAGE("head pass and value");
 }
 
@@ -3368,6 +3381,14 @@ __attribute__((noinline)) inline void heads_pooled(const Net& n, const float* h,
 
     linear(n.value_hidden, vp, hidden);
     const int vh_out = n.value_hidden.out;
+    if (n.value_out.out != 1) {
+        alignas(64) float out[MAX_HEAD_OUT];
+        relu(hidden, vh_out);
+        linear(n.value_out, hidden, out);
+        *value = head_value(n, out);
+        NET_STAGE("head pass and value");
+        return;
+    }
     __m512 vsum_out = _mm512_setzero_ps();
     const float* vow = n.value_out.w.data();
     int r = 0;

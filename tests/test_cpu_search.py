@@ -1987,3 +1987,96 @@ def test_fast64_scan_sums_keep_headroom_past_calibration(monkeypatch):
     logits, values = cpu_net.NativeNet(shrunk, quantized, lib).forward(x, threads=1)
     np.testing.assert_allclose(logits, want_logits, atol=1e-2)
     np.testing.assert_allclose(values, want_values, atol=1e-2)
+
+
+# the shipped arch's options with outcome heads: a win/draw/loss value head and a final margin
+# head (at 64 channels, the AVX-512 fast path's shape)
+OUTCOME_SPEC = (
+    "resnet:2x64,pool_every=1,heads=pooled,pool_channels=16,layout=pre,block=convnext,expand=2,"
+    "scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true,"
+    "value_head=wdl,score_head=margin"
+)
+
+
+def test_the_native_networks_layers_compute_the_outcome_heads():
+    import cpu_net
+    import jax.numpy as jnp
+
+    from core.networks.utils import apply_nn_with_outputs
+
+    model, state = random_network(OUTCOME_SPEC)
+    x = (np.random.default_rng(0).random((16, 2, 8, 8)) < 0.3).astype(np.float32)
+    (logits, values, outputs), _ = apply_nn_with_outputs(
+        model, state, jnp.moveaxis(x, 1, -1)
+    )
+    program = cpu_net.extract(model, state)
+    assert program.value_out.w.shape[0] == 3
+    assert program.score_bins is not None and len(program.score_bins) == 65
+    got_logits, got_values = cpu_net.float_forward(program, x)
+    np.testing.assert_allclose(got_logits, np.asarray(logits), atol=1e-4)
+    np.testing.assert_allclose(got_values, np.asarray(values).reshape(-1), atol=1e-5)
+    got = cpu_net.outputs(program, x)
+    np.testing.assert_allclose(got["value"], np.asarray(outputs["wdl"]), atol=1e-4)
+    np.testing.assert_allclose(got["score"], np.asarray(outputs["score"]), atol=1e-4)
+
+
+@pytest.mark.parametrize("draw_value", [0.0, 0.5])
+@pytest.mark.parametrize("level", ["v4", "v3-vnni", "v3", "arm-i8mm", "arm-dotprod"])
+def test_the_native_network_computes_a_win_draw_loss_value(
+    level, draw_value, tmp_path, monkeypatch
+):
+    import dataclasses
+
+    import cpu_net
+
+    lib = library(level, monkeypatch)
+    x = (np.random.default_rng(3).random((48, 2, 8, 8)) < 0.3).astype(np.float32)
+    program = cpu_net.extract(*random_network(OUTCOME_SPEC))
+    program = dataclasses.replace(program, draw_value=draw_value)
+    program, quantized = cpu_net.quantize(program, x)
+    cpu_net.save(tmp_path / "net.npz", program, quantized)
+    loaded, loaded_q = cpu_net.load(tmp_path / "net.npz")
+    # the outcome heads go through the file whole
+    assert loaded.draw_value == draw_value
+    assert loaded.score_out is not None and program.score_out is not None
+    np.testing.assert_array_equal(loaded.score_out.w, program.score_out.w)
+    np.testing.assert_array_equal(loaded.score_bins, program.score_bins)
+    want_logits, want_values = cpu_net.int8_forward(loaded, loaded_q, x)
+    logits, values = cpu_net.NativeNet(loaded, loaded_q, lib).forward(x, threads=2)
+    np.testing.assert_allclose(logits, want_logits, atol=2e-2)
+    np.testing.assert_allclose(values, want_values, atol=2e-2)
+    # a value of the three logits, not tanh of the first: without the draw's worth, at most the
+    # chance of no draw; with it, at least its worth's share less
+    p = np.asarray(
+        jax.nn.softmax(cpu_net.outputs(loaded, x, loaded_q)["value"], axis=-1)
+    )
+    np.testing.assert_allclose(
+        want_values, p[:, 0] - p[:, 2] + draw_value * p[:, 1], atol=1e-5
+    )
+    # and the margin head's quantization stays close to its float logits
+    float_score = cpu_net.outputs(program, x)["score"]
+    int8_score = cpu_net.outputs(loaded, x, loaded_q)["score"]
+    assert np.abs(int8_score - float_score).mean() < 0.05
+
+
+def test_the_export_carries_the_outcome_heads():
+    import jax.numpy as jnp
+    from cpu_search import ort_session
+    from export_onnx import to_onnx
+
+    from core.networks.utils import apply_nn_with_outputs
+
+    model, state = random_network(
+        OUTCOME_SPEC.replace("2x64", "1x64") + ",draw_value=0.25"
+    )
+    assert model.draw_value == 0.25
+    x = (np.random.default_rng(0).random((5, 8, 8, 2)) < 0.3).astype(np.float32)
+    (logits, values, outputs), _ = apply_nn_with_outputs(model, state, jnp.asarray(x))
+    session = ort_session(to_onnx(model, state).SerializeToString(), 1)
+    names = ["policy", "value", "wdl", "score"]
+    ran = session.run(names, {"input": np.moveaxis(x, -1, 1)})
+    got = {name: np.asarray(out) for name, out in zip(names, ran, strict=True)}
+    np.testing.assert_allclose(got["policy"], np.asarray(logits), atol=1e-4)
+    np.testing.assert_allclose(got["value"], np.asarray(values), atol=1e-5)
+    np.testing.assert_allclose(got["wdl"], np.asarray(outputs["wdl"]), atol=1e-4)
+    np.testing.assert_allclose(got["score"], np.asarray(outputs["score"]), atol=1e-4)
