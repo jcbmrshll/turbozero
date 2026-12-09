@@ -241,7 +241,7 @@ class ScoredPositionsValidator:
     calibrated they are on the positions whose scores are exact (see
     `core.training.calibration.outcome_calibration`), against the result and the final score
     of perfect play from each, the best action's score: `<name>_exact_<metric>`, and
-    `<name>_exact_<metric>_<group>` for each group."""
+    `<name>_exact_<metric>_<group>` for each group with exact positions."""
 
     def __init__(
         self,
@@ -293,6 +293,12 @@ class ScoredPositionsValidator:
         self.batch_size = batch_size
         self.extra_config = config or {}
         exact = np.zeros(n, bool) if positions.exact is None else positions.exact
+        # the groups with exact positions to calibrate on; the others report nothing
+        calibrated = [
+            (g, name)
+            for g, name in enumerate(self.group_names)
+            if (exact & groups[g]).any()
+        ]
         self.exact = jnp.asarray(np.concatenate([exact, np.zeros(padded - n, bool)]))
         # the final score of perfect play from each position: its best action's
         self.best = jnp.asarray(
@@ -326,7 +332,7 @@ class ScoredPositionsValidator:
                     score_bins,
                     self.score_thresholds,
                 )
-                for g, group in enumerate(self.group_names)
+                for g, group in calibrated
             }
             return (
                 scored_position_metrics(

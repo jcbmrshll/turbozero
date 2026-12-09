@@ -542,6 +542,19 @@ def test_the_validator_calibrates_outcome_heads_on_the_exact_positions():
         np.testing.assert_allclose(
             metrics[f"engine_exact_{name}_odd"], value, rtol=1e-5
         )
+    # a group without exact positions has none
+    inexact = ScoredPositions(
+        observations,
+        legal,
+        scores,
+        {"odd": np.arange(n) % 2 == 1, "late": ~exact},
+        exact=exact,
+    )
+    late = ScoredPositionsValidator(inexact, net)(
+        (eqx.filter(net, eqx.is_inexact_array), state)
+    )
+    assert "engine_exact_wdl_ece_odd" in late
+    assert not any(k.startswith("engine_exact") and k.endswith("_late") for k in late)
     # a network without outcome heads has none
     echo, echo_state = eqx.nn.make_with_state(Echo)()
     plain = ScoredPositionsValidator(positions, echo)(
