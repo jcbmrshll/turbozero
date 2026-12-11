@@ -7,10 +7,12 @@ x86-64-v4 and v3), NumPy and zstandard; no JAX, no CUDA. A container on a CPU th
 `cpu_req` (`hardware.fits`) returns `modal_hosts.WRONG_CPU` and its model before touching a
 volume, so the caller can spawn another in its place, as `ModalHosts.reroll` does.
 
-The orchestrator spawns `actor` (with `.with_options(cpu=..., memory=...)` for other sizes); the
-donnager commit comes from `TZ_DONNAGER_COMMIT` when this module is imported. By hand:
+The orchestrator (`modal_dist.py`) deploys this app and spawns `actor` (with
+`.with_options(cpu=..., memory=...)` for other sizes). When this module is imported, donnager's
+source comes from the local checkout `TZ_DONNAGER_DIR` if set, else from GitHub at
+`TZ_DONNAGER_COMMIT`. By hand:
 
-    TZ_DONNAGER_COMMIT=<sha> uv run modal run examples/othello/modal_actor.py --run-id <run>
+    TZ_DONNAGER_DIR=~/repos/donnager uv run modal run examples/othello/modal_actor.py --run-id <run>
 """
 
 import os
@@ -25,6 +27,8 @@ from modal_hosts import WRONG_CPU
 APP_NAME = "tz-selfplay-actor"
 DONNAGER_REPO = "https://github.com/jcbmrshll/donnager"
 DONNAGER_COMMIT = os.environ.get("TZ_DONNAGER_COMMIT", "main")
+# a local donnager checkout to build instead of the commit from GitHub
+DONNAGER_LOCAL = os.environ.get("TZ_DONNAGER_DIR") or None
 DONNAGER_DIR = "/opt/donnager"
 # what `make LEVEL=<level> selfplay` builds, best first: v4 where the CPU has AVX-512
 LEVELS = ("v4", "v3")
@@ -46,21 +50,33 @@ XOT_PATH = HERE / "xot-openings.txt"
 IN_IMAGE = Path("/root")
 
 
-def image(donnager_commit: str = DONNAGER_COMMIT) -> modal.Image:
-    """Ubuntu 24.04 with donnager's self-play library built at `donnager_commit`, and the pure
-    Python the actor needs: `core.distributed`, `core.evals.hardware`, this module and
-    `modal_hosts` (for `WRONG_CPU`), and the XOT openings (as text: `xot.py` needs JAX)."""
+def image(
+    donnager_commit: str = DONNAGER_COMMIT, donnager_dir: str | None = DONNAGER_LOCAL
+) -> modal.Image:
+    """Ubuntu 24.04 with donnager's self-play library built at `donnager_commit`, or from the
+    local checkout `donnager_dir` as it is (unpushed changes too, no GitHub login: the repo is
+    private), and the pure Python the actor needs: `core.distributed`, `core.evals.hardware`,
+    this module and `modal_hosts` (for `WRONG_CPU`), and the XOT openings (as text: `xot.py`
+    needs JAX)."""
     repo = HERE.parents[1]
     builds = " && ".join(f"make LEVEL={level} selfplay" for level in LEVELS)
     img = (
         modal.Image.from_registry("ubuntu:24.04", add_python="3.12")
         .apt_install("g++", "git", "make")
         .pip_install("numpy", "zstandard")
-        .run_commands(
+    )
+    if donnager_dir:
+        img = img.add_local_dir(
+            Path(donnager_dir).expanduser(),
+            DONNAGER_DIR,
+            copy=True,
+            ignore=["build", "weights", ".git"],
+        ).run_commands(f"cd {DONNAGER_DIR} && {builds}")
+    else:
+        img = img.run_commands(
             f"git clone {DONNAGER_REPO} {DONNAGER_DIR}"
             f" && cd {DONNAGER_DIR} && git checkout {donnager_commit} && {builds}"
         )
-    )
     for module in (
         "core/__init__",
         "core/evals/__init__",
