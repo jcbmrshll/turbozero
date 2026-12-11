@@ -1,0 +1,469 @@
+"""The distributed learner, offline: its ratio controller, replay buffer splices, shard ingestion,
+and whole runs on a tiny Othello net against a fake actor writing shards to local directories."""
+
+import json
+import threading
+from functools import partial
+from typing import Any, cast
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from example_modules import load_example
+
+from core.distributed.contract import (
+    SAMPLE_DTYPE,
+    ShardMeta,
+    encode_shard,
+    unpack_samples,
+)
+from core.distributed.learner import (
+    Learner,
+    LearnerSettings,
+    ReplaySplicer,
+    ShardIngestor,
+    StagedShard,
+    _EpochData,
+    experience_template,
+    learner_trainer,
+    saved_state_epochs,
+)
+from core.distributed.ratio import RatioController
+from core.distributed.transport import LocalDirTransport
+from core.memory.replay_memory import EpisodeReplayBuffer
+from core.training.loss_fns import az_default_loss_fn
+from core.training.train import SavedState
+
+game = load_example("othello", "game")[0]
+
+TINY_NET = (
+    "resnet:2x16,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,"
+    "expand=2,scan=rays,value_head=wdl,score_head=margin"
+)
+_SHIFTS = np.arange(64, dtype=np.uint64)
+
+
+def pack(bits: np.ndarray) -> np.ndarray:
+    return (bits.astype(np.uint64) << _SHIFTS).sum(axis=1, dtype=np.uint64)
+
+
+def make_samples(
+    rng: np.random.Generator, n: int, version: int, first: int = 0
+) -> np.ndarray:
+    """`n` plausible self-play samples played by weights `version`, their `root_q`s
+    `first`, `first + 1`, ... (scaled into [-1, 1]) to tell them apart."""
+    occupied = rng.random((n, 64)) < 0.5
+    mine = occupied & (rng.random((n, 64)) < 0.5)
+    legal = ~occupied & (rng.random((n, 64)) < 0.4)
+    no_move = np.asarray(~legal.any(axis=1))
+    s = np.zeros(n, SAMPLE_DTYPE)
+    s["me_bits"] = pack(mine)
+    s["opp_bits"] = pack(occupied & ~mine)
+    s["legal_squares"] = pack(legal)
+    s["legal_pass"] = no_move.astype(np.uint8)
+    mask = np.concatenate([legal, no_move[:, None]], axis=1)
+    s["visits"] = rng.integers(1, 40, (n, 65)) * mask
+    s["root_q"] = (first + np.arange(n)) / 1e6
+    s["weight_version"] = version
+    s["game_id"] = np.arange(n) // 30
+    outcome = rng.choice([-1, 0, 1], n)
+    s["outcome"] = outcome
+    s["margin"] = outcome * 2 * rng.integers(1, 20, n)
+    s["cur_player"] = rng.integers(0, 2, n)
+    s["ply"] = rng.integers(0, 60, n)
+    return s
+
+
+def shard_bytes(worker: str, seq: int, samples: np.ndarray) -> bytes:
+    meta = ShardMeta(
+        worker_id=worker,
+        seq=seq,
+        num_samples=len(samples),
+        num_games=1,
+        num_moves=len(samples),
+        num_evals=0,
+        elapsed_s=0.1,
+        created_at=float(seq),
+    )
+    return encode_shard(meta, samples)
+
+
+# the ratio controller
+
+
+def test_ratio_waits_for_actors_then_steps():
+    ratio = RatioController(
+        passes_per_position=8.0, train_batch=64, max_backlog_positions=100
+    )
+    assert ratio.allowed_steps() == 0
+    # 2 steps of 64 at 8 passes need 16 positions
+    assert ratio.positions_needed(2) == 16
+    ratio.ingested(15)
+    assert ratio.allowed_steps() == 1
+    assert ratio.positions_needed(2) == 1
+    ratio.ingested(1)
+    assert ratio.allowed_steps() == 2
+    ratio.trained(2)
+    assert ratio.allowed_steps() == 0
+    assert ratio.passes_per_position_run == pytest.approx(8.0)
+    # an overshoot comes off the next steps' need
+    ratio.ingested(20)
+    assert ratio.positions_needed(2) == 0
+    assert ratio.allowed_steps() == 2
+
+
+def test_ratio_holds_non_integer_passes():
+    ratio = RatioController(
+        passes_per_position=7.2, train_batch=4096, max_backlog_positions=0
+    )
+    for _ in range(1000):
+        ratio.ingested(ratio.positions_needed(256))
+        assert ratio.allowed_steps() >= 256
+        ratio.trained(256)
+    assert ratio.passes_per_position_run == pytest.approx(7.2, rel=1e-6)
+
+
+def test_backlog_pauses_with_hysteresis():
+    ratio = RatioController(
+        passes_per_position=8.0, train_batch=64, max_backlog_positions=1000
+    )
+    assert not ratio.update_pause(1000)
+    assert ratio.update_pause(1001)
+    # stays paused until under half
+    assert ratio.update_pause(600)
+    assert ratio.update_pause(500)
+    assert not ratio.update_pause(499)
+    assert not ratio.update_pause(900)
+
+
+def test_ratio_counters_restore():
+    ratio = RatioController(
+        passes_per_position=8.0, train_batch=64, max_backlog_positions=10
+    )
+    ratio.ingested(123)
+    ratio.trained(7)
+    again = RatioController(
+        passes_per_position=8.0, train_batch=64, max_backlog_positions=10
+    )
+    again.restore(ratio.counters())
+    assert (again.positions_ingested, again.train_steps) == (123, 7)
+
+
+# the replay buffer splice
+
+
+@pytest.mark.parametrize("score", [True, False])
+def test_splice_wraps_pads_and_never_recompiles(score):
+    rng = np.random.default_rng(0)
+    capacity, chunk = 10, 4
+    buffer = EpisodeReplayBuffer(capacity)
+    state = buffer.init(1, experience_template(score))
+    splicer = ReplaySplicer(capacity, chunk)
+    # the ring as it should be: each batch's newest `capacity` rows go in from `next_idx` on
+    ring = np.zeros(capacity, np.float32)
+    next_idx = written = first = 0
+    places = np.zeros(0, int)
+    for n in (3, 9, 1, 25, 6):
+        unpacked = unpack_samples(make_samples(rng, n, 1, first))
+        state = splicer.add_batch(state, unpacked)
+        first += n
+        kept = unpacked.search_value[-capacity:]
+        places = (next_idx + np.arange(len(kept))) % capacity
+        ring[places] = kept
+        next_idx = (next_idx + len(kept)) % capacity
+        written += len(kept)
+        filled = min(written, capacity)
+        assert int(state.next_idx[0]) == next_idx
+        assert int(state.episode_start_idx[0]) == next_idx
+        assert np.asarray(state.populated[0]).sum() == filled
+        assert np.asarray(state.has_reward[0]).all()
+        np.testing.assert_array_equal(np.asarray(state.buffer.search_value[0]), ring)
+        if written < capacity:
+            # the padded chunk's rows went nowhere
+            assert not np.asarray(state.populated[0, written:]).any()
+    assert splicer.traces == 1
+    # the last batch's 6 rows, every field
+    if score:
+        assert state.buffer.score is not None
+        np.testing.assert_array_equal(
+            np.asarray(state.buffer.score[0, places]), unpacked.score
+        )
+        assert np.isfinite(np.asarray(state.buffer.score[0])).all()
+    else:
+        assert state.buffer.score is None
+    for name in ("observation_nn", "policy_mask", "policy_weights", "reward"):
+        np.testing.assert_array_equal(
+            np.asarray(getattr(state.buffer, name)[0, places]), getattr(unpacked, name)
+        )
+    np.testing.assert_array_equal(
+        np.asarray(state.buffer.cur_player_id[0, places]), unpacked.cur_player_id
+    )
+    assert buffer.sample_mask(state).sum() == capacity
+
+
+# shard ingestion
+
+
+def test_ingestor_stages_new_shards_oldest_first_and_sets_aside_bad_ones(tmp_path):
+    transport = LocalDirTransport("run", tmp_path / "w", tmp_path / "s")
+    rng = np.random.default_rng(1)
+    ingestor = ShardIngestor(transport, threading.Lock())
+    transport.put_shard("b", 2, shard_bytes("b", 2, make_samples(rng, 5, 1)))
+    transport.put_shard("a", 3, shard_bytes("a", 3, make_samples(rng, 7, 1)))
+    transport.put_shard("a", 1, b"not a shard")
+    assert ingestor.poll() == 12
+    assert ingestor.poll() == 0
+    assert ingestor.staged_positions == 12
+    taken = ingestor.take(1)
+    assert [s.relpath for s in taken] == ["shards/b/000002.tzs.zst"]
+    assert ingestor.staged_positions == 7
+    assert ingestor.take_bad() == ["shards/a/000001.tzs.zst"]
+    assert ingestor.take_bad() == []
+
+
+# whole runs
+
+
+class FakeMonitor:
+    def __init__(self):
+        self.run_id: str | None = None
+        self.logged: list[tuple[int, dict]] = []
+        self.statuses: list[str] = []
+        self.configs: list[dict] = []
+
+    def start(self, config=None, total=None):
+        self.configs.append(config or {})
+        self.run_id = self.run_id or "fake-run"
+
+    def log(self, step, data):
+        self.logged.append((step, dict(data)))
+
+    def finish(self, status="finished"):
+        self.statuses.append(status)
+
+    def activity(self, text):
+        pass
+
+    def metrics(self) -> dict[int, dict]:
+        out: dict[int, dict] = {}
+        for step, data in self.logged:
+            out.setdefault(step, {}).update(data)
+        return out
+
+
+class FakeValidator:
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, params):
+        self.calls += 1
+        weights, _ = params
+        norm = sum(jnp.sum(jnp.square(x)) for x in jax.tree.leaves(weights))
+        return {"engine_value_mse": norm / (norm + 1.0)}
+
+    def get_config(self):
+        return {"name": "fake"}
+
+
+class FakeActor(threading.Thread):
+    """Writes a shard of 10-40 positions every few milliseconds, stamped with the version
+    `control.json` names, once there is one."""
+
+    def __init__(self, transport, worker="w0", seed=0):
+        super().__init__(daemon=True)
+        self.transport, self.worker = transport, worker
+        self.rng = np.random.default_rng(seed)
+        self.done = threading.Event()
+        self.seq = 0
+
+    def run(self):
+        while not self.done.wait(0.01):
+            control = self.transport.get_control()
+            if control is None or control.version < 1:
+                continue
+            self.seq += 1
+            n = int(self.rng.integers(10, 41))
+            data = shard_bytes(
+                self.worker, self.seq, make_samples(self.rng, n, control.version)
+            )
+            self.transport.put_shard(self.worker, self.seq, data)
+
+
+def make_learner(transport, num_epochs, monitor, validator, **settings):
+    network, network_state = game.make_network(TINY_NET)
+    trainer = learner_trainer(
+        network,
+        network_state,
+        partial(az_default_loss_fn),
+        game.make_optimizer(1e-3),
+        train_batch_size=32,
+        train_steps_per_epoch=2,
+        buffer_positions=256,
+        score_targets=True,
+        data_transform_fns=game.SYMMETRY_TRANSFORM_FNS,
+        validators=[validator],
+        ckpt_dir=str(transport.weights_local_path("checkpoints")),
+        monitor=cast(Any, monitor),
+        average_epochs=2.0,
+        average_warmup=1.0,
+        average_norm_batches=2,
+    )
+    exports: list[int] = []
+
+    def export(network, nn_state, observations):
+        assert observations.ndim == 4 and observations.shape[1:] == (8, 8, 2)
+        exports.append(len(observations))
+        return b"fake-weights"
+
+    learner = Learner(
+        trainer,
+        transport,
+        export,
+        LearnerSettings(
+            num_epochs=num_epochs,
+            # 2 steps x 32 samples at 4 passes: 16 new positions an epoch
+            passes_per_position=4.0,
+            max_backlog_positions=10_000,
+            ingest_poll_seconds=0.02,
+            publish_early_epochs=2,
+            publish_every_epochs=2,
+            calibration_positions=64,
+            save_state_every=2,
+            idle_timeout_s=120.0,
+            splice_chunk=64,
+        ),
+    )
+    return learner, exports
+
+
+def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path):
+    transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
+    monitor, validator = FakeMonitor(), FakeValidator()
+    learner, exports = make_learner(transport, 4, monitor, validator)
+    actor = FakeActor(transport)
+    actor.start()
+    try:
+        learner.run()
+    finally:
+        actor.done.set()
+        actor.join()
+
+    # weights: v1 at the start (the initial net, calibrated on nothing), then after epochs 1
+    # and 2 (the early schedule) and 4 (every 2)
+    assert learner.version == 4
+    assert exports[0] == 0 and exports[1:] == [64, 64, 64]
+    weights = sorted(p.name for p in (transport.weights_dir / "weights").iterdir())
+    assert weights == [f"v{v:06d}-native.npz" for v in (1, 2, 3, 4)]
+    assert transport.get_weights("weights/v000003-native.npz") == b"fake-weights"
+    control = transport.get_control()
+    assert control is not None
+    assert (control.version, control.stop, control.weights_path) == (
+        4,
+        True,
+        "weights/v000004-native.npz",
+    )
+
+    # the ratio: 8 epochs' samples over 4 passes, from the 32 positions the first batch
+    # needed, overshooting by less than a shard
+    ratio = learner.ratio
+    assert ratio.train_steps == 8
+    assert 64 <= ratio.positions_ingested < 64 + 40
+    assert ratio.passes_per_position_run <= 4.0
+
+    # metrics, every epoch
+    metrics = monitor.metrics()
+    assert sorted(metrics) == [0, 1, 2, 3]
+    for m in metrics.values():
+        for k in (
+            "loss",
+            "policy_kl",
+            "value_loss",
+            "passes_per_position_run",
+            "weights_lag",
+            "weights_lag_max",
+            "ingest_pos_per_s",
+            "train_steps_per_s",
+            "backlog_positions",
+            "active_version",
+            "paused",
+            "engine_value_mse",
+        ):
+            assert k in m, k
+        assert m["weights_lag"] >= 0 and m["weights_lag_max"] >= m["weights_lag"]
+    assert [metrics[e]["active_version"] for e in range(4)] == [2, 3, 3, 4]
+    assert validator.calls == 4
+    assert monitor.statuses == ["finished"]
+
+    # checkpoints, a saved state, and every shard it covers gone
+    ckpt = transport.weights_local_path("checkpoints")
+    assert sorted(p.name for p in (ckpt / "avg2").iterdir()) == [
+        f"{e}.eqx" for e in range(4)
+    ]
+    assert saved_state_epochs(ckpt) == [2, 4]
+    with SavedState(str(ckpt / "state-4.npz")) as saved:
+        meta = json.loads(str(saved["meta"]))
+    assert meta["version"] == 4
+    assert meta["ratio"] == ratio.counters()
+    spliced = set(meta["covered"])
+    assert spliced and not spliced & set(transport.list_shards())
+    assert learner.splicer.traces == 1
+
+    # a shard a dead learner's state covered but it didn't get to delete goes on resuming
+    stale = meta["covered"][0]
+    transport.put_shard("w0", int(stale.split("/")[-1].split(".")[0]), b"stale")
+    assert stale in transport.list_shards()
+
+    resumed_monitor = FakeMonitor()
+    resumed, exports = make_learner(transport, 6, resumed_monitor, FakeValidator())
+    actor = FakeActor(transport, seed=1)
+    actor.seq = 10_000
+    actor.start()
+    try:
+        resumed.run()
+    finally:
+        actor.done.set()
+        actor.join()
+    assert stale not in transport.list_shards()
+    # it carried on: epochs 4 and 5, its first weights v5 from the saved average
+    assert sorted(resumed_monitor.metrics()) == [4, 5]
+    assert resumed_monitor.run_id == "fake-run"
+    assert resumed.epoch == 6
+    assert resumed.ratio.train_steps == 12
+    assert resumed.version == 6
+    assert saved_state_epochs(ckpt) == [4, 6]
+
+
+def test_lag_counts_versions_behind_the_published_one(tmp_path):
+    transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
+    learner, _ = make_learner(transport, 1, FakeMonitor(), FakeValidator())
+    learner.start()
+    learner.version = 5
+    rng = np.random.default_rng(3)
+    shards = [
+        StagedShard(f"shards/w/{v}", "w", 0.0, unpack_samples(make_samples(rng, 4, v)))
+        for v in (2, 5)
+    ]
+    data = _EpochData()
+    learner.splice(shards, data)
+    assert data.positions == 8
+    assert data.lag_sum / data.positions == pytest.approx(1.5)
+    assert data.lag_max == 3
+    assert learner.ratio.positions_ingested == 8
+
+
+def test_backlog_pauses_actors_through_control(tmp_path):
+    transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
+    learner, _ = make_learner(transport, 1, FakeMonitor(), FakeValidator())
+    learner.ratio.max_backlog_positions = 20
+    learner.start()
+    rng = np.random.default_rng(4)
+    transport.put_shard("w", 1, shard_bytes("w", 1, make_samples(rng, 25, 1)))
+    learner.ingestor.poll()
+    learner._update_pause()
+    control = transport.get_control()
+    assert control is not None and control.paused
+    learner.ingestor.take(15)
+    learner._update_pause()
+    control = transport.get_control()
+    assert control is not None and not control.paused
