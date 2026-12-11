@@ -1,0 +1,790 @@
+"""A donnager network's -native.npz (`donnager/src/weights.h` reads it), quantized in JAX on the
+device that trains it: what `cpu_net.py`'s `extract`, `quantize` and `save` compute in NumPy, as
+one compiled function, so a distributed learner can push weights every few minutes (a 9x64 took
+78 s in NumPy, and its calibration leaves 119 s more).
+
+    uv run examples/othello/export_native.py --checkpoint RUN/avg4/210.eqx --spec SPEC \
+        --positions LEAVES.npy --out net-native.npz
+
+Only donnager's architecture: pre-activation ConvNeXt blocks of gated scans along the rays (see
+`gated_scan.GatedScan`), each with global pooling and FiLM, BatchNorm throughout, the stem's
+parity and orbit biases, and pooled heads with the pooled value features' norm, a tanh or
+win/draw/loss value and optionally a margin head. Any depth, and any width of a multiple of 16
+(weights.h itself takes 64).
+
+The quantization is cpu_net's: 16-bit stem weights; 8-bit inputs and weights elsewhere, each
+input channel scaled by SmoothQuant's alpha, the ConvNeXt 1x1s searching their alpha and clip
+on calibration squares; biases corrected through the network in order; the trunk's and scans'
+calibrated ranges (`x_absmax`, `scan_absmax`); and each block's hidden channels sorted by how
+often they're positive. `NativeExporter` keeps each layer's alpha and clip between exports and
+searches them again only every `search_every` exports: the rest cost a forward pass or two.
+"""
+
+import argparse
+import io
+import os
+from pathlib import Path
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from gated_scan import GatedScan
+
+from core.networks.azresnet import (
+    AZResnet,
+    PooledHeads,
+    PreActConvNeXt,
+    inference_affine,
+)
+
+HIGHEST = jax.lax.Precision.HIGHEST
+
+# as cpu_net's (which see): the gated scan's directions in the C++'s order, SmoothQuant's alpha of
+# the head, the stem's weights' steps a side, and the alphas and clips the ConvNeXt 1x1s search
+SCAN_DIRECTIONS = tuple((dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx)
+ALPHA = 0.75
+STEM_LEVELS = 32767 // 18
+ALPHAS = (0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0)
+CLIPS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5)
+# the search's grid, alpha by alpha then clip by clip (cpu_net's order, so ties go the same way);
+# 1 - alpha from float64, as NumPy's
+GRID_ALPHA = np.repeat(np.array(ALPHAS, np.float32), len(CLIPS))
+GRID_REST = np.repeat((1 - np.array(ALPHAS)).astype(np.float32), len(CLIPS))
+GRID_CLIP = np.tile(np.array(CLIPS, np.float32), len(ALPHAS))
+# the squares of the calibration's first positions the search runs on (all those of cpu_net's
+# 256, `layer_inputs`)
+SEARCH_POSITIONS = 256
+NORM_NONE, NORM_AFFINE = 0, 1
+NORM_EPS = 1e-5
+
+
+def board_orbits() -> np.ndarray:
+    """(64), each square's orbit under the board's 8 symmetries (`cpu_net.BOARD_ORBITS`)."""
+    rows, cols = np.indices((8, 8))
+    a, b = np.minimum(rows, 7 - rows), np.minimum(cols, 7 - cols)
+    _, orbit = np.unique(np.minimum(a, b) * 8 + np.maximum(a, b), return_inverse=True)
+    return orbit.reshape(-1)
+
+
+BOARD_ORBITS = board_orbits()
+# each orbit's first square
+ORBIT_SQUARES = np.array(
+    [np.argmax(BOARD_ORBITS == o) for o in range(BOARD_ORBITS.max() + 1)]
+)
+
+
+class Shape(eqx.Module):
+    """What of a network's architecture the export depends on, checked to be donnager's."""
+
+    channels: int
+    head_channels: int
+    blocks: int
+    hidden: int
+    pool_channels: int
+    film: bool
+    scan_length: int
+    gates: int
+    scan_order: tuple[int, ...]
+    parity: bool
+    orbit: bool
+    value_outputs: int
+    score: bool
+    draw_value: float
+    score_bins: tuple[float, ...] | None
+
+
+def architecture(network: AZResnet) -> Shape:
+    """`network`'s `Shape`; raises TypeError for any network not of donnager's architecture."""
+
+    def need(ok: bool, what: str) -> None:
+        if not ok:
+            raise TypeError(f"no native export of this network: {what}")
+
+    def batch_norm(norm) -> bool:
+        return isinstance(norm, eqx.nn.BatchNorm)
+
+    need(network.final_norm is not None, "the pre-activation layout")
+    need(batch_norm(network.final_norm), "BatchNorm")
+    need(batch_norm(network.stem_norm), "a normalized stem")
+    need(len(network.blocks) >= 1, "a block at least")
+    channels = network.stem_conv.out_channels
+    need(channels % 16 == 0, "channels in multiples of 16")
+    first = network.blocks[0]
+    for block in network.blocks:
+        need(isinstance(block, PreActConvNeXt), "ConvNeXt blocks")
+        assert isinstance(block, PreActConvNeXt)
+        need(isinstance(block.dw, GatedScan), "gated scans")
+        assert isinstance(block.dw, GatedScan)
+        need(sorted(block.dw.steps) == sorted(SCAN_DIRECTIONS), "scans along the rays")
+        need(batch_norm(block.norm), "BatchNorm")
+        need(batch_norm(block.dw.gate_norm), "BatchNorm")
+        for norm in (block.expand_norm, block.project_norm):
+            need(norm is None or batch_norm(norm), "BatchNorm")
+        need(block.pool_channels > 0, "pooling in every block (pool_every=1)")
+        assert isinstance(first, PreActConvNeXt) and isinstance(first.dw, GatedScan)
+        need(
+            block.pool_channels == first.pool_channels
+            and (block.pool_gamma is None) == (first.pool_gamma is None)
+            and block.dw.steps == first.dw.steps
+            and block.dw.length == first.dw.length
+            and block.dw.weight.shape == first.dw.weight.shape
+            and block.dw.gate_conv.out_channels == first.dw.gate_conv.out_channels
+            and block.expand.out_channels == first.expand.out_channels,
+            "blocks alike",
+        )
+    heads = network.heads
+    need(isinstance(heads, PooledHeads), "pooled heads")
+    assert isinstance(heads, PooledHeads)
+    for norm in (heads.policy_norm, heads.policy_pool_norm, heads.value_norm):
+        need(batch_norm(norm), "BatchNorm")
+    need(
+        heads.value_pool_norm is None or batch_norm(heads.value_pool_norm), "BatchNorm"
+    )
+    assert isinstance(first, PreActConvNeXt) and isinstance(first.dw, GatedScan)
+    hidden = first.expand.out_channels
+    # the 1x1s' integer sums exact in float32 (cpu_net takes them in float64)
+    need(255 * 127 * max(channels, hidden) < 2**24, "1x1s of at most 517 inputs")
+    return Shape(
+        channels=channels,
+        head_channels=heads.policy_conv.out_channels,
+        blocks=len(network.blocks),
+        hidden=hidden,
+        pool_channels=first.pool_channels,
+        film=first.pool_gamma is not None,
+        scan_length=first.dw.length,
+        gates=first.dw.gate_conv.out_channels,
+        scan_order=tuple(first.dw.steps.index(d) for d in SCAN_DIRECTIONS),
+        parity=network.parity_bias is not None,
+        orbit=network.orbit_bias is not None,
+        value_outputs=int(heads.value_linear.weight.shape[0]),
+        score=heads.score_linear is not None,
+        draw_value=float(network.draw_value),
+        score_bins=network.score_bins,
+    )
+
+
+# the program: the network's layers as arrays, its normalizations folded in, by the names the
+# .npz gives them (`cpu_net.save`'s); its quantized convolutions are "q.{name}.{field}"
+Arrays = dict[str, jax.Array]
+
+
+def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
+    """`cpu_net.extract` of a donnager network, as arrays on its device."""
+    p: Arrays = {}
+
+    def zeros(n: int) -> jax.Array:
+        return jnp.zeros((n,), jnp.float32)
+
+    def folded(conv, norm) -> tuple[jax.Array, jax.Array]:
+        w = conv.weight.astype(jnp.float32)
+        if norm is None:
+            return w, zeros(w.shape[0])
+        scale, offset = inference_affine(norm, state)
+        return w * scale[:, None, None, None], offset
+
+    def linear(name: str, layer) -> None:
+        p[f"{name}.w"] = layer.weight.astype(jnp.float32)
+        p[f"{name}.b"] = zeros(layer.out_features) if layer.bias is None else layer.bias
+
+    p["stem.w"], p["stem.b"] = folded(network.stem_conv, network.stem_norm)
+    if shape.parity:
+        assert network.parity_bias is not None
+        p["parity_bias"] = network.parity_bias
+    if shape.orbit:
+        board = network.orbit_map(8, 8).reshape(shape.channels, 64).T
+        p["orbit_bias"] = board[ORBIT_SQUARES]
+    n = shape.scan_length
+    taps = [0] + [1 + d * n + k for d in shape.scan_order for k in range(n)]
+    for i, block in enumerate(network.blocks):
+        assert isinstance(block, PreActConvNeXt) and isinstance(block.dw, GatedScan)
+        b = f"b{i}"
+        scale, offset = inference_affine(block.norm, state)  # type: ignore[arg-type]
+        p[f"{b}.dw_bias"] = offset
+        p[f"{b}.scan_w"] = block.dw.weight[:, np.array(taps)] * scale[:, None]
+        gate_w, p[f"{b}.scan_gate_b"] = folded(block.dw.gate_conv, block.dw.gate_norm)
+        p[f"{b}.scan_gate_w"] = gate_w[:, :, 0, 0]
+        p[f"{b}.expand.w"], p[f"{b}.expand.b"] = folded(block.expand, block.expand_norm)
+        p[f"{b}.project.w"], p[f"{b}.project.b"] = folded(
+            block.project, block.project_norm
+        )
+        assert block.pool_linear is not None
+        linear(f"{b}.pool", block.pool_linear)
+        if block.pool_gamma is not None:
+            linear(f"{b}.pool_gamma", block.pool_gamma)
+    p["final_norm.a"], p["final_norm.c"] = inference_affine(network.final_norm, state)  # type: ignore[arg-type]
+    heads = network.heads
+    assert isinstance(heads, PooledHeads)
+    parts = [
+        folded(heads.policy_conv, heads.policy_norm),
+        folded(heads.policy_pool_conv, heads.policy_pool_norm),
+        folded(heads.value_conv, heads.value_norm),
+    ]
+    p["head.w"] = jnp.concatenate([w for w, _ in parts])
+    p["head.b"] = jnp.concatenate([b for _, b in parts])
+    linear("pool_linear", heads.policy_pool_linear)
+    linear("pass_linear", heads.pass_linear)
+    linear("value_hidden", heads.value_hidden)
+    if heads.value_pool_norm is not None:
+        # an affine map of the pooled features, folded into the hidden layer after it
+        scale, offset = inference_affine(heads.value_pool_norm, state)  # type: ignore[arg-type]
+        w = p["value_hidden.w"]
+        p["value_hidden.w"] = w * scale[None, :]
+        p["value_hidden.b"] = p["value_hidden.b"] + jnp.dot(
+            w, offset, precision=HIGHEST
+        )
+    linear("value_out", heads.value_linear)
+    if heads.score_linear is not None:
+        linear("score_out", heads.score_linear)
+    p["square_w"] = heads.policy_square_conv.weight.reshape(-1)
+    return {k: v.astype(jnp.float32) for k, v in p.items()}
+
+
+# features are (n, 8, 8, channels)
+
+
+def float_conv(w: jax.Array, b: jax.Array, x: jax.Array) -> jax.Array:
+    """A 'same' convolution of (n, 8, 8, in) features by (out, in, k, k) weights, in float32."""
+    if w.shape[-1] == 1:
+        return jnp.einsum("nyxi,oi->nyxo", x, w[:, :, 0, 0], precision=HIGHEST) + b
+    return (
+        jax.lax.conv_general_dilated(
+            x,
+            w,
+            (1, 1),
+            "SAME",
+            dimension_numbers=("NHWC", "OIHW", "NHWC"),
+            precision=HIGHEST,
+        )
+        + b
+    )
+
+
+def int8_conv(q: Arrays, x: jax.Array) -> jax.Array:
+    """`cpu_net.int8_conv`: a quantized convolution of q's "q", "scale", "bias", "inverse" and
+    "zero_point", as the C++ computes it, its integer sums exact in float32."""
+    weights = q["q"].astype(jnp.float32)
+    pad = weights.shape[1] - x.shape[-1]
+    if pad:
+        x = jnp.pad(x, ((0, 0), (0, 0), (0, 0), (0, pad)))
+    zero = q["zero_point"].astype(jnp.float32)
+    u = jnp.clip(jnp.round(x * q["inverse"]) + zero, 0, 255)
+    k = weights.shape[-1]
+    if k == 1:
+        acc = jnp.einsum("nyxi,oi->nyxo", u, weights[:, :, 0, 0], precision=HIGHEST)
+    else:
+        edge = k // 2
+        u = jnp.pad(
+            u, ((0, 0), (edge, edge), (edge, edge), (0, 0)), constant_values=zero
+        )
+        acc = jax.lax.conv_general_dilated(
+            u,
+            weights,
+            (1, 1),
+            "VALID",
+            dimension_numbers=("NHWC", "OIHW", "NHWC"),
+            precision=HIGHEST,
+        )
+    return acc * q["scale"] + q["bias"]
+
+
+def pointwise(q: Arrays, x: jax.Array) -> jax.Array:
+    """`cpu_net.pointwise`: a quantized 1x1 convolution of (rows, cin) inputs."""
+    u = jnp.clip(
+        jnp.round(x * q["inverse"]) + q["zero_point"].astype(jnp.float32), 0, 255
+    )
+    acc = jnp.dot(u, q["q"][:, :, 0, 0].astype(jnp.float32).T, precision=HIGHEST)
+    return acc * q["scale"] + q["bias"]
+
+
+def weights_int(w: jax.Array, levels: int) -> tuple[jax.Array, jax.Array]:
+    """`cpu_net.weights_int`: (out, ...) weights as integers from -levels to levels (in float32),
+    and each output channel's scale."""
+    flat = jnp.abs(w.reshape(len(w), -1)).max(1)
+    scale = jnp.where(flat > 0, flat / levels, 1).astype(jnp.float32)
+    q = jnp.clip(
+        jnp.round(w / scale.reshape(-1, *([1] * (w.ndim - 1)))), -levels, levels
+    )
+    return q, scale
+
+
+def quantize_conv(
+    w: jax.Array,
+    b: jax.Array,
+    low: jax.Array,
+    high: jax.Array,
+    alpha: jax.Array,
+    rest: jax.Array,
+) -> Arrays:
+    """`cpu_net.quantize_conv`, `rest` 1 - `alpha`."""
+    reach = jnp.maximum(jnp.maximum(-low, high), 1e-3)
+    weights = jnp.maximum(jnp.abs(w).max((0, 2, 3)), 1e-6)
+    channel = reach**alpha / weights**rest
+    channel = channel / channel.max()
+    w = w * channel[None, :, None, None]
+    low_all = jnp.minimum((low / channel).min(), 0.0)
+    high_all = jnp.maximum((high / channel).max(), 0.0)
+    in_scale = jnp.maximum(high_all - low_all, 1e-6) / 255
+    zero_point = jnp.clip(jnp.round(-low_all / in_scale), 0, 255)
+    q, w_scale = weights_int(w, 127)
+    scale = in_scale * w_scale
+    # the zero point's share of each sum, taken back out
+    sums = q.reshape(len(q), -1).sum(1)
+    bias = b - scale * zero_point * sums
+    return {
+        "q": q,
+        "scale": scale,
+        "bias": bias,
+        "inverse": 1 / (channel * in_scale),
+        "zero_point": zero_point,
+    }
+
+
+def quantize_stem(w: jax.Array, b: jax.Array) -> Arrays:
+    """`cpu_net.quantize_stem`: inputs 0 or 1, taken as they are, padded to 4; 16-bit weights."""
+    pad = -w.shape[1] % 4
+    w = jnp.pad(w, ((0, 0), (0, pad), (0, 0), (0, 0)))
+    q, scale = weights_int(w, STEM_LEVELS)
+    return {
+        "q": q,
+        "scale": scale,
+        "bias": b,
+        "inverse": jnp.ones(w.shape[1], jnp.float32),
+        "zero_point": jnp.zeros((), jnp.float32),
+    }
+
+
+def sigmoid(x: jax.Array) -> jax.Array:
+    return 1 / (1 + jnp.exp(-x))
+
+
+def scan_inputs(p: Arrays, i: int, x: jax.Array, shape: Shape):
+    """Block i's gated scan's weights, and its padded features and gates with a shift of them."""
+    n = shape.scan_length
+    gates = sigmoid(
+        jnp.einsum("nyxc,gc->nyxg", x, p[f"b{i}.scan_gate_w"], precision=HIGHEST)
+        + p[f"b{i}.scan_gate_b"]
+    )
+    gates = jnp.repeat(gates, shape.channels // shape.gates, axis=-1)
+    pad = ((0, 0), (n, n), (n, n), (0, 0))
+    xp, gp = jnp.pad(x, pad), jnp.pad(gates, pad)
+
+    def shifted(a, dy, dx):
+        return a[:, n + dy : n + dy + 8, n + dx : n + dx + 8]
+
+    return p[f"b{i}.scan_w"], xp, gp, shifted
+
+
+def gated_scan(p: Arrays, i: int, x: jax.Array, shape: Shape) -> jax.Array:
+    """`cpu_net.gated_scan`, its bias added."""
+    w, xp, gp, shifted = scan_inputs(p, i, x, shape)
+    n = shape.scan_length
+    out = p[f"b{i}.dw_bias"] + w[:, 0] * x
+    for d, (dy, dx) in enumerate(SCAN_DIRECTIONS):
+        through = None
+        for k in range(1, n + 1):
+            tap = w[:, 1 + d * n + k - 1]
+            if through is not None:
+                tap = tap * through
+            out = out + tap * shifted(xp, k * dy, k * dx)
+            gate = shifted(gp, k * dy, k * dx)
+            through = gate if through is None else through * gate
+    return out
+
+
+def scan_partials(
+    p: Arrays, i: int, x: jax.Array, shape: Shape
+) -> tuple[jax.Array, jax.Array]:
+    """Block i's gated scan summed as the fast path's int16 scan sums it, each direction from its
+    far end inward (`scan_dir_i16`'s order), its bias added; and `cpu_net.scan_partials_absmax`,
+    (channels) the largest magnitude of any of those partial sums, the bias left out. The sums
+    are `gated_scan`'s in another order, computed once for both: a 9x64's export on 4000
+    positions took 0.36 s on an RTX 5080 scanning again, 0.13 s so."""
+    w, xp, gp, shifted = scan_inputs(p, i, x, shape)
+    n = shape.scan_length
+
+    def most(a):
+        return jnp.abs(a).max(axis=(0, 1, 2))
+
+    total = w[:, 0] * x
+    largest = most(total)
+    for d, (dy, dx) in enumerate(SCAN_DIRECTIONS):
+        s = jnp.zeros_like(x)
+        for k in range(n, 0, -1):
+            s = shifted(gp, k * dy, k * dx) * s + w[:, 1 + d * n + k - 1] * shifted(
+                xp, k * dy, k * dx
+            )
+            largest = jnp.maximum(largest, most(s))
+        total = total + s
+        largest = jnp.maximum(largest, most(total))
+    return p[f"b{i}.dw_bias"] + total, largest
+
+
+def board_pool(x: jax.Array) -> jax.Array:
+    return jnp.concatenate([x.mean((1, 2)), x.max((1, 2))], -1)
+
+
+def dense(p: Arrays, name: str, x: jax.Array) -> jax.Array:
+    return jnp.dot(x, p[f"{name}.w"].T, precision=HIGHEST) + p[f"{name}.b"]
+
+
+def forward(
+    p: Arrays, observations: jax.Array, shape: Shape, conv, record, scan=None
+) -> None:
+    """`cpu_net.forward` of (n, 8, 8, 2) observations: `conv(name, x)` computes each convolution,
+    stem, "{i}.expand", "{i}.project" and head, of its input, and `scan(i, x)` block i's gated
+    scan (by default `gated_scan`); `record(name, x)` sees the trunk
+    before each block ("trunk.{i}") and before the final norm ("trunk.final"), the value head's
+    outputs ("value") and the score head's ("score")."""
+    x = conv("stem", observations.astype(jnp.float32))
+    if shape.parity:
+        odd = (jnp.count_nonzero(observations, axis=(1, 2, 3)) & 1).astype(jnp.float32)
+        x = x + (2.0 * odd - 1.0)[:, None, None, None] * p["parity_bias"]
+    if shape.orbit:
+        x = x + p["orbit_bias"][BOARD_ORBITS].reshape(8, 8, -1)
+    for i in range(shape.blocks):
+        record(f"trunk.{i}", x)
+        y = gated_scan(p, i, x, shape) if scan is None else scan(i, x)
+        h = conv(f"{i}.expand", y)
+        pooled = board_pool(y[..., -shape.pool_channels :])
+        if shape.film:
+            film = 1 + jnp.tanh(dense(p, f"b{i}.pool_gamma", pooled))
+            h = h * film[:, None, None, :]
+        h = h + dense(p, f"b{i}.pool", pooled)[:, None, None, :]
+        x = x + conv(f"{i}.project", jnp.maximum(h, 0))
+    record("trunk.final", x)
+    x = jnp.maximum(x * p["final_norm.a"] + p["final_norm.c"], 0)
+    h = shape.head_channels
+    heads = conv("head", x)
+    pooled = board_pool(jnp.maximum(heads[..., h : 2 * h], 0))
+    value = board_pool(jnp.maximum(heads[..., 2 * h :], 0))
+    hidden = jnp.maximum(dense(p, "value_hidden", value), 0)
+    record("value", dense(p, "value_out", hidden))
+    if shape.score:
+        record("score", dense(p, "score_out", hidden))
+
+
+def float_weights(name: str) -> str:
+    """A convolution's float weights' prefix in the program: stem, b{i}.expand, ..., head."""
+    return name if name in ("stem", "head") else f"b{name}"
+
+
+def searched_names(shape: Shape) -> list[str]:
+    return [
+        f"{i}.{part}" for i in range(shape.blocks) for part in ("expand", "project")
+    ]
+
+
+def export_arrays(
+    network: AZResnet,
+    state: eqx.nn.State,
+    observations: jax.Array,
+    choices: jax.Array,
+    search: jax.Array,
+    shape: Shape,
+) -> tuple[Arrays, jax.Array]:
+    """`cpu_net.quantize` and its `bias_corrected` of `network` on (n, 8, 8, 2) observations, the
+    program's arrays as the .npz holds them (in float32, the integers too) but for those of its
+    architecture alone, and each ConvNeXt 1x1's alpha and clip, (layers,) indices into the search's
+    grid: searched with `search`, else `choices`."""
+    p = extract(network, state, shape)
+    names = searched_names(shape)
+
+    # the float network: each convolution's input's range, its output's mean, and the search's
+    # samples; the value's and score's means
+    ranges: dict[str, tuple[jax.Array, jax.Array]] = {}
+    means: dict[str, jax.Array] = {}
+    samples: dict[str, jax.Array] = {}
+
+    def calibrate(name, x):
+        ranges[name] = (x.min((0, 1, 2)), x.max((0, 1, 2)))
+        if name in names:
+            samples[name] = x[:SEARCH_POSITIONS].reshape(-1, x.shape[-1])
+        prefix = float_weights(name)
+        out = float_conv(p[f"{prefix}.w"], p[f"{prefix}.b"], x)
+        means[name] = out.mean((0, 1, 2))
+        return out
+
+    def record_float(name, x):
+        if name in ("value", "score"):
+            means[name] = x.mean(0)
+
+    forward(p, observations, shape, calibrate, record_float)
+
+    def layer(name: str):
+        prefix = float_weights(name)
+        return p[f"{prefix}.w"], p[f"{prefix}.b"], *ranges[name]
+
+    alphas, rests, clips = (jnp.asarray(g) for g in (GRID_ALPHA, GRID_REST, GRID_CLIP))
+
+    def searched() -> jax.Array:
+        best = []
+        for name in names:
+            w, b, low, high = layer(name)
+            x = samples[name]
+            want = jnp.dot(x, w[:, :, 0, 0].T, precision=HIGHEST) + b
+
+            def error(setting, w=w, b=b, low=low, high=high, x=x, want=want):
+                alpha, rest, clip = setting
+                q = quantize_conv(w, b, low * clip, high * clip, alpha, rest)
+                return jnp.square(pointwise(q, x) - want).mean()
+
+            errors = jax.lax.map(error, (alphas, rests, clips), batch_size=len(CLIPS))
+            best.append(jnp.argmin(errors))
+        return jnp.stack(best).astype(jnp.int32)
+
+    chosen = jax.lax.cond(search, searched, lambda: choices)
+    quantized: dict[str, Arrays] = {"stem": quantize_stem(p["stem.w"], p["stem.b"])}
+    for j, name in enumerate(names):
+        w, b, low, high = layer(name)
+        clip = clips[chosen[j]]
+        quantized[name] = quantize_conv(
+            w, b, low * clip, high * clip, alphas[chosen[j]], rests[chosen[j]]
+        )
+    w, b, low, high = layer("head")
+    quantized["head"] = quantize_conv(
+        w, b, low, high, jnp.float32(ALPHA), jnp.float32(1 - ALPHA)
+    )
+
+    # the quantized network, each convolution's bias corrected in turn by its outputs' mean shift
+    corrected: dict[str, Arrays] = {}
+    shifts: dict[str, jax.Array] = {}
+    x_absmax = [jnp.zeros(shape.channels)] * (shape.blocks + 1)
+    scan_absmax = [jnp.zeros(shape.channels)] * shape.blocks
+    positive: list[jax.Array] = [jnp.zeros(shape.hidden)] * shape.blocks
+
+    def conv(name, x):
+        q = quantized[name]
+        if name.endswith(".project"):
+            positive[int(name.split(".")[0])] = (x > 0).sum((0, 1, 2))
+        out = int8_conv(q, x)
+        delta = out.mean((0, 1, 2)) - means[name]
+        corrected[name] = {**q, "bias": q["bias"] - delta}
+        return out - delta
+
+    def record(name, x):
+        if name in ("value", "score"):
+            shifts[name] = x.mean(0) - means[name]
+        elif name == "trunk.final":
+            x_absmax[-1] = jnp.abs(x).max((0, 1, 2))
+        else:
+            i = int(name.split(".")[1])
+            x_absmax[i] = jnp.abs(x).max((0, 1, 2))
+
+    def scan(i, x):
+        y, scan_absmax[i] = scan_partials(p, i, x, shape)
+        return y
+
+    forward(p, observations, shape, conv, record, scan)
+    p["value_out.b"] = p["value_out.b"] - shifts["value"]
+    if shape.score:
+        p["score_out.b"] = p["score_out.b"] - shifts["score"]
+    p["x_absmax"] = jnp.stack(x_absmax)
+    p["scan_absmax"] = jnp.stack(scan_absmax)
+
+    # each block's hidden channels by how often they're positive, least first (a lossless
+    # permutation, for the sparse project kernel's groups of 4)
+    for i in range(shape.blocks):
+        order = jnp.argsort(positive[i], stable=True)
+        b = f"b{i}"
+        parts = ["expand", "pool"] + (["pool_gamma"] if shape.film else [])
+        for part in parts:
+            p[f"{b}.{part}.w"] = p[f"{b}.{part}.w"][order]
+            p[f"{b}.{part}.b"] = p[f"{b}.{part}.b"][order]
+        p[f"{b}.project.w"] = p[f"{b}.project.w"][:, order]
+        expand, project = corrected[f"{i}.expand"], corrected[f"{i}.project"]
+        for field in ("q", "scale", "bias"):
+            expand[field] = expand[field][order]
+        project["q"] = project["q"][:, order]
+        project["inverse"] = project["inverse"][order]
+    for name, q in corrected.items():
+        for field, value in q.items():
+            p[f"q.{name}.{field}"] = value
+    return p, chosen
+
+
+def to_npz(p: dict[str, np.ndarray], shape: Shape) -> dict[str, np.ndarray]:
+    """The program's arrays from the device, `export_arrays`', as `cpu_net.save` saves them, in
+    its order and dtypes."""
+    f32 = lambda name: np.asarray(p[name], np.float32)
+    norm = lambda kind: np.array([kind, NORM_EPS], np.float64)
+    out: dict[str, np.ndarray] = {
+        "meta": np.array([shape.channels, 1, shape.head_channels, shape.blocks]),
+        "square_w": f32("square_w"),
+    }
+    for name in ("parity_bias", "orbit_bias"):
+        if name in p:
+            out[name] = f32(name)
+    out["x_absmax"], out["scan_absmax"] = f32("x_absmax"), f32("scan_absmax")
+    if shape.value_outputs == 3:
+        out["draw_value"] = np.array(shape.draw_value, np.float32)
+    if shape.score:
+        assert shape.score_bins is not None
+        out["score_bins"] = np.array(shape.score_bins, np.float32)
+    out["stem.w"], out["stem.b"] = f32("stem.w"), f32("stem.b")
+    out["stem_norm.norm"] = norm(NORM_NONE)
+    out["final_norm.norm"] = norm(NORM_AFFINE)
+    out["final_norm.a"], out["final_norm.c"] = f32("final_norm.a"), f32("final_norm.c")
+    out["head.w"], out["head.b"] = f32("head.w"), f32("head.b")
+    for name in ("policy_norm", "pool_norm", "value_norm"):
+        out[f"{name}.norm"] = norm(NORM_NONE)
+    linears = ["pool_linear", "pass_linear", "value_hidden", "value_out"]
+    for name in linears + (["score_out"] if shape.score else []):
+        out[f"{name}.w"], out[f"{name}.b"] = f32(f"{name}.w"), f32(f"{name}.b")
+    for i in range(shape.blocks):
+        b = f"b{i}"
+        out[f"{b}.pool_channels"] = np.array(shape.pool_channels)
+        out[f"{b}.taps"] = np.zeros((0, 2), np.int32)
+        out[f"{b}.dw"] = np.zeros((shape.channels, 0), np.float32)
+        out[f"{b}.dw_bias"] = f32(f"{b}.dw_bias")
+        out[f"{b}.scan_length"] = np.array(shape.scan_length)
+        for name in ("scan_w", "scan_gate_w", "scan_gate_b"):
+            out[f"{b}.{name}"] = f32(f"{b}.{name}")
+        parts = ["expand", "project", "pool"] + (["pool_gamma"] if shape.film else [])
+        for part in parts:
+            out[f"{b}.{part}.w"], out[f"{b}.{part}.b"] = (
+                f32(f"{b}.{part}.w"),
+                f32(f"{b}.{part}.b"),
+            )
+    names = ["stem"] + searched_names(shape) + ["head"]
+    for name in names:
+        q = f"q.{name}"
+        out[f"{q}.q"] = np.asarray(p[f"{q}.q"]).astype(
+            np.int16 if name == "stem" else np.int8
+        )
+        for field in ("scale", "bias", "inverse"):
+            out[f"{q}.{field}"] = f32(f"{q}.{field}")
+        out[f"{q}.zero_point"] = np.array(int(p[f"{q}.zero_point"]))
+    return out
+
+
+def npz_bytes(arrays: dict[str, np.ndarray]) -> bytes:
+    """`arrays` as an uncompressed .npz, as `weights.h`'s `read_npz` reads (`np.savez`'s)."""
+    buffer = io.BytesIO()
+    np.savez(buffer, allow_pickle=False, **arrays)
+    return buffer.getvalue()
+
+
+class NativeExporter:
+    """Exports a donnager network's -native.npz from its parameters, again and again as training
+    updates them, compiled once for its architecture and calibration size.
+
+    Each layer's alpha and clip (`cpu_net.searched_conv`) are searched on the first export and
+    every `search_every`th after, and the others reuse the last search's (1 searches every time).
+    The search is a branch of the one compiled function, so it costs no compilation either way.
+    """
+
+    def __init__(self, network: AZResnet, search_every: int = 10):
+        """`network`: any network of the architecture, its weights unused (e.g. the trainer's,
+        or `game.make_network(spec)[0]`)."""
+        self.shape = architecture(network)
+        self.static = eqx.filter(network, eqx.is_inexact_array, inverse=True)
+        self.search_every = search_every
+        self.exports = 0
+        self.traces = 0
+        # the last search's alpha and clip of each ConvNeXt 1x1, indices into the grid
+        self.choices: np.ndarray | None = None
+        self._export = jax.jit(self._arrays)
+
+    def _arrays(self, params, state, observations, choices, search):
+        self.traces += 1  # at trace time only
+        network = eqx.combine(params, self.static)
+        return export_arrays(network, state, observations, choices, search, self.shape)
+
+    def arrays(
+        self, params, nn_state, observations, search: bool | None = None
+    ) -> dict[str, np.ndarray]:
+        """The .npz's arrays (see `export_bytes`)."""
+        if search is None:
+            search = self.choices is None or self.exports % self.search_every == 0
+        if not search and self.choices is None:
+            raise ValueError("no search to reuse: the first export searches")
+        layers = 2 * self.shape.blocks
+        choices = np.zeros(layers, np.int32) if self.choices is None else self.choices
+        p, chosen = self._export(
+            params,
+            nn_state,
+            jnp.asarray(observations, jnp.bool_),
+            choices,
+            np.bool_(search),
+        )
+        p, chosen = jax.device_get((p, chosen))
+        self.choices = np.asarray(chosen, np.int32)
+        self.exports += 1
+        return to_npz(p, self.shape)
+
+    def export_bytes(
+        self, params, nn_state, observations, search: bool | None = None
+    ) -> bytes:
+        """The -native.npz of the network of `params` (its inexact arrays, the trainer's) and
+        `nn_state` (BatchNorm's), as uncompressed .npz bytes, calibrated on `observations`,
+        (n, 8, 8, 2) boards as the network takes them (e.g. bool, from the replay buffer), best
+        positions the network's own searches see. `search` forces the alpha and clip search on
+        or off (off needs one before)."""
+        return npz_bytes(self.arrays(params, nn_state, observations, search))
+
+    def save_native(self, path: Path, params, nn_state, observations, **kwargs) -> None:
+        """`export_bytes` to `path`, atomically."""
+        write_atomic(
+            Path(path), self.export_bytes(params, nn_state, observations, **kwargs)
+        )
+
+    def choice_values(self) -> list[tuple[float, float]]:
+        """The last search's (alpha, clip) of each ConvNeXt 1x1, in order (expand, project of
+        block 0, ...)."""
+        assert self.choices is not None
+        return [(float(GRID_ALPHA[c]), float(GRID_CLIP[c])) for c in self.choices]
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
+    partial.write_bytes(data)
+    partial.replace(path)
+
+
+def save_native(
+    path: Path, network: AZResnet, state: eqx.nn.State, observations
+) -> None:
+    """`network`'s -native.npz at `path`, calibrated on (n, 8, 8, 2) `observations`."""
+    exporter = NativeExporter(network)
+    params = eqx.filter(network, eqx.is_inexact_array)
+    exporter.save_native(path, params, state, observations)
+
+
+def observations_from(positions: np.ndarray) -> np.ndarray:
+    """(n, 8, 8, 2) bool boards from calibration positions, those or (n, 2, 8, 8) (fidelity.py's
+    leaves)."""
+    if positions.shape[1:] == (2, 8, 8):
+        positions = np.moveaxis(positions, 1, -1)
+    if positions.shape[1:] != (8, 8, 2):
+        raise ValueError(
+            f"positions are (n, 8, 8, 2) or (n, 2, 8, 8), not {positions.shape}"
+        )
+    return positions > 0.5
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--spec", required=True, help="the checkpoint's network spec")
+    parser.add_argument(
+        "--positions", type=Path, required=True, help="calibration .npy"
+    )
+    parser.add_argument("--calibration", type=int, default=4000)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    from game import load_checkpoint
+
+    network, (params, state) = load_checkpoint(
+        str(args.checkpoint.expanduser()), args.spec
+    )
+    assert isinstance(network, AZResnet)
+    observations = observations_from(np.load(args.positions)[: args.calibration])
+    exporter = NativeExporter(network)
+    exporter.save_native(args.out, params, state, observations)
+    print(args.out, flush=True)
+
+
+if __name__ == "__main__":
+    main()
