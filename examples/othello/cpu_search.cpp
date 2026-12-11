@@ -2634,6 +2634,9 @@ int net_set_scan(net::Net* n, int block, int length, int gates, const float* w, 
     return 0;
 }
 
+// What a draw is worth to a win/draw/loss value head (see `net::head_value`).
+void net_set_draw_value(net::Net* n, float draw_value) { n->draw_value = draw_value; }
+
 // The policy's last 1x1 convolution, `square_w` (head_channels).
 void net_set_heads(net::Net* n, const float* square_w) {
     n->square_w.assign(square_w, square_w + n->head_channels);

@@ -29,9 +29,10 @@ from core.memory.replay_memory import (
     buffer_capacity,
     transform_randomly,
 )
-from core.networks.utils import apply_nn
+from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.pytree import map_where, where_tree
 from core.training import selfplay_data
+from core.training.calibration import outcome_calibration
 from core.training.endgame_solve import EndgameSolve, PendingSolves, Solved
 from core.training.exploration import Exploration
 from core.training.validation import BETTER, clustered_means
@@ -501,11 +502,11 @@ def solve_summary(solved: Sequence[Solved]) -> dict[str, jax.Array]:
     solves: `solve_games`, the games labelled at their solve points, `solve_draw`, the fraction
     of them drawn, and `solve_positions`, every position solved."""
     whole = np.concatenate(
-        [s.solves[s.whole] for s in solved if len(s.solves)] or [np.zeros((0, 0))]
+        [s.solves["reward"][s.whole] for s in solved if len(s)] or [np.zeros((0, 0))]
     )
     return {
         "solve_games": jnp.asarray(len(whole)),
-        "solve_positions": jnp.asarray(sum(len(s.solves) for s in solved)),
+        "solve_positions": jnp.asarray(sum(len(s) for s in solved)),
         **(
             {"solve_draw": jnp.asarray((whole == 0).all(-1).mean())}
             if len(whole)
@@ -601,6 +602,8 @@ class Trainer:
         validate_every: int = 1,
         exploration: Exploration | None = None,
         endgame_solve: EndgameSolve | None = None,
+        score_targets: bool = False,
+        score_thresholds: Sequence[float] = (),
         episode_metrics_fn: Callable[[jax.Array], dict[str, jax.Array]] | None = None,
         data_transform_fns: Sequence[DataTransformFn] = (),
         data_positions: int = 0,
@@ -687,6 +690,13 @@ class Trainer:
                 self-play goes on, every position of the game before it gets its solved result
                 as the value target. Positions solved in an epoch are labelled after the next
                 epoch's self-play
+            score_targets: the replay buffer also stores each game's final scores
+                (`StepMetadata.scores`, which the environment must give), the targets of a
+                score head (see core.networks.azresnet.AZResnetConfig.score_bins). With
+                `endgame_solve`, a solved position's are its solver's, if it gives them (an
+                exact solve's margin), and unknown (NaN) otherwise
+            score_thresholds: the k of a score head's P(score >= k) calibration metrics on the
+                held-out games (see `holdout_metrics`)
             episode_metrics_fn: (optional) metrics of a finished episode from its final rewards
                 (one per player), e.g. `lambda rewards: {"draw": (rewards == 0).all()}`, logged
                 each epoch as `episode_<name>`, their mean over the episodes finished. Must be
@@ -797,6 +807,8 @@ class Trainer:
         self.moves_at_once = moves_at_once
         self.exploration = exploration
         self.endgame_solve = endgame_solve
+        self.score_targets = score_targets
+        self.score_thresholds = tuple(score_thresholds)
         self.episode_metrics_fn = episode_metrics_fn
         transform_fns = tuple(self.transform_fns)
         # over the positions training can sample: not the held-out games
@@ -937,6 +949,7 @@ class Trainer:
             "endgame_solve": self.endgame_solve.get_config()
             if self.endgame_solve is not None
             else None,
+            "score_targets": self.score_targets,
             "memory_buffer": self.memory_buffer.get_config(),
             "validators": [v.get_config() for v in self.validators],
             "validate_every": self.validate_every,
@@ -1032,7 +1045,7 @@ class Trainer:
             new_metadata,
             terminated,
             truncated,
-            rewards,
+            final,
             searched_eval_state,
         ) = step_with_output(
             key=key,
@@ -1052,6 +1065,7 @@ class Trainer:
         )
         terminated, truncated = done & terminated, done & truncated
         ended = terminated | truncated | stopped
+        rewards = final.rewards
 
         buffer_state = state.buffer_state
         before = jnp.zeros_like(buffer_state.populated)
@@ -1073,6 +1087,7 @@ class Trainer:
                 reward=jnp.zeros_like(state.metadata.rewards),
                 cur_player_id=state.metadata.cur_player_id,
                 search_value=search_value,
+                score=self.unknown_score(state.metadata),
             ),
             valid=stored,
         )
@@ -1109,7 +1124,9 @@ class Trainer:
             pending = self.endgame_solve.next_game(pending, ended)
         buffer_state = where_tree(
             terminated,
-            self.memory_buffer.assign_rewards(buffer_state, rewards),
+            self.memory_buffer.assign_rewards(
+                buffer_state, rewards, self.final_scores(final)
+            ),
             buffer_state,
         )
         # discard the episode's positions if it hit the step limit without terminating
@@ -1278,7 +1295,10 @@ class Trainer:
 
     @partial(jax.jit, static_argnums=(0,), donate_argnames=("state",))
     def label_solved(
-        self, state: CollectionState, results: jax.Array, counts: jax.Array
+        self,
+        state: CollectionState,
+        results: dict[str, jax.Array],
+        counts: jax.Array,
     ) -> CollectionState:
         """Labels the games waiting for exact solves with their results (see `endgame_solve`):
         every stored position of each game gets its game's result, and training can sample it.
@@ -1286,34 +1306,36 @@ class Trainer:
 
         Args:
             state: collection state, donated (see `collect_cycles`)
-            results: (environments, slots, players) the results, by slot, from
-                `EndgameSolve.solve`
+            results: the solves' targets, each (environments, slots, players) by slot, from
+                `EndgameSolve.solve`: "reward", and with `score_targets` "score" if the solver
+                gives it
             counts: (environments,) how many of each environment's oldest waiting games to label
         """
         assert self.endgame_solve is not None and state.pending is not None
         endgame_solve = self.endgame_solve
 
         def label(
-            state: CollectionState, results: jax.Array, count: jax.Array
+            state: CollectionState, results: dict[str, jax.Array], count: jax.Array
         ) -> CollectionState:
             assert state.pending is not None
-            pending, reward, populated, games = endgame_solve.label(
+            buffer = state.buffer_state.buffer
+            pending, targets, populated, games = endgame_solve.label(
                 state.pending,
-                state.buffer_state.buffer.reward,
+                {name: getattr(buffer, name) for name in results},
                 state.buffer_state.populated,
                 results,
                 count,
             )
             zeros = {name: jnp.zeros((), jnp.float32) for name in state.episode_metrics}
             added = jax.vmap(lambda r, t: self.add_episode_metrics(zeros, r, t))(
-                results, games
+                results["reward"], games
             )
             return replace(
                 state,
                 pending=pending,
                 buffer_state=replace(
                     state.buffer_state,
-                    buffer=replace(state.buffer_state.buffer, reward=reward),
+                    buffer=replace(buffer, **targets),
                     populated=populated,
                 ),
                 episodes=state.episodes + games.sum(),
@@ -1328,11 +1350,20 @@ class Trainer:
     def label_solved_games(
         self, state: CollectionState, solved: Solved
     ) -> CollectionState:
-        """`label_solved` with a solve's results, if it solved anything."""
-        if not len(solved.solves):
+        """`label_solved` with a solve's results, if it solved anything: the results, and with
+        `score_targets` the scores if the solver gives them (a solved position's scores stay
+        unknown otherwise)."""
+        if not len(solved):
             return state
+        names = ("reward", "score") if self.score_targets else ("reward",)
         return self.label_solved(
-            state, jnp.asarray(solved.results), jnp.asarray(solved.counts)
+            state,
+            {
+                name: jnp.asarray(solved.results[name])
+                for name in names
+                if name in solved.results
+            },
+            jnp.asarray(solved.counts),
         )
 
     def solve_waiting(self, pending: PendingSolves) -> Solved:
@@ -1761,7 +1792,9 @@ class Trainer:
         environment plays its own games, so its positions, which share games and their
         outcomes, are resampled together, and the error counts the held-out games' outcomes
         as well as the sampling of positions. With one held-out environment it is NaN. Also
-        `heldout_stored`, the held-out positions stored."""
+        `heldout_stored`, the held-out positions stored, and with outcome heads their
+        calibration on the held-out positions (`heldout_wdl_*`, `heldout_score_*`, see
+        `_probe_calibration`)."""
         stored = self.memory_buffer.sample_mask(buffer_state)
         held = stored & ~self.trained_envs[:, None]
         if not bool(held.any()):
@@ -1779,6 +1812,8 @@ class Trainer:
         held_means, held_se = self._probe_side(held_key, buffer_state, held, params)
         seen_means, seen_se = self._probe_side(seen_key, buffer_state, seen, params)
         out: dict[str, jax.Array] = {"heldout_stored": held.sum()}
+        calibration = self._probe_calibration(held_key, buffer_state, held, params)
+        out.update({f"heldout_{k}": v for k, v in calibration.items()})
         for i, (short, metric) in enumerate(
             (("policy", "policy_kl"), ("value", "value_loss"))
         ):
@@ -1806,21 +1841,7 @@ class Trainer:
         the fixed-size sample is padding left out of the means. A buffer of no more entries
         than `holdout_positions` (a small run's, say) is scored whole, padded to whole
         micro-batches."""
-        if mask.size <= self.holdout_positions:
-            indices = jnp.arange(mask.size)
-            valid = jnp.pad(mask.reshape(-1), (0, -mask.size % self.micro_batch_size))
-            indices = jnp.pad(indices, (0, len(valid) - mask.size))
-        else:
-            indices = self.memory_buffer.sample_indices(
-                key, mask, self.holdout_positions
-            )
-            valid = mask.reshape(-1)[indices]
-        envs, places = jnp.unravel_index(indices, mask.shape)
-        n = len(indices) // self.micro_batch_size
-        batches = jax.tree.map(
-            lambda x: x[envs, places].reshape(n, self.micro_batch_size, *x.shape[2:]),
-            buffer_state.buffer,
-        )
+        batches, valid, envs = self._probe_sample(key, buffer_state, mask)
         nn_params, nn_state = params
         nn = eqx.nn.inference_mode(eqx.combine(nn_params, self.nn_static))
 
@@ -1837,6 +1858,63 @@ class Trainer:
         _, values = jax.lax.scan(one, None, batches)
         return env_clustered_means(
             values.reshape(-1, 2).astype(jnp.float32), valid, envs, mask.shape[0]
+        )
+
+    def _probe_sample(
+        self, key: jax.Array, buffer_state: ReplayBufferState, mask: jax.Array
+    ) -> tuple[BaseExperience, jax.Array, jax.Array]:
+        """`_probe_side`'s sample of the entries `mask` marks: (micro-batches, (n, micro batch
+        size, ...) experiences, whether each is one of them rather than padding, and its
+        environment), each but the batches flat."""
+        if mask.size <= self.holdout_positions:
+            indices = jnp.arange(mask.size)
+            valid = jnp.pad(mask.reshape(-1), (0, -mask.size % self.micro_batch_size))
+            indices = jnp.pad(indices, (0, len(valid) - mask.size))
+        else:
+            indices = self.memory_buffer.sample_indices(
+                key, mask, self.holdout_positions
+            )
+            valid = mask.reshape(-1)[indices]
+        envs, places = jnp.unravel_index(indices, mask.shape)
+        n = len(indices) // self.micro_batch_size
+        batches = jax.tree.map(
+            lambda x: x[envs, places].reshape(n, self.micro_batch_size, *x.shape[2:]),
+            buffer_state.buffer,
+        )
+        return batches, valid, envs
+
+    @partial(jax.jit, static_argnums=(0,))
+    def _probe_calibration(
+        self,
+        key: jax.Array,
+        buffer_state: ReplayBufferState,
+        mask: jax.Array,
+        params: Any,
+    ) -> dict[str, jax.Array]:
+        """The calibration of the network's outcome heads (see
+        core.training.calibration.outcome_calibration) with `params` in inference mode, on
+        `_probe_side`'s sample of the entries `mask` marks (with the same key, the same
+        positions), against their games' results and final scores. Empty for a network
+        without outcome heads."""
+        batches, valid, _ = self._probe_sample(key, buffer_state, mask)
+        nn_params, nn_state = params
+        nn = eqx.nn.inference_mode(eqx.combine(nn_params, self.nn_static))
+
+        def one(_, batch: BaseExperience) -> tuple[None, dict[str, jax.Array]]:
+            return None, apply_nn_with_outputs(nn, nn_state, batch.observation_nn)[0][2]
+
+        _, outputs = jax.lax.scan(one, None, batches)
+        outputs = {k: v.reshape(-1, v.shape[-1]) for k, v in outputs.items()}
+        flat = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), batches)
+        rows = jnp.arange(len(valid))
+        player = flat.cur_player_id.astype(jnp.int32)
+        return outcome_calibration(
+            outputs,
+            flat.reward[rows, player],
+            None if flat.score is None else flat.score[rows, player],
+            valid,
+            getattr(self.nn, "score_bins", None),
+            self.score_thresholds,
         )
 
     def without_holdout_positions(
@@ -2269,7 +2347,24 @@ class Trainer:
             reward=jnp.zeros_like(metadata.rewards),
             cur_player_id=metadata.cur_player_id,
             search_value=jnp.zeros((), dtype=jnp.float32),
+            score=self.unknown_score(metadata),
         )
+
+    def unknown_score(self, metadata: StepMetadata) -> jax.Array | None:
+        """An experience's scores before its game's are known (see `score_targets`): NaN for
+        each player, None for a buffer that doesn't store them."""
+        if not self.score_targets:
+            return None
+        return jnp.full(metadata.rewards.shape, jnp.nan, jnp.float32)
+
+    def final_scores(self, final: StepMetadata) -> jax.Array | None:
+        """The final scores of a game that ended in `final` (see `score_targets`), None for a
+        buffer that doesn't store them."""
+        if not self.score_targets:
+            return None
+        if final.scores is None:
+            raise ValueError("score_targets needs the environment's scores")
+        return final.scores
 
     def init_eval_state(self) -> Any:
         """The self-play evaluator's states, one per environment."""

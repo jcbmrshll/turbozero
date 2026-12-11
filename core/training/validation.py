@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -11,7 +11,8 @@ from jax.typing import ArrayLike
 
 from core.common import two_player_game
 from core.evaluators.evaluator import Evaluator
-from core.networks.utils import apply_nn
+from core.networks.utils import apply_nn, apply_nn_with_outputs
+from core.training.calibration import outcome_calibration
 from core.training.selfplay_data import floored_kl
 from core.types import EnvInitFn, EnvStepFn, StepMetadata
 
@@ -46,6 +47,9 @@ class ScoredPositions:
             (e.g. those of one game) share an id, and a standard error resamples them together
             (see `clustered_means`); a negative id, or None for every position, puts a position
             in a cluster of its own
+        exact: (optional) (N,) bool, whether a position's scores are exact (a solve to the
+            game's end): its best is then the final score under perfect play, which a
+            network's outcome heads are calibrated against (see `ScoredPositionsValidator`)
     """
 
     observations: np.ndarray
@@ -53,6 +57,7 @@ class ScoredPositions:
     scores: np.ndarray
     groups: dict[str, np.ndarray]
     clusters: np.ndarray | None = None
+    exact: np.ndarray | None = None
 
     def subset(self, keep: np.ndarray) -> "ScoredPositions":
         """The positions `keep` (an index or a bool mask) selects."""
@@ -62,6 +67,7 @@ class ScoredPositions:
             scores=self.scores[keep],
             groups={name: group[keep] for name, group in self.groups.items()},
             clusters=None if self.clusters is None else self.clusters[keep],
+            exact=None if self.exact is None else self.exact[keep],
         )
 
 
@@ -229,7 +235,13 @@ class ScoredPositionsValidator:
     """Scores a network against an engine on fixed positions (see `ScoredPositions` and
     `scored_position_metrics`): one forward pass over them, no games, so it's cheap enough to
     run every epoch. A `Trainer` validator: called with the weights, it returns
-    `<name>_<metric>` for all positions and `<name>_<metric>_<group>` for each group."""
+    `<name>_<metric>` for all positions and `<name>_<metric>_<group>` for each group.
+
+    A network with outcome heads (a "wdl" value head, a score head) is also scored on how well
+    calibrated they are on the positions whose scores are exact (see
+    `core.training.calibration.outcome_calibration`), against the result and the final score
+    of perfect play from each, the best action's score: `<name>_exact_<metric>`, and
+    `<name>_exact_<metric>_<group>` for each group with exact positions."""
 
     def __init__(
         self,
@@ -239,6 +251,7 @@ class ScoredPositionsValidator:
         name: str = "engine",
         config: dict | None = None,
         prior_temperature: float = 1.0,
+        score_thresholds: Sequence[float] = (),
     ):
         """
         Args:
@@ -255,6 +268,8 @@ class ScoredPositionsValidator:
             prior_temperature: the temperature of the prior `result_change` is measured under
                 (see `scored_position_metrics`): the one the play search flattens the policy
                 with, so that it measures the prior the search starts from
+            score_thresholds: the k of a score head's P(score >= k) calibration (see
+                `core.training.calibration.score_cdf_calibration`)
         """
         self.name = name
         n = len(positions.legal)
@@ -277,23 +292,53 @@ class ScoredPositionsValidator:
         self.num_positions = n
         self.batch_size = batch_size
         self.extra_config = config or {}
+        exact = np.zeros(n, bool) if positions.exact is None else positions.exact
+        # the groups with exact positions to calibrate on; the others report nothing
+        calibrated = [
+            (g, name)
+            for g, name in enumerate(self.group_names)
+            if (exact & groups[g]).any()
+        ]
+        self.exact = jnp.asarray(np.concatenate([exact, np.zeros(padded - n, bool)]))
+        # the final score of perfect play from each position: its best action's
+        self.best = jnp.asarray(
+            np.where(positions.legal, positions.scores, -np.inf).max(-1), jnp.float32
+        )
+        self.best = jnp.concatenate([self.best, jnp.zeros(padded - n, jnp.float32)])
+        self.score_thresholds = tuple(score_thresholds)
+        score_bins = getattr(nn, "score_bins", None)
         self.prior_temperature = prior_temperature
         static = eqx.filter(nn, eqx.is_inexact_array, inverse=True)
         structure = jax.tree.structure(eqx.filter(nn, eqx.is_inexact_array))
 
         @jax.jit
-        def evaluate(params, observations, legal, scores, groups):
+        def evaluate(params, observations, legal, scores, groups, exact, best):
             nn_params, nn_state = params
             nn_params = jax.tree.unflatten(structure, jax.tree.leaves(nn_params))
             net = eqx.nn.inference_mode(eqx.combine(nn_params, static))
             batches = observations.reshape(-1, batch_size, *observations.shape[1:])
-            logits, value = jax.lax.map(
-                lambda x: apply_nn(net, nn_state, x)[0], batches
+            logits, value, outputs = jax.lax.map(
+                lambda x: apply_nn_with_outputs(net, nn_state, x)[0], batches
             )
             logits = logits.reshape(-1, logits.shape[-1])
             value = value.reshape(-1)
-            return scored_position_metrics(
-                logits, value, legal, scores, groups, prior_temperature
+            outputs = {k: v.reshape(-1, v.shape[-1]) for k, v in outputs.items()}
+            calibration = {
+                group: outcome_calibration(
+                    outputs,
+                    best,
+                    best,
+                    exact & groups[g],
+                    score_bins,
+                    self.score_thresholds,
+                )
+                for g, group in calibrated
+            }
+            return (
+                scored_position_metrics(
+                    logits, value, legal, scores, groups, prior_temperature
+                ),
+                calibration,
             )
 
         self._evaluate = evaluate
@@ -309,16 +354,28 @@ class ScoredPositionsValidator:
 
     def __call__(self, params: Any) -> dict[str, jax.Array]:
         """The metrics of the network with `params`, its (parameters, network state)."""
-        table = self._evaluate(
-            params, self.observations, self.legal, self.scores, self.groups
+        table, calibration = self._evaluate(
+            params,
+            self.observations,
+            self.legal,
+            self.scores,
+            self.groups,
+            self.exact,
+            self.best,
         )
-        return {
+        out = {
             f"{self.name}_{metric}" + ("" if group == "all" else f"_{group}"): table[
                 g, m
             ]
             for g, group in enumerate(self.group_names)
             for m, metric in enumerate(METRICS)
         }
+        for group, metrics in calibration.items():
+            suffix = "" if group == "all" else f"_{group}"
+            out.update(
+                {f"{self.name}_exact_{k}{suffix}": v for k, v in metrics.items()}
+            )
+        return out
 
 
 class TwoPlayerValidator:

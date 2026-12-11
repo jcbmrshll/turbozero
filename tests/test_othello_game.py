@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import equinox as eqx
@@ -12,6 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
 from game import (
+    MARGINS,
     PASS,
     RAY_TAPS,
     SYMMETRY_TRANSFORM_FNS,
@@ -21,8 +23,10 @@ from game import (
     make_network,
     make_optimizer,
     make_position_groups,
+    metadata,
     position_states,
 )
+from game import scores as game_scores
 from gated_scan import GatedScan
 
 from core.memory.replay_memory import BaseExperience
@@ -411,3 +415,41 @@ def test_the_bench_net_with_film_the_orbit_bias_and_the_value_pool_norm_trains()
     assert all(b.pool_gamma.weight.shape == (64, 16) for b in params.blocks)
     # one dimension: left out of weight decay, as biases are
     assert params.orbit_bias.shape == (10 * 32,)
+
+
+def test_finished_games_score_their_margins_from_each_side():
+    # random games played to their ends
+    states = played_positions(moves=70, games=8)
+    assert bool(states.terminated.all())
+    scores = np.asarray(jax.vmap(game_scores)(states))
+    np.testing.assert_array_equal(scores[:, 0], -scores[:, 1])
+    discs = np.asarray(states.observation).sum(axis=(1, 2))
+    mover = np.asarray(states.current_player)
+    rows = np.arange(len(mover))
+    lead = discs[:, 0] - discs[:, 1]
+    np.testing.assert_array_equal(
+        scores[rows, mover], lead + np.sign(lead) * (64 - discs.sum(-1))
+    )
+    # and the metadata gives them
+    np.testing.assert_array_equal(jax.vmap(metadata)(states).scores, scores)
+
+
+def test_a_game_ended_with_squares_empty_gives_them_to_the_one_ahead():
+    observation = np.zeros((8, 8, 2), np.float32)
+    observation[0, :3, 0] = 1  # the mover's 3 discs, nothing of the opponent's
+    observation[1, :1, 1] = 1  # and one of the opponent's
+    for player in (0, 1):
+        state = SimpleNamespace(
+            observation=jnp.asarray(observation), current_player=jnp.asarray(player)
+        )
+        scores = np.asarray(game_scores(state))
+        # 3 - 1, and the 60 empty squares to the mover
+        assert scores[player] == 62 and scores[1 - player] == -62
+
+
+def test_a_spec_names_the_margin_head():
+    net, _ = make_network("resnet:1x4,heads=pooled,value_head=wdl,score_head=margin")
+    assert isinstance(net, AZResnet) and net.score_bins == MARGINS
+    assert MARGINS[0] == -64 and MARGINS[-1] == 64 and len(MARGINS) == 65
+    with pytest.raises(ValueError, match="score_head"):
+        make_network("resnet:1x4,score_head=discs")

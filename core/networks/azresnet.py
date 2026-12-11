@@ -2,14 +2,14 @@ import functools
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from core.networks.utils import BATCH_AXIS
+from core.networks.utils import BATCH_AXIS, wdl_value
 
 
 @dataclass
@@ -84,6 +84,23 @@ class AZResnetConfig:
             they come in at very different scales. In inference an affine map, which folds into
             the hidden layer
         value_hidden_size: width of the value head's hidden layer (AlphaZero's: 256)
+        value_head: what the value head's hidden layer predicts. "tanh", AlphaZero's: the
+            value, tanh of one output. Or "wdl": the game's result, a softmax over three outputs,
+            the probabilities of a win, a draw and a loss for the player to move (as
+            Leela Chess Zero's). The value a search reads is then p_win - p_loss + draw_value *
+            p_draw, of the same range and meaning as the tanh head's; training sees the three
+            logits too (see `AZResnet.__call__`'s `train_outputs`, and
+            core.training.loss_fns.az_default_loss_fn). A certain draw and an even chance of
+            either result then differ, as one value can't tell them apart
+        draw_value: what a draw is worth to the "wdl" head's value, for the player to move: 0,
+            a draw as the tanh head's targets count it, by default
+        score_bins: an auxiliary head beside the value: a distribution over the game's final
+            score (e.g. Othello's disc margin) for the player to move, as logits for these
+            scores, in increasing order (KataGo's score belief). A linear map of the value head's
+            hidden layer, trained beside it at a small weight (see
+            core.training.loss_fns.az_default_loss_fn's `score_weight`); the value the search
+            reads doesn't use it. None for no score head. Not settable in a spec: an application
+            names its own scores and passes them in
         inference_dtype: dtype the network computes in, in inference mode (see `eqx.nn.inference_mode`),
             e.g. "bfloat16" for faster self-play
         train_dtype: dtype the convolutions compute in, in training, e.g. "bfloat16" for mixed precision:
@@ -153,6 +170,9 @@ class AZResnetConfig:
     head_channels: int = 32
     value_pool_norm: bool = False
     value_hidden_size: int = 256
+    value_head: Literal["tanh", "wdl"] = "tanh"
+    draw_value: float = 0.0
+    score_bins: tuple[float, ...] | None = None
     inference_dtype: str = "float32"
     train_dtype: str = "float32"
     norm: Literal["batch", "layer", "group", "rms", "channel", "fixed", "ws"] = "batch"
@@ -989,6 +1009,34 @@ def checkpointed(
     return apply(params, x, state)
 
 
+# the heads' outputs: the policy logits, the value head's outputs (before its tanh or softmax, see
+# `AZResnetConfig.value_head`), and the score head's logits, None without one
+HeadOutputs = tuple[jax.Array, jax.Array, jax.Array | None]
+
+
+def score_head(hidden: int, bins: int, key: jax.Array) -> eqx.nn.Linear | None:
+    """The score head's linear map from the value head's hidden layer (see
+    `AZResnetConfig.score_bins`), None for `bins` 0. Its key is folded from the heads' so that
+    the other heads' weights start as they would without it."""
+    if not bins:
+        return None
+    return eqx.nn.Linear(hidden, bins, key=jax.random.fold_in(key, 1 << 16))
+
+
+def value_outputs(
+    value_linear: eqx.nn.Linear,
+    score_linear: eqx.nn.Linear | None,
+    policy: jax.Array,
+    hidden: jax.Array,
+) -> HeadOutputs:
+    """The heads' outputs from the policy logits and the value head's hidden layer."""
+    return (
+        policy,
+        value_linear(hidden),
+        None if score_linear is None else score_linear(hidden),
+    )
+
+
 class AlphaZeroHeads(eqx.Module):
     """AlphaZero's policy and value heads (see `AZResnetConfig.heads`)."""
 
@@ -999,6 +1047,7 @@ class AlphaZeroHeads(eqx.Module):
     value_norm: Norm
     value_hidden: eqx.nn.Linear
     value_linear: eqx.nn.Linear
+    score_linear: eqx.nn.Linear | None
 
     def __init__(
         self,
@@ -1010,7 +1059,11 @@ class AlphaZeroHeads(eqx.Module):
         key: jax.Array,
         make_norm: NormMaker,
         stats: Stats,
+        value_outputs: int = 1,
+        score_bins: int = 0,
     ):
+        """See `AZResnetConfig.heads`; `value_outputs` the value head's outputs (see
+        `AZResnetConfig.value_head`), `score_bins` the score head's (0 for none)."""
         keys = jax.random.split(key, 5)
         self.policy_conv = conv(channels, 2, 1, keys[0])
         self.policy_norm = make_norm(2, stats, 1)
@@ -1019,11 +1072,14 @@ class AlphaZeroHeads(eqx.Module):
         self.value_conv = conv(channels, 1, 1, keys[2])
         self.value_norm = make_norm(1, stats, 1)
         self.value_hidden = eqx.nn.Linear(squares, value_hidden_size, key=keys[3])
-        self.value_linear = eqx.nn.Linear(value_hidden_size, 1, key=keys[4])
+        self.value_linear = eqx.nn.Linear(value_hidden_size, value_outputs, key=keys[4])
+        self.score_linear = score_head(value_hidden_size, score_bins, key)
 
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
-    ) -> tuple[tuple[jax.Array, jax.Array], eqx.nn.State]:
+    ) -> tuple[HeadOutputs, eqx.nn.State]:
+        """The policy logits, the value head's outputs (before its tanh or softmax) and the
+        score head's logits (None without one)."""
         (policy, value), state = conv_norms(
             [self.policy_conv, self.value_conv],
             [self.policy_norm, self.value_norm],
@@ -1035,9 +1091,10 @@ class AlphaZeroHeads(eqx.Module):
         policy = self.policy_linear(policy.reshape(-1).astype(jnp.float32))
 
         value = jax.nn.relu(value)
-        value = jax.nn.relu(self.value_hidden(value.reshape(-1).astype(jnp.float32)))
-        value = jnp.tanh(self.value_linear(value))
-        return (policy, value), state
+        hidden = jax.nn.relu(self.value_hidden(value.reshape(-1).astype(jnp.float32)))
+        return value_outputs(
+            self.value_linear, self.score_linear, policy, hidden
+        ), state
 
 
 class PooledHeads(eqx.Module):
@@ -1056,6 +1113,7 @@ class PooledHeads(eqx.Module):
     value_pool_norm: Norm | None
     value_hidden: eqx.nn.Linear
     value_linear: eqx.nn.Linear
+    score_linear: eqx.nn.Linear | None
 
     def __init__(
         self,
@@ -1067,8 +1125,11 @@ class PooledHeads(eqx.Module):
         make_norm: NormMaker,
         stats: Stats,
         value_pool_norm: bool = False,
+        value_outputs: int = 1,
+        score_bins: int = 0,
     ):
-        """See `AZResnetConfig.heads` and `value_pool_norm`."""
+        """See `AZResnetConfig.heads` and `value_pool_norm`; `value_outputs` the value head's
+        outputs (see `AZResnetConfig.value_head`), `score_bins` the score head's (0 for none)."""
         keys = jax.random.split(key, 8)
         self.policy_conv = conv(channels, head_channels, 1, keys[0])
         self.policy_norm = make_norm(head_channels, stats, 1)
@@ -1089,11 +1150,13 @@ class PooledHeads(eqx.Module):
         self.value_hidden = eqx.nn.Linear(
             2 * head_channels, value_hidden_size, key=keys[6]
         )
-        self.value_linear = eqx.nn.Linear(value_hidden_size, 1, key=keys[7])
+        self.value_linear = eqx.nn.Linear(value_hidden_size, value_outputs, key=keys[7])
+        self.score_linear = score_head(value_hidden_size, score_bins, key)
 
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
-    ) -> tuple[tuple[jax.Array, jax.Array], eqx.nn.State]:
+    ) -> tuple[HeadOutputs, eqx.nn.State]:
+        """As `AlphaZeroHeads.__call__`."""
         # the three convolutions of the trunk's output as one (as cpu_net.py's)
         (policy, pooled, value), state = conv_norms(
             [self.policy_conv, self.policy_pool_conv, self.value_conv],
@@ -1119,9 +1182,10 @@ class PooledHeads(eqx.Module):
                 relu=False,
             )
             value = value.reshape(-1)
-        value = jax.nn.relu(self.value_hidden(value))
-        value = jnp.tanh(self.value_linear(value))
-        return (policy, value), state
+        hidden = jax.nn.relu(self.value_hidden(value))
+        return value_outputs(
+            self.value_linear, self.score_linear, policy, hidden
+        ), state
 
 
 @functools.cache
@@ -1160,6 +1224,10 @@ class AZResnet(eqx.Module):
     inference_dtype: str = eqx.field(static=True)
     train_dtype: str = eqx.field(static=True)
     remat: bool = eqx.field(static=True)
+    # see `AZResnetConfig`: what the value head predicts, and the score head's scores
+    value_head: str = eqx.field(static=True)
+    draw_value: float = eqx.field(static=True)
+    score_bins: tuple[float, ...] | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -1284,6 +1352,25 @@ class AZResnet(eqx.Module):
             raise ValueError(
                 f"norm={config.norm} scales a convolution: value_pool_norm has none to scale"
             )
+        if config.value_head not in ("tanh", "wdl"):
+            raise ValueError(
+                f'value_head is "tanh" or "wdl", not {config.value_head!r}'
+            )
+        if config.draw_value and config.value_head != "wdl":
+            raise ValueError('draw_value is value_head="wdl"\'s option')
+        if config.score_bins is not None and list(config.score_bins) != sorted(
+            set(config.score_bins)
+        ):
+            raise ValueError("score_bins are distinct scores in increasing order")
+        value_outputs = 3 if config.value_head == "wdl" else 1
+        score_bins = len(config.score_bins or ())
+        self.value_head = config.value_head
+        self.draw_value = float(config.draw_value)
+        self.score_bins = (
+            None
+            if config.score_bins is None
+            else tuple(float(b) for b in config.score_bins)
+        )
         if config.heads == "alphazero":
             self.heads = AlphaZeroHeads(
                 channels,
@@ -1293,6 +1380,8 @@ class AZResnet(eqx.Module):
                 key=heads_key,
                 make_norm=make_norm,
                 stats=stats[-1],
+                value_outputs=value_outputs,
+                score_bins=score_bins,
             )
         else:
             if config.policy_head_out_size != height * width + 1:
@@ -1308,6 +1397,8 @@ class AZResnet(eqx.Module):
                 make_norm=make_norm,
                 stats=stats[-1],
                 value_pool_norm=config.value_pool_norm,
+                value_outputs=value_outputs,
+                score_bins=score_bins,
             )
         self.inference = False
         self.inference_dtype = config.inference_dtype
@@ -1325,8 +1416,13 @@ class AZResnet(eqx.Module):
         return bias - bias.mean(axis=(1, 2), keepdims=True)
 
     def __call__(
-        self, x: jax.Array, state: eqx.nn.State
-    ) -> tuple[tuple[jax.Array, jax.Array], eqx.nn.State]:
+        self, x: jax.Array, state: eqx.nn.State, train_outputs: bool = False
+    ) -> tuple[tuple[Any, ...], eqx.nn.State]:
+        """((policy logits, value), state): the value (1,), the one a search reads (see
+        `AZResnetConfig.value_head`). With `train_outputs`, ((policy logits, value, outputs),
+        state), `outputs` by name what training needs besides: "wdl", the "wdl" value head's
+        logits of a win, a draw and a loss; "score", the score head's logits (see
+        `AZResnetConfig.score_bins`). Each only with its head."""
         # the convolutions compute in the inference dtype in inference mode (and so do the activations
         # between them), in the train dtype in training
         dtype = jnp.dtype(self.inference_dtype if self.inference else self.train_dtype)
@@ -1375,4 +1471,15 @@ class AZResnet(eqx.Module):
 
         if self.final_norm is not None:
             x, state = norm_act(self.final_norm, x, state, dtype)
-        return self.heads(x, state, dtype)
+        (policy, value_out, score), state = self.heads(x, state, dtype)
+        outputs = {}
+        if self.value_head == "wdl":
+            outputs["wdl"] = value_out
+            value = wdl_value(value_out, self.draw_value)[None]
+        else:
+            value = jnp.tanh(value_out)
+        if score is not None:
+            outputs["score"] = score
+        if train_outputs:
+            return (policy, value, outputs), state
+        return (policy, value), state

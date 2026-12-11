@@ -55,6 +55,7 @@ from game import (
     DEFAULT_NET,
     MAX_DEPTH,
     PLAY_PRIOR_TEMPERATURE,
+    SCORE_THRESHOLDS,
     SGD_WEIGHT_DECAY,
     SYMMETRY_TRANSFORM_FNS,
     TRAVERSAL_STEPS,
@@ -353,6 +354,13 @@ def make_parser() -> argparse.ArgumentParser:
         "Default outcome",
     )
     parser.add_argument(
+        "--solve-exact",
+        action="store_true",
+        help="with --solve-empties, solve for the exact final margin, not just the result: "
+        "a score head's targets (score_head=margin in --net) for solved positions, unknown "
+        "otherwise. Several times slower at 20 empties",
+    )
+    parser.add_argument(
         "--solver",
         choices=SOLVERS,
         default="native",
@@ -453,7 +461,15 @@ def make_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.5,
         help="weight on MSE (v - z)^2 in total loss = policy_loss + value_weight * (v - z)^2 "
-        "(default 0.5 matches optax.l2_loss; 1.0 matches AlphaZero)",
+        "(default 0.5 matches optax.l2_loss; 1.0 matches AlphaZero). A value_head=wdl net "
+        "weights its win/draw/loss cross-entropy 2 * value_weight instead",
+    )
+    parser.add_argument(
+        "--score-weight",
+        type=float,
+        default=0.02,
+        help="with score_head=margin in --net, the weight of the final margin head's "
+        "cross-entropy (default 0.02, KataGo's score belief's)",
     )
     # the weight average
     parser.add_argument(
@@ -850,7 +866,9 @@ def make_trainer(
             depth_fn=empty_squares,
             solve_depth=args.solve_empties,
             solve_fn=make_solve_fn(
-                args.solver, args.solve_threads or default_threads()
+                args.solver,
+                args.solve_threads or default_threads(),
+                exact=args.solve_exact,
             ),
             slots=solve_slots(
                 args.selfplay_cycles,
@@ -876,10 +894,10 @@ def make_trainer(
         train_steps_per_epoch=args.train_steps,
         nn=network,
         nn_state=network_state,
-        loss_fn=(
-            az_default_loss_fn
-            if args.value_weight == 0.5
-            else partial(az_default_loss_fn, value_weight=args.value_weight)
+        loss_fn=partial(
+            az_default_loss_fn,
+            value_weight=args.value_weight,
+            score_weight=args.score_weight,
         ),
         optimizer=make_optimizer(
             args.lr,
@@ -912,6 +930,9 @@ def make_trainer(
         validate_every=max(args.validate_every, 1),
         exploration=Exploration(num_sampling_moves=args.sampling_moves),
         endgame_solve=endgame_solve,
+        # a score head trains on the games' final margins
+        score_targets=getattr(network, "score_bins", None) is not None,
+        score_thresholds=SCORE_THRESHOLDS,
         # how often self-play games are drawn
         episode_metrics_fn=episode_metrics,
         data_positions=args.data_positions,
@@ -978,6 +999,7 @@ def main():
                     **engine_set.describe(),
                 },
                 prior_temperature=PLAY_PRIOR_TEMPERATURE,
+                score_thresholds=SCORE_THRESHOLDS,
             )
         ]
         if engine_set is not None

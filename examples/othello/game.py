@@ -53,7 +53,18 @@ def metadata(state) -> StepMetadata:
         terminated=state.terminated,
         cur_player_id=state.current_player,
         step=state._step_count,
+        scores=scores(state),
     )
+
+
+def scores(state) -> jax.Array:
+    """(2) each player's disc margin, the empty squares going to the one ahead (as the endgame
+    solvers score a game): the final scores, once the game has ended."""
+    discs = jnp.sum(state.observation, axis=(0, 1), dtype=jnp.int32)
+    lead = discs[0] - discs[1]
+    margin = lead + jnp.sign(lead) * (64 - discs.sum())
+    mover = jnp.arange(2) == state.current_player
+    return jnp.where(mover, margin, -margin).astype(jnp.float32)
 
 
 def state_to_nn_input(state):
@@ -231,16 +242,35 @@ RAY_TAPS = tuple(
 # core.networks.azresnet.AZResnetConfig.dw_taps)
 DW_TAPS = {"rays": RAY_TAPS}
 
+# the final disc margins of the player to move, -64 to 64, the empty squares going to the one
+# ahead: the discs and the empties add to 64, so a margin is even
+MARGINS = tuple(float(m) for m in range(-64, 65, 2))
+
+# the score heads a spec names, e.g. "resnet:7x64,value_head=wdl,score_head=margin" (see
+# core.networks.azresnet.AZResnetConfig.score_bins): the final disc margin's
+SCORE_HEADS = {"margin": MARGINS}
+
+# the k of the margin head's P(margin >= k) calibration metrics (see
+# core.training.calibration.score_cdf_calibration): at 2 its probability of a win, at 0 of a win
+# or a draw, and a few disc windows either side
+SCORE_THRESHOLDS = (-8.0, 0.0, 2.0, 8.0, 16.0)
+
 
 def network_options(net: str) -> tuple[str, dict]:
     """`net` without its Othello settings, and those settings as configuration options: the
     depthwise filters' taps by name, dw_taps=rays (see DW_TAPS), and the gated scan along the rays
     in their place, scan=rays, with its scan_length=STEPS (7) and scan_gates=CHANNELS (8) (see
-    `gated_scan.GatedScan`)."""
+    `gated_scan.GatedScan`); and a score head by name, score_head=margin (see SCORE_HEADS)."""
     kept, options, scan = [], {}, {}
     for setting in net.split(","):
         name, _, value = setting.partition("=")
-        if name == "dw_taps":
+        if name == "score_head":
+            if value not in SCORE_HEADS:
+                raise ValueError(
+                    f"score_head is one of {', '.join(SCORE_HEADS)}, not {value!r}"
+                )
+            options["score_bins"] = SCORE_HEADS[value]
+        elif name == "dw_taps":
             if value not in DW_TAPS:
                 raise ValueError(
                     f"dw_taps is one of {', '.join(DW_TAPS)}, not {value!r}"

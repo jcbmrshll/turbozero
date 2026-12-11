@@ -462,3 +462,33 @@ def test_a_net_player_on_a_fixed_time_solves_only_what_fits():
     assert info["visits"] >= info["added"] > 0
     assert time.perf_counter() - start < 1.0
     assert move in b.legal()
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_the_solve_labels_give_margins_only_when_exact(exact):
+    from types import SimpleNamespace
+
+    from exact_labels import make_solve_fn
+
+    positions = random_positions([8, 10], 6, seed=3)
+    margins, _ = solve_all(positions)
+    # as observations: the player to move's discs, then the opponent's
+    bits = 1 << np.arange(64, dtype=np.uint64)
+    observation = np.stack(
+        [
+            np.stack([(np.uint64(me) & bits) != 0, (np.uint64(opp) & bits) != 0], -1)
+            for me, opp in positions
+        ]
+    ).reshape(-1, 8, 8, 2)
+    player = np.arange(len(positions)) % 2
+    solved = make_solve_fn("native", 2, exact=exact)(
+        SimpleNamespace(observation=observation, current_player=player)
+    )
+
+    rows = np.arange(len(player))
+    np.testing.assert_array_equal(solved["reward"][rows, player], np.sign(margins))
+    np.testing.assert_array_equal(solved["reward"][rows, 1 - player], -np.sign(margins))
+    assert ("score" in solved) == exact
+    if exact:
+        np.testing.assert_array_equal(solved["score"][rows, player], margins)
+        np.testing.assert_array_equal(solved["score"][rows, 1 - player], -margins)

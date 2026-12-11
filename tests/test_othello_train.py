@@ -26,8 +26,10 @@ def fake_trainer(**kwargs):
     raise BuiltTrainer(**kwargs)
 
 
-def fake_solve_fn(solver, threads):
-    return lambda positions: np.zeros((len(positions.current_player), 2), np.float32)
+def fake_solve_fn(solver, threads, exact=False):
+    return lambda positions: {
+        "reward": np.zeros((len(positions.current_player), 2), np.float32)
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -788,3 +790,46 @@ def test_solve_slots_hold_the_most_solves_two_epochs_add(
         stop_empties, labels,
     )  # fmt: skip
     assert most <= slots
+
+
+def test_a_score_head_trains_on_the_games_margins(monkeypatch):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=wdl,score_head=margin",
+            "--score-weight",
+            "0.05",
+        )
+    kwargs = built.value.kwargs
+    assert kwargs["score_targets"] is True
+    assert kwargs["score_thresholds"] == train.SCORE_THRESHOLDS
+    assert kwargs["loss_fn"].keywords == {"value_weight": 0.5, "score_weight": 0.05}
+    assert kwargs["nn"].value_head == "wdl"
+    assert kwargs["nn"].score_bins == tuple(float(m) for m in range(-64, 65, 2))
+
+
+def test_a_value_head_alone_stores_no_scores(monkeypatch):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch)
+    assert built.value.kwargs["score_targets"] is False
+
+
+@pytest.mark.parametrize("options, exact", [((), False), (("--solve-exact",), True)])
+def test_solve_exact_asks_the_solver_for_margins(monkeypatch, options, exact):
+    asked = []
+
+    def solve_fn(solver, threads, exact=False):
+        asked.append(exact)
+        return fake_solve_fn(solver, threads, exact)
+
+    monkeypatch.setattr(train, "Trainer", fake_trainer)
+    monkeypatch.setattr(train, "make_solve_fn", solve_fn)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train.py", "--net", "resnet:1x4", "--validate-every", "0", *options],
+    )
+    with pytest.raises(BuiltTrainer):
+        train.main()
+    assert asked == [exact]

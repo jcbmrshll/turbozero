@@ -6,11 +6,16 @@ it becomes the value target of every position before it; the game plays on to it
 on getting the game's result at its stop (--solve-past-labels outcome, the default) or its own
 (exact).
 
+A score head's targets (train.py's score_head=margin) are the exact final margins: an exact
+solve's, which --solve-exact asks the native solver for (a win/draw/loss solve gives only the
+result, and leaves a solved position's margin unknown).
+
 Solvers:
-- `native`: endgame.py's C++ solver, a win/draw/loss solve (only the result's sign is needed),
-  compiled on first use with g++ (Modal's training image too).
+- `native`: endgame.py's C++ solver, a win/draw/loss solve (only the result's sign is needed), or
+  with --solve-exact an exact one (several times slower at 20 empties), compiled on first use
+  with g++ (Modal's training image too).
 - `edax`: Edax's -solve on a batch file, one process per batch of positions (setup_edax.sh
-  builds it; Modal's training image doesn't). For prototyping.
+  builds it; Modal's training image doesn't), exact. For prototyping.
 """
 
 import os
@@ -53,12 +58,19 @@ def bitboards(observation: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def results(margins: np.ndarray, current_player: np.ndarray) -> np.ndarray:
     """(n, 2) each player's result, as the environment's rewards at a game's end: 1 for a win, -1
     for a loss, 0 for a draw, from the exact final margins of the players to move."""
-    sign = np.sign(np.asarray(margins)).astype(np.float32)
-    out = np.empty((len(sign), 2), np.float32)
-    rows = np.arange(len(sign))
+    return per_player(np.sign(np.asarray(margins)), current_player)
+
+
+def per_player(mover: np.ndarray, current_player: np.ndarray) -> np.ndarray:
+    """(n, 2) float32 each player's side of the zero-sum `mover` (n,), the player to move's: the
+    player to move's as it is, the other's negated (e.g. the final scores of `game.scores`, from
+    exact margins)."""
+    mover = np.asarray(mover, np.float32)
+    out = np.empty((len(mover), 2), np.float32)
+    rows = np.arange(len(mover))
     player = np.asarray(current_player)
-    out[rows, player] = sign
-    out[rows, 1 - player] = -sign
+    out[rows, player] = mover
+    out[rows, 1 - player] = -mover
     return out
 
 
@@ -103,8 +115,12 @@ def edax_margins(
         return np.array([m for b in pool.map(solve, batches) for m in b], np.int32)
 
 
-def make_solve_fn(solver: str, threads: int) -> Callable[[Any], np.ndarray]:
-    """The solve function (see `EndgameSolve.solve_fn`) of `solver`, on `threads` cores."""
+def make_solve_fn(
+    solver: str, threads: int, exact: bool = False
+) -> Callable[[Any], dict[str, np.ndarray]]:
+    """The solve function (see `EndgameSolve.solve_fn`) of `solver`, on `threads` cores: the
+    players' results, and with an exact solve (`exact`, or Edax's) their final margins as the
+    scores (see `game.scores`)."""
     if solver not in SOLVERS:
         raise ValueError(f"solver must be one of {SOLVERS}, got {solver!r}")
 
@@ -112,15 +128,20 @@ def make_solve_fn(solver: str, threads: int) -> Callable[[Any], np.ndarray]:
         import endgame
 
         def margins(me: np.ndarray, opp: np.ndarray) -> np.ndarray:
-            return endgame.solve_batch(me, opp, threads=threads, exact=False)[0]
+            return endgame.solve_batch(me, opp, threads=threads, exact=exact)[0]
     else:
+        exact = True
 
         def margins(me: np.ndarray, opp: np.ndarray) -> np.ndarray:
             return edax_margins(me, opp, threads)
 
-    def solve(positions: Any) -> np.ndarray:
+    def solve(positions: Any) -> dict[str, np.ndarray]:
         me, opp = bitboards(positions.observation)
-        return results(margins(me, opp), positions.current_player)
+        solved = margins(me, opp)
+        player = positions.current_player
+        if not exact:
+            return {"reward": results(solved, player)}
+        return {"reward": results(solved, player), "score": per_player(solved, player)}
 
     return solve
 

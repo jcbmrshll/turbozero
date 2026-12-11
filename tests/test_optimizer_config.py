@@ -88,6 +88,7 @@ def test_describe_fn():
     assert describe_fn(az_default_loss_fn) == {
         "name": "az_default_loss_fn",
         "value_weight": 0.5,
+        "score_weight": 0.02,
     }
     assert describe_fn(len) == {"name": "len"}
 

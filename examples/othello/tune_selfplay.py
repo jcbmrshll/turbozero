@@ -411,10 +411,16 @@ def solve_mix(
 
 
 def time_solver(
-    me: np.ndarray, opp: np.ndarray, game: np.ndarray, threads: int, seconds: float
+    me: np.ndarray,
+    opp: np.ndarray,
+    game: np.ndarray,
+    threads: int,
+    seconds: float,
+    exact: bool = False,
 ) -> float:
     """Times the native exact solver (`endgame.solve_batch`, as self-play's labels use it) on
-    `threads` threads on games' positions (see `solve_mix`) and returns games solved a second.
+    `threads` threads on games' positions (see `solve_mix`) and returns games solved a second:
+    win/draw/loss solves, or with `exact` exact margins (train.py's --solve-exact).
     A batch waits for its slowest solve, and solves' times have a long tail, so a few small
     batches would understate it (by 4x seen): a batch of a few games a thread, then one sized
     for about `seconds` in all, as self-play hands it an epoch's solves at once."""
@@ -427,7 +433,7 @@ def time_solver(
     def solve(first: int, games: int) -> float:
         lo, hi = starts[first], starts[min(first + games, len(starts) - 1)]
         t = time.perf_counter()
-        endgame.solve_batch(me[lo:hi], opp[lo:hi], threads=threads, exact=False)
+        endgame.solve_batch(me[lo:hi], opp[lo:hi], threads=threads, exact=exact)
         return time.perf_counter() - t
 
     pilot = min(4 * threads, len(starts) - 1)
@@ -450,9 +456,9 @@ class SolverSpeed:
 def time_epoch_solver(
     args: argparse.Namespace, evaluator: MCTS, seconds: float = 2.0
 ) -> SolverSpeed | None:
-    """Times the exact solver of --solve-empties on games like self-play's (see `solve_mix`),
-    from the engine-labelled set's positions; None without --solve-empties, or without a set or
-    the native solver to time (with a warning)."""
+    """Times the solver of --solve-empties (exact margins with --solve-exact) on games like
+    self-play's (see `solve_mix`), from the engine-labelled set's positions; None without
+    --solve-empties, or without a set or the native solver to time (with a warning)."""
     if args.solve_empties is None:
         return None
     path = Path(args.engine_set or DEFAULT_ENGINE_SET)
@@ -495,7 +501,9 @@ def time_epoch_solver(
     mean_stop = (high + low + 1) / 2 if high > low else high
     past = args.solve_empties - min(mean_stop, args.solve_empties)
     return SolverSpeed(
-        games_per_second=time_solver(me, opp, game, threads, seconds),
+        games_per_second=time_solver(
+            me, opp, game, threads, seconds, exact=args.solve_exact
+        ),
         moves_per_game=start - args.solve_empties + past,
         threads=threads,
     )

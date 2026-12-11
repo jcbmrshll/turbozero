@@ -2,6 +2,8 @@
 self-play-like games it times the exact solver on."""
 
 import argparse
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -172,3 +174,22 @@ def test_the_tuners_flags_extend_trains_parser():
     assert parser.parse_args([]).compile_cache == str(tune.TUNE_COMPILE_CACHE)
     for value in ("/tmp/cache", "", "off"):
         assert parser.parse_args(["--compile-cache", value]).compile_cache == value
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_the_solver_is_timed_as_the_run_solves(monkeypatch, exact):
+    calls = []
+
+    def solve_batch(me, opp, threads=1, exact=True, **kwargs):
+        calls.append(exact)
+        return np.zeros(len(me), np.int8), np.zeros(len(me), np.int8)
+
+    # the solver as time_solver imports it
+    monkeypatch.setitem(
+        sys.modules, "endgame", SimpleNamespace(solve_batch=solve_batch)
+    )
+    me = np.arange(1, 65, dtype=np.uint64)
+    game = np.repeat(np.arange(16), 4)
+    tune.time_solver(me, me << np.uint64(1), game, 2, 0.01, exact=exact)
+    # the library's first load, then the timed batches, as --solve-exact solves
+    assert calls[0] is False and set(calls[1:]) == {exact}

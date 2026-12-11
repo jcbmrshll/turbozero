@@ -1,10 +1,14 @@
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from core.memory.replay_memory import BaseExperience
-from core.training.loss_fns import az_default_loss_fn
+from core.networks.utils import wdl_value
+from core.training.loss_fns import az_default_loss_fn, score_target, wdl_target
 
 
 class OutputAsParams(eqx.Module):
@@ -175,3 +179,160 @@ def test_a_batch_of_one_keeps_its_batch_axis():
     assert float(metrics["policy_target_entropy"]) == 0.0
     assert jnp.isfinite(loss)
     assert all(jnp.isfinite(g).all() for g in jax.tree.leaves(grads))
+
+
+class OutcomeOutputs(eqx.Module):
+    """`OutputAsParams` with outcome heads (see `AZResnet.__call__`'s `train_outputs`): logits of
+    a win, a draw and a loss, from which its value is p_win - p_loss, and a score head's logits
+    over `score_bins`."""
+
+    logits: jax.Array
+    wdl: jax.Array
+    score: jax.Array | None
+    score_bins: tuple[float, ...] | None = eqx.field(static=True)
+
+    def __init__(self, policy_logits, wdl, score=None, score_bins=None):
+        self.logits = jnp.asarray(policy_logits, dtype=jnp.float32)
+        self.wdl = jnp.asarray(wdl, dtype=jnp.float32)
+        self.score = None if score is None else jnp.asarray(score, dtype=jnp.float32)
+        self.score_bins = score_bins
+
+    def __call__(self, x, train_outputs=False):
+        value = wdl_value(self.wdl[x])[None]
+        if not train_outputs:
+            return self.logits[x], value
+        outputs = {"wdl": self.wdl[x]}
+        if self.score is not None:
+            outputs["score"] = self.score[x]
+        return self.logits[x], value, outputs
+
+
+def with_scores(batch, scores):
+    return replace(batch, score=jnp.asarray(scores, dtype=jnp.float32))
+
+
+def test_the_wdl_target_is_the_result_for_the_player_to_move():
+    np.testing.assert_array_equal(
+        wdl_target(jnp.array([1.0, 0.0, -1.0, 0.5])),
+        [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0]],
+    )
+
+
+def test_a_wdl_head_trains_its_logits_by_cross_entropy_on_the_result():
+    batch = experience(
+        rewards=[[1, -1], [0, 0], [1, -1]],
+        cur_player_id=[0, 0, 1],
+        policy_weights=[[1.0, 0.0]] * 3,
+        policy_mask=[[True, True]] * 3,
+    )
+    wdl = jnp.array([[2.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.5, -0.5, 1.5]])
+    net = OutcomeOutputs(jnp.zeros((3, 2)), wdl)
+
+    loss, (metrics, _) = az_default_loss_fn(net, None, batch, value_weight=0.75)
+
+    # a win for player 0, a draw, a loss for player 1 (to move)
+    log_p = jax.nn.log_softmax(wdl)
+    cross_entropy = -(log_p[0, 0] + log_p[1, 1] + log_p[2, 2]) / 3
+    np.testing.assert_allclose(metrics["wdl_loss"], cross_entropy, rtol=1e-6)
+    np.testing.assert_allclose(
+        loss, metrics["policy_loss"] + 1.5 * cross_entropy, rtol=1e-6
+    )
+    # value_loss stays the l2 loss of its value, p_win - p_loss, comparable with a tanh head's
+    p = jax.nn.softmax(wdl)
+    v = p[:, 0] - p[:, 2]
+    np.testing.assert_allclose(
+        metrics["value_loss"],
+        (0.5 * (v - jnp.array([1, 0, -1])) ** 2).mean(),
+        rtol=1e-6,
+    )
+
+
+def test_at_an_even_value_a_wdl_head_pulls_the_value_as_hard_as_a_tanh_head():
+    # without draws, v = p_win - p_loss = tanh(u / 2), u the logits' difference: dv/du = 1/2
+    # at v = 0, as a tanh head's dv/da = 1. At the same value_weight, the loss's gradient in the
+    # value is then the same
+    batch = experience(
+        rewards=[[1, -1]],
+        cur_player_id=[0],
+        policy_weights=[[1.0, 0.0]],
+        policy_mask=[[True, True]],
+    )
+    grad_wdl = jax.grad(
+        lambda wdl: az_default_loss_fn(
+            OutcomeOutputs(jnp.zeros((1, 2)), wdl), None, batch
+        )[0]
+    )(jnp.array([[0.0, -30.0, 0.0]]))
+    grad_tanh = jax.grad(
+        lambda a: az_default_loss_fn(
+            OutputAsParams(jnp.zeros((1, 2)), jnp.tanh(a)), None, batch
+        )[0]
+    )(jnp.array([[0.0]]))
+    # dL/dv: (dL/du) / (1/2), with dL/du = (g_win - g_loss) / 2; and dL/da / 1
+    np.testing.assert_allclose(
+        grad_wdl[0, 0] - grad_wdl[0, 2], grad_tanh[0, 0], rtol=1e-4
+    )
+
+
+def test_a_score_target_shares_a_score_between_its_nearest_bins():
+    bins = (-4.0, -2.0, 0.0, 2.0, 4.0)
+    target = score_target(bins, jnp.array([2.0, 1.0, -3.5, 9.0, -9.0, jnp.nan]))
+    np.testing.assert_allclose(
+        target[:5],
+        [
+            [0, 0, 0, 1, 0],
+            [0, 0, 0.5, 0.5, 0],
+            [0.75, 0.25, 0, 0, 0],
+            [0, 0, 0, 0, 1],
+            [1, 0, 0, 0, 0],
+        ],
+    )
+    assert np.isnan(target[5]).all()
+
+
+def test_a_score_head_trains_on_the_known_final_scores_at_its_weight():
+    bins = (-2.0, 0.0, 2.0)
+    batch = with_scores(
+        experience(
+            rewards=[[1, -1], [1, -1], [0, 0]],
+            cur_player_id=[0, 1, 0],
+            policy_weights=[[1.0, 0.0]] * 3,
+            policy_mask=[[True, True]] * 3,
+        ),
+        # the third's score is unknown (e.g. a win/draw/loss solve's)
+        [[2, -2], [2, -2], [np.nan, np.nan]],
+    )
+    score = jnp.array([[0.0, 0.0, 1.0], [1.0, 0.5, 0.0], [5.0, -5.0, 5.0]])
+    net = OutcomeOutputs(jnp.zeros((3, 2)), jnp.zeros((3, 3)), score, bins)
+
+    loss, (metrics, _) = az_default_loss_fn(net, None, batch, score_weight=0.1)
+    plain, (no_score, _) = az_default_loss_fn(
+        OutcomeOutputs(jnp.zeros((3, 2)), jnp.zeros((3, 3))), None, batch
+    )
+
+    log_p = jax.nn.log_softmax(score)
+    # the first's player to move scored +2, the second's -2; the third left out
+    want = -(log_p[0, 2] + log_p[1, 0]) / 2
+    np.testing.assert_allclose(metrics["score_loss"], want, rtol=1e-6)
+    np.testing.assert_allclose(loss, plain + 0.1 * want, rtol=1e-6)
+    np.testing.assert_allclose(metrics["score_known"], 2 / 3)
+    expected = jax.nn.softmax(score) @ jnp.array(bins)
+    np.testing.assert_allclose(
+        metrics["score_error"],
+        (abs(expected[0] - 2) + abs(expected[1] + 2)) / 2,
+        rtol=1e-6,
+    )
+    assert "score_loss" not in no_score
+
+
+def test_a_score_head_needs_experiences_with_scores():
+    batch = experience(
+        rewards=[[1, -1]],
+        cur_player_id=[0],
+        policy_weights=[[1.0, 0.0]],
+        policy_mask=[[True, True]],
+    )
+    net = OutcomeOutputs(
+        jnp.zeros((1, 2)), jnp.zeros((1, 3)), jnp.zeros((1, 3)), (-1, 0, 1)
+    )
+    with pytest.raises(ValueError, match="score"):
+        az_default_loss_fn(net, None, batch)

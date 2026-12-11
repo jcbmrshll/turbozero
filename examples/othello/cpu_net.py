@@ -20,6 +20,12 @@ input, where OpenVINO runs it as several ops of its own.
 
 `float_forward` is the network in NumPy, which `quantize` calibrates on; `int8_forward` is what the
 C++ computes, in NumPy, for tests.
+
+A network with a win/draw/loss value head (value_head=wdl) saves its three logits' layer as
+value_out, (3, hidden), and the worth of a draw as draw_value; the C++ computes the value from
+them. One with a score head (score_head=margin) saves its layer as score_out, (bins, hidden), and
+its scores as score_bins, for engines that read the margin distribution (`outputs` computes it);
+the C++ here doesn't.
 """
 
 import argparse
@@ -141,6 +147,14 @@ class Program:
     # gated scan (`scan_partials_absmax`), with which that path gives the scan's int16 sums finer
     # steps than its weights' worst case allows
     scan_absmax: np.ndarray | None = None
+    # what a win/draw/loss value head's draw is worth (see `AZResnetConfig.value_head`): its
+    # value_out has 3 outputs, the logits of a win, a draw and a loss, in place of the one whose
+    # tanh is the value
+    draw_value: float = 0.0
+    # the score head (see `AZResnetConfig.score_bins`): its scores, and its linear map of the
+    # value head's hidden layer to their logits. Not used by the value
+    score_bins: np.ndarray | None = None
+    score_out: Linear | None = None
 
 
 def f32(x) -> np.ndarray:
@@ -359,6 +373,9 @@ def extract(network, state) -> Program:
         if network.parity_bias is not None
         else None,
         orbit_bias=orbit_bias,
+        draw_value=float(network.draw_value),
+        score_bins=None if network.score_bins is None else f32(network.score_bins),
+        score_out=None if heads.score_linear is None else linear(heads.score_linear),
     )
 
 
@@ -480,7 +497,8 @@ def forward(
     p: Program, observations: np.ndarray, conv, record=None
 ) -> tuple[np.ndarray, np.ndarray]:
     """The network on (n, 2, 8, 8) observations, its trunk's convolutions by `conv(name, conv, x)`;
-    `record(name, x)` sees each one's input, and the value before its tanh ("value")."""
+    `record(name, x)` sees each one's input, the value head's outputs ("value": before its tanh,
+    or a win/draw/loss head's logits) and the score head's logits ("score")."""
     record = record or (lambda name, x: None)
     x = np.moveaxis(f32(observations), 1, -1)
 
@@ -537,9 +555,42 @@ def forward(
     squares = (policy @ p.square_w).reshape(len(x), 64)
     logits = np.concatenate([squares, dense(p.pass_linear, pooled)], -1)
     value = board_pool(normalize(p.value_norm, heads[..., 2 * h :], relu=True))
-    value = dense(p.value_out, np.maximum(dense(p.value_hidden, value), 0))
+    hidden = np.maximum(dense(p.value_hidden, value), 0)
+    value = dense(p.value_out, hidden)
     record("value", value)
-    return f32(logits), f32(np.tanh(value[:, 0]))
+    if p.score_out is not None:
+        record("score", dense(p.score_out, hidden))
+    return f32(logits), f32(head_value(value, p.draw_value))
+
+
+def head_value(out: np.ndarray, draw_value: float = 0.0) -> np.ndarray:
+    """(n) the values of the value head's outputs (n, 1) or (n, 3) (see `Program.draw_value`):
+    tanh of one, or from the logits of a win, a draw and a loss, p_win - p_loss + draw_value *
+    p_draw (as `cpu_net.h`'s `head_value`)."""
+    if out.shape[-1] == 1:
+        return np.tanh(out[:, 0])
+    e = np.exp(out - out.max(-1, keepdims=True))
+    p = e / e.sum(-1, keepdims=True)
+    return p[:, 0] - p[:, 2] + draw_value * p[:, 1]
+
+
+def outputs(
+    p: Program, observations: np.ndarray, q: "dict[str, QuantizedConv] | None" = None
+) -> dict[str, np.ndarray]:
+    """The value and score heads' outputs on (n, 2, 8, 8) observations (see `forward`'s
+    `record`), in float32, or with `q` as the C++ computes them: "value", and "score" with a
+    score head."""
+    out: dict[str, np.ndarray] = {}
+
+    def record(name, x):
+        if name in ("value", "score"):
+            out[name] = f32(x)
+
+    if q is None:
+        float_forward(p, observations, record)
+    else:
+        forward(p, observations, lambda name, _c, x: int8_conv(q[name], x), record)
+    return out
 
 
 def float_forward(p: Program, observations: np.ndarray, record=None):
@@ -766,12 +817,13 @@ def bias_corrected(
         return out
 
     def record_float(name, x):
-        if name == "value":
+        if name in ("value", "score"):
             means[name] = x.mean(0, dtype=np.float64)
 
     forward(p, positions, float_conv, record_float)
     corrected: dict[str, QuantizedConv] = {}
-    shift = np.zeros(1)
+    shift = np.zeros(len(p.value_out.b))
+    score_shift = None if p.score_out is None else np.zeros(len(p.score_out.b))
 
     def conv(name, _c, x):
         qc = q[name]
@@ -793,6 +845,8 @@ def bias_corrected(
     def record(name, x):
         if name == "value":
             shift[:] = x.mean(0, dtype=np.float64) - means[name]
+        elif name == "score" and score_shift is not None:
+            score_shift[:] = x.mean(0, dtype=np.float64) - means[name]
         elif name == "trunk.final":
             x_absmax[-1] = np.maximum(x_absmax[-1], np.abs(x).max(axis=(0, 1, 2)))
         elif name.startswith("trunk."):
@@ -806,6 +860,11 @@ def bias_corrected(
 
     forward(p, positions, conv, record)
     value_out = Linear(p.value_out.w, f32(p.value_out.b - shift))
+    score_out = (
+        None
+        if p.score_out is None or score_shift is None
+        else Linear(p.score_out.w, f32(p.score_out.b - score_shift))
+    )
     blocks = list(p.blocks)
     for i, b in enumerate(blocks):
         if isinstance(b, ConvNeXtBlock) and i in project_freq:
@@ -836,6 +895,7 @@ def bias_corrected(
             p,
             blocks=blocks,
             value_out=value_out,
+            score_out=score_out,
             x_absmax=x_absmax,
             scan_absmax=scan_absmax if scans else None,
         ),
@@ -862,6 +922,14 @@ def save(path: Path, p: Program, q: dict[str, QuantizedConv]) -> None:
         arrays["x_absmax"] = p.x_absmax
     if p.scan_absmax is not None:
         arrays["scan_absmax"] = p.scan_absmax
+    if len(p.value_out.b) == 3:
+        arrays["draw_value"] = np.array(p.draw_value, np.float32)
+    if p.score_out is not None:
+        assert p.score_bins is not None
+        arrays["score_bins"] = p.score_bins
+        put_score = True
+    else:
+        put_score = False
 
     def put(name, value):
         if isinstance(value, Conv):
@@ -887,6 +955,8 @@ def save(path: Path, p: Program, q: dict[str, QuantizedConv]) -> None:
         "value_out",
     ):
         put(name, getattr(p, name))
+    if put_score:
+        put("score_out", p.score_out)
     for i, b in enumerate(p.blocks):
         arrays[f"b{i}.pool_channels"] = np.array(b.pool_channels)
         if isinstance(b, ConvNeXtBlock):
@@ -984,6 +1054,9 @@ def load(path: Path) -> tuple[Program, dict[str, QuantizedConv]]:
         orbit_bias=a.get("orbit_bias", None),
         x_absmax=a.get("x_absmax", None),
         scan_absmax=a.get("scan_absmax", None),
+        draw_value=float(a["draw_value"]) if "draw_value" in a else 0.0,
+        score_bins=a.get("score_bins", None),
+        score_out=linear("score_out") if "score_out.w" in a else None,
     )
     names = {k[2:].rsplit(".", 1)[0] for k in a.files if k.startswith("q.")}
     quantized = {
@@ -1133,6 +1206,9 @@ class NativeNet:
         linear("pass", -1, p.pass_linear)
         linear("value_hidden", -1, p.value_hidden)
         linear("value_out", -1, p.value_out)
+        if len(p.value_out.b) not in (1, 3):
+            raise ValueError(f"no native value head of {len(p.value_out.b)} outputs")
+        lib.net_set_draw_value(self.handle, p.draw_value)
         conv("head", 0, q["head"])
         lib.net_set_heads(self.handle, ptr(p.square_w))
         if p.x_absmax is not None and lib.net_set_x_absmax(

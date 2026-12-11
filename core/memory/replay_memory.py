@@ -20,6 +20,10 @@ class BaseExperience:
         cur_player_id: current player id
         search_value: the search's value of the position, for the player to move (for a position
             played in self-play, the root value of the search that chose its move)
+        score: (optional) each player's final score in the episode (e.g. its disc margin), NaN
+            where it isn't known (e.g. a position labelled by a win/draw/loss solve): the
+            targets of a score head (see `Trainer`'s `score_targets`). None for a buffer that
+            doesn't store them
     """
 
     reward: jax.Array
@@ -28,11 +32,13 @@ class BaseExperience:
     observation_nn: jax.Array
     cur_player_id: jax.Array
     search_value: jax.Array
+    score: jax.Array | None = None
 
 
 # a data transform (e.g. one of a board's symmetries): maps an experience, without batch
 # dimensions, to another as valid, e.g. the board rotated with its policy target and legal actions
-# to match. The value targets (`reward`, `search_value`) and `cur_player_id` stay as they are.
+# to match. The value targets (`reward`, `search_value`, `score`) and `cur_player_id` stay as
+# they are.
 DataTransformFn = Callable[[BaseExperience], BaseExperience]
 
 
@@ -158,27 +164,40 @@ class EpisodeReplayBuffer:
         )
 
     def assign_rewards(
-        self, state: ReplayBufferState, reward: jax.Array
+        self,
+        state: ReplayBufferState,
+        reward: jax.Array,
+        score: jax.Array | None = None,
     ) -> ReplayBufferState:
         """Assign rewards to the current episode.
 
         Args:
             state: replay buffer state
             reward: rewards to assign (for each player)
+            score: (optional) the episode's final scores to assign (for each player, see
+                `BaseExperience.score`), for a buffer that stores them
 
         Returns:
             ReplayBufferState: updated replay buffer state
         """
+        waiting = ~state.has_reward[..., None]
+        buffer = replace(
+            state.buffer,
+            reward=jnp.where(waiting, reward[None, ...], state.buffer.reward),
+        )
+        if score is not None:
+            assert buffer.score is not None, "the buffer doesn't store scores"
+            buffer = replace(
+                buffer,
+                score=jnp.where(
+                    waiting, score.astype(buffer.score.dtype)[None, ...], buffer.score
+                ),
+            )
         return replace(
             state,
             episode_start_idx=state.next_idx,
             has_reward=jnp.full_like(state.has_reward, True),
-            buffer=replace(
-                state.buffer,
-                reward=jnp.where(
-                    ~state.has_reward[..., None], reward[None, ...], state.buffer.reward
-                ),
-            ),
+            buffer=buffer,
         )
 
     def truncate(
