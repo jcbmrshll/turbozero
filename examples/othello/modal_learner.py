@@ -1,0 +1,446 @@
+"""The distributed Othello learner (core.distributed.learner) on a Modal GPU, or locally.
+
+CPU actors write self-play shards to one Modal Volume (v2), and this learner trains on them and
+publishes quantized weights for them to another (see core/distributed/CONTRACT.md):
+
+    uv run examples/othello/modal_learner.py launch --commit 7b52872 --gpu L40S --hours 12 -- \\
+        --run-id scan9x64-al-01 --net resnet:9x64,... --epochs 300 --passes-per-position 8
+
+`launch` starts a Modal app that keeps going without this machine: one GPU container with both
+volumes mounted, built from the commit (on GitHub) with `uv sync --frozen --extra cuda`. In it a
+seaglass server keeps the run's metrics on the weights volume (`<run_id>/seaglass/`), and the
+learner runs as `learn`. Modal restarts a preempted container, and the learner resumes from its
+newest saved state on the weights volume.
+
+`learn` runs the learner itself. Without --weights-volume it works on local directories
+(--weights-root, --shards-root), e.g. against a local actor:
+
+    uv run examples/othello/modal_learner.py learn --run-id dev --weights-root /tmp/al/weights \\
+        --shards-root /tmp/al/shards --net resnet:2x32,... --monitor
+
+The weights it publishes are those `--exporter` makes, MODULE:FUNCTION taking (network, network
+state, (n, 8, 8, 2) calibration observations) and returning a `-native.npz`'s bytes (see
+`core.distributed.learner.ExportWeightsFn`); by default cpu_net's NumPy quantization.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from functools import partial
+from pathlib import Path
+
+REPO_URL = "https://github.com/jcbmrshll/turbozero"
+WEIGHTS_VOLUME = "tz-al-weights"
+SHARDS_VOLUME = "tz-al-shards"
+WEIGHTS_MOUNT = "/vol/weights"
+SHARDS_MOUNT = "/vol/shards"
+SEAGLASS_PORT = 8008
+# each container attempt's limit, as modal_jobs'
+MAX_ATTEMPT_HOURS = 24
+
+
+# the learner
+
+
+def numpy_exporter(network, nn_state, observations):
+    """cpu_net's quantization (`extract`, `quantize`, `save`) of the network, calibrated on
+    `observations`: tens of seconds for a 9x64."""
+    import numpy as np
+    from cpu_net import extract, quantize, save
+
+    program = extract(network, nn_state)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "net-native.npz"
+        save(path, *quantize(program, np.moveaxis(np.asarray(observations), -1, 1)))
+        return path.read_bytes()
+
+
+def load_exporter(spec: str):
+    """--exporter: "numpy" or MODULE:FUNCTION (MODULE importable from here, e.g. a sibling)."""
+    if spec == "numpy":
+        return numpy_exporter
+    module, _, name = spec.partition(":")
+    if not name:
+        raise ValueError(f"--exporter is numpy or MODULE:FUNCTION, got {spec!r}")
+    return getattr(importlib.import_module(module), name)
+
+
+def random_positions(n: int, seed: int = 0, max_plies: int = 48):
+    """(n, 8, 8, 2) observations of games from XOT openings played on by random legal moves,
+    0 to `max_plies` of them: the first export's calibration, before any self-play."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from game import state_to_nn_input, step_fn
+    from xot import load_xot, make_xot_init_fn
+
+    init = make_xot_init_fn(load_xot(), 0.0)
+    key, init_key = jax.random.split(jax.random.PRNGKey(seed))
+    states, meta = jax.vmap(init)(jax.random.split(init_key, n))
+    plies = jnp.asarray(np.random.default_rng(seed).integers(0, max_plies + 1, n))
+
+    @jax.jit
+    def play(states, meta, key, live):
+        logits = jnp.where(meta.action_mask, 0.0, -1e9)
+        new_states, new_meta = jax.vmap(step_fn)(
+            states, jax.random.categorical(key, logits)
+        )
+        keep = live & ~meta.terminated
+
+        def pick(new, old):
+            return jnp.where(keep.reshape(-1, *[1] * (new.ndim - 1)), new, old)
+
+        return jax.tree.map(pick, new_states, states), jax.tree.map(
+            pick, new_meta, meta
+        )
+
+    for ply in range(max_plies):
+        key, step_key = jax.random.split(key)
+        states, meta = play(states, meta, step_key, ply < plies)
+    return np.asarray(jax.vmap(state_to_nn_input)(states))
+
+
+def learn_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="modal_learner.py learn", description="Run the distributed learner."
+    )
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--epochs", type=int, default=300)
+    parser.add_argument("--seed", type=int, default=0)
+    where = parser.add_argument_group("volumes")
+    where.add_argument(
+        "--weights-volume",
+        default=None,
+        help=f"the Modal volume mounted at --weights-root (e.g. {WEIGHTS_VOLUME}); "
+        "without, plain local directories",
+    )
+    where.add_argument("--shards-volume", default=None)
+    where.add_argument("--weights-root", default=WEIGHTS_MOUNT)
+    where.add_argument("--shards-root", default=SHARDS_MOUNT)
+    net = parser.add_argument_group("network and training")
+    net.add_argument("--net", required=True)
+    net.add_argument("--buffer-positions", type=int, default=1125 * 1024)
+    net.add_argument("--buffer-window", type=int, default=None)
+    net.add_argument("--train-batch", type=int, default=4096)
+    net.add_argument("--train-steps", type=int, default=256)
+    net.add_argument("--grad-accum", type=int, default=1)
+    net.add_argument("--remat", action="store_true")
+    net.add_argument("--train-dtype", default="bfloat16")
+    net.add_argument("--lr", type=float, default=1e-3)
+    net.add_argument("--optimizer", choices=["adamw", "sgd"], default="adamw")
+    net.add_argument("--momentum", type=float, default=0.9)
+    net.add_argument("--weight-decay", type=float, default=None)
+    net.add_argument("--value-weight", type=float, default=0.5)
+    net.add_argument("--score-weight", type=float, default=0.02)
+    net.add_argument("--average-epochs", type=float, default=4.0)
+    net.add_argument("--average-norm-batches", type=int, default=32)
+    ratio = parser.add_argument_group("ratio and schedule")
+    ratio.add_argument("--passes-per-position", type=float, default=8.0)
+    ratio.add_argument(
+        "--max-backlog-positions",
+        type=int,
+        default=None,
+        help="positions waiting before actors pause (default an epoch's)",
+    )
+    ratio.add_argument("--min-buffer-positions", type=int, default=None)
+    ratio.add_argument("--ingest-poll-seconds", type=float, default=3.0)
+    ratio.add_argument("--publish-early-epochs", type=int, default=20)
+    ratio.add_argument("--publish-every-epochs", type=int, default=1)
+    ratio.add_argument("--publish-interval-s", type=float, default=None)
+    ratio.add_argument("--calibration-positions", type=int, default=4096)
+    ratio.add_argument("--save-weights-every", type=int, default=1)
+    ratio.add_argument("--save-raw-every", type=int, default=None)
+    ratio.add_argument("--save-state-every", type=int, default=10)
+    ratio.add_argument("--idle-timeout-s", type=float, default=1800.0)
+    ratio.add_argument("--exporter", default="numpy")
+    search = parser.add_argument_group("self-play search (published in control.json)")
+    search.add_argument("--sims", type=int, default=128)
+    search.add_argument("--pcr-prob", type=float, default=0.25)
+    search.add_argument("--pcr-fast-sims", type=int, default=32)
+    search.add_argument("--dirichlet-alpha", type=float, default=0.3)
+    search.add_argument("--dirichlet-epsilon", type=float, default=0.25)
+    search.add_argument("--sampling-moves", type=int, default=20)
+    search.add_argument("--c-init", type=float, default=1.25)
+    search.add_argument("--fpu", default="-1")
+    search.add_argument("--root-fpu", default=None)
+    search.add_argument("--standard-starts", type=float, default=0.0)
+    search.add_argument("--prior-temperature", type=float, default=1.0)
+    logs = parser.add_argument_group("validation and logging")
+    logs.add_argument("--engine-set", default=None)
+    logs.add_argument("--validate-every", type=int, default=1)
+    logs.add_argument("--monitor", nargs="?", const="", default=None, metavar="URL")
+    logs.add_argument("--notes", default=None)
+    logs.add_argument("--compile-cache", default=None)
+    return parser
+
+
+def make_transport(args: argparse.Namespace):
+    from core.distributed.transport import LocalDirTransport, ModalVolumeTransport
+
+    if args.weights_volume is None:
+        return LocalDirTransport(args.run_id, args.weights_root, args.shards_root)
+    import modal
+
+    return ModalVolumeTransport(
+        args.run_id,
+        args.weights_root,
+        args.shards_root,
+        modal.Volume.from_name(args.weights_volume, version=2),
+        modal.Volume.from_name(args.shards_volume or SHARDS_VOLUME, version=2),
+    )
+
+
+def learn(argv: list[str]) -> None:
+    parser = learn_parser()
+    args = parser.parse_args(argv)
+    from engine_set import DEFAULT_PATH as DEFAULT_ENGINE_SET
+    from game import (
+        PLAY_PRIOR_TEMPERATURE,
+        SCORE_THRESHOLDS,
+        SGD_WEIGHT_DECAY,
+        SYMMETRY_TRANSFORM_FNS,
+        WEIGHT_DECAY,
+        make_network,
+        make_optimizer,
+    )
+    from train import load_engine_set, use_compile_cache
+
+    from core.distributed.contract import SearchConfig
+    from core.distributed.learner import Learner, LearnerSettings, learner_trainer
+    from core.monitoring import Monitor
+    from core.training.loss_fns import az_default_loss_fn
+    from core.training.validation import ScoredPositionsValidator
+
+    use_compile_cache(args.compile_cache)
+    if args.weight_decay is None:
+        args.weight_decay = (
+            SGD_WEIGHT_DECAY if args.optimizer == "sgd" else WEIGHT_DECAY
+        )
+    transport = make_transport(args)
+    network, network_state = make_network(
+        args.net, seed=args.seed, train_dtype=args.train_dtype, remat=args.remat
+    )
+    engine_set = load_engine_set(parser, args)
+    validators = (
+        [
+            ScoredPositionsValidator(
+                engine_set.scored_positions(),
+                make_network(args.net, inference_dtype="float32")[0],
+                name="engine",
+                config={
+                    "path": str(args.engine_set or DEFAULT_ENGINE_SET),
+                    **engine_set.describe(),
+                },
+                prior_temperature=PLAY_PRIOR_TEMPERATURE,
+                score_thresholds=SCORE_THRESHOLDS,
+            )
+        ]
+        if engine_set is not None
+        else []
+    )
+    monitor = None
+    if args.monitor is not None:
+        monitor = Monitor(
+            args.monitor or None, project="othello", name=args.run_id, notes=args.notes
+        )
+    trainer = learner_trainer(
+        network,
+        network_state,
+        partial(
+            az_default_loss_fn,
+            value_weight=args.value_weight,
+            score_weight=args.score_weight,
+        ),
+        make_optimizer(
+            args.lr,
+            args.weight_decay,
+            sgd=args.optimizer == "sgd",
+            momentum=args.momentum,
+        ),
+        train_batch_size=args.train_batch,
+        train_steps_per_epoch=args.train_steps,
+        buffer_positions=args.buffer_positions,
+        buffer_window=args.buffer_window,
+        score_targets=getattr(network, "score_bins", None) is not None,
+        data_transform_fns=SYMMETRY_TRANSFORM_FNS,
+        validators=validators,
+        ckpt_dir=str(transport.weights_local_path("checkpoints")),
+        monitor=monitor,
+        grad_accum_steps=args.grad_accum,
+        average_epochs=args.average_epochs,
+        average_norm_batches=args.average_norm_batches,
+        score_thresholds=SCORE_THRESHOLDS,
+        extra_config={"args": vars(args)},
+    )
+    epoch_positions = args.train_steps * args.train_batch / args.passes_per_position
+    settings = LearnerSettings(
+        num_epochs=args.epochs,
+        passes_per_position=args.passes_per_position,
+        max_backlog_positions=args.max_backlog_positions or round(epoch_positions),
+        min_buffer_positions=args.min_buffer_positions,
+        ingest_poll_seconds=args.ingest_poll_seconds,
+        publish_early_epochs=args.publish_early_epochs,
+        publish_every_epochs=args.publish_every_epochs,
+        publish_interval_s=args.publish_interval_s,
+        calibration_positions=args.calibration_positions,
+        validate_every=max(args.validate_every, 1),
+        save_weights_every=args.save_weights_every,
+        save_raw_every=args.save_raw_every,
+        save_state_every=args.save_state_every,
+        idle_timeout_s=args.idle_timeout_s,
+        seed=args.seed,
+    )
+    search = SearchConfig(
+        sims=args.sims,
+        pcr_prob=args.pcr_prob,
+        pcr_fast_sims=args.pcr_fast_sims,
+        dirichlet_alpha=args.dirichlet_alpha,
+        dirichlet_epsilon=args.dirichlet_epsilon,
+        sampling_moves=args.sampling_moves,
+        c_init=args.c_init,
+        prior_temperature=args.prior_temperature,
+        fpu=args.fpu,
+        root_fpu=args.root_fpu,
+        standard_starts=args.standard_starts,
+    )
+    Learner(
+        trainer,
+        transport,
+        load_exporter(args.exporter),
+        settings,
+        search=search,
+        initial_calibration=random_positions(args.calibration_positions, args.seed),
+    ).run()
+
+
+# Modal
+
+
+def container_main(argv: list[str]) -> None:
+    """The GPU container's entry point (in the image's own Python, which has only modal and
+    uv): a seaglass server on the weights volume, and `learn` in the repo's environment. Only
+    the standard library and subprocesses here: this function is shipped by value."""
+    run_id = argv[argv.index("--run-id") + 1]
+    root = f"{WEIGHTS_MOUNT}/{run_id}/seaglass"
+    os.makedirs(root, exist_ok=True)
+    python = "/src/.venv/bin/python"
+    server = subprocess.Popen(
+        [
+            python,
+            "-m",
+            "seaglass",
+            "serve",
+            "--dir",
+            root,
+            "--port",
+            str(SEAGLASS_PORT),
+        ],
+        cwd="/src",
+    )
+    url = f"http://127.0.0.1:{SEAGLASS_PORT}"
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"{url}/api/runs", timeout=2).close()
+            break
+        except (urllib.error.URLError, OSError):
+            time.sleep(0.2)
+    try:
+        subprocess.run(
+            [
+                python,
+                "examples/othello/modal_learner.py",
+                "learn",
+                *argv,
+                "--monitor",
+                url,
+            ],
+            cwd="/src",
+            env={**os.environ, "SEAGLASS_URL": url},
+            check=True,
+        )
+    finally:
+        server.terminate()
+        server.wait()
+
+
+def launch(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(
+        prog="modal_learner.py launch",
+        description="Start the learner on a Modal GPU; the arguments after -- go to learn.",
+    )
+    parser.add_argument("--commit", required=True, help="a commit on GitHub")
+    parser.add_argument("--gpu", default="L40S")
+    parser.add_argument("--hours", type=float, default=12.0)
+    parser.add_argument("--cpu", type=float, default=8.0)
+    parser.add_argument("--memory-gb", type=int, default=64)
+    parser.add_argument("--weights-volume", default=WEIGHTS_VOLUME)
+    parser.add_argument("--shards-volume", default=SHARDS_VOLUME)
+    if "--" not in argv:
+        parser.error("pass the learner's arguments after --")
+    split = argv.index("--")
+    args, learner_argv = parser.parse_args(argv[:split]), argv[split + 1 :]
+    # checks the learner's arguments here rather than in the container
+    run_id = learn_parser().parse_args(learner_argv).run_id
+    learner_argv += [
+        "--weights-volume",
+        args.weights_volume,
+        "--shards-volume",
+        args.shards_volume,
+        "--weights-root",
+        WEIGHTS_MOUNT,
+        "--shards-root",
+        SHARDS_MOUNT,
+    ]
+    import modal
+
+    image = (
+        modal.Image.debian_slim(python_version="3.12")
+        .apt_install("git", "g++")
+        .pip_install("uv")
+        .run_commands(
+            f"git clone {REPO_URL} /src",
+            f"git -C /src checkout {args.commit}",
+            "cd /src && uv sync --frozen --extra cuda",
+        )
+    )
+    weights = modal.Volume.from_name(
+        args.weights_volume, create_if_missing=True, version=2
+    )
+    shards = modal.Volume.from_name(
+        args.shards_volume, create_if_missing=True, version=2
+    )
+    app = modal.App(f"tz-learner-{run_id}")
+    function = app.function(
+        image=image,
+        gpu=args.gpu,
+        cpu=args.cpu,
+        memory=args.memory_gb * 1024,
+        volumes={WEIGHTS_MOUNT: weights, SHARDS_MOUNT: shards},
+        timeout=int(min(args.hours, MAX_ATTEMPT_HOURS) * 3600),
+        # a preempted or crashed learner starts again from its newest saved state
+        retries=modal.Retries(max_retries=3, initial_delay=30.0),
+        scaledown_window=2,
+        serialized=True,
+    )(container_main)
+    with app.run(detach=True):
+        call = function.spawn(learner_argv)
+    print(f"app {app.app_id}, call {call.object_id}, run {run_id}", flush=True)
+
+
+def main() -> None:
+    commands = {"learn": learn, "launch": launch}
+    if len(sys.argv) < 2 or sys.argv[1] not in commands:
+        sys.exit(f"usage: {sys.argv[0]} {{{','.join(commands)}}} ...")
+    commands[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()
