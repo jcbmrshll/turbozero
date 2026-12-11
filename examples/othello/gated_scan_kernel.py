@@ -2,7 +2,7 @@
 
 A GPU thread holds one board's channel and walks the lines of the board itself, everything
 unrolled: along each direction, each output square's taps are summed by Horner's scheme from
-the far end, s = w[k] x[k] + g[k] s, as the CPU network does (`cpu_net.h`'s `scan_direction`),
+the far end, s = w[k] x[k] + g[k] s, as the CPU network does (donnager's `scan_direction`),
 so no product of gates is formed and nothing the size of (squares, taps) exists outside the
 thread. The backward pass saves only the inputs and the gate logits; its three cotangents come
 from two kernels: the input's is the same scan walking each line the other way, and the gates'

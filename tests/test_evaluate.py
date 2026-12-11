@@ -151,7 +151,11 @@ def test_unknown_options_are_refused(engine_dir, tmp_path):
     checkpoint = tmp_path / "1.eqx"
     checkpoint.write_bytes(b"params")
     with pytest.raises(ValueError, match="unknown options"):
-        resolve(f"net:checkpoint={checkpoint},spec=resnet:2x8,visits=10,sims=3", 8)
+        resolve(
+            f"net:checkpoint={checkpoint},spec=resnet:2x8,device=gpu-batched,visits=10,"
+            "sims=3",
+            8,
+        )
 
 
 def test_a_network_is_its_checkpoint_by_content_and_its_search(tmp_path):
@@ -159,45 +163,27 @@ def test_a_network_is_its_checkpoint_by_content_and_its_search(tmp_path):
     for path in (one, two):
         path.parent.mkdir()
         path.write_bytes(b"params")
-    spec = "spec=resnet:2x8,visits=100"
+    spec = "spec=resnet:2x8,device=gpu-batched,visits=100"
     a = resolve(f"net:checkpoint={one},{spec}", cores=8)
     b = resolve(f"net:checkpoint={two},{spec}", cores=8)
     assert a.id == b.id
-    assert a.config["search"]["batch"] == 1 and a.config["search"]["threads"] == 8
-    assert resolve(f"net:checkpoint={one},{spec},batch=1", cores=8).id == a.id
-    assert resolve(f"net:checkpoint={one},{spec},batch=8", cores=8).id != a.id
-    assert resolve(f"net:checkpoint={one},{spec},solve=20", cores=8).id != a.id
+    assert resolve(f"net:checkpoint={one},{spec},tree_factor=4", cores=8).id == a.id
+    assert resolve(f"net:checkpoint={one},{spec},tree_factor=8", cores=8).id != a.id
     two.write_bytes(b"other params")
     assert resolve(f"net:checkpoint={two},{spec}", cores=8).id != a.id
 
 
-def test_descend_is_on_at_fixed_visits_and_off_is_the_player_from_before(tmp_path):
+def test_a_network_plays_only_batched_on_the_gpu(tmp_path):
     checkpoint = tmp_path / "1.eqx"
     checkpoint.write_bytes(b"params")
-    base = f"net:checkpoint={checkpoint},spec=s"
-    on = resolve(f"{base},visits=100", 8)
-    assert on.config["search"]["descend"] == 2
-    assert on.label.endswith(" descend-recursive")
-    assert resolve(f"{base},visits=100,descend=2", 8).id == on.id
-    root = resolve(f"{base},visits=100,descend=1", 8)
-    assert root.config["search"]["descend"] == 1 and root.label.endswith(" descend")
-    assert root.id != on.id
-    # off is the player from before the option: not in its config
-    off = resolve(f"{base},visits=100,descend=0", 8)
-    assert "descend" not in off.config["search"] and off.id not in (on.id, root.id)
-    # on a clock it does nothing, so it's no part of the player
-    assert "descend" not in resolve(f"{base},clock=10", 8).config["search"]
-    with pytest.raises(ValueError, match="fixed visits"):
-        resolve(f"{base},clock=10,descend=1", 8)
-    with pytest.raises(ValueError, match="descend=3"):
-        resolve(f"{base},visits=100,descend=3", 8)
+    for device in ("", ",device=cpu"):
+        with pytest.raises(ValueError, match="one of gpu-batched"):
+            resolve(f"net:checkpoint={checkpoint},spec=s,visits=100{device}", 8)
 
 
-def test_a_clock_is_a_contests_or_ggss(tmp_path):
-    checkpoint = tmp_path / "1.eqx"
-    checkpoint.write_bytes(b"params")
-    contest = resolve(f"net:checkpoint={checkpoint},spec=s,clock=10", 8)
-    ggs = resolve(f"net:checkpoint={checkpoint},spec=s,clock=01:00//02:00", 8)
+def test_a_clock_is_a_contests_or_ggss(engine_dir):
+    contest = resolve(f"edax:clock=10,dir={engine_dir}", 8)
+    ggs = resolve(f"edax:clock=01:00//02:00,dir={engine_dir}", 8)
     assert contest.clock == Clock.contest(10)
     assert ggs.clock == Clock(60, 0, 120)
     assert contest.config["budget"]["clock"]["ext"] is None
@@ -235,20 +221,6 @@ def test_a_batched_networks_c_init_is_recorded_only_when_set(tmp_path):
     assert explore.id != plain.id and explore.label.endswith(" c1.14")
 
 
-def test_a_cpu_networks_fpus_are_recorded_only_when_set(tmp_path):
-    checkpoint = tmp_path / "1.eqx"
-    checkpoint.write_bytes(b"params")
-    base = f"net:checkpoint={checkpoint},spec=s,backend=f32,visits=100"
-    plain = resolve(base, 8)
-    urgent = resolve(f"{base},fpu=parent-0.2,root_fpu=parent", 8)
-    # players from before the FPU was an option keep their ids
-    assert "fpu" not in plain.config["search"] and " fpu" not in plain.label
-    assert urgent.config["search"]["fpu"] == "parent-0.2"
-    assert urgent.runtime["options"]["root_fpu"] == "parent"
-    assert urgent.id != plain.id
-    assert urgent.label.endswith(" fpuparent-0.2 rootfpuparent")
-
-
 def test_engines_in_batched_matches_default_to_a_thread(engine_dir):
     assert (
         resolve(f"edax:level=8,dir={engine_dir}", 8, batched=True).config["threads"]
@@ -270,11 +242,11 @@ def test_a_league_network_is_found_by_name(tmp_path):
     )
     db.commit()
     db.close()
-    player = resolve("net:net=4x64-x,visits=10", 8, store=store)
+    player = resolve("net:net=4x64-x,device=gpu-batched,visits=10", 8, store=store)
     assert player.config["network"] == {"sha256": "abc", "net": "resnet:4x64"}
     assert player.runtime["network"]["name"] == "4x64-x"
     with pytest.raises(ValueError, match="no network"):
-        resolve("net:net=nope,visits=10", 8, store=store)
+        resolve("net:net=nope,device=gpu-batched,visits=10", 8, store=store)
 
 
 def test_a_table_is_a_player_as_its_string_is(engine_dir):
@@ -282,7 +254,9 @@ def test_a_table_is_a_player_as_its_string_is(engine_dir):
     assert resolve(table, 8).id == resolve(f"edax:level=8,dir={engine_dir}", 8).id
 
 
-def test_a_network_runs_where_its_runtime_says(monkeypatch, tmp_path):
+def test_an_engine_runs_where_its_runtime_says_and_a_network_has_no_maker(
+    monkeypatch, tmp_path, engine_dir
+):
     made = {}
 
     def player_maker(name, options, clock):
@@ -293,23 +267,21 @@ def test_a_network_runs_where_its_runtime_says(monkeypatch, tmp_path):
 
     monkeypatch.setattr(clock_match, "player_maker", player_maker)
     monkeypatch.setattr(eval_players, "CACHE_DIR", tmp_path)
-    from bench_cpu_backends import NETWORKS
-
     runtime = {
-        "player": "net",
-        "network": {"name": "n", "checkpoint": "league/x.eqx", "net": "resnet:2x8"},
-        "options": {"visits": 10, "batch": 1, "device": "cpu"},
+        "player": "edax",
+        "dir": "engines/edax",
+        "options": {"threads": 1, "args": "", "level": 8},
     }
     eval_players.maker(runtime, UNTIMED)
-    assert NETWORKS["n"] == (str(tmp_path / "league/x.eqx"), "resnet:2x8")
+    assert made["name"] == "edax"
     assert made["options"] == {
-        "visits": "10",
-        "batch": "1",
-        "device": "cpu",
-        "net": "n",
+        "threads": "1",
+        "level": "8",
+        "dir": str(tmp_path / "engines/edax"),
     }
-    eval_players.maker(runtime, UNTIMED, record_search=True)
-    assert made["options"]["record_search"] == "1"
+    net = {"player": "net", "network": {}, "options": {"visits": 10}}
+    with pytest.raises(ValueError, match="GPU batches"):
+        eval_players.maker(net, UNTIMED)
 
 
 # --- matches ---------------------------------------------------------------------------------
@@ -345,36 +317,6 @@ def test_batched_matches_are_at_fixed_budgets_and_an_engine_a_game():
         MatchSpec(net, fake("e", {"level": 1}, threads=8), openings=1)
     with pytest.raises(ValueError, match="fixed budgets"):
         MatchSpec(net, fake("e", {"clock": Clock.contest(1).__dict__}), openings=1)
-    cpu_net = fake("c", {"visits": 10}, kind="net", device="cpu")
-    with pytest.raises(ValueError, match="gpu-batched too"):
-        MatchSpec(net, cpu_net, openings=1)
-
-
-def test_recording_searches_is_the_same_match_and_reaches_its_players(now, monkeypatch):
-    a, b = fake("a", {"level": 1}), fake("b", {"level": 2})
-    spec = MatchSpec(a, b, openings=1)
-    assert spec.record_search
-    off = MatchSpec(a, b, openings=1, record_search=False)
-    assert spec.id("local") == off.id("local")
-    assert MatchSpec.from_dict(json.loads(json.dumps(spec.to_dict()))) == spec
-    asked = []
-
-    def maker(runtime, clock, record_search=False):
-        asked.append(record_search)
-        return lambda: FirstLegal(now)
-
-    monkeypatch.setattr(eval_games, "maker", maker)
-    play_sequential(spec, "m-x", [0], lambda _: None)
-    assert asked == [True, True]
-    # batched games keep no move's search, and play all the same
-    net = fake(
-        "n", {"visits": 10}, kind="net", device="gpu-batched", search={"dtype": "x"}
-    )
-    assert MatchSpec(net, fake("e", {"level": 1}, threads=1), 1).batched
-    parser = evaluate.build_parser()
-    for flag, wanted in (([], None), (["--no-record-search"], False)):
-        args = parser.parse_args(["run", "--a", "x", "--b", "y", *flag])
-        assert evaluate.match_setup(args).get("record_search") is wanted
 
 
 def test_jobs_share_a_matchs_starts_each_with_both_colors():
@@ -819,13 +761,6 @@ def test_a_match_scores_its_stopped_games_by_one_solver_closed_after(
     assert len(solvers) == 1 and given[-1] is None
 
 
-def test_networks_on_the_cpu_play_one_game_at_a_time():
-    net = fake("n", {"visits": 10}, kind="net", device="cpu")
-    spec = MatchSpec(net, fake("e", {"level": 1}), openings=1)
-    with pytest.raises(ValueError, match="one game at a time"):
-        play_parallel(spec, "m-x", [0, 1], lambda r: None, 2)
-
-
 def test_timings_are_each_fixed_budget_players_side_on_one_host(tmp_path):
     store = Store(tmp_path / "e.db")
     engine = {"kind": "engine", "engine": "edax", "threads": 8, "budget": {"level": 20}}
@@ -894,37 +829,3 @@ def test_every_command_formats_its_help(capsys):
             parser.parse_args([*command, "--help"])
         assert raised.value.code == 0
     assert "--require-idle" in capsys.readouterr().out
-
-
-def test_stop_decided_is_on_at_a_clock_and_off_is_the_player_from_before(tmp_path):
-    checkpoint = tmp_path / "1.eqx"
-    checkpoint.write_bytes(b"params")
-    base = f"net:checkpoint={checkpoint},spec=s,clock=30"
-    on = resolve(base, 8)
-    assert on.config["search"]["stop_decided"] == 1
-    assert on.label.endswith(" stop-decided")
-    assert resolve(f"{base},stop_decided=1", 8).id == on.id
-    # off is the player from before the option: not in its config
-    off = resolve(f"{base},stop_decided=0", 8)
-    assert "stop_decided" not in off.config["search"] and off.id != on.id
-    # at fixed visits there's no clock to stop on
-    fixed = f"net:checkpoint={checkpoint},spec=s,visits=100"
-    assert "stop_decided" not in resolve(fixed, 8).config["search"]
-    with pytest.raises(ValueError, match="needs a clock"):
-        resolve(f"{fixed},stop_decided=1", 8)
-
-
-def test_a_clock_players_solve_reserve_is_0_unless_said_and_4_is_the_player_from_before(
-    tmp_path,
-):
-    checkpoint = tmp_path / "1.eqx"
-    checkpoint.write_bytes(b"params")
-    base = f"net:checkpoint={checkpoint},spec=s,clock=10,solve=28"
-    now = resolve(base, 8)
-    assert now.config["search"]["solve_reserve"] == 0.0
-    assert now.label.endswith(" reserve0")
-    assert resolve(f"{base},solve_reserve=0", 8).id == now.id
-    before = resolve(f"{base},solve_reserve=4", 8)
-    assert "solve_reserve" not in before.config["search"] and before.id != now.id
-    fixed = resolve(f"net:checkpoint={checkpoint},spec=s,visits=100,solve=28", 8)
-    assert "solve_reserve" not in fixed.config["search"]

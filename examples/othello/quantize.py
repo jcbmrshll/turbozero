@@ -1,13 +1,12 @@
 """Quantizes a network for playing on CPU: post-training int8 by NNCF, as an OpenVINO model.
 
-    uv run examples/othello/fidelity.py leaves --net 8x128-128s-8p-w1125-274m --out LEAVES
     uv run examples/othello/quantize.py --net 8x128-128s-8p-w1125-274m \
         --positions LEAVES/calibration.npy
 
 A network is named as in the league's store. It's calibrated on `--positions`, an .npy of
 channels-first float32 observations, best the leaves of its own searches, or else on positions of
-the engine-labelled set. Models are kept in `QUANTIZED_DIR`, named by the network and the variant,
-and played as the backend "int8-<variant>" (see `cpu_match.make_eval`).
+the engine-labelled set. Models are kept in `QUANTIZED_DIR`, named by the network and the
+variant.
 """
 
 import argparse

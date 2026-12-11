@@ -1,5 +1,5 @@
 """endgame.py's solver: its rules against the referee's (engines.Board), hand positions, plain minimax, and
-Edax's own solver where Edax is built; and a network's player solving its endgame."""
+Edax's own solver where Edax is built."""
 
 import random
 import re
@@ -190,22 +190,6 @@ def test_a_match_solves_exactly_with_neural_reversi():
             assert solve(me, opp) == LIB.endgame_minimax(me, opp)
 
 
-def test_a_net_player_on_a_clock_plans_its_solve_by_its_cost():
-    from cpu_match import NetPlayer, Solving
-    from cpu_search import SearchSettings
-
-    # on one thread a solve from 20 is expected to take 0.19 / 16 * 8 = 0.095 s, from 21 0.19 s:
-    # a quarter of half a second fits only the first
-    solving = Solving(empties=24, threads=1)
-    player = NetPlayer(SearchSettings(), fake_eval, solving=solving)
-    player.move("b", 0.5)
-    assert player.solve_from == 20
-    # at fixed visits there's no clock to plan by: it solves from what it was asked
-    player = NetPlayer(SearchSettings(), fake_eval, visits=8, solving=solving)
-    player.move("b", 0.5)
-    assert player.solve_from == 24
-
-
 def test_a_pass_is_solved_through():
     from endgame import LIB, PASS, move_margins
 
@@ -343,125 +327,6 @@ def test_solves_match_edax():
     assert margins.tolist() == edax
     wld, _ = solve_all(positions, exact=False)
     assert np.sign(wld).tolist() == np.sign(edax).tolist()
-
-
-def fake_eval(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """A network of fixed numbers: logits by a hash of the board, the value by the lead in discs."""
-    weights = np.sin(np.arange(128) * 1.3).astype(np.float32)
-    flat = x.reshape(len(x), 128)
-    mix = (flat * weights).sum(1, keepdims=True)
-    logits = np.sin(mix * np.arange(1, 66, dtype=np.float32)).astype(np.float32)
-    values = (flat[:, :64].sum(1) - flat[:, 64:].sum(1)) / 64
-    return logits, values.astype(np.float32)
-
-
-@pytest.mark.parametrize("exact", [True, False])
-def test_a_net_player_plays_its_endgame_solved(exact, monkeypatch):
-    from clock_match import play_game
-    from cpu_match import NetPlayer, Solving
-    from cpu_search import SearchSettings
-
-    # a fake clock on which each batch evaluated takes a millisecond: the same game on any
-    # machine (only the solve runs on real time). On the wall clock a loaded machine searched
-    # less, played other moves and could reach the endgame lost, where a solve for a win, a draw
-    # or a loss finds the loss and the move is searched: nothing solved
-    now = [0.0]
-    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
-
-    def evaluate(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        now[0] += 1e-3
-        return fake_eval(x)
-
-    n = 14
-    opening = load_xot(XOT_PATH)[3]
-    # planned on our solver's own cost (exact about 7 s at 24 empties on 8 threads, a win, a draw
-    # or a loss about 2 s), not the Edax speed play assumes by default, which on a clock this
-    # short would leave the solve too little time to finish
-    black = NetPlayer(
-        SearchSettings(batch=2),
-        evaluate,
-        # and keeping no more than a tenth of a second for it: the default 4 s would swallow
-        # the 1 s clock
-        solving=Solving(
-            empties=n,
-            exact=exact,
-            threads=2,
-            cost_at_24=7.0 if exact else 2.0,
-            reserve=0.1,
-        ),
-    )
-    white = NetPlayer(SearchSettings(batch=2), evaluate, seed=1)
-    game = play_game(black, white, opening, 1.0)
-    assert game.flagged is None
-    assert black.solved > 0 and black.gave_up == 0
-    # black did no worse than the solution where it first solved: white can only give more away
-    b = Board()
-    for move in game.moves:
-        if b.black_to_move and 64 - (b.discs[0] | b.discs[1]).bit_count() <= n:
-            break
-        b.play(move)
-    (margin,), _ = solve_all([(b.discs[0], b.discs[1])])
-    # the game's end scored as the solver scores it, empties to the winner
-    end = Board()
-    for move in game.moves:
-        end.play(move)
-    empties = 64 - (end.discs[0] | end.discs[1]).bit_count()
-    final = game.margin + int(np.sign(game.margin)) * empties
-    if exact:
-        assert final >= margin
-    else:
-        assert np.sign(final) >= np.sign(margin)
-
-
-def test_a_net_player_searches_when_a_solve_gives_up():
-    from cpu_match import NetPlayer, Solving
-    from cpu_search import SearchSettings
-
-    # planned from 60 empties by a solver thought far faster than it is
-    player = NetPlayer(
-        SearchSettings(), fake_eval, solving=Solving(empties=60, cost_at_24=1e-30)
-    )
-    move = player.move("b", 0.2)
-    assert player.gave_up == 1 and player.solved == 0
-    assert move in Board().legal()
-
-
-def test_a_net_player_on_a_fixed_time_solves_only_what_fits():
-    """With `per_move`, no game clock: solved if the solve is expected to fit the move's time,
-    else searched that long."""
-    from cpu_match import NetPlayer, Solving
-    from cpu_search import SearchSettings
-
-    b = Board()
-    while 64 - (b.discs[0] | b.discs[1]).bit_count() > 14:
-        b.play(b.legal()[0])
-    position = (b.discs[0], b.discs[1], b.color)
-    solving = Solving(empties=20, exact=True, threads=2, cost_at_24=7.0)
-    assert solving.cost(14) < 0.1 < solving.cost(18)
-
-    def player():
-        p = NetPlayer(SearchSettings(), fake_eval, solving=solving)
-        p.set_position(*position)
-        return p
-
-    fits = player()
-    move = fits.move(b.color, 0.0, per_move=0.1)
-    # planned from the most empties that fit, no more than asked for
-    assert fits.solve_from == 15 and fits.solved == 1
-    assert fits.last_value is not None and fits.last_value[0] == "margin"
-    assert fits.info() == {"margin": int(fits.last_value[1])}
-    assert move in b.legal()
-    short = player()
-    start = time.perf_counter()
-    move = short.move(b.color, 100.0, per_move=0.01)
-    # nothing fits 0.01 s from 14 empties: searched that long, the clock ignored
-    assert short.solve_from == 12 and short.solved == 0 and short.gave_up == 0
-    assert short.last_value is not None and short.last_value[0] == "q"
-    info = short.info()
-    assert info is not None and set(info) == {"q", "visits", "added"}
-    assert info["visits"] >= info["added"] > 0
-    assert time.perf_counter() - start < 1.0
-    assert move in b.legal()
 
 
 @pytest.mark.parametrize("exact", [False, True])

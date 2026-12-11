@@ -4,9 +4,8 @@ standard start, an opening's moves or a position given whole; with `solve_at`, s
 empties and solved for the result (`GameRun`). GGS's synchro pairs are two games in lockstep
 (`play_synchro`).
 
-A player (`player_maker`) is a network (`net_player`: `cpu_match.NetPlayer` on the CPU), or an
-engine at a level (`LevelEngine`) or on its clock
-(`engines.ClockedEngine`).
+A player (`player_maker`) is an engine at a level (`LevelEngine`) or on its clock
+(`engines.ClockedEngine`); networks play in GPU batches instead (`eval_games.play_batched`).
 
 On a contest's clock, who runs out of time, by more than `GRACE`, loses, and the game is played out
 with no time for them. On GGS's clock, GGS's rules (`ggs.PlayerClock`, `ggs.game_result`). A game's
@@ -14,7 +13,6 @@ with no time for them. On GGS's clock, GGS's rules (`ggs.PlayerClock`, `ggs.game
 synchro match, by the two games' disc results together (see `pair_summary`).
 """
 
-import itertools
 import math
 import threading
 import time
@@ -51,7 +49,7 @@ Z95 = 1.96
 
 
 class Player(Protocol):
-    """One side of a game: `ClockedEngine` is one, and so is a network's search."""
+    """One side of a game: `ClockedEngine` is one."""
 
     def set_position(self, black: int, white: int, color: str) -> None: ...
 
@@ -148,7 +146,7 @@ class GameRun:
     sides played perfectly from there.
 
     A pass is a step of its own, as on GGS, where a player with no move sends "pass": it takes
-    no time, and the players aren't asked (both engines and the network pass by themselves)."""
+    no time, and the players aren't asked (engines pass by themselves)."""
 
     def __init__(
         self,
@@ -353,70 +351,11 @@ def pair_summary(games: list[Game], a_black: list[bool]) -> dict:
     }
 
 
-def net_player(options: dict[str, str]) -> Callable[[], Player]:
-    """What builds a network's player, which all games share a network for. Its `options` are
-    `cpu_match.Player.parse`'s, with `net`, `taper` (see `cpu_match.move_budget`), `engine=1`
-    to search with a worker thread to a core (`cpu_search.Engine`), `batch` then the leaves each
-    evaluates at a time, and `threads`, the cores used, by default all it may run on. With
-    `visits`, it searches so many a move, ignoring the clock. With `solve=N`, positions with N or
-    fewer empties are solved on the same cores (see `cpu_match.Solving`), `solve_exact=1` for the
-    best margin, `solve_share` what of the game's clock a solve may be expected to take,
-    `solve_cost` its expected seconds at 24 empties on 8 threads (on a clock, it solves from as
-    many empties as that affords), `solve_reserve` the fewest seconds kept for it. `reserve_tree=1` sets aside the tree's room for the game once
-    its first search shows its pace (see `NetPlayer`), sparing the workers a wait each time it
-    grows. On a clock, `stop_decided=1` ends a move's search once its move can't change.
-    `record_search=1` has each searched move's info keep its root's actions, priors and visits."""
-    from cpu_match import NetPlayer, Solving, make_engine, make_eval
-    from cpu_match import Player as NetSpec
-
-    options = dict(options)
-    options.pop("device", None)
-    native = bool(int(options.pop("engine", 0)))
-    cores = int(options.pop("threads", len(cpus())))
-    reserve_tree = float(options.pop("reserve_tree", 0))
-    solving = None
-    if "solve" in options:
-        solving = Solving(
-            empties=int(options.pop("solve")),
-            exact=bool(int(options.pop("solve_exact", 0))),
-            share=float(options.pop("solve_share", Solving.share)),
-            threads=cores,
-            cost_at_24=float(options.pop("solve_cost", Solving.cost_at_24)),
-            reserve=float(options.pop("solve_reserve", Solving.reserve)),
-        )
-    stop_decided = bool(int(options.pop("stop_decided", 0)))
-    record_search = bool(int(options.pop("record_search", 0)))
-    fields = ",".join(f"{k}={v}" for k, v in options.items())
-    spec = NetSpec.parse(f"visits=0,{fields}", options["net"], "bf16")
-    evaluate = (
-        make_engine(spec.net, spec.backend, cores, spec.settings.batch)
-        if native
-        else make_eval(spec.net, spec.backend, cores)
-    )
-    taper = int(options.get("taper", 0))
-    # a seed to a game, for its draws of symmetries
-    seeds = itertools.count()
-    return lambda: NetPlayer(
-        spec.settings,
-        evaluate,
-        taper,
-        next(seeds),
-        spec.visits,
-        solving,
-        reserve_tree,
-        stop_decided,
-        record_search,
-    )
-
-
 def player_maker(
     name: str, options: dict[str, str], clock: Clock
 ) -> Callable[[], Player]:
-    """What builds the player `name` ("net" or an engine's) with `options`, for each game.
-    Engines plan for `clock.ini`, told what's left of the clock before each move."""
-    options = dict(options)
-    if name == "net":
-        return net_player(options)
+    """What builds the engine `name` with `options`, for each game. Engines plan for
+    `clock.ini`, told what's left of the clock before each move."""
     engine_dir = Path(options["dir"]) if "dir" in options else default_dir(name)
     threads = int(options.get("threads", len(cpus())))
     args = options.get("args", "").split()

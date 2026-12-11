@@ -1,4 +1,4 @@
-"""Exports a checkpoint's network to ONNX, for playing on CPU (see `cpu_search.py`).
+"""Exports a checkpoint's network to ONNX, for CPU inference (`bench_cpu_backends.py`, `quantize.py`).
 
     uv run examples/othello/export_onnx.py CHECKPOINT --net NET OUT.onnx
 

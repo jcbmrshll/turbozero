@@ -1,5 +1,5 @@
 """An Othello network's forward pass for CPU play, int8 in the trunk and float elsewhere, in C++
-(`cpu_net.h`), built from a trained network: its layers as plain arrays (`extract`), quantized after
+(donnager's `cpu_net.h`), built from a trained network: its layers as plain arrays (`extract`), quantized after
 training on calibration positions (`quantize`), and saved, so that play needs neither JAX nor
 OpenVINO.
 
@@ -29,7 +29,6 @@ the C++ here doesn't.
 """
 
 import argparse
-import ctypes
 import dataclasses
 import os
 from dataclasses import dataclass, field
@@ -1072,188 +1071,10 @@ def load(path: Path) -> tuple[Program, dict[str, QuantizedConv]]:
     return program, quantized
 
 
-class NativeNet:
-    """A quantized program built in C++, for `cpu_search.Engine.native` or `forward` here."""
-
-    def __init__(self, p: Program, q: dict[str, QuantizedConv], lib=None):
-        """`lib`: the compiled search to build it in (`cpu_search.load_library`), by default the
-        one play loads, for this CPU's level."""
-        if lib is None:
-            from cpu_search import LIB as lib
-
-        if p.channels % 16 or (3 * p.head_channels) % 16:
-            raise ValueError("the native network takes channels in multiples of 16")
-        self.lib = lib
-        self.handle = lib.net_new(p.channels, int(p.pre), p.head_channels)
-        self.channels = p.channels
-        # the C++ copies everything it's given
-        floats = ctypes.POINTER(ctypes.c_float)
-        ptr = lambda x: np.ascontiguousarray(x, np.float32).ctypes.data_as(floats)
-
-        def conv(where: str, block: int, qc: QuantizedConv) -> None:
-            cout, cin, k, _ = qc.q.shape
-            err = lib.net_set_conv(
-                self.handle,
-                where.encode(),
-                block,
-                cin,
-                cout,
-                k,
-                np.ascontiguousarray(qc.q).ctypes.data_as(
-                    ctypes.POINTER(ctypes.c_int8)
-                ),
-                ptr(qc.scale),
-                ptr(qc.bias),
-                ptr(qc.inverse),
-                qc.zero_point,
-            )
-            if err:
-                raise ValueError(
-                    f"the C++ can't take convolution {where} {block}: {qc.q.shape}"
-                )
-
-        def norm(where: str, block: int, n: Norm, channels: int) -> None:
-            a = n.a if n.a is not None else np.zeros(channels, np.float32)
-            c = n.c if n.c is not None else np.zeros(channels, np.float32)
-            lib.net_set_norm(
-                self.handle,
-                where.encode(),
-                block,
-                n.type,
-                channels,
-                ptr(a),
-                ptr(c),
-                n.eps,
-            )
-
-        def linear(where: str, block: int, layer: Linear) -> None:
-            out, n_in = layer.w.shape
-            lib.net_set_linear(
-                self.handle,
-                where.encode(),
-                block,
-                n_in,
-                out,
-                ptr(layer.w),
-                ptr(layer.b),
-            )
-
-        for i, b in enumerate(p.blocks):
-            lib.net_add_block(self.handle, b.pool_channels)
-        stem = q["stem"]
-        if stem.q.shape[1:] != (4, 3, 3) or lib.net_set_stem(
-            self.handle,
-            len(stem.q),
-            np.ascontiguousarray(stem.q, np.int16).ctypes.data_as(
-                ctypes.POINTER(ctypes.c_int16)
-            ),
-            ptr(stem.scale),
-            ptr(stem.bias),
-        ):
-            raise ValueError(f"the C++ can't take the stem: {stem.q.shape}")
-        norm("stem", 0, p.stem_norm, p.channels)
-        if p.parity_bias is not None:
-            lib.net_set_parity_bias(self.handle, ptr(p.parity_bias))
-        if p.orbit_bias is not None and lib.net_set_orbit_bias(
-            self.handle, len(p.orbit_bias), ptr(p.orbit_bias)
-        ):
-            raise ValueError(f"the C++ can't take the orbit bias: {p.orbit_bias.shape}")
-        for i, b in enumerate(p.blocks):
-            if isinstance(b, ConvNeXtBlock) and b.scan is not None:
-                sc = b.scan
-                if lib.net_set_scan(
-                    self.handle,
-                    i,
-                    sc.length,
-                    len(sc.gate_b),
-                    ptr(sc.w),
-                    ptr(b.dw_bias),
-                    ptr(sc.gate_w),
-                    ptr(sc.gate_b),
-                ):
-                    raise ValueError(f"the C++ can't take block {i}'s gated scan")
-            elif isinstance(b, ConvNeXtBlock):
-                taps = np.ascontiguousarray(b.taps, np.int32)
-                if lib.net_set_depthwise(
-                    self.handle,
-                    i,
-                    len(taps),
-                    taps.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
-                    ptr(b.dw.T),
-                    ptr(b.dw_bias),
-                ):
-                    raise ValueError(f"the C++ can't take block {i}'s taps")
-            if isinstance(b, ConvNeXtBlock):
-                conv("expand", i, q[f"{i}.expand"])
-                conv("project", i, q[f"{i}.project"])
-                if b.pool is not None:
-                    linear("pool", i, b.pool)
-                if b.pool_gamma is not None:
-                    linear("pool_gamma", i, b.pool_gamma)
-                continue
-            conv("conv1", i, q[f"{i}.conv1"])
-            conv("conv2", i, q[f"{i}.conv2"])
-            norm("norm1", i, b.norm1, p.channels)
-            norm("norm2", i, b.norm2, p.channels)
-            if b.pool is not None:
-                linear("pool", i, b.pool)
-        norm("final", 0, p.final_norm, p.channels)
-        h = p.head_channels
-        norm("policy", 0, p.policy_norm, h)
-        norm("pool", 0, p.pool_norm, h)
-        norm("value", 0, p.value_norm, h)
-        linear("pool", -1, p.pool_linear)
-        linear("pass", -1, p.pass_linear)
-        linear("value_hidden", -1, p.value_hidden)
-        linear("value_out", -1, p.value_out)
-        if len(p.value_out.b) not in (1, 3):
-            raise ValueError(f"no native value head of {len(p.value_out.b)} outputs")
-        lib.net_set_draw_value(self.handle, p.draw_value)
-        conv("head", 0, q["head"])
-        lib.net_set_heads(self.handle, ptr(p.square_w))
-        if p.x_absmax is not None and lib.net_set_x_absmax(
-            self.handle, len(p.x_absmax), ptr(p.x_absmax)
-        ):
-            raise ValueError(f"the C++ can't take x_absmax: {p.x_absmax.shape}")
-        if p.scan_absmax is not None and lib.net_set_scan_absmax(
-            self.handle, len(p.scan_absmax), ptr(p.scan_absmax)
-        ):
-            raise ValueError(f"the C++ can't take scan_absmax: {p.scan_absmax.shape}")
-        if too_big := lib.net_check(self.handle):
-            raise ValueError(f"too big for the native network: {too_big.decode()}")
-
-    def __del__(self) -> None:
-        if getattr(self, "handle", None):
-            self.lib.net_free(self.handle)
-
-    def forward(
-        self, observations: np.ndarray, threads: int = 1
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """(n, 2, 8, 8) observations to (n, 65) logits and (n) values, on `threads` threads."""
-        x = np.ascontiguousarray(observations, np.float32)
-        logits = np.empty((len(x), 65), np.float32)
-        values = np.empty(len(x), np.float32)
-        floats = ctypes.POINTER(ctypes.c_float)
-        self.lib.net_forward(
-            self.handle,
-            len(x),
-            x.ctypes.data_as(floats),
-            logits.ctypes.data_as(floats),
-            values.ctypes.data_as(floats),
-            threads,
-        )
-        return logits, values
-
-
 def native_path(name: str) -> Path:
     from quantize import QUANTIZED_DIR
 
     return QUANTIZED_DIR / f"{name}-native.npz"
-
-
-def load_native(name: str) -> NativeNet:
-    """The network `name` of the league's store, as `main` saved it."""
-    return NativeNet(*load(native_path(name)))
 
 
 def main() -> None:
