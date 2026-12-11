@@ -187,7 +187,7 @@ shards_vol = modal.Volume.from_name(SHARDS_VOLUME, create_if_missing=True, versi
 
 
 @app.function(
-    image=image(),
+    image=image() if modal.is_local() else None,
     cpu=float(CPUS),
     memory=MEMORY_GIB * 1024,
     volumes={WEIGHTS_MOUNT: weights_vol, SHARDS_MOUNT: shards_vol},

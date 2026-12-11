@@ -429,6 +429,7 @@ def launch(argv: list[str]) -> None:
             f"git -C /src checkout {args.commit}",
             "cd /src && uv sync --frozen --extra cuda",
         )
+        .add_local_file(Path(__file__).resolve(), "/root/modal_learner.py")
     )
     weights = modal.Volume.from_name(
         args.weights_volume, create_if_missing=True, version=2

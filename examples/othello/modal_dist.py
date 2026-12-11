@@ -455,6 +455,9 @@ class ModalBackend:
                 f"git -C /src checkout {spec.commit}",
                 "cd /src && uv sync --frozen --extra cuda",
             )
+            .add_local_file(
+                Path(modal_learner.__file__).resolve(), "/root/modal_learner.py"
+            )
         )
         weights = modal.Volume.from_name(
             spec.weights_volume, create_if_missing=True, version=2
