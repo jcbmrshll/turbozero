@@ -18,9 +18,10 @@ newest saved state on the weights volume.
     uv run examples/othello/modal_learner.py learn --run-id dev --weights-root /tmp/al/weights \\
         --shards-root /tmp/al/shards --net resnet:2x32,... --monitor
 
-The weights it publishes are those `--exporter` makes, MODULE:FUNCTION taking (network, network
-state, (n, 8, 8, 2) calibration observations) and returning a `-native.npz`'s bytes (see
-`core.distributed.learner.ExportWeightsFn`); by default cpu_net's NumPy quantization.
+The weights it publishes are those `--exporter` makes: `jax` (default, JIT-compiled GPU
+quantization via `export_native.NativeExporter`, ~0.16 s), `numpy` (`cpu_net`), or
+MODULE:FUNCTION taking (network, network state, (n, 8, 8, 2) calibration observations) and
+returning a `-native.npz`'s bytes (see `core.distributed.learner.ExportWeightsFn`).
 """
 
 from __future__ import annotations
@@ -50,6 +51,20 @@ MAX_ATTEMPT_HOURS = 24
 # the learner
 
 
+def make_jax_exporter(network_template, search_every: int = 10):
+    """JIT-compiled JAX quantization (`export_native.NativeExporter`), ~0.16 s on GPU."""
+    import equinox as eqx
+    from export_native import NativeExporter
+
+    exporter = NativeExporter(network_template, search_every=search_every)
+
+    def export(network, nn_state, observations) -> bytes:
+        params = eqx.filter(network, eqx.is_inexact_array)
+        return exporter.export_bytes(params, nn_state, observations)
+
+    return export
+
+
 def numpy_exporter(network, nn_state, observations):
     """cpu_net's quantization (`extract`, `quantize`, `save`) of the network, calibrated on
     `observations`: tens of seconds for a 9x64."""
@@ -63,13 +78,17 @@ def numpy_exporter(network, nn_state, observations):
         return path.read_bytes()
 
 
-def load_exporter(spec: str):
-    """--exporter: "numpy" or MODULE:FUNCTION (MODULE importable from here, e.g. a sibling)."""
+def load_exporter(spec: str, network=None):
+    """--exporter: "jax" (default), "numpy", or MODULE:FUNCTION."""
+    if spec == "jax":
+        if network is None:
+            raise ValueError("jax exporter requires network template")
+        return make_jax_exporter(network)
     if spec == "numpy":
         return numpy_exporter
     module, _, name = spec.partition(":")
     if not name:
-        raise ValueError(f"--exporter is numpy or MODULE:FUNCTION, got {spec!r}")
+        raise ValueError(f"--exporter is jax, numpy, or MODULE:FUNCTION, got {spec!r}")
     return getattr(importlib.import_module(module), name)
 
 
@@ -160,7 +179,7 @@ def learn_parser() -> argparse.ArgumentParser:
     ratio.add_argument("--save-raw-every", type=int, default=None)
     ratio.add_argument("--save-state-every", type=int, default=10)
     ratio.add_argument("--idle-timeout-s", type=float, default=1800.0)
-    ratio.add_argument("--exporter", default="numpy")
+    ratio.add_argument("--exporter", default="jax")
     search = parser.add_argument_group("self-play search (published in control.json)")
     search.add_argument("--sims", type=int, default=128)
     search.add_argument("--pcr-prob", type=float, default=0.25)
@@ -314,7 +333,7 @@ def learn(argv: list[str]) -> None:
     Learner(
         trainer,
         transport,
-        load_exporter(args.exporter),
+        load_exporter(args.exporter, network=network),
         settings,
         search=search,
         initial_calibration=random_positions(args.calibration_positions, args.seed),
