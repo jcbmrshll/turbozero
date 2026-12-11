@@ -66,6 +66,8 @@ class Transport(Protocol):
     def delete_shards(self, relpaths: list[str]) -> int: ...
     def put_worker_status(self, status: WorkerStatus) -> None: ...
     def list_worker_statuses(self) -> list[WorkerStatus]: ...
+    def put_stop_signal(self) -> None: ...
+    def has_stop_signal(self) -> bool: ...
 
 
 class LocalDirTransport:
@@ -194,6 +196,12 @@ class LocalDirTransport:
             except (OSError, ValueError, KeyError):
                 pass
         return out
+
+    def put_stop_signal(self) -> None:
+        _atomic_write(self.shards_dir / "stop", b"stop\n")
+
+    def has_stop_signal(self) -> bool:
+        return (self.shards_dir / "stop").is_file()
 
 
 class ModalVolumeTransport(LocalDirTransport):

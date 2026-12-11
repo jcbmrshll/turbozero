@@ -552,6 +552,7 @@ class Learner:
                     version=version,
                     weights_path=path,
                     paused=self.ratio.paused,
+                    stop=self._stop.is_set(),
                     search=self.search,
                 )
             )
@@ -607,6 +608,8 @@ class Learner:
         while not self._stop.is_set():
             try:
                 self.ingestor.poll()
+                if self.transport.has_stop_signal():
+                    self.request_stop("external stop")
                 self._update_pause()
             # a failed poll (e.g. a volume reload) is tried again next time, not the run's end
             except (OSError, RuntimeError) as e:

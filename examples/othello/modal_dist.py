@@ -340,6 +340,9 @@ class ModalVolumes:
             batch.put_file(
                 io.BytesIO(control.to_bytes()), f"{self.run_id}/control.json"
             )
+        if control.stop:
+            with self.shards.batch_upload(force=True) as batch:
+                batch.put_file(io.BytesIO(b"stop\n"), f"{self.run_id}/stop")
 
     def list_worker_statuses(self) -> list[WorkerStatus]:
         out = []
@@ -1027,7 +1030,7 @@ def sync_run(
         if not states and re.fullmatch(r"state-\d+\.npz", rel.rsplit("/", 1)[-1]):
             continue
         if volumes.download_weights_file(rel, dest / rel):
-            if files.get(rel) != size:
+            if rel not in files or (rel != "control.json" and files.get(rel) != size):
                 out.append(f"{dest / rel}")
             files[rel] = size
     if seaglass_root is not None:
