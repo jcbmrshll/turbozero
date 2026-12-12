@@ -1186,14 +1186,19 @@ class Cli:
                     try:
                         self._sync(state, None, states=False)
                         break
-                    except UnicodeDecodeError as error:
+                    except (UnicodeDecodeError, json.JSONDecodeError) as error:
                         # Modal Volume v2 background commit can briefly expose a zero-filled
-                        # meta.json; one short retry usually catches the committed version.
+                        # or empty meta.json; one short retry usually catches the committed version.
                         if attempt == 0:
                             self.sleep(2.0)
                             continue
+                        detail = (
+                            error.reason
+                            if isinstance(error, UnicodeDecodeError)
+                            else str(error)
+                        )
                         self.out(
-                            f"[{run_id}] sync failed: {type(error).__name__}: {error.reason}"
+                            f"[{run_id}] sync failed: {type(error).__name__}: {detail}"
                         )
                     except Exception as error:  # noqa: BLE001 - slick or Modal away
                         self.out(f"[{run_id}] sync failed: {error!r}")
