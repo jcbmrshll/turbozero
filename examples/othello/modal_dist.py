@@ -59,10 +59,7 @@ SYNC_ROOT = Path.home() / ".cache" / "turbozero" / "dist"
 WEIGHTS_VOLUME = "tz-al-weights"
 SHARDS_VOLUME = "tz-al-shards"
 # where --donnager-dir looks when it isn't given, first found
-DONNAGER_DIRS = (
-    Path.home() / "worktrees" / "donnager" / "al-donnager-selfplay",
-    Path.home() / "repos" / "donnager",
-)
+DONNAGER_DIRS = (Path.home() / "repos" / "donnager",)
 # Modal's limit on one call
 MAX_CALL_HOURS = 24
 
@@ -806,18 +803,27 @@ class Orchestrator:
 
     def reconcile(self) -> None:
         """Makes the slots the target's number, each with a call unless it's given up: excess
-        slots' actors are cancelled (gently: told to leave, so they flush), the newest first."""
+        slots are retired empty/unlanded first, then youngest calls first (preserving landed
+        workers), cancelled gently so they flush."""
         s = self.state
         if not self.accepting_workers():
             return
+
+        def _drop_rank(i: int) -> tuple[int, float, int]:
+            sl = s.slots[i]
+            if sl.call_id is None:
+                return (2, 0.0, sl.index)
+            return (1, s.calls[sl.call_id].started, sl.index)
+
         while len(s.slots) > s.target_workers:
-            slot = s.slots.pop()
+            slot = s.slots.pop(max(range(len(s.slots)), key=_drop_rank))
             if slot.call_id is not None:
                 rec = s.calls[slot.call_id]
                 self._cancel(rec, terminate=False)
                 self.log(f"slot {slot.index}: {rec.worker_id} cancelled (scaled down)")
         while len(s.slots) < s.target_workers:
-            s.slots.append(Slot(len(s.slots)))
+            next_idx = max((sl.index for sl in s.slots), default=-1) + 1
+            s.slots.append(Slot(next_idx))
         spawned = []
         for slot in s.slots:
             if slot.call_id is None and slot.retired is None:

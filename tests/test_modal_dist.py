@@ -273,6 +273,20 @@ def test_scale_up_takes_fresh_ids_and_down_cancels_the_newest(scene):
     assert len(set(scene.backend.spawned)) == len(scene.backend.spawned)
 
 
+def test_scale_down_prefers_younger_rerolling_slots_over_landed_workers(tmp_path):
+    scene = Scene(tmp_path, workers=3, rerolls=5)
+    scene.orch.launch()
+    # Slot 0 rerolls later while slot 2 stays landed from t=0
+    scene.clock.advance(60)
+    scene.backend.end("w0001", WRONG)
+    scene.orch.tick()
+    assert scene.backend.spawned[-1] == "w0004"  # slot 0's younger reroll
+    scene.orch.scale(2)
+    cancelled = [call for call, _ in scene.backend.cancelled]
+    assert cancelled == [scene.backend.worker_ids["w0004"]]
+    assert sorted(scene.backend.live()) == ["w0002", "w0003"]
+
+
 def test_scale_gives_given_up_slots_another_chance(tmp_path):
     scene = Scene(tmp_path, workers=1, rerolls=0)
     scene.orch.launch()
