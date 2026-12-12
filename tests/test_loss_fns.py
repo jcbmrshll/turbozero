@@ -2,6 +2,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from turbozero.memory.replay_memory import BaseExperience
 from turbozero.training.loss_fns import alphazero_loss
@@ -108,6 +109,25 @@ def test_value_target_is_outcome_for_player_to_move():
     assert value_loss([1.0, -1.0]) == 0.0
     # half the squared error by default (value_weight 0.5)
     np.testing.assert_allclose(value_loss([-1.0, 1.0]), 0.5 * 4, rtol=1e-6)
+
+
+@pytest.mark.parametrize("value_shape", [(1,), (1, 1)])
+def test_a_batch_of_one_position_has_its_loss(value_shape):
+    # values as (N,) or (N, 1), with N = 1: the loss is that position's
+    batch = experience(
+        rewards=[[1, -1]],
+        cur_player_id=[1],
+        policy_weights=[[0.25, 0.75]],
+        policy_mask=[[True, True]],
+    )
+    logits = jnp.array([[0.5, -1.0]])
+    net = OutputAsParams(logits, jnp.full(value_shape, 0.5))
+
+    _, (metrics, _) = alphazero_loss(net, None, batch)
+
+    np.testing.assert_allclose(metrics["value_loss"], 0.5 * (0.5 + 1) ** 2, rtol=1e-6)
+    expected = -(batch.policy_weights * jax.nn.log_softmax(logits)).sum()
+    np.testing.assert_allclose(metrics["policy_loss"], expected, rtol=1e-6)
 
 
 def two_positions():
