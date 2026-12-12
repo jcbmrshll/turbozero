@@ -1434,6 +1434,33 @@ def test_only_full_searches_make_training_positions(env):
     assert bool(plain.trains_on(plain.init(template_embedding=root_state)))
 
 
+def test_without_a_playout_cap_a_capped_runs_fast_flag_is_ignored(fixed_length_env):
+    # e.g. a branch without a cap keeping a capped run's search states: a tree it left `fast`
+    # searches, trains and takes its root's noise as a full search
+    mask = np.array([True, False, True, True])
+    env = fixed_length_env(length=10, num_actions=4, action_mask=mask)
+    search = make_mcts(
+        AZ_MCTS,
+        num_actions=4,
+        logits=jnp.array([2.0, 1.0, 0.5, -1.0]),
+        dirichlet_alpha=0.3,
+        dirichlet_epsilon=0.5,
+        num_iterations=5,
+    )
+    state, meta = env.init_fn(jax.random.PRNGKey(0))
+    full = search.start_search(
+        jax.random.PRNGKey(0), search.init(template_embedding=state)
+    )
+    fast = replace(full, fast=jnp.array(True))
+
+    assert bool(search.trains_on(fast))
+    assert int(search.iterations(fast)) == 5
+    np.testing.assert_array_equal(
+        root(search.update_root(jax.random.PRNGKey(0), fast, state, None, meta)).p,
+        root(search.update_root(jax.random.PRNGKey(0), full, state, None, meta)).p,
+    )
+
+
 def test_mean_iterations_mixes_full_and_fast_searches():
     assert capped(
         num_iterations=127, full_probability=0.25, fast_iterations=43
