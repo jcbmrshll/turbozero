@@ -692,6 +692,39 @@ def test_evaluate_gives_every_consumer_an_independent_key(env):
         assert not children & set(keys)
 
 
+def test_folding_in_an_iterations_number_is_taking_its_key_from_a_split():
+    # the iterations' keys are folded in, which with JAX's (partitionable) threefry are a
+    # split's keys bit for bit: the searches are those that split the keys off
+    key = jax.random.PRNGKey(5)
+    for n in [1, 7, 64]:
+        folded = jax.vmap(lambda i: jax.random.fold_in(key, i))(jnp.arange(n))
+        np.testing.assert_array_equal(folded, jax.random.split(key, n))
+
+
+@pytest.mark.parametrize("max_depth, same", [(4, True), (3, False)])
+def test_a_search_capped_at_its_episodes_depth_is_the_same(
+    fixed_length_env, max_depth, same
+):
+    # episodes of 4 steps: no node is deeper than 4, and with room for 30 iterations some are
+    short = fixed_length_env(length=4, num_actions=3)
+    state, meta = short.init_fn(jax.random.PRNGKey(0))
+
+    def search(**kwargs):
+        mcts = make_mcts(
+            max_nodes=32, leaf_eval_fn=state_eval_fn, num_iterations=30, **kwargs
+        )
+        tree = mcts.init(template_embedding=state)
+        return jax.jit(mcts.evaluate, static_argnames="env_step_fn")(
+            jax.random.PRNGKey(0), tree, state, meta, None, env_step_fn=short.step_fn
+        ).eval_state
+
+    capped, uncapped = search(max_depth=max_depth), search()
+
+    assert int(uncapped.next_free_idx) > 4
+    equal = jax.tree.map(lambda a, b: bool((a == b).all()), capped, uncapped)
+    assert all(jax.tree.leaves(equal)) == same
+
+
 # trees of different depths
 SHAPES = [
     [(None, None, 1, 0.0)],
@@ -913,6 +946,7 @@ ALL_OPTIONS: dict[str, Any] = {
     "pcr_fast_iterations": 2,
     "traversal_unroll": 3,
     "prior_temperature": 2.0,
+    "max_depth": 10,
 }
 
 

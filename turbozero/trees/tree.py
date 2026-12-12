@@ -169,16 +169,20 @@ class Tree[NodeType]:
             self, data=jax.tree.map(lambda x, y: x.at[index].set(y), self.data, data)
         )
 
-    def path_to_root(self, index: ArrayLike) -> jax.Array:
-        """Returns the path from the node at `index` up to the root, shape (N,):
-        the node, its parent, its parent's parent and so on, then NULL_INDEX for
-        the rest (all of it if `index` is NULL_INDEX).
+    def path_to_root(self, index: ArrayLike, length: int | None = None) -> jax.Array:
+        """Returns the path from the node at `index` up to the root, shape
+        (length,): the node, its parent, its parent's parent and so on, then
+        NULL_INDEX for the rest (all of it if `index` is NULL_INDEX). `length`
+        defaults to the capacity, room for any path; a path longer than
+        `length` is cut short of the root.
 
         Found by pointer jumping rather than by following parents one at a time,
         so it takes the same work for every path: under vmap, a loop up each
         tree's path would run until the longest path in the batch was done, and
-        on GPU every trip of a loop waits on the host.
+        on GPU every trip of a loop waits on the host. The work grows with
+        `length`, so pass one when no node can be deeper than `length - 1`.
         """
+        length = self.capacity if length is None else min(length, self.capacity)
         # `capacity` stands in for NULL_INDEX (the root's parent) and is its own
         # parent, so jumps past the root stay there
         sentinel = self.capacity
@@ -188,9 +192,9 @@ class Tree[NodeType]:
         )
         # entry i of the path is i levels above `index`: jump 2^k levels for
         # each bit k of i, with `up` pointing 2^k levels up at the k-th jump
-        levels = jnp.arange(self.capacity)
-        path = jnp.full((self.capacity,), index, dtype=up.dtype)
-        for k in range(max(1, (self.capacity - 1).bit_length())):
+        levels = jnp.arange(length)
+        path = jnp.full((length,), index, dtype=up.dtype)
+        for k in range(max(1, (length - 1).bit_length())):
             path = jnp.where((levels >> k) & 1, up[path], path)
             up = up[up]
         return jnp.where(path == sentinel, self.NULL_INDEX, path)
