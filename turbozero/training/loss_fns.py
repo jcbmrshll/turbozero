@@ -36,7 +36,9 @@ def alphazero_loss(
     outcome = experience.reward[
         jnp.arange(experience.reward.shape[0]), experience.cur_player_id
     ]
-    value_loss = value_weight * optax.squared_error(value.squeeze(), outcome).mean()
+    # (N,) or (N, 1) values, a batch of one included
+    value = value.reshape(outcome.shape)
+    value_loss = value_weight * optax.squared_error(value, outcome).mean()
     target_entropy = (
         -jnp.where(targets > 0, targets * jnp.log(targets), 0.0).sum(-1).mean()
     )
