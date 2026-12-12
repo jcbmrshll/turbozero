@@ -62,3 +62,60 @@ def test_without_a_run_dir_nothing_is_written(monkeypatch, tmp_path):
     armlog.media("board-0.svg", "<svg/>")
 
     assert os.listdir(tmp_path) == []
+
+
+class _Remote:
+    """A remote run directory: `read(name, start)` as a bucket or volume answers it."""
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+
+    def read(self, name: str, start: int) -> bytes | None:
+        data = self.files.get(name)
+        return None if data is None else data[start:]
+
+
+def test_copy_remote_appends_whole_lines_and_resumes(monkeypatch, tmp_path):
+    monkeypatch.setenv("ARM_RUN_DIR", str(tmp_path))
+    remote = _Remote()
+
+    # nothing there yet
+    assert armlog.copy_remote(remote.read) is None
+    assert not (tmp_path / "config.json").exists()
+
+    remote.files["metrics.jsonl"] = b'{"step": 0, "loss": 1}\n{"step": 1, "lo'
+    remote.files["status"] = b"epoch 1/3: training\n"
+    remote.files["config.json"] = b'{"lr": 0.001}'
+    assert armlog.copy_remote(remote.read) == "epoch 1/3: training"
+    # the half-written line waits
+    assert (tmp_path / "metrics.jsonl").read_bytes() == b'{"step": 0, "loss": 1}\n'
+    assert (tmp_path / "config.json").read_bytes() == b'{"lr": 0.001}'
+
+    remote.files["metrics.jsonl"] += b'ss": 0.5}\n{"step": 2, "loss": 0.25}\n'
+    remote.files["config.json"] = b'{"lr": 0.0005}'
+    armlog.copy_remote(remote.read)
+    # a pass with nothing new adds nothing
+    armlog.copy_remote(remote.read)
+    rows = [
+        json.loads(x) for x in (tmp_path / "metrics.jsonl").read_text().splitlines()
+    ]
+    assert [row["step"] for row in rows] == [0, 1, 2]
+    assert (tmp_path / "config.json").read_bytes() == b'{"lr": 0.0005}'
+    assert sorted(os.listdir(tmp_path)) == ["config.json", "metrics.jsonl"]
+
+
+def test_copy_remote_status_is_one_line(monkeypatch, tmp_path):
+    monkeypatch.setenv("ARM_RUN_DIR", str(tmp_path))
+    remote = _Remote()
+    remote.files["status"] = b""
+    assert armlog.copy_remote(remote.read) == ""
+    remote.files["status"] = b"saving\nthe state"
+    assert armlog.copy_remote(remote.read) == "saving"
+
+
+def test_copy_remote_without_a_run_dir_reads_nothing(monkeypatch, tmp_path):
+    monkeypatch.delenv("ARM_RUN_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    reads = []
+    assert armlog.copy_remote(lambda name, start: reads.append(name)) is None
+    assert reads == [] and os.listdir(tmp_path) == []
