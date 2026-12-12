@@ -18,6 +18,7 @@ from core.distributed.actor import ActorSettings, ActorWorker, CtypesSelfplayEng
 from core.distributed.contract import SearchConfig
 from core.distributed.learner import Learner, LearnerSettings, learner_trainer
 from core.distributed.transport import LocalDirTransport
+from core.networks.azresnet import AZResnet
 from core.training.loss_fns import az_default_loss_fn
 
 OTHELLO_DIR = Path(__file__).resolve().parents[1] / "examples" / "othello"
@@ -56,6 +57,7 @@ def test_local_e2e_donnager_actor_and_jax_learner(tmp_path: Path):
 
     transport = LocalDirTransport("e2e-2x64", tmp_path / "weights", tmp_path / "shards")
     network, nn_state = make_network(NET_2X64, seed=0, train_dtype="float32")
+    assert isinstance(network, AZResnet)
     exporter = NativeExporter(network, search_every=10)
 
     def export_fn(net, state, cal_obs):
@@ -170,6 +172,7 @@ def test_local_e2e_actor_side_solving(tmp_path: Path, solve_exact: bool):
         f"e2e-solve-{int(solve_exact)}", tmp_path / "weights", tmp_path / "shards"
     )
     network, nn_state = make_network(NET_2X64, seed=0, train_dtype="float32")
+    assert isinstance(network, AZResnet)
     exporter = NativeExporter(network, search_every=10)
 
     def export_fn(net, state, cal_obs):

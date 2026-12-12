@@ -39,8 +39,11 @@ def test_sample_dtype_matches_c_abi_layout():
         "ply": 300,
         "_pad": 301,
     }
+    fields = SAMPLE_DTYPE.fields
+    assert fields is not None
+    offsets = {str(name): spec[1] for name, spec in fields.items()}
     for field_name, offset in expected_offsets.items():
-        assert SAMPLE_DTYPE.fields[field_name][1] == offset
+        assert offsets[field_name] == offset
 
 
 def test_shard_roundtrip_and_compression():
