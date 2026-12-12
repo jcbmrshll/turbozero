@@ -266,7 +266,7 @@ def test_fpu_parses_and_prints_its_forms(text, fpu):
 
 @pytest.mark.parametrize("text", ["parent0.2", "parents", "loss", ""])
 def test_fpu_rejects_other_forms(text):
-    with pytest.raises(ValueError):
+    with pytest.raises((AssertionError, ValueError)):
         FPU.parse(text)
 
 
@@ -300,16 +300,11 @@ def test_puct_with_an_fpu_matches_the_reference(fpu, at_root):
     + [(FPU(0.2, relative=True), 0.3 - 0.2 * np.sqrt(0.6))],
     ids=str,
 )
-def test_unvisited_children_take_the_fpus_value(fpu, expected):
-    # children 0 and 2 visited: 0.6 of the prior
-    prior = np.array([0.4, 0.3, 0.2, 0.1], dtype=np.float32)
-    tree, index = node_with_children(prior, 0.3, [5, 0, 3, 0], [0.1, 0, -0.2, 0])
-    node = tree.data_at(index)
-    visited = tree.get_child_data("n", index) > 0
-
-    q = PUCTSelector(fpu=fpu).unvisited_q(node, True, visited)
-
-    assert float(q) == pytest.approx(expected, abs=1e-6)
+def test_an_unvisited_child_takes_the_fpus_value(fpu, expected):
+    # a parent of Q 0.3 whose visited children have 0.6 of the prior
+    assert float(fpu.q(jnp.float32(0.3), jnp.float32(0.6))) == pytest.approx(
+        expected, abs=1e-6
+    )
 
 
 def test_a_higher_fpu_tries_an_unvisited_move_sooner():

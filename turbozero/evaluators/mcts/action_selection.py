@@ -4,7 +4,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
-from turbozero.evaluators.mcts.state import MCTSNode, MCTSTree
+from turbozero.evaluators.mcts.state import MCTSTree
 
 
 def random_argmax(key: jax.Array, scores: jax.Array) -> jax.Array:
@@ -80,16 +80,12 @@ class FPU:
     def parse(cls, text: str) -> "FPU":
         """An FPU from its `str`: a number, absolute; "parent", or "parent" then a signed
         number, relative (e.g. "parent-0.2" for a reduction of 0.2)."""
-        text = text.strip()
         if not text.startswith("parent"):
-            return cls(float(text), relative=False)
-        rest = text[len("parent") :]
-        if not rest:
-            return cls(0.0, relative=True)
-        if rest[0] not in "+-":
-            raise ValueError(f"FPU {text!r}: parent, parent-R or parent+R")
+            return cls(float(text))
+        rest = text.removeprefix("parent")
+        assert rest[:1] in ("", "+", "-"), text
         # "parent-0.2" is the parent's Q less 0.2: a reduction of 0.2
-        return cls(-float(rest), relative=True)
+        return cls(-float(rest or 0), relative=True)
 
     def __str__(self) -> str:
         if not self.relative:
@@ -98,7 +94,7 @@ class FPU:
             return "parent"
         return f"parent{-self.value:+g}"
 
-    def q(self, parent_q: ArrayLike, visited_prior: ArrayLike) -> jax.Array:
+    def q(self, parent_q: jax.Array, visited_prior: jax.Array) -> jax.Array:
         """The Q of an unvisited child.
 
         Args:
@@ -110,7 +106,7 @@ class FPU:
         """
         if not self.relative:
             return jnp.asarray(self.value, dtype=jnp.float32)
-        return jnp.asarray(parent_q) - self.value * jnp.sqrt(visited_prior)
+        return parent_q - self.value * jnp.sqrt(visited_prior)
 
 
 # a loss, PUCTSelector's default
@@ -172,25 +168,6 @@ class PUCTSelector(MCTSActionSelector):
             "root_fpu": str(self.root_fpu),
         }
 
-    def unvisited_q(
-        self, node: MCTSNode, is_root: ArrayLike, visited: jax.Array
-    ) -> jax.Array:
-        """The Q an unvisited child of `node` takes (see `FPU`): `root_fpu`'s at the root.
-
-        Args:
-            node: the node choosing
-            is_root: whether it's the root
-            visited: (F) which of its children are visited
-
-        Returns:
-            jax.Array: the Q, ()
-        """
-        visited_prior = jnp.sum(jnp.where(visited, node.p, 0.0))
-        q = self.fpu.q(node.q, visited_prior)
-        if self.root_fpu != self.fpu:
-            q = jnp.where(is_root, self.root_fpu.q(node.q, visited_prior), q)
-        return q
-
     def __call__(
         self, key: jax.Array, tree: MCTSTree, index: ArrayLike, discount: float
     ) -> jax.Array:
@@ -200,9 +177,12 @@ class PUCTSelector(MCTSActionSelector):
         n_values = tree.get_child_data("n", index)
         visited = n_values > 0
         # unvisited children take the first-play urgency
-        q_values = jnp.where(
-            visited, q_values, self.unvisited_q(node, index == tree.ROOT_INDEX, visited)
-        )
+        visited_prior = jnp.where(visited, node.p, 0.0).sum()
+        fpu_q = self.fpu.q(node.q, visited_prior)
+        if self.root_fpu != self.fpu:
+            root_q = self.root_fpu.q(node.q, visited_prior)
+            fpu_q = jnp.where(index == tree.ROOT_INDEX, root_q, fpu_q)
+        q_values = jnp.where(visited, q_values, fpu_q)
         q_values = (q_values + 1) / 2
         c = self.c_init + jnp.log((node.n + self.c_base + 1) / self.c_base)
         u_values = c * node.p * jnp.sqrt(node.n) / (n_values + 1)
