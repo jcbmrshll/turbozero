@@ -8,7 +8,7 @@ under the same $HOME, so a step's flags and its recorded config read as a local 
 import os
 import re
 import shlex
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -66,23 +66,6 @@ def without_flag(argv: list[str], name: str, takes_value: bool) -> list[str]:
         if argv[i] == name:
             i += 2 if takes_value else 1
         elif argv[i].startswith(name + "="):
-            i += 1
-        else:
-            out.append(argv[i])
-            i += 1
-    return out
-
-
-def with_monitor(argv: list[str], url: str) -> list[str]:
-    """`argv` logging to `url`, if it logs anywhere: --monitor's value may be absent."""
-    out, i = [], 0
-    while i < len(argv):
-        if argv[i] == "--monitor":
-            has_value = i + 1 < len(argv) and not argv[i + 1].startswith("--")
-            out += ["--monitor", url]
-            i += 2 if has_value else 1
-        elif argv[i].startswith("--monitor="):
-            out.append(f"--monitor={url}")
             i += 1
         else:
             out.append(argv[i])
@@ -179,14 +162,15 @@ class Job:
     # saved states (state-<EPOCH>.npz) stay in the bucket, for later steps and jobs to start
     # from, rather than coming here with the sync
     states_in_bucket: bool = False
-    tags: str = ""
     created: float = 0.0
     launched_from: dict[str, Any] = field(default_factory=dict)
 
     @staticmethod
     def from_dict(data: dict[str, Any]) -> "Job":
         steps = [Step(**step) for step in data["steps"]]
-        return Job(**{**data, "steps": steps})
+        # only the fields a Job has now: a job of the bucket's past may have had others
+        known = {f.name for f in fields(Job)}
+        return Job(**{**{k: v for k, v in data.items() if k in known}, "steps": steps})
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -1,5 +1,7 @@
-"""Runs a Modal job in its container (see modal_jobs.py): each step's train.py in turn, a local
-seaglass server for it to log to, and a thread copying what they write to the bucket.
+"""Runs a Modal job in its container (see modal_jobs.py): each step's train.py in turn, and a
+thread copying what they write to the bucket. The steps share one $ARM_RUN_DIR, whose files
+(armada's run format: metrics.jsonl, status, config.json) go to the bucket under the job's
+`arm/`, for `modal_jobs.py run` to copy into an armada run's.
 
 A job continues where it was if it runs again, as Modal does after a preemption: finished steps
 are skipped, and a step goes on from its newest saved state with train.py's --resume. Standard
@@ -14,8 +16,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,13 +31,11 @@ from modal_spec import (
     job_key,
     start_states,
     state_epochs_requested,
-    with_monitor,
     without_flag,
 )
 from modal_store import GcsStore, Store, get_json, put_json
 
 STATE = re.compile(STATE_PATTERN)
-SEAGLASS_PORT = 8008
 # how long a step may wait for what's uploading to finish, once it's over or interrupted
 FLUSH_RETRIES = 5
 MIRROR_SECONDS = 30.0
@@ -50,8 +48,9 @@ class Place:
 
     repo: str = "/src"
     python: str = "/src/.venv/bin/python"
-    seaglass_root: str = "/tmp/seaglass"
-    seaglass_port: int = SEAGLASS_PORT
+    # every step's $ARM_RUN_DIR: its rows are steps' epochs, which go on across a chain of
+    # --init-from/--branch-from/--resume steps
+    arm_dir: str = "/tmp/arm-run"
     mirror_seconds: float = MIRROR_SECONDS
     poll_seconds: float = POLL_SECONDS
 
@@ -78,11 +77,11 @@ def gpu_description() -> dict[str, str]:
 
 class Mirror:
     """Copies files to the bucket when they change: a step's checkpoint directory and log under
-    their own keys, the seaglass runs and the newest state to continue from under the job's.
+    their own keys, the run files and the newest state to continue from under the job's.
     The manifest lists what's live, as a local run's directories would hold it, for sync.
 
     Saved states (GBs each with PCR trees, minutes to send) go on a lane of their own, so the
-    rest (logs, checkpoints, seaglass, the manifest) keeps arriving while one is on its way.
+    rest (logs, checkpoints, run files, the manifest) keeps arriving while one is on its way.
     """
 
     def __init__(self, store: Store, job: Job, name: str, place: Place):
@@ -124,7 +123,7 @@ class Mirror:
         return True
 
     def _put(self, key: str, path: str) -> None:
-        # a log and the seaglass files grow as they're read: send a copy of one moment
+        # a log and the run files grow as they're read: send a copy of one moment
         if os.path.getsize(path) < 32 << 20:
             self.store.put_bytes(key, Path(path).read_bytes())
         else:
@@ -150,13 +149,13 @@ class Mirror:
             out.append((step.log, self.job.key_of(step.log), False))
         return sorted(out, key=lambda file: os.path.getsize(file[0]))
 
-    def _send_seaglass(self) -> None:
-        root = Path(self.place.seaglass_root)
+    def _send_arm(self) -> None:
+        root = Path(self.place.arm_dir)
         for path in sorted(p for p in root.rglob("*") if p.is_file()):
-            if path.name.endswith(".tmp") or path.name.startswith(".upload-"):
+            if path.name.endswith(".tmp"):
                 continue
             stat = path.stat()
-            key = job_key(self.name, "seaglass", str(path.relative_to(root)))
+            key = job_key(self.name, "arm", str(path.relative_to(root)))
             self._send(key, str(path), (stat.st_size, stat.st_mtime_ns))
 
     def _send_file(self, index: int, path: str, key: str, implicit: bool) -> None:
@@ -226,7 +225,7 @@ class Mirror:
         """Sends what changed but saved states, then the manifest. One at a time, so a later
         tick picks up what this one missed."""
         with self.lock:
-            self._send_seaglass()
+            self._send_arm()
             for index, earlier in self._steps(step):
                 self._send_step(index, earlier)
             self._put_manifest()
@@ -247,16 +246,18 @@ class Mirror:
         self.tick_states(step)
 
 
-def restore_seaglass(mirror: Mirror, root: str) -> None:
-    """The job's seaglass runs as they are in the bucket, for a run to go on with."""
-    prefix = job_key(mirror.name, "seaglass") + "/"
+def restore_arm(mirror: Mirror, root: str) -> None:
+    """The job's armada files as the bucket has them, for its steps to go on appending to.
+    metrics.jsonl loses a half-written last row, so what's in the bucket only ever grows past
+    the whole rows a follower has copied: rows of epochs run again after a preemption come
+    twice, the later ones the ones that count."""
+    prefix = job_key(mirror.name, "arm") + "/"
     for key in mirror.store.sizes(prefix):
-        path = os.path.join(root, key.removeprefix(prefix))
-        mirror.fetch(key, path)
-    # a file sent mid-line ends in part of a row: what's next would be appended to it
-    for path in Path(root).rglob("*.jsonl"):
-        data = path.read_bytes()
-        path.write_bytes(data[: data.rfind(b"\n") + 1])
+        mirror.fetch(key, os.path.join(root, key.removeprefix(prefix)))
+    metrics = Path(root, "metrics.jsonl")
+    if metrics.exists():
+        data = metrics.read_bytes()
+        metrics.write_bytes(data[: data.rfind(b"\n") + 1])
 
 
 def restore_step(mirror: Mirror, index: int, step: Step) -> bool:
@@ -384,56 +385,8 @@ class Runner:
             time.sleep(2**attempt)
         print("modal-jobs: giving up on the last upload", flush=True)
 
-    def _start_seaglass(self) -> subprocess.Popen[bytes]:
-        os.makedirs(self.place.seaglass_root, exist_ok=True)
-        restore_seaglass(self.mirror, self.place.seaglass_root)
-        server = subprocess.Popen(
-            [
-                self.place.python,
-                "-m",
-                "seaglass",
-                "serve",
-                "--dir",
-                self.place.seaglass_root,
-                "--port",
-                str(self.place.seaglass_port),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        url = f"{self.seaglass_url}/api/runs"
-        for _ in range(100):
-            try:
-                urllib.request.urlopen(url, timeout=2).close()
-                return server
-            except (urllib.error.URLError, OSError):
-                time.sleep(0.2)
-        raise RuntimeError("the local seaglass server didn't start")
-
-    @property
-    def seaglass_url(self) -> str:
-        return f"http://127.0.0.1:{self.place.seaglass_port}"
-
-    def _runs(self) -> set[str]:
-        root = Path(self.place.seaglass_root)
-        return {path.parent.name for path in root.glob("*/meta.json")}
-
-    def _crash_runs(self, runs: list[str]) -> None:
-        """A step that starts over leaves its first run's page behind, as crashed."""
-        for run in runs:
-            request = urllib.request.Request(
-                f"{self.seaglass_url}/api/runs/{run}/finish",
-                data=json.dumps({"status": "crashed"}).encode(),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
-                urllib.request.urlopen(request, timeout=10).close()
-            except (urllib.error.URLError, OSError) as e:
-                print(f"modal-jobs: can't close run {run}: {e!r}", flush=True)
-
     def _command(self, step: Step, resume: bool) -> list[str]:
-        argv = with_monitor(step.argv, self.seaglass_url)
+        argv = step.argv
         if resume:
             # how the run started: its state has all that now
             argv = without_flag(argv, "--init-from", takes_value=True)
@@ -469,16 +422,11 @@ class Runner:
             ensure_input(self.mirror, path)
         resume = restore_step(self.mirror, index, step)
         self.mirror.ran.add(index)
-        if not resume:
-            self._crash_runs(done.get("runs", []))
-            done["runs"] = []
-        before = self._runs() - set(done.get("runs", []))
         env = {
             **os.environ,
             "HOME": job.home,
             "PYTHONUNBUFFERED": "1",
-            "SEAGLASS_TAGS": job.tags,
-            "SEAGLASS_URL": self.seaglass_url,
+            "ARM_RUN_DIR": self.place.arm_dir,
             # the image's jax is the CUDA build, whose plugin fails to start without a GPU
             **({"JAX_PLATFORMS": "cpu"} if job.gpu == "CPU" else {}),
         }
@@ -501,8 +449,6 @@ class Runner:
                 start_new_session=True,
             )
             outcome = self._wait(child)
-        new = sorted(self._runs() - before)
-        done["runs"] = sorted({*done.get("runs", []), *new})
         if outcome == "done":
             done["seconds"] = done.get("seconds_before", 0.0) + time.time() - started
         else:
@@ -612,7 +558,8 @@ class Runner:
         job = self.job
         Path(engine_set_path(job.home)).parent.mkdir(parents=True, exist_ok=True)
         ensure_input(self.mirror, engine_set_path(job.home))
-        server = self._start_seaglass()
+        os.makedirs(self.place.arm_dir, exist_ok=True)
+        restore_arm(self.mirror, self.place.arm_dir)
         thread = threading.Thread(target=self._mirror_loop, daemon=True)
         thread.start()
         beat = threading.Thread(target=self._heartbeat_loop, daemon=True)
@@ -664,7 +611,6 @@ class Runner:
                 print(f"modal-jobs: upload failed, will retry: {e!r}", flush=True)
             states.join()
             self._flush()
-            server.terminate()
         print(f"modal-jobs: {self.name}: {outcome}", flush=True)
         if outcome == "lost":
             raise RuntimeError(f"step {self.status['step']} lost: try again")
