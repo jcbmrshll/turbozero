@@ -750,10 +750,19 @@ def test_a_learner_that_stopped_early_fails_the_run(scene):
     assert modal_dist.exit_code(scene.state) == 1
 
 
+class Exited(BaseException):
+    """The follower's `os._exit`, for a test to catch."""
+
+
 def test_cancelling_the_follower_stops_the_run_at_once(tmp_path, arm_dir):
     scene = Scene(tmp_path, workers=2)
     scene.orch.launch()
     cli, out = cli_for(tmp_path, scene)
+
+    def exit(code: int) -> None:
+        raise Exited(code)
+
+    cli.exit = exit
     sleeps = []
 
     def sleep(seconds: float) -> None:
@@ -763,19 +772,51 @@ def test_cancelling_the_follower_stops_the_run_at_once(tmp_path, arm_dir):
             signal.raise_signal(signal.SIGHUP)
 
     cli.sleep = sleep
-    code = modal_dist.main(
-        ["watch", "--run", RUN, "--poll", "60", "--sync-every", "0"], cli
-    )
-    assert code == 128 + signal.SIGHUP
-    # it saw the signal within a second, and cancelled every call
+    with pytest.raises(Exited) as exited:
+        modal_dist.main(
+            ["watch", "--run", RUN, "--poll", "60", "--sync-every", "0"], cli
+        )
+    # it stopped from the handler, mid-sleep, and cancelled every call
+    assert exited.value.args == (128 + signal.SIGHUP,)
     assert sleeps == [1.0] * 3
     state = modal_dist.load_state(RUN, tmp_path / "state")
     assert state.finished is not None and not state.live_calls()
     assert state.stop_reason == f"cancelled (signal {int(signal.SIGHUP)})"
     assert len(scene.backend.cancelled) == 3
     assert all(terminate for _, terminate in scene.backend.cancelled)
-    assert "ended: cancelled" in (arm_dir / "status").read_text()
+    assert scene.control().stop
+    # with the terminal gone, what it says goes to the state's directory too
+    log = (tmp_path / "state" / f"{RUN}.log").read_text()
+    assert "stopping the run now" in log and "every call cancelled" in log
     assert any("stopping the run now" in line for line in out)
+
+
+def test_a_cancel_while_launching_stops_the_run_once_it_is_up(tmp_path, arm_dir):
+    donnager = tmp_path / "donnager"
+    donnager.mkdir()
+    (donnager / "Makefile").write_text("")
+    scene = Scene(tmp_path)
+    cli = modal_dist.Cli(
+        make_backend=lambda: scene.backend,
+        state_dir=tmp_path / "state",
+        clock=scene.clock,
+        sleep=scene.clock.advance,
+        out=[].append,
+    )
+    real = scene.backend.launch_learner
+
+    def launch_learner(spec):
+        signal.raise_signal(signal.SIGTERM)  # armada cancels while images build
+        return real(spec)
+
+    scene.backend.launch_learner = launch_learner
+    argv = ["up", "--run-id", RUN, "--workers", "2", "--donnager-dir", str(donnager)]
+    code = modal_dist.main(argv + ["--watch", "--", "--net", "resnet:2x32"], cli)
+    assert code == 128 + signal.SIGTERM
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    # the launch finished, then everything it started was cancelled
+    assert state.learner() is not None and len(state.calls) == 3
+    assert state.finished is not None and not state.live_calls()
 
 
 def test_outside_armada_watch_writes_no_run_files(scene, tmp_path, monkeypatch):

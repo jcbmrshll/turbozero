@@ -545,14 +545,17 @@ class ModalBackend:
         modal.FunctionCall.from_id(call_id).cancel(terminate_containers=terminate)
 
     def stop_app(self, app_id: str) -> None:
-        import subprocess
-
-        subprocess.run(
-            ["modal", "app", "stop", "--yes", app_id],
-            check=False,
-            capture_output=True,
-            timeout=60,
-        )
+        # (its calls are cancelled already: this tidies up, and may find no `modal` to run
+        # when armada has removed a cancelled run's environment)
+        try:
+            subprocess.run(
+                ["modal", "app", "stop", "--yes", app_id],
+                check=False,
+                capture_output=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     def volumes(self, spec: RunSpec) -> RunVolumes:
         return ModalVolumes(spec.run_id, spec.weights_volume, spec.shards_volume)
@@ -1010,18 +1013,18 @@ class Orchestrator:
 
     def request_stop(self, reason: str, now: bool = False) -> None:
         """Tells the actors (and a learner that listens) to stop, through `control.stop`; with
-        `now`, cancels every call too."""
+        `now`, cancels every call first."""
         s = self.state
         if s.stop_requested is None:
             s.stop_requested, s.stop_reason = self.clock(), reason
             self.log(f"stopping: {reason}")
-        control = self.volumes.get_control()
-        if control is None or not control.stop:
-            self._write_stop(control)
         if now:
             for rec in s.live_calls():
                 self._cancel(rec, terminate=True)
             self.log("every call cancelled")
+        control = self.volumes.get_control()
+        if control is None or not control.stop:
+            self._write_stop(control)
         self._drive_stop(self.volumes.get_control())
 
     def _drive_stop(self, control: Control | None) -> None:
@@ -1150,6 +1153,7 @@ class Cli:
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
         out: Callable[[str], None] = lambda line: print(line, flush=True),
+        exit: Callable[[int], Any] = os._exit,
     ):
         self.make_backend = make_backend
         self.state_dir = state_dir
@@ -1157,8 +1161,14 @@ class Cli:
         self.sleep = sleep
         self.out = out
         self._backend: Backend | None = None
+        self.exit = exit
         # the signal that cancelled the run (under armada), once one has
         self.cancelled: int | None = None
+        # under armada: the run being watched, and whether it's still being launched
+        self._watching: Orchestrator | None = None
+        self._launching = False
+        # the learner's status as last read (a read may find none for a moment)
+        self._learner_status: str | None = None
 
     @property
     def backend(self) -> Backend:
@@ -1172,7 +1182,7 @@ class Cli:
             self.backend,
             self.backend.volumes(state.spec),
             clock=self.clock,
-            log=self.out,
+            log=lambda line: self.out(line),  # (`catch_cancel` may replace `out`)
         )
 
     @contextmanager
@@ -1180,23 +1190,37 @@ class Cli:
         with locked_state(run_id, self.state_dir) as state:
             yield self.orchestrator(state)
 
-    def catch_cancel(self) -> None:
-        """Under armada: SIGTERM and SIGHUP (armada cancelling the run kills its terminal) mark
-        the run cancelled, for `watch` to stop it. Output has nowhere to go after a hangup, so
-        from then on it's dropped, rather than failing what stops the run."""
-        out = self.out
-
-        def safe_out(line: str) -> None:
-            try:
-                out(line)
-            except OSError:
-                pass
+    def catch_cancel(self, run_id: str) -> None:
+        """Under armada: SIGTERM or SIGHUP (armada cancelling the run kills its terminal) stops
+        the run at once, as `stop --now`, from the handler, and exits 128 + the signal. armada
+        removes the run's directory and environment right after, so the stop doesn't wait for
+        the main loop, needs nothing more it hasn't imported, and logs to the state's directory
+        (`<run>.log`) rather than to a terminal that is gone. A signal while the run is being
+        launched waits for the launch to finish, so nothing it starts is left untracked."""
 
         def cancel(signum: int, _frame: Any) -> None:
-            self.cancelled = self.cancelled or signum
-            self.out = safe_out
+            if self.cancelled is not None:
+                return
+            self.cancelled = signum
+            out = self.out
+            log = self.state_dir / f"{run_id}.log"
+
+            def to_log(line: str) -> None:
+                try:
+                    with open(log, "a") as f:
+                        f.write(f"{time.strftime('%F %T')} {line}\n")
+                except OSError:
+                    pass
+                try:
+                    out(line)
+                except OSError:
+                    pass
+
+            self.out = to_log
             if signum == signal.SIGHUP:
                 sys.stdout = sys.stderr = open(os.devnull, "w")  # noqa: SIM115
+            if not self._launching:
+                self.exit(self._stop_now(run_id, signum))
 
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, cancel)
@@ -1215,8 +1239,8 @@ class Cli:
             )
         save_state(state, self.state_dir)
         if args.watch and os.environ.get("ARM_RUN_DIR"):
-            # a cancel while launching stops the run once it's up, so nothing is left behind
-            self.catch_cancel()
+            self._launching = True
+            self.catch_cancel(spec.run_id)
         armlog.status(f"launching: building images, {spec.commit[:12]}")
         try:
             orch.launch()
@@ -1224,6 +1248,8 @@ class Cli:
             # nothing of it runs (see `Orchestrator.launch`): the run id is free again
             state_path(spec.run_id, self.state_dir).unlink()
             raise
+        finally:
+            self._launching = False
         save_state(state, self.state_dir)
         if args.watch:
             return self.watch(spec.run_id, args.poll, args.sync_every)
@@ -1248,36 +1274,35 @@ class Cli:
         except Exception as error:  # noqa: BLE001 - Modal away: the next pass copies it
             self.out(f"[{orch.state.run_id}] copying the run's files failed: {error!r}")
             learner = None
-        armlog.status(arm_status(learner, status, orch.spec))
+        self._learner_status = learner or self._learner_status
+        armlog.status(arm_status(self._learner_status, status, orch.spec))
 
     def _stop_now(self, run_id: str, signum: int) -> int:
-        """Stops a cancelled run at once (`stop --now`); the exit status a signal gives."""
+        """Stops a cancelled run at once (`stop --now`): the run being watched as it stands in
+        memory, else as saved. Returns the exit status the signal gives."""
         self.out(f"[{run_id}] signal {signum}: stopping the run now")
-        for attempt in range(3):
-            try:
-                with self.run(run_id) as orch:
-                    try:
-                        orch.tick()
-                    except Exception as error:  # noqa: BLE001 - cancel what's known anyway
-                        self.out(f"[{run_id}] poll failed: {error!r}")
-                    orch.request_stop(f"cancelled (signal {signum})", now=True)
-                    self._follow(orch, orch.status())
-                break
-            except Exception as error:  # noqa: BLE001 - Modal away: try again
-                self.out(f"[{run_id}] stopping failed: {error!r}")
-                self.sleep(5.0 * (attempt + 1))
+        orch = self._watching
+        if orch is None:
+            orch = self.orchestrator(load_state(run_id, self.state_dir))
+        try:
+            orch.request_stop(f"cancelled (signal {signum})", now=True)
+        except Exception as error:  # noqa: BLE001 - its calls are cancelled first
+            self.out(f"[{run_id}] stopping: {error!r}")
+        finally:
+            save_state(orch.state, self.state_dir)
         return 128 + signum
 
     def watch(self, run_id: str, poll: float, sync_every: float = 0.0) -> int:
         """Keeps the run going until it ends (see the module); its exit status."""
         if os.environ.get("ARM_RUN_DIR") and self.cancelled is None:
-            self.catch_cancel()
+            self.catch_cancel(run_id)
         last_sync = -float("inf")
         while True:
-            if self.cancelled is not None:
+            if self.cancelled is not None:  # it came while launching
                 return self._stop_now(run_id, self.cancelled)
             try:
                 with self.run(run_id) as orch:
+                    self._watching = orch
                     orch.tick()
                     status = orch.status()
                     state = orch.state
