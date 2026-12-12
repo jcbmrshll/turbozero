@@ -1142,6 +1142,40 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
     )
 
 
+# what Modal's SDK imports only when a stop first needs it (volume uploads)
+LAZY_MODAL_MODULES = (
+    "aiohttp",
+    "ipaddress",
+    "psutil",
+    "modal._utils.bytes_io_segment_payload",
+)
+
+
+def ready_to_stop_without_environment() -> None:
+    """Makes ready for a stop after armada has removed the run's environment (it does as soon
+    as it cancels the run): imports now what Modal's SDK would import only then, and points TLS
+    at a copy of certifi's CA bundle outside the environment, for new connections."""
+    import importlib
+
+    for name in LAZY_MODAL_MODULES:
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            pass
+    try:
+        import certifi
+    except ImportError:
+        return
+    import tempfile
+
+    with open(certifi.where(), "rb") as f:
+        bundle = f.read()
+    fd, path = tempfile.mkstemp(prefix="tz-dist-ca-", suffix=".pem")
+    with os.fdopen(fd, "wb") as f:
+        f.write(bundle)
+    os.environ["SSL_CERT_FILE"] = os.environ["REQUESTS_CA_BUNDLE"] = path
+
+
 class Cli:
     """The subcommands, with what they reach outside injected: Modal (`make_backend`), the
     state's directory, the clock."""
@@ -1222,6 +1256,7 @@ class Cli:
             if not self._launching:
                 self.exit(self._stop_now(run_id, signum))
 
+        ready_to_stop_without_environment()
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, cancel)
 

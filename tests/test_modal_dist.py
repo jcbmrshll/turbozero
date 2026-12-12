@@ -2,6 +2,7 @@
 and the run's volumes as local directories, on a clock the tests move."""
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -654,6 +655,9 @@ def arm_dir(tmp_path, monkeypatch):
     arm = tmp_path / "arm"
     arm.mkdir()
     monkeypatch.setenv("ARM_RUN_DIR", str(arm))
+    # the follower points TLS at its own copy of the CA bundle: put the variables back after
+    for name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+        monkeypatch.delenv(name, raising=False)
     # a hangup sends the follower's output to /dev/null: put pytest's back after
     monkeypatch.setattr(sys, "stdout", sys.stdout)
     monkeypatch.setattr(sys, "stderr", sys.stderr)
@@ -789,6 +793,11 @@ def test_cancelling_the_follower_stops_the_run_at_once(tmp_path, arm_dir):
     log = (tmp_path / "state" / f"{RUN}.log").read_text()
     assert "stopping the run now" in log and "every call cancelled" in log
     assert any("stopping the run now" in line for line in out)
+    # TLS's CA bundle is a copy outside the environment armada removes
+    bundle = os.environ["SSL_CERT_FILE"]
+    assert os.environ["REQUESTS_CA_BUNDLE"] == bundle and ".venv" not in bundle
+    assert Path(bundle).stat().st_size > 0
+    os.unlink(bundle)
 
 
 def test_a_cancel_while_launching_stops_the_run_once_it_is_up(tmp_path, arm_dir):
