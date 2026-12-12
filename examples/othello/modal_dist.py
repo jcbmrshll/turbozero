@@ -48,13 +48,11 @@ import modal_learner
 from modal_hosts import WRONG_CPU
 from modal_jobs import resolve_commit
 from modal_spec import CORE_PER_SECOND, GIB_PER_SECOND, GPU_PER_SECOND
-from modal_sync import SLICK_SEAGLASS, Sync
 
 from core.distributed.contract import Control, WorkerStatus
 from core.distributed.transport import LocalDirTransport
 
 STATE_DIR = Path.home() / ".local" / "state" / "turbozero-dist"
-SEAGLASS_ROOT = Path.home() / ".local" / "state" / "slick" / "seaglass"
 SYNC_ROOT = Path.home() / ".cache" / "turbozero" / "dist"
 WEIGHTS_VOLUME = "tz-al-weights"
 SHARDS_VOLUME = "tz-al-shards"
@@ -985,48 +983,12 @@ class Orchestrator:
 # --- sync ---
 
 
-class _SeaglassStore:
-    """modal_sync's `Store` over a run's weights directory, read-only: `jobs/<run>/X` is the
-    run's `X`, so `Sync` relays the learner's seaglass runs (`<run>/seaglass/`) as a job's."""
-
-    def __init__(self, volumes: RunVolumes):
-        self.volumes = volumes
-        self.prefix = f"jobs/{volumes.run_id}/"
-
-    def _rel(self, key: str) -> str:
-        assert key.startswith(self.prefix), key
-        return key.removeprefix(self.prefix)
-
-    def sizes(self, prefix: str) -> dict[str, int]:
-        files = self.volumes.weights_files(self._rel(prefix))
-        return {self.prefix + rel: size for rel, size in files.items()}
-
-    def get_bytes(self, key: str, start: int = 0) -> bytes | None:
-        return self.volumes.read_weights_file(self._rel(key), start)
-
-    def get_file(self, key: str, path: str) -> bool:
-        return self.volumes.download_weights_file(self._rel(key), path)
-
-    def put_file(self, key: str, path: str) -> None:
-        raise NotImplementedError("read-only")
-
-    def put_bytes(self, key: str, data: bytes) -> None:
-        raise NotImplementedError("read-only")
-
-
 def sync_run(
-    volumes: RunVolumes,
-    dest: Path,
-    seaglass_root: Path | None,
-    sync_state: Path,
-    *,
-    gpu: str | None = None,
-    states: bool = False,
-    seaglass_url: str | None = None,
+    volumes: RunVolumes, dest: Path, sync_state: Path, *, states: bool = False
 ) -> list[str]:
     """Brings the run's checkpoints (without the learner's whole saved states unless `states`)
-    and control.json to `dest`, each file again only when its size has changed, and relays its
-    seaglass runs into `seaglass_root` (as `modal_sync` does for jobs). A line per thing done."""
+    and control.json to `dest`, each file again only when its size has changed. A line per
+    file brought."""
     record = json.loads(sync_state.read_text()) if sync_state.exists() else {}
     files: dict[str, int] = record.setdefault("files", {})
     out = []
@@ -1042,17 +1004,6 @@ def sync_run(
             if rel not in files or (rel != "control.json" and files.get(rel) != size):
                 out.append(f"{dest / rel}")
             files[rel] = size
-    if seaglass_root is not None:
-        seaglass_root.mkdir(parents=True, exist_ok=True)
-        syncer = Sync(
-            _SeaglassStore(volumes),
-            str(Path.home()),
-            seaglass_root,
-            sync_state.with_suffix(".unused"),
-            seaglass_url=seaglass_url,
-        )
-        seaglass = record.setdefault("seaglass", {"files": {}, "runs": {}})
-        out += syncer._seaglass(volumes.run_id, seaglass, {"attempts": [{"chip": gpu}]})
     sync_state.parent.mkdir(parents=True, exist_ok=True)
     sync_state.write_text(json.dumps(record))
     return out
@@ -1188,27 +1139,10 @@ class Cli:
             finished = state.finished is not None
             if sync_every and (finished or self.clock() - last_sync >= sync_every):
                 last_sync = self.clock()
-                for attempt in range(2):
-                    try:
-                        self._sync(state, None, states=False)
-                        break
-                    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                        # Modal Volume v2 background commit can briefly expose a zero-filled
-                        # or empty meta.json; one short retry usually catches the committed version.
-                        if attempt == 0:
-                            self.sleep(2.0)
-                            continue
-                        detail = (
-                            error.reason
-                            if isinstance(error, UnicodeDecodeError)
-                            else str(error)
-                        )
-                        self.out(
-                            f"[{run_id}] sync failed: {type(error).__name__}: {detail}"
-                        )
-                    except Exception as error:  # noqa: BLE001 - slick or Modal away
-                        self.out(f"[{run_id}] sync failed: {error!r}")
-                        break
+                try:
+                    self._sync(state, None, states=False)
+                except Exception as error:  # noqa: BLE001 - Modal away: the next sync
+                    self.out(f"[{run_id}] sync failed: {error!r}")
             if finished:
                 return
             self.sleep(poll)
@@ -1240,11 +1174,8 @@ class Cli:
         lines = sync_run(
             self.backend.volumes(state.spec),
             dest or SYNC_ROOT / run_id,
-            SEAGLASS_ROOT if SEAGLASS_ROOT.exists() else None,
             self.state_dir / f"{run_id}.sync.json",
-            gpu=state.spec.gpu,
             states=states,
-            seaglass_url=SLICK_SEAGLASS,
         )
         for line in lines:
             self.out(f"[{run_id}] {line}")
@@ -1300,7 +1231,7 @@ def parser() -> argparse.ArgumentParser:
     scale.add_argument("--workers", type=int, required=True)
     status = commands.add_parser("status", help="what a run is doing")
     status.add_argument("--json", action="store_true")
-    sync = commands.add_parser("sync", help="bring checkpoints and seaglass runs here")
+    sync = commands.add_parser("sync", help="bring checkpoints here")
     sync.add_argument(
         "--dest", type=Path, default=None, help=f"default {SYNC_ROOT}/<run>"
     )
