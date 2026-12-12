@@ -29,6 +29,7 @@ from core.memory.replay_memory import (
     buffer_capacity,
     transform_randomly,
 )
+from core.monitoring import armlog
 from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.pytree import map_where, where_tree
 from core.training import selfplay_data
@@ -1933,21 +1934,26 @@ class Trainer:
     # logging
 
     def log_metrics(self, metrics: dict, epoch: int):
-        """Logs metrics to the console and the monitor."""
-        metrics_str = {
-            k: f"{number:.4f}"
+        """Logs metrics to the console, the monitor and, under armada, a row of the run's
+        metrics.jsonl (`armlog`), its scalars at step `epoch`."""
+        numbers = {
+            k: number
             for k, v in metrics.items()
             if (number := to_number(v)) is not None
         }
+        metrics_str = {k: f"{number:.4f}" for k, number in numbers.items()}
         print(f"Epoch {epoch}: {metrics_str}")
+        armlog.log(epoch, **numbers)
         if self.monitor is not None:
             self.monitor.log(epoch, metrics)
 
     def set_activity(self, text: str | None, echo: bool = False) -> None:
-        """Tells the monitor what the training loop is doing now, so the run's page can show
-        what a slow step is busy with; with `echo`, prints it too."""
+        """Tells the monitor (and, under armada, the run's status file) what the training loop
+        is doing now, so the run's page can show what a slow step is busy with; with `echo`,
+        prints it too."""
         if echo and text is not None:
             print(text, flush=True)
+        armlog.status(text)
         if self.monitor is not None:
             self.monitor.activity(text)
 
@@ -2514,17 +2520,16 @@ class Trainer:
                     else None
                 ),
             )
+        config = {
+            **self.get_config(),
+            "run": {"seed": seed, "num_epochs": num_epochs},
+            **({"parent": self.parent} if self.parent is not None else {}),
+            **self.extra_config,
+        }
+        armlog.config(config)
         if self.monitor is not None:
-            self.monitor.start(
-                config={
-                    **self.get_config(),
-                    "run": {"seed": seed, "num_epochs": num_epochs},
-                    **({"parent": self.parent} if self.parent is not None else {}),
-                    **self.extra_config,
-                },
-                # the last epoch
-                total=num_epochs - 1,
-            )
+            # the last epoch
+            self.monitor.start(config=config, total=num_epochs - 1)
         try:
             output = self._train_loop(state, num_epochs)
         except BaseException as e:
@@ -2535,6 +2540,7 @@ class Trainer:
             raise
         if self.monitor is not None:
             self.monitor.finish()
+        armlog.status(f"finished: {output.cur_epoch} epochs")
         return output
 
     def _average_probe_metrics(
@@ -2613,7 +2619,7 @@ class Trainer:
             while cur_epoch < num_epochs:
                 started = time.perf_counter()
                 # 1. self-play, with the average
-                self.set_activity(f"epoch {cur_epoch}: self-play")
+                self.set_activity(f"epoch {cur_epoch}/{num_epochs}: self-play")
                 before = CollectionStats.of(collection_state)
                 collect_key, key = jax.random.split(key)
                 collection_state = self.collect_cycles(
@@ -2625,7 +2631,9 @@ class Trainer:
                 # 2. the last epoch's exact solves
                 solve_metrics: dict[str, jax.Array] = {}
                 if solver is not None and solving is not None:
-                    self.set_activity(f"epoch {cur_epoch}: waiting for solves")
+                    self.set_activity(
+                        f"epoch {cur_epoch}/{num_epochs}: waiting for solves"
+                    )
                     solved = [solving.result()]
                     collection_state = self.label_solved_games(
                         collection_state, solved[0]
@@ -2636,7 +2644,7 @@ class Trainer:
                         jax.tree.map(np.asarray, collection_state.pending),
                     )
                     if not self.can_train(collection_state.buffer_state):
-                        self.set_activity(f"epoch {cur_epoch}: solving")
+                        self.set_activity(f"epoch {cur_epoch}/{num_epochs}: solving")
                         solved.append(solving.result())
                         collection_state = self.label_solved_games(
                             collection_state, solved[-1]
@@ -2664,7 +2672,7 @@ class Trainer:
                 if self.train_steps_per_epoch and self.can_train(
                     collection_state.buffer_state
                 ):
-                    self.set_activity(f"epoch {cur_epoch}: training")
+                    self.set_activity(f"epoch {cur_epoch}/{num_epochs}: training")
                     train_key, key = jax.random.split(key)
                     train_state, train_metrics = self.train_epoch(
                         train_key,
@@ -2729,7 +2737,7 @@ class Trainer:
                     if cur_epoch % getattr(validator, "every", self.validate_every) == 0
                 ]
                 if due or probe_due:
-                    self.set_activity(f"epoch {cur_epoch}: validation")
+                    self.set_activity(f"epoch {cur_epoch}/{num_epochs}: validation")
                     validation: dict[str, Any] = {}
                     avg_probe_out: dict[str, jax.Array] | None = None
                     for validator in due:
@@ -2749,7 +2757,7 @@ class Trainer:
                     self.save_weights_every is not None
                     and cur_epoch % self.save_weights_every == 0
                 ):
-                    self.set_activity(f"epoch {cur_epoch}: saving weights")
+                    self.set_activity(f"epoch {cur_epoch}/{num_epochs}: saving weights")
                     self.save_weights(params, cur_epoch)
                 if (
                     self.save_raw_every is not None
@@ -2759,7 +2767,7 @@ class Trainer:
                 cur_epoch += 1
                 if self.should_save_state(cur_epoch):
                     self.set_activity(
-                        f"epoch {cur_epoch - 1}: saving the training state"
+                        f"epoch {cur_epoch - 1}/{num_epochs}: saving the training state"
                     )
                     self.save_state(
                         TrainLoopOutput(

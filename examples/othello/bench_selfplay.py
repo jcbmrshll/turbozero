@@ -8,7 +8,8 @@ changes to search or the network can be measured on their own.
 Starts from fresh environments with fixed keys, so with --save/--compare it also
 checks that a change leaves self-play's results (every move's visit distribution, and
 the positions it led to) the same. --trace writes a profile of one timed call; see
-`profile_summary.py` to read it.
+`profile_summary.py` to read it. Under armada ($ARM_RUN_DIR set) the timings are also the
+run's one metrics.jsonl row, at step 0.
 """
 
 import argparse
@@ -38,6 +39,7 @@ from core.evaluators.evaluation_fns import make_nn_eval_fn
 from core.evaluators.mcts.action_selection import FPU, LOSS_FPU, PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import EpisodeReplayBuffer
+from core.monitoring import armlog
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import Trainer
 
@@ -168,6 +170,8 @@ def main():
     if args.advance_every is None and args.playout_cap:
         args.advance_every = 5
 
+    armlog.config(vars(args))
+    armlog.status("compiling and warming up")
     trainer, params = make_trainer(args)
     collect = trainer.collect_steps
     key = jax.random.PRNGKey(args.seed)
@@ -201,6 +205,7 @@ def main():
     jax.block_until_ready(state)
     print(f"compile + first call ({args.steps} steps): {time.perf_counter() - t:.1f}s")
 
+    armlog.status(f"timing {args.repeats} calls of {args.steps} steps")
     times, moves = [], 0
     for i in range(args.repeats):
         k = jax.random.fold_in(key, i + 1)
@@ -214,24 +219,35 @@ def main():
     # moves (see --advance-every) go on until the next, so fewer moves may be played
     cycles = args.steps * trainer.evaluator.search_cycles()
     per_step = np.array(times) / args.steps
+    timings = {
+        "ms_per_step": 1e3 * float(np.median(per_step)),
+        "ms_per_step_min": 1e3 * float(per_step.min()),
+        "us_per_cycle": 1e6 * float(np.median(times)) / cycles,
+        "moves_per_s": moves / sum(times),
+        "cycles_per_move": cycles * args.repeats * args.envs / max(moves, 1),
+    }
     print(
         f"{args.envs} envs, {args.sims} sims, {args.net}, advance every "
-        f"{args.advance_every}: {1e3 * np.median(per_step):.1f} ms/step "
-        f"(min {1e3 * per_step.min():.1f}), "
-        f"{1e6 * np.median(times) / cycles:.0f} us/cycle, "
-        f"{moves / sum(times):,.0f} moves/s, "
-        f"{cycles * args.repeats * args.envs / max(moves, 1):.1f} cycles/move"
+        f"{args.advance_every}: {timings['ms_per_step']:.1f} ms/step "
+        f"(min {timings['ms_per_step_min']:.1f}), "
+        f"{timings['us_per_cycle']:.0f} us/cycle, "
+        f"{timings['moves_per_s']:,.0f} moves/s, "
+        f"{timings['cycles_per_move']:.1f} cycles/move"
     )
     stats = jax.devices()[0].memory_stats() or {}
     if "peak_bytes_in_use" in stats:
-        print(f"peak device memory: {stats['peak_bytes_in_use'] / 2**30:.2f} GiB")
+        timings["peak_device_gib"] = stats["peak_bytes_in_use"] / 2**30
+        print(f"peak device memory: {timings['peak_device_gib']:.2f} GiB")
+    armlog.log(0, **timings)
 
     if args.trace:
+        armlog.status("tracing one more call")
         k = jax.random.fold_in(key, args.repeats + 1)
         with jax.profiler.trace(args.trace, create_perfetto_trace=True):
             state = collect(keys(k), state, params, args.steps)
             jax.block_until_ready(state)
         print(f"trace of {args.steps} steps written to {args.trace}")
+    armlog.status("done")
 
 
 def compare(new: dict, old: dict) -> None:
