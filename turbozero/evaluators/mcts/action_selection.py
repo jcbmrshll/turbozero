@@ -51,26 +51,23 @@ def random_argmax(key: jax.Array, scores: jax.Array) -> jax.Array:
 
 @dataclass(frozen=True)
 class FPU:
-    """First-play urgency: the Q, on [-1, 1] from the side of the player choosing, that PUCT
-    gives a child it hasn't visited yet.
+    """First-play urgency (FPU): the Q, on [-1, 1] for the player choosing,
+    that PUCT gives a child not visited yet.
 
-    - Absolute (`relative` False): `value` itself. -1, a loss, is the published AlphaZero and
-      MuZero pseudocode's (an unvisited child's value is 0 on their [0, 1] scale): the search
-      widens where the position is bad and narrows where it's good, since there the visited
-      children's values are far above an unvisited one's. 0, a draw.
-    - Relative (`relative` True): the parent's Q less `value * sqrt(visited prior)`, where
-      visited prior is the prior's mass on the children visited so far: Leela Zero's, Leela
-      Chess Zero's and KataGo's (their defaults are a few tenths on this scale). Before
-      any child is visited it's the parent's Q; the more of the prior the search has tried,
-      the further below. A negative `value` puts it above.
+    Absolute (`relative` False), the Q is `value`. -1, a loss, is AlphaZero's
+    and MuZero's (0 on their [0, 1] scale): the search widens where the node's
+    value is low and narrows where it's high, since there the visited children
+    are far ahead of an unvisited one. 0 is a draw.
 
-    `value` is on the Q scale, [-1, 1]: a reduction of 0.2 is 0.1 of a win probability.
+    Relative (`relative` True), the Q is the parent's less `value * sqrt(the
+    prior's mass on the children visited so far)`, as in Leela Zero, Leela
+    Chess Zero and KataGo (their defaults are a few tenths on this scale): the
+    parent's Q before any child is visited, and further below the more of the
+    prior the search has tried. A negative `value` puts it above. A reduction
+    of 0.2 is 0.1 on the [0, 1] scale PUCT adds to its exploration term.
 
-    `str` gives the form `parse` takes: "-1", "0", "parent", "parent-0.2", "parent+0.1".
-
-    Attributes:
-        value: the Q, or with `relative` how far below the parent's
-        relative: whether `value` is a reduction from the parent's Q
+    `str` gives the form `parse` takes: "-1", "0", "parent", "parent-0.2",
+    "parent+0.1".
     """
 
     value: float = -1.0
@@ -78,8 +75,9 @@ class FPU:
 
     @classmethod
     def parse(cls, text: str) -> "FPU":
-        """An FPU from its `str`: a number, absolute; "parent", or "parent" then a signed
-        number, relative (e.g. "parent-0.2" for a reduction of 0.2)."""
+        """Reads an FPU from its `str`: a number is absolute; "parent", or
+        "parent" then a signed number, relative ("parent-0.2" is a reduction of
+        0.2)."""
         if not text.startswith("parent"):
             return cls(float(text))
         rest = text.removeprefix("parent")
@@ -95,15 +93,8 @@ class FPU:
         return f"parent{-self.value:+g}"
 
     def q(self, parent_q: jax.Array, visited_prior: jax.Array) -> jax.Array:
-        """The Q of an unvisited child.
-
-        Args:
-            parent_q: the parent's Q, from the side of the player choosing
-            visited_prior: the prior's mass on the parent's visited children
-
-        Returns:
-            jax.Array: the Q, ()
-        """
+        """Returns an unvisited child's Q, from the parent's Q (for the player
+        choosing) and the prior's mass on its visited children."""
         if not self.relative:
             return jnp.asarray(self.value, dtype=jnp.float32)
         return parent_q - self.value * jnp.sqrt(visited_prior)
@@ -135,11 +126,17 @@ class PUCTSelector(MCTSActionSelector):
     `Q + c * P * sqrt(N) / (1 + n)`, with `c = c_init + log((N + c_base + 1) /
     c_base)` and Q mapped from [-1, 1] to [0, 1], as in AlphaZero's and MuZero's
     pseudocode for board games. `c_base` is the visit count at which `c` has
-    grown by log(2). An unvisited child's Q is the first-play urgency, `fpu`
-    (`root_fpu` at the root).
+    grown by log(2).
 
-    The legal actions are those with a positive prior (`MCTSNode.p`): the rest are never chosen,
-    whatever their Q, so an FPU above a legal child's value can't send the search off the board.
+    An unvisited child's Q is the first-play urgency `fpu`, by default -1, a
+    loss (see `FPU`), and at the root `root_fpu` if given: KataGo's and Leela
+    Zero's self-play take no reduction at the root, whose noise already spreads
+    the search.
+
+    The legal actions are those with a positive prior (`MCTSNode.p`, see
+    `MCTS.legal_prior`). The rest are never chosen, whatever their Q: with an
+    FPU above -1, an unvisited illegal child would otherwise outscore legal
+    children whose values are low.
     """
 
     def __init__(
@@ -149,12 +146,6 @@ class PUCTSelector(MCTSActionSelector):
         fpu: FPU = LOSS_FPU,
         root_fpu: FPU | None = None,
     ):
-        """
-        Args:
-            fpu: first-play urgency, an unvisited child's Q (default -1, a loss)
-            root_fpu: (optional) the root's, if not `fpu`: e.g. KataGo's and Leela Zero's
-                self-play take no reduction at the root, whose noise already spreads the search
-        """
         self.c_init = c_init
         self.c_base = c_base
         self.fpu = fpu
@@ -186,7 +177,6 @@ class PUCTSelector(MCTSActionSelector):
         q_values = (q_values + 1) / 2
         c = self.c_init + jnp.log((node.n + self.c_base + 1) / self.c_base)
         u_values = c * node.p * jnp.sqrt(node.n) / (n_values + 1)
-        # PUCT = Q-value + U-value, over the legal actions only: a legal action's prior is
-        # positive, however low its logit (see `MCTS.legal_prior`)
+        # over the legal actions only
         puct_values = jnp.where(node.p > 0, q_values + u_values, -jnp.inf)
         return random_argmax(key, puct_values)
