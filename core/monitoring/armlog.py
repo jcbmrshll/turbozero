@@ -76,24 +76,27 @@ def copy_remote(read: Callable[[str, int], bytes | None]) -> str | None:
     `read(name, start)` is the remote file `name` from byte `start` on: b"" at or past its end,
     None if it doesn't exist. The local metrics.jsonl only ever holds copied lines, so its size
     is how far the copy has got, and a follower started again carries on where it stopped. A
-    half-written last line waits for the next pass. Without $ARM_RUN_DIR, does nothing."""
+    half-written last line waits for the next pass. A read may come back zero-filled where the
+    remote store has a file's size but not yet its bytes (Modal's volumes do, briefly): the copy
+    stops at the first NUL, which no JSON line or status holds, and takes the rest next pass.
+    Without $ARM_RUN_DIR, does nothing."""
     metrics = _path("metrics.jsonl")
     if metrics is None:
         return None
     done = os.path.getsize(metrics) if os.path.exists(metrics) else 0
-    new = read("metrics.jsonl", done) or b""
+    new = (read("metrics.jsonl", done) or b"").split(b"\0", 1)[0]
     whole = new[: new.rfind(b"\n") + 1]
     if whole:
         with open(metrics, "ab") as f:
             f.write(whole)
     remote_config = read("config.json", 0)
     p = os.path.join(os.path.dirname(metrics), "config.json")
-    if remote_config and remote_config != _read_bytes(p):
+    if remote_config and b"\0" not in remote_config and remote_config != _read_bytes(p):
         with open(p + ".tmp", "wb") as f:
             f.write(remote_config)
         os.replace(p + ".tmp", p)
     text = read("status", 0)
-    if text is None:
+    if text is None or b"\0" in text:
         return None
     lines = text.decode(errors="replace").splitlines()
     return lines[0] if lines else ""
