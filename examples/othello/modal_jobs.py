@@ -1,18 +1,24 @@
 """Train on Modal's GPUs, with the results ending up here as if the runs had been local.
 
     uv run examples/othello/modal_jobs.py launch --name r2-G --gpu L40S --hours 6 --commit 7b52872 \\
-        --step 'examples/othello/train.py --epochs 93 ... --monitor --ckpt-dir ~/.cache/turbozero/... > ~/.cache/turbozero/....log' \\
+        --step 'examples/othello/train.py --epochs 93 ... --ckpt-dir ~/.cache/turbozero/... > ~/.cache/turbozero/....log' \\
         --step 'examples/othello/train.py --init-from ... > ...'
     uv run examples/othello/modal_jobs.py list
     uv run examples/othello/modal_jobs.py stop r2-G    (or --all)
     uv run examples/othello/modal_jobs.py sync         (once; --watch 60 keeps going)
+    uv run examples/othello/modal_jobs.py run --name arm-12 ...   (launch's flags: armada's way)
 
-A job is steps in order, each a train.py command as written here, on one GPU, at one commit that
-is on GitHub. It runs without this machine. Its checkpoints, states and logs go to the bucket as
-they're written, and `sync` brings them to the same paths here; `launch` keeps a sync running in
-tmux session modal-sync. Each --monitor run appears on slick's seaglass while it runs, tagged
-to the task that launched it ($SEAGLASS_TAGS). If Modal preempts a job it continues from its
-newest state (every --resume-every epochs): see modal_run.py. --hours limits its whole time.
+A job is steps in order, each a train.py command as written here, on one GPU, at one commit of
+this repo, which the image is built from (a local commit will do: it needn't be on GitHub). It
+runs without this machine. Its checkpoints, states and logs go to the bucket as they're
+written, and `sync` brings them to the same paths here; `launch` keeps a sync running in tmux
+session modal-sync. If Modal preempts a job it continues from its newest state (every
+--resume-every epochs): see modal_run.py. --hours limits its whole time.
+
+`run` is an armada run's command (the shipyard's modal-train template): it launches the job,
+copies its run files (metrics.jsonl, status, config.json) into $ARM_RUN_DIR as they arrive,
+and exits when the job ends, 0 if it's done; a SIGTERM or SIGHUP (the run cancelled) stops the
+job at once. It doesn't start the sync: checkpoints and logs still come here through that.
 
 Setup, once, with a Modal login (`uvx modal setup`) and a service account's key for the bucket:
 
@@ -22,13 +28,17 @@ See README.md's "Training on Modal" for what a job costs and which chip to pick.
 """
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -47,16 +57,21 @@ from modal_spec import (
 from modal_store import GcsStore, Store, get_json, put_json
 from modal_sync import TERMINAL, Sync, jobs_in
 
-REPO_URL = "https://github.com/jcbmrshll/turbozero"
+from core.monitoring import armlog
+
 SECRET = "turbozero-gcs"
 SYNC_SESSION = "modal-sync"
 CONFIG = Path.home() / ".config" / "turbozero" / "modal-jobs.json"
 SYNC_STATE = Path.home() / ".local" / "state" / "turbozero-modal" / "sync.json"
 SYNC_LOCK = Path.home() / ".local" / "state" / "turbozero-modal" / "sync.lock"
 SYNC_LOG = Path.home() / ".local" / "state" / "turbozero-modal" / "sync.log"
-SEAGLASS_ROOT = Path.home() / ".local" / "state" / "slick" / "seaglass"
 # Modal's limit on one attempt
 MAX_ATTEMPT_HOURS = 24
+# how often `run` copies the job's run files here
+FOLLOW_SECONDS = 30.0
+# how long a stop with --now keeps saying stopped over a dying container's last heartbeats
+STOP_SETTLE_SECONDS = 60.0
+STOP_SETTLE_EVERY = 3.0
 
 
 def open_store() -> tuple[Store, dict[str, str]]:
@@ -83,23 +98,18 @@ def setup(args: argparse.Namespace) -> None:
     print(f"bucket {args.bucket} reachable, Modal secret {SECRET} set")
 
 
-def resolve_commit(commit: str) -> str:
-    """The commit's full hash. It has to be on GitHub, where the image gets it."""
-    sha = subprocess.run(
-        ["git", "rev-parse", "--verify", f"{commit}^{{commit}}"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    remote = subprocess.run(
-        ["git", "branch", "-r", "--contains", sha],
-        capture_output=True,
-        text=True,
-        check=True,
+def git(*argv: str) -> bytes:
+    """A git command at this repo's root (`git archive` takes the directory it's run in); its
+    output."""
+    root = Path(__file__).resolve().parents[2]
+    return subprocess.run(
+        ["git", "-C", str(root), *argv], capture_output=True, check=True
     ).stdout
-    if not remote.strip():
-        raise SystemExit(f"{sha} isn't on GitHub: push it first")
-    return sha
+
+
+def resolve_commit(commit: str) -> str:
+    """The commit's full hash: the image is built from this repo's copy of it."""
+    return git("rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip()
 
 
 def inputs_to_upload(job: Job) -> list[str]:
@@ -139,11 +149,6 @@ def build_job(args: argparse.Namespace) -> Job:
             steps.append(parse_step(text, home))
         except ValueError as e:
             raise SystemExit(str(e)) from None
-    tags = args.tags or os.environ.get("SEAGLASS_TAGS", "")
-    if not tags and any("--monitor" in step.argv for step in steps):
-        raise SystemExit(
-            "no $SEAGLASS_TAGS: a run needs its task's tag (or pass --tags)"
-        )
     return Job(
         name=args.name,
         commit=resolve_commit(args.commit),
@@ -156,9 +161,44 @@ def build_job(args: argparse.Namespace) -> Job:
         resume_every=args.resume_every,
         follow_minutes=args.follow,
         states_in_bucket=args.states_in_bucket,
-        tags=",".join(t for t in (tags, "modal") if t),
         created=time.time(),
-        launched_from={"cwd": os.getcwd(), "task": os.environ.get("SLICK_TASK")},
+        launched_from={
+            "cwd": os.getcwd(),
+            "task": os.environ.get("ARM_TASK") or os.environ.get("SLICK_TASK"),
+            "arm_run": os.environ.get("ARM_RUN"),
+        },
+    )
+
+
+def job_image(commit: str, workdir: Path) -> Any:
+    """The image a job runs in: this repo at `commit`, sent from here (`git archive`), with its
+    environment, and modal_run and the modules it imports as that commit has them. The
+    dependencies are a layer of their own, built from the commit's lock alone, so commits with
+    the same lock share it. `workdir` holds what's sent until the image is built."""
+    import modal
+
+    for name in ("pyproject.toml", "uv.lock"):
+        (workdir / name).write_bytes(git("show", f"{commit}:{name}"))
+    source = workdir / "src.tar"
+    git("archive", "--format=tar", "-o", str(source), commit)
+    modules = " ".join(
+        f"examples/othello/{module}.py"
+        for module in ("modal_run", "modal_spec", "modal_store")
+    )
+    return (
+        modal.Image.debian_slim(python_version="3.12")
+        # g++ builds the endgame solver (endgame.py) on first use
+        .apt_install("git", "g++")
+        .pip_install("uv", "google-cloud-storage")
+        .add_local_file(workdir / "pyproject.toml", "/src/pyproject.toml", copy=True)
+        .add_local_file(workdir / "uv.lock", "/src/uv.lock", copy=True)
+        .run_commands("cd /src && uv sync --frozen --extra cuda --no-install-project")
+        .add_local_file(source, "/tmp/src.tar", copy=True)
+        .run_commands(
+            "tar -xf /tmp/src.tar -C /src && rm /tmp/src.tar",
+            "cd /src && uv sync --frozen --extra cuda",
+            f"cd /src && cp {modules} /root/",
+        )
     )
 
 
@@ -166,20 +206,8 @@ def spawn(job: Job, store: Store) -> None:
     """Starts the job's own Modal app, which keeps going without this process."""
     import modal
 
-    here = Path(__file__).parent
-    image = (
-        modal.Image.debian_slim(python_version="3.12")
-        # g++ builds the endgame solver (endgame.py) on first use
-        .apt_install("git", "g++")
-        .pip_install("uv", "google-cloud-storage")
-        .run_commands(
-            f"git clone {REPO_URL} /src",
-            f"git -C /src checkout {job.commit}",
-            "cd /src && uv sync --frozen --extra cuda",
-        )
-    )
-    for module in ("modal_run", "modal_spec", "modal_store"):
-        image = image.add_local_file(here / f"{module}.py", f"/root/{module}.py")
+    workdir = tempfile.TemporaryDirectory(prefix="modal-job-")
+    image = job_image(job.commit, Path(workdir.name))
     app = modal.App(f"tz-{job.name}")
     # modal_run's own entry point: the image has that module, so the function goes by
     # reference to it, whichever script launches the job
@@ -196,7 +224,8 @@ def spawn(job: Job, store: Store) -> None:
         scaledown_window=2,
         serialized=True,
     )(run_job)
-    with app.run(detach=True):
+    # the image build and the launch, in this process's output
+    with workdir, modal.enable_output(), app.run(detach=True):
         call = function.spawn(job.name)
     put_json(
         store,
@@ -382,27 +411,196 @@ def list_jobs(args: argparse.Namespace) -> None:
         )
 
 
+def stop_app(app: dict[str, str]) -> None:
+    """Stops a job's app now: its call first, in this process (a cancelled armada run's
+    directory, this environment with it, is being deleted), then the app, as the CLI does."""
+    import modal
+
+    try:
+        modal.FunctionCall.from_id(app["call_id"]).cancel(terminate_containers=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"modal-jobs: can't cancel {app['call_id']}: {e!r}", file=sys.stderr)
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "modal", "app", "stop", "--yes", app["app_id"]],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        pass
+
+
+def stop_job(
+    store: Store,
+    name: str,
+    now: bool,
+    settle: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Asks a job to stop: the runner sees it within a minute, and its run ends as stopped.
+    With `now`, its app stops at once too, and the job's status says stopped: for `settle`
+    seconds (STOP_SETTLE_SECONDS) that's said again over whatever the dying container's heartbeat writes. Whether it
+    hadn't already ended."""
+    status = get_json(store, job_key(name, "status.json")) or {}
+    if status.get("state") in TERMINAL:
+        return False
+    # also stops a job whose app comes up after this: its runner asks before its first step
+    put_json(store, job_key(name, "stop.json"), {"stop": True})
+    app = get_json(store, job_key(name, "app.json"))
+    if now and app:
+        stop_app(app)
+        # its runner, killed, may not get to say so (it says the same if it does)
+        key = job_key(name, "status.json")
+        put_json(store, key, {**status, "state": "stopped"})
+        settle = STOP_SETTLE_SECONDS if settle is None else settle
+        for _ in range(int(settle / STOP_SETTLE_EVERY)):
+            sleep(STOP_SETTLE_EVERY)
+            status = get_json(store, key) or {}
+            if status.get("state") != "stopped":
+                put_json(store, key, {**status, "state": "stopped"})
+    return True
+
+
 def stop(args: argparse.Namespace) -> None:
     store, _ = open_store()
     names = jobs_in(store) if args.all else args.names
     if not names:
         raise SystemExit("name a job, or --all")
     for name in names:
-        status = get_json(store, job_key(name, "status.json")) or {}
-        if status.get("state") in TERMINAL:
-            continue
-        # the runner sees this within a minute, and its run ends as stopped
-        put_json(store, job_key(name, "stop.json"), {"stop": True})
-        app = get_json(store, job_key(name, "app.json"))
-        if args.now and app:
-            subprocess.run(
-                ["modal", "app", "stop", "--yes", app["app_id"]], check=False
-            )
-            if not status.get(
-                "attempts"
-            ):  # it never started, so nothing else will say so
-                put_json(store, job_key(name, "status.json"), {"state": "stopped"})
-        print(f"stopping {name}")
+        if stop_job(store, name, args.now):
+            print(f"stopping {name}")
+
+
+def call_outcome(store: Store, name: str) -> str | None:
+    """What Modal says of the job's call: None while it runs (or before it has one), else the
+    runner's outcome, or how the call failed for good, all its retries spent."""
+    import modal
+    from modal.exception import FunctionTimeoutError
+    from modal.exception import TimeoutError as StillRunning
+
+    app = get_json(store, job_key(name, "app.json"))
+    if app is None:
+        return None
+    try:
+        return modal.FunctionCall.from_id(app["call_id"]).get(timeout=0)
+    except FunctionTimeoutError:
+        return "timeout"
+    except (StillRunning, TimeoutError):  # get's own wait is the builtin one
+        return None
+    except Exception as e:  # noqa: BLE001
+        # the container lost (the runner raises for Modal to try again) or interrupted
+        print(f"modal-jobs: {name}'s call ended: {e!r}", flush=True)
+        return "lost"
+
+
+def status_line(line: dict[str, Any], job_status: str | None, over: bool) -> str:
+    """The armada run's status: the job's state (`describe`'s line), and while it runs, what
+    train.py says. `over`: Modal won't try it again."""
+    where = "" if line["step"].endswith("/1") else f"step {line['step']}"
+    spent = f"{line['minutes']} min on {line['chip'] or line['gpu']}, ${line['dollars']:.2f}"
+    if line["attempts"] > 1:
+        spent += f", attempt {line['attempts']}"
+    state = line["state"]
+    if state == "running" and job_status:
+        return ", ".join(x for x in (where, job_status) if x) + f" ({spent})"
+    if state == "queued":
+        return f"modal job {line['job']}: starting"
+    if state in ("lost", "interrupted") and not over:
+        state += ", waiting for Modal to try again"
+    return f"modal job {line['job']}: {state} ({spent})"
+
+
+def follow(
+    store: Store,
+    name: str,
+    every: float = FOLLOW_SECONDS,
+    outcome: Callable[[], str | None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
+    """Copies the job's run files into $ARM_RUN_DIR until it ends, the status line its own
+    (`status_line`); the job's final state. `outcome` is Modal's word on the call
+    (`call_outcome`): a job whose runner died for good never writes a final state of its own."""
+    prefix = job_key(name, "arm") + "/"
+    outcome = outcome or (lambda: call_outcome(store, name))
+
+    def read(file: str, start: int) -> bytes | None:
+        return store.get_bytes(prefix + file, start)
+
+    while True:
+        try:
+            # read first: if it says the job is over, its files are all there
+            line = describe(store, name, time.time())
+            # a "lost" status is the runner asking Modal for another attempt: only the call's
+            # end says there won't be one
+            over = line["state"] in TERMINAL
+            if not over and (ended := outcome()) is not None:
+                over = True
+                # its last word may be in since
+                line = describe(store, name, time.time())
+                if line["state"] not in TERMINAL:
+                    line["state"] = ended if ended in TERMINAL else "lost"
+            armlog.status(status_line(line, armlog.copy_remote(read), over))
+            if over:
+                return line["state"]
+        except Exception as e:  # noqa: BLE001
+            # the bucket or Modal away: the next pass tries again
+            print(f"modal-jobs: following {name} failed, will retry: {e!r}", flush=True)
+        sleep(every)
+
+
+def hard_exit(code: int) -> None:
+    os._exit(code)
+
+
+def keep_ca_bundle() -> None:
+    """Points the bucket's and Modal's clients at a copy of the CA bundle outside this
+    environment: a cancelled armada run's directory, this venv in it, is deleted while its
+    follower stops the job, and each new TLS connection reads the bundle."""
+    import certifi
+
+    fd, path = tempfile.mkstemp(prefix="modal-jobs-ca-", suffix=".pem")
+    with os.fdopen(fd, "wb") as f:
+        f.write(Path(certifi.where()).read_bytes())
+    os.environ["REQUESTS_CA_BUNDLE"] = os.environ["SSL_CERT_FILE"] = path
+
+
+def run(args: argparse.Namespace) -> None:
+    """Launches a job and follows it to its end (`follow`). A signal stops the job at once and
+    ends this process: in the handler itself, as it may come while Modal's client is waiting
+    on its own threads, which wouldn't pass an exception through."""
+    keep_ca_bundle()
+    job = build_job(args)
+    store, _ = open_store()
+    signals = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+    def cancel(signum: int, _frame: Any) -> None:
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+        name = signal.Signals(signum).name
+        try:
+            stop_job(store, job.name, now=True)
+            armlog.status(f"modal job {job.name}: stopped ({name})")
+        except Exception as e:  # noqa: BLE001
+            with contextlib.suppress(OSError):  # the terminal may be gone
+                print(f"modal-jobs: stopping {job.name}: {e!r}", file=sys.stderr)
+        finally:
+            hard_exit(128 + signum)
+
+    before = {sig: signal.signal(sig, cancel) for sig in signals}
+    try:
+        armlog.status(f"modal job {job.name}: launching on {job.gpu}")
+        launch_job(store, job)
+        print(
+            f"launched {job.name} at {job.commit[:8]} on {job.gpu}, at most {job.hours} h, "
+            f"about ${job.dollars_per_hour():.2f}/h",
+            flush=True,
+        )
+        state = follow(store, job.name, args.every)
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+    if state != "done":
+        raise SystemExit(f"{job.name} ended {state}")
 
 
 def sync(args: argparse.Namespace) -> None:
@@ -413,7 +611,7 @@ def sync(args: argparse.Namespace) -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("another sync is running") from None
-        syncer = Sync(store, str(Path.home()), SEAGLASS_ROOT, SYNC_STATE)
+        syncer = Sync(store, str(Path.home()), SYNC_STATE)
         while True:
             try:
                 for line in syncer.run():
@@ -430,18 +628,7 @@ def sync(args: argparse.Namespace) -> None:
             time.sleep(args.watch)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Train on Modal's GPUs.")
-    commands = parser.add_subparsers(dest="command", required=True)
-
-    p = commands.add_parser("setup", help="point this at the bucket; once")
-    p.add_argument("--bucket", required=True)
-    p.add_argument(
-        "--key", required=True, help="a service account's key, as a JSON file"
-    )
-    p.set_defaults(fn=setup)
-
-    p = commands.add_parser("launch", help="start a job")
+def add_launch_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--name", required=True, help="the job's name, unique")
     p.add_argument(
         "--gpu", required=True, help=f"Modal's GPU: {', '.join(GPU_PER_SECOND)}"
@@ -455,7 +642,9 @@ def main() -> None:
         required=True,
         help="a train.py command, with `> LOG`; repeat for steps to run in order",
     )
-    p.add_argument("--commit", default="HEAD", help="what to run, on GitHub (HEAD)")
+    p.add_argument(
+        "--commit", default="HEAD", help="what to run, a commit of this repo (HEAD)"
+    )
     p.add_argument("--cpu", type=float, default=Job.cpu, help="physical cores")
     p.add_argument("--memory", type=int, default=Job.memory_gb, help="GiB")
     p.add_argument(
@@ -464,7 +653,6 @@ def main() -> None:
         default=Job.resume_every,
         help="epochs between saved states to continue from",
     )
-    p.add_argument("--tags", default=None, help="else $SEAGLASS_TAGS")
     p.add_argument(
         "--follow",
         type=float,
@@ -477,7 +665,36 @@ def main() -> None:
         action="store_true",
         help="saved states stay in the bucket, for later steps and jobs, not synced here",
     )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train on Modal's GPUs.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    p = commands.add_parser("setup", help="point this at the bucket; once")
+    p.add_argument("--bucket", required=True)
+    p.add_argument(
+        "--key", required=True, help="a service account's key, as a JSON file"
+    )
+    p.set_defaults(fn=setup)
+
+    p = commands.add_parser("launch", help="start a job")
+    add_launch_flags(p)
     p.set_defaults(fn=launch)
+
+    # the same flags, then following the job into $ARM_RUN_DIR
+    p = commands.add_parser(
+        "run", help="launch a job and follow it: an armada run's command"
+    )
+    add_launch_flags(p)
+    p.add_argument(
+        "--every",
+        type=float,
+        default=FOLLOW_SECONDS,
+        metavar="SECONDS",
+        help="how often to copy the job's run files here",
+    )
+    p.set_defaults(fn=run)
 
     p = commands.add_parser("extend", help="add steps to a job, after its others")
     p.add_argument("name")

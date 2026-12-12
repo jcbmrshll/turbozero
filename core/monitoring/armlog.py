@@ -1,6 +1,6 @@
 """A run's files for armada, in $ARM_RUN_DIR: metrics.jsonl, status, media/ and config.json
-(armada's run format, internal/runs/README.md). Outside armada, with no $ARM_RUN_DIR, every
-call does nothing.
+(armada's run format, internal/runs/README.md), or copied there from a run that writes them
+elsewhere (`copy_remote`). Outside armada, with no $ARM_RUN_DIR, every call does nothing.
 
 armada copies the files while the run runs, takes whole lines of metrics.jsonl only and never
 stamps rows, so each row carries its own time; a run only ever appends to it.
@@ -10,6 +10,7 @@ import json
 import math
 import os
 import time
+from collections.abc import Callable
 from typing import Any
 
 
@@ -56,3 +57,46 @@ def config(params: dict) -> None:
     if p := _path("config.json"):
         with open(p, "w") as f:
             json.dump(params, f, default=str, indent=1)
+
+
+def _read_bytes(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def copy_remote(read: Callable[[str, int], bytes | None]) -> str | None:
+    """One pass of following a run that writes these files somewhere else (a Modal volume, a
+    bucket): appends the remote metrics.jsonl's new whole lines to the local one, replaces
+    config.json when it has changed, and returns the remote status line (None if it has none)
+    for the caller to write, perhaps with its own words added, with `status`.
+
+    `read(name, start)` is the remote file `name` from byte `start` on: b"" at or past its end,
+    None if it doesn't exist. The local metrics.jsonl only ever holds copied lines, so its size
+    is how far the copy has got, and a follower started again carries on where it stopped. A
+    half-written last line waits for the next pass. A read may come back zero-filled where the
+    remote store has a file's size but not yet its bytes (Modal's volumes do, briefly): the copy
+    stops at the first NUL, which no JSON line or status holds, and takes the rest next pass.
+    Without $ARM_RUN_DIR, does nothing."""
+    metrics = _path("metrics.jsonl")
+    if metrics is None:
+        return None
+    done = os.path.getsize(metrics) if os.path.exists(metrics) else 0
+    new = (read("metrics.jsonl", done) or b"").split(b"\0", 1)[0]
+    whole = new[: new.rfind(b"\n") + 1]
+    if whole:
+        with open(metrics, "ab") as f:
+            f.write(whole)
+    remote_config = read("config.json", 0)
+    p = os.path.join(os.path.dirname(metrics), "config.json")
+    if remote_config and b"\0" not in remote_config and remote_config != _read_bytes(p):
+        with open(p + ".tmp", "wb") as f:
+            f.write(remote_config)
+        os.replace(p + ".tmp", p)
+    text = read("status", 0)
+    if text is None or b"\0" in text:
+        return None
+    lines = text.decode(errors="replace").splitlines()
+    return lines[0] if lines else ""

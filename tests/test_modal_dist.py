@@ -458,16 +458,7 @@ def test_status_without_local_state_counts_fresh_heartbeats(tmp_path):
     assert "no control yet" in modal_dist.format_status(status)
 
 
-def seaglass_run(weights_dir: Path, run: str, rows: list[dict]) -> Path:
-    root = weights_dir / "seaglass" / run
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "meta.json").write_text(json.dumps({"id": run, "name": RUN}))
-    with open(root / "metrics.jsonl", "a") as f:
-        f.writelines(json.dumps(row) + "\n" for row in rows)
-    return root
-
-
-def test_sync_brings_checkpoints_and_relays_seaglass(tmp_path):
+def test_sync_brings_checkpoints(tmp_path):
     volumes = modal_dist.LocalVolumes(RUN, tmp_path / "w", tmp_path / "s")
     volumes.put_control(Control(run_id=RUN, version=2))
     ckpt = volumes.weights_dir / "checkpoints"
@@ -475,31 +466,27 @@ def test_sync_brings_checkpoints_and_relays_seaglass(tmp_path):
     (ckpt / "avg4" / "10.eqx").write_bytes(b"net10")
     (ckpt / "state-10.npz").write_bytes(b"big state")
     volumes.put_weights(2, b"native")  # weights/: the actors', not brought
-    run = "20261211-120000-abcd"
-    seaglass_run(volumes.weights_dir, run, [{"epoch": 0}])
-    dest, sg = tmp_path / "dest", tmp_path / "seaglass"
+    (volumes.weights_dir / "arm").mkdir()
+    (volumes.weights_dir / "arm" / "status").write_text(
+        "x"
+    )  # the follower's, not brought
+    dest = tmp_path / "dest"
     sync_state = tmp_path / "state" / f"{RUN}.sync.json"
 
     def sync(**kwargs):
-        return modal_dist.sync_run(volumes, dest, sg, sync_state, gpu="L40S", **kwargs)
+        return modal_dist.sync_run(volumes, dest, sync_state, **kwargs)
 
-    lines = sync()
+    sync()
     assert (dest / "checkpoints" / "avg4" / "10.eqx").read_bytes() == b"net10"
     assert not (dest / "checkpoints" / "state-10.npz").exists()
-    assert not (dest / "weights").exists()
+    assert not (dest / "weights").exists() and not (dest / "arm").exists()
     assert Control.from_bytes((dest / "control.json").read_bytes()).version == 2
-    meta = json.loads((sg / run / "meta.json").read_text())
-    assert meta["provenance"]["modal"] == {"job": RUN, "attempts": 1, "chip": "L40S"}
-    assert any("new seaglass run" in line for line in lines)
     # again: only what's new
-    seaglass_run(volumes.weights_dir, run, [{"epoch": 1}])
     (ckpt / "avg4" / "11.eqx").write_bytes(b"net11")
     volumes.put_control(Control(run_id=RUN, version=3))
     lines = sync()
     assert lines == [str(dest / "checkpoints" / "avg4" / "11.eqx")]
     assert Control.from_bytes((dest / "control.json").read_bytes()).version == 3
-    rows = (sg / run / "metrics.jsonl").read_text().splitlines()
-    assert [json.loads(r)["epoch"] for r in rows] == [0, 1]
     sync(states=True)
     assert (dest / "checkpoints" / "state-10.npz").read_bytes() == b"big state"
 
@@ -609,7 +596,7 @@ def test_cli_watch_ends_a_finished_run_even_if_sync_fails(scene, tmp_path):
     cli, out = cli_for(tmp_path, scene)
 
     def broken_sync(*args, **kwargs):
-        raise ConnectionError("slick away")
+        raise ConnectionError("Modal away")
 
     cli._sync = broken_sync
     scene.orch.request_stop("asked to stop", now=True)

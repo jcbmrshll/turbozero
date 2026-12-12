@@ -480,18 +480,22 @@ side to move (`black`, `white`, from the discs' parity, which is all the network
 ### Training on Modal
 
 `modal_jobs.py` runs train.py on Modal's GPUs, several at once, and brings the results to the
-paths a local run would write them to, so analysis and the Elo league don't need to know:
+paths a local run would write them to, so analysis and the Elo league don't need to know. The
+usual way is an armada run of the shipyard's `modal-train` template, whose command is
+`modal_jobs.py run`: it launches the job and follows it, its metrics and status appearing on the
+run's page as the job writes them, and cancelling the run stops the job. By hand:
 
 ```sh
-# steps run in order on one GPU, from the commit named (it must be on GitHub)
+# steps run in order on one GPU, from the commit named: the image is built from this repo's copy
 uv run examples/othello/modal_jobs.py launch --name trunk-a --gpu L40S --hours 4 --commit 7b52872 \
-    --step "examples/othello/train.py --epochs 93 --save-state-at 93 --monitor --name a --notes why --ckpt-dir $C/trunk > $L/trunk.log" \
+    --step "examples/othello/train.py --epochs 93 --save-state-at 93 --ckpt-dir $C/trunk > $L/trunk.log" \
     --step "examples/othello/train.py --epochs 112 --lr 1e-4 --weight-decay 0.05 --branch-from $C/trunk/state-93.npz --ckpt-dir $C/branch > $L/branch.log"
 uv run examples/othello/modal_jobs.py list [--billed today]
 uv run examples/othello/modal_jobs.py stop trunk-a       # or --all; --now doesn't wait for the run to end as stopped
 uv run examples/othello/modal_jobs.py resume trunk-a     # after it ended short; --hours for a new limit
 uv run examples/othello/modal_jobs.py sync               # `launch` keeps one running, in tmux session modal-sync
 uv run examples/othello/modal_jobs.py extend trunk-a --step "..."   # more steps, after its others
+uv run examples/othello/modal_jobs.py run --name arm-12 ...   # launch's flags; follows into $ARM_RUN_DIR
 ```
 
 A job can grow while it runs: `extend` appends steps, which it runs after the others, and with
@@ -506,9 +510,10 @@ A step is the command as you'd write it here, with `> LOG`; paths must be under
 `~/.cache/turbozero`. `--init-from` and `--branch-from` name a `state-<EPOCH>.npz`, here, in the
 bucket, or from an earlier step: a staircase of learning rates is steps that each branch from the
 last one's final state. A job runs without this machine.
-Files go to the bucket as they're written: the sync brings them here, and a `--monitor` run appears
-on slick's seaglass while it runs, tagged with `$SEAGLASS_TAGS` and `modal`, its chip in its
-provenance. `modal-job.json` beside the weights records commit, chip, flags and wall time.
+Files go to the bucket as they're written, and the sync brings them here. The steps share one
+`$ARM_RUN_DIR` in the container, so their metrics rows (step = epoch), status and config.json go to
+the bucket under the job's `arm/`, which `run` copies to the armada run's own.
+`modal-job.json` beside the weights records commit, chip, flags and wall time.
 Nothing leaves the bucket on its own. An interrupted job continues from its newest state, saved
 every `--resume-every` epochs (10) and kept in the bucket only; it repeats the epochs since, so its
 log and metrics hold those epochs twice, the later ones the ones that count, as with `--resume`.

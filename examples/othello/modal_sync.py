@@ -1,18 +1,10 @@
 """Brings Modal jobs' results here (see modal_jobs.py): their files to the paths a local run
-would write, and their seaglass runs into slick's root, as the runs slick already reads.
-
-Slick reads run directories on every request, so a new run is written aside and renamed into
-place, and rows are appended in one write. Slick's own edits (notes, conclusions) win over what
-the job wrote at its start. Only complete lines are taken from a file the job is still writing.
+would write. A log is appended to, only what's new of it.
 """
 
-import base64
 import json
 import os
 import re
-import shutil
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -20,9 +12,6 @@ from modal_spec import STATE as STATE_PATTERN
 from modal_spec import job_key, path_of
 from modal_store import Store, get_json
 
-SLICK_SEAGLASS = "http://slick/seaglass"
-# edited in slick after the fact: keep those edits
-ABOUT = ("notes", "conclusions", "tags")
 TERMINAL = ("done", "failed", "stopped", "timeout")
 APPEND_ONLY = (".log", ".jsonl")
 STATE = re.compile(STATE_PATTERN)
@@ -49,23 +38,12 @@ def statuses_in(store: Store) -> dict[str, int | None]:
 
 
 class Sync:
-    def __init__(
-        self,
-        store: Store,
-        home: str,
-        seaglass_root: str | Path,
-        state_path: str | Path,
-        seaglass_url: str | None = SLICK_SEAGLASS,
-    ):
+    def __init__(self, store: Store, home: str, state_path: str | Path):
         self.store, self.home = store, home
-        self.seaglass_root = Path(seaglass_root)
         self.state_path = Path(state_path)
-        self.seaglass_url = seaglass_url
         self.state: dict[str, Any] = (
             json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         )
-        # bundles slick has: one never changes once there, so it's asked about once
-        self.bundles_known: set[str] = set()
         # jobs whose last pass failed
         self.failed: list[str] = []
 
@@ -75,12 +53,12 @@ class Sync:
 
     def run(self) -> list[str]:
         """Brings what's new of every job not yet done; what it did, a line each. A job that
-        fails (the bucket or slick away) is a line too, and tried again next time; the others
+        fails (the bucket away) is a line too, and tried again next time; the others
         go on."""
         out: list[str] = []
         self.failed = []
         for name, status_size in statuses_in(self.store).items():
-            record = self.state.setdefault(name, {"files": {}, "runs": {}})
+            record = self.state.setdefault(name, {"files": {}})
             try:
                 if record.get("complete"):
                     if not self._resumed(name, record, status_size):
@@ -117,7 +95,6 @@ class Sync:
         # read before anything else: if it says the job is over, what follows is all there is
         status = get_json(self.store, job_key(name, "status.json")) or {}
         out = self._files(name, record)
-        out += self._seaglass(name, record, status)
         if status.get("state") in TERMINAL:
             record["complete"] = True
             # the size listed may be an older status's: then the next pass reads it again
@@ -159,143 +136,3 @@ class Sync:
                     f.write(more)
             return
         self.store.get_file(key, path)
-
-    def _seaglass(
-        self, name: str, record: dict[str, Any], status: dict[str, Any]
-    ) -> list[str]:
-        prefix = job_key(name, "seaglass") + "/"
-        sizes = {
-            key.removeprefix(prefix): size
-            for key, size in self.store.sizes(prefix).items()
-        }
-        out: list[str] = []
-        by_run: dict[str, dict[str, int]] = {}
-        bundles: set[str] = set()
-        for rel, size in sizes.items():
-            top, _, rest = rel.partition("/")
-            if top == "bundles":
-                bundles.add(rest.partition("/")[0])
-            else:
-                by_run.setdefault(top, {})[rest] = size
-        for bundle in sorted(bundles):
-            self._bundle(prefix, bundle, sizes)
-        for run, files in sorted(by_run.items()):
-            if "meta.json" in files:
-                out += self._run(prefix, name, run, files, record, status)
-        return out
-
-    def _bundle(self, prefix: str, bundle: str, sizes: dict[str, int]) -> None:
-        """A run's views, over slick's API, which checks them."""
-        if self.seaglass_url is None or bundle in self.bundles_known:
-            return
-        if not self._has_bundle(bundle):
-            at = f"bundles/{bundle}/"
-            files = {
-                rel.removeprefix(at): base64.b64encode(
-                    self.store.get_bytes(prefix + rel) or b""
-                ).decode()
-                for rel in sizes
-                if rel.startswith(at)
-            }
-            self._put_bundle(bundle, files)
-        self.bundles_known.add(bundle)
-
-    def _put_bundle(self, bundle: str, files: dict[str, str]) -> None:
-        assert self.seaglass_url is not None
-        request = urllib.request.Request(
-            f"{self.seaglass_url}/api/bundles/{bundle}",
-            data=json.dumps({"files": files}).encode(),
-            headers={"Content-Type": "application/json"},
-            method="PUT",
-        )
-        urllib.request.urlopen(request, timeout=60).close()
-
-    def _has_bundle(self, bundle: str) -> bool:
-        assert self.seaglass_url is not None
-        try:
-            url = f"{self.seaglass_url}/api/bundles/{bundle}"
-            urllib.request.urlopen(url, timeout=30).close()
-            return True
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return False
-            raise
-
-    def _run(
-        self,
-        prefix: str,
-        name: str,
-        run: str,
-        files: dict[str, int],
-        record: dict[str, Any],
-        status: dict[str, Any],
-    ) -> list[str]:
-        meta_bytes = self.store.get_bytes(f"{prefix}{run}/meta.json")
-        if meta_bytes is None:
-            return []
-        meta = json.loads(meta_bytes)
-        attempts = status.get("attempts") or [{}]
-        modal = {
-            "job": name,
-            "attempts": len(attempts),
-            "chip": attempts[-1].get("chip"),
-        }
-        meta["provenance"] = {**meta.get("provenance", {}), "modal": modal}
-        seen = record["runs"].get(run)
-        target = self.seaglass_root / run
-        if seen is None:
-            if target.exists():
-                raise RuntimeError(
-                    f"{target} exists, and isn't this job's: not touching it"
-                )
-            # whole before slick can see it: slick lists names that look like run ids
-            tmp = self.seaglass_root / f".modal-{run}"
-            shutil.rmtree(tmp, ignore_errors=True)  # what an interrupted sync left
-            tmp.mkdir(parents=True)
-            seen = {"offsets": {}, "files": [], "about": {}}
-            self._rows_and_files(prefix, run, files, tmp, seen)
-            write_atomic(tmp / "meta.json", json.dumps(meta).encode())
-            seen["about"] = {k: meta.get(k) for k in ABOUT}
-            os.rename(tmp, target)
-            record["runs"][run] = seen
-            return [f"{name}: new seaglass run {run} ({meta.get('name')})"]
-        self._rows_and_files(prefix, run, files, target, seen)
-        current = json.loads((target / "meta.json").read_text())
-        for k in ABOUT:
-            # the job's own change comes through, unless slick's copy was edited since
-            if current.get(k) != seen["about"].get(k):
-                meta[k] = current.get(k)
-        seen["about"] = {k: meta.get(k) for k in ABOUT}
-        if meta != current:
-            write_atomic(target / "meta.json", json.dumps(meta).encode())
-        return []
-
-    def _rows_and_files(
-        self,
-        prefix: str,
-        run: str,
-        files: dict[str, int],
-        target: Path,
-        seen: dict[str, Any],
-    ) -> None:
-        for rel, size in sorted(files.items()):
-            if rel == "meta.json":
-                continue
-            path = target / rel
-            key = f"{prefix}{run}/{rel}"
-            if rel.endswith(".jsonl"):
-                offset = seen["offsets"].get(rel, 0)
-                if size <= offset:
-                    continue
-                data = self.store.get_bytes(key, offset) or b""
-                data = data[: data.rfind(b"\n") + 1]
-                if data:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with open(
-                        path, "ab"
-                    ) as f:  # one write: slick indexes what's appended
-                        f.write(data)
-                    seen["offsets"][rel] = offset + len(data)
-            elif rel not in seen["files"]:
-                self.store.get_file(key, str(path))
-                seen["files"].append(rel)
