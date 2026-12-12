@@ -62,7 +62,7 @@ def image(
     builds = " && ".join(f"make LEVEL={level} selfplay" for level in LEVELS)
     img = (
         modal.Image.from_registry("ubuntu:24.04", add_python="3.12")
-        .apt_install("g++", "git", "make")
+        .apt_install("curl", "g++", "git", "make")
         .pip_install("numpy", "zstandard")
     )
     if donnager_dir:
@@ -70,7 +70,7 @@ def image(
             Path(donnager_dir).expanduser(),
             DONNAGER_DIR,
             copy=True,
-            ignore=["build", "weights", ".git"],
+            ignore=["build", ".git"],
         ).run_commands(f"cd {DONNAGER_DIR} && {builds}")
     else:
         img = img.run_commands(

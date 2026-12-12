@@ -18,6 +18,8 @@ SHARD_MAGIC = b"TZS1"
 SHARD_SCHEMA = 1
 CONTROL_SCHEMA = 1
 SAMPLE_BYTES = 304
+# Sentinel in SelfplaySample.margin when only WDL outcome is known (WDL-only solve).
+MARGIN_UNKNOWN = -128
 
 # Exact little-endian C ABI layout of `SelfplaySample` (304 bytes, 8-byte aligned, zero implicit padding).
 SAMPLE_DTYPE = np.dtype(
@@ -67,6 +69,13 @@ class SearchConfig:
     fpu: str = "-1"
     root_fpu: str | None = None
     standard_starts: float = 0.0
+    # Actor-side exact endgame solving (solve_empties == 0 disables)
+    solve_empties: int = 0
+    solve_stop_high: int = 12
+    solve_stop_low: int = 6
+    solve_balance_parity: bool = True
+    solve_past_labels: str = "outcome"
+    solve_exact: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -264,7 +273,10 @@ def unpack_samples(samples: np.ndarray) -> UnpackedSamples:
     # outcome and margin are stored from player-to-move's perspective;
     # BaseExperience.reward and .score are indexed by [player_0 (Black), player_1 (White)].
     outcome_me = arr["outcome"].astype(np.float32)
-    margin_me = arr["margin"].astype(np.float32)
+    raw_margin = arr["margin"]
+    margin_me = np.where(
+        raw_margin == MARGIN_UNKNOWN, np.nan, raw_margin.astype(np.float32)
+    ).astype(np.float32)
     sign_black = np.where(cur == 0, 1.0, -1.0).astype(np.float32)
     black_reward = outcome_me * sign_black
     black_score = margin_me * sign_black

@@ -62,7 +62,13 @@ Both repos test independently against mocked local directories using `LocalDirTr
     "fpu": "-1",
     "root_fpu": null,
     "standard_starts": 0.0,
-    "prior_temperature": 1.0
+    "prior_temperature": 1.0,
+    "solve_empties": 0,
+    "solve_stop_high": 12,
+    "solve_stop_low": 6,
+    "solve_balance_parity": true,
+    "solve_past_labels": "outcome",
+    "solve_exact": false
   }
 }
 ```
@@ -87,7 +93,7 @@ struct SelfplaySample {
     uint32_t game_id;        // offset 292 (4B): worker-local monotonic game id
     uint8_t  legal_pass;     // offset 296 (1B): 1 if pass (action 64) is legal, else 0
     int8_t   outcome;        // offset 297 (1B): game result for player to move (-1, 0, +1)
-    int8_t   margin;         // offset 298 (1B): final disc margin for player to move (-64..+64)
+    int8_t   margin;         // offset 298 (1B): final disc margin for player to move (-64..+64), or -128 (SP_MARGIN_UNKNOWN) for WDL-only solves
     uint8_t  cur_player;     // offset 299 (1B): 0 = Black, 1 = White
     uint8_t  ply;            // offset 300 (1B): 0-based ply within game
     uint8_t  _pad[3];        // offset 301 (3B): zero padding
@@ -131,6 +137,13 @@ typedef struct {
     const uint64_t* xot_opp;
     const uint8_t*  xot_ply;    // opening move count (e.g. 8 for XOT)
     int32_t  num_xot;
+    int32_t  solve_empties;        // 0 disables actor-side solving; <= 32
+    int32_t  solve_stop_high;      // stop_depths high (inclusive); 0 plays to terminal
+    int32_t  solve_stop_low;       // stop_depths low (exclusive if < high; 0 <= low <= high)
+    int32_t  solve_balance_parity; // non-zero: 50% defer solve point by 1 move
+    int32_t  solve_past_labels;    // 0 = outcome, 1 = exact
+    int32_t  solve_exact;          // 0 = WDL only (-128 margin), non-zero = exact margin
+    int32_t  _pad_solve;
 } SelfplayConfig;
 
 typedef struct {
@@ -138,6 +151,7 @@ typedef struct {
     uint64_t moves;
     uint64_t games;
     uint64_t samples;
+    uint64_t solves;
     uint32_t active_weight_version;
     uint32_t _pad;
 } SelfplayStats;

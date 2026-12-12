@@ -111,6 +111,35 @@ def random_positions(n: int, seed: int = 0, max_plies: int = 48):
     return np.asarray(jax.vmap(state_to_nn_input)(states))
 
 
+def _parse_solve_empties(text: str) -> int:
+    """--solve-empties: empty squares in [0, 32], or 'off' (0)."""
+    if text == "off":
+        return 0
+    try:
+        n = int(text)
+    except ValueError:
+        n = -1
+    if not 0 <= n <= 32:
+        raise argparse.ArgumentTypeError(
+            f"empty squares in [0, 32] or 'off', got {text!r}"
+        )
+    return n
+
+
+def _parse_stop_empties(text: str) -> tuple[int, int]:
+    """--solve-stop-empties: HIGH:LOW with 60 > HIGH >= LOW >= 0, N (N:N), or 'end' (0:0)."""
+    try:
+        high, sep, low = ("0" if text == "end" else text).partition(":")
+        depths = (int(high), int(low if sep else high))
+    except ValueError:
+        depths = (-1, -1)
+    if not 0 <= depths[1] <= depths[0] < 60:
+        raise argparse.ArgumentTypeError(
+            f"HIGH:LOW empty squares with 60 > HIGH >= LOW >= 0, N, or end, got {text!r}"
+        )
+    return depths
+
+
 def learn_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="modal_learner.py learn", description="Run the distributed learner."
@@ -176,6 +205,39 @@ def learn_parser() -> argparse.ArgumentParser:
     search.add_argument("--root-fpu", default=None)
     search.add_argument("--standard-starts", type=float, default=0.0)
     search.add_argument("--prior-temperature", type=float, default=1.0)
+    search.add_argument(
+        "--solve-empties",
+        type=_parse_solve_empties,
+        default=0,
+        metavar="N",
+        help="actor-side exact endgame solving: solve at <= N empty squares (0 or 'off' disables, "
+        "max 32; default off)",
+    )
+    search.add_argument(
+        "--solve-stop-empties",
+        type=_parse_stop_empties,
+        default=(12, 6),
+        metavar="HIGH:LOW",
+        help="with --solve-empties, stop depth drawn uniformly from LOW+1..HIGH (default 12:6; "
+        "'end' plays to terminal)",
+    )
+    search.add_argument(
+        "--solve-balance-parity",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="with --solve-empties, defer solve point by 1 move with probability 0.5 (default on)",
+    )
+    search.add_argument(
+        "--solve-past-labels",
+        choices=("exact", "outcome"),
+        default="outcome",
+        help="with --solve-empties, how positions from N empties on are labelled (default outcome)",
+    )
+    search.add_argument(
+        "--solve-exact",
+        action="store_true",
+        help="with --solve-empties, solve exact final margin (score_head targets); without, WDL only",
+    )
     logs = parser.add_argument_group("validation and logging")
     logs.add_argument("--engine-set", default=None)
     logs.add_argument("--validate-every", type=int, default=1)
@@ -313,6 +375,12 @@ def learn(argv: list[str]) -> None:
         fpu=args.fpu,
         root_fpu=args.root_fpu,
         standard_starts=args.standard_starts,
+        solve_empties=args.solve_empties,
+        solve_stop_high=args.solve_stop_empties[0],
+        solve_stop_low=args.solve_stop_empties[1],
+        solve_balance_parity=args.solve_balance_parity,
+        solve_past_labels=args.solve_past_labels,
+        solve_exact=args.solve_exact,
     )
     Learner(
         trainer,

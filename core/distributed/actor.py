@@ -52,6 +52,7 @@ class EngineStats:
     moves: int = 0
     games: int = 0
     samples: int = 0
+    solves: int = 0
     active_weight_version: int = 0
 
 
@@ -109,6 +110,13 @@ class CSelfplayConfig(ctypes.Structure):
         ("xot_opp", ctypes.POINTER(ctypes.c_uint64)),
         ("xot_ply", ctypes.POINTER(ctypes.c_uint8)),
         ("num_xot", ctypes.c_int32),
+        ("solve_empties", ctypes.c_int32),
+        ("solve_stop_high", ctypes.c_int32),
+        ("solve_stop_low", ctypes.c_int32),
+        ("solve_balance_parity", ctypes.c_int32),
+        ("solve_past_labels", ctypes.c_int32),
+        ("solve_exact", ctypes.c_int32),
+        ("_pad_solve", ctypes.c_int32),
     ]
 
 
@@ -136,6 +144,7 @@ class CSelfplayStats(ctypes.Structure):
         ("moves", ctypes.c_uint64),
         ("games", ctypes.c_uint64),
         ("samples", ctypes.c_uint64),
+        ("solves", ctypes.c_uint64),
         ("active_weight_version", ctypes.c_uint32),
         ("_pad", ctypes.c_uint32),
     ]
@@ -166,6 +175,10 @@ def c_config(
     which must outlive the config and any engine made from it."""
     fpu, fpu_relative = parse_fpu(search.fpu)
     root = parse_fpu(search.root_fpu) if search.root_fpu is not None else None
+    if search.solve_past_labels not in ("outcome", "exact"):
+        raise ValueError(
+            f"solve_past_labels must be 'outcome' or 'exact', got {search.solve_past_labels!r}"
+        )
     cfg = CSelfplayConfig(
         sims=search.sims,
         pcr_prob=search.pcr_prob,
@@ -182,6 +195,12 @@ def c_config(
         has_root_fpu=int(root is not None),
         standard_starts=search.standard_starts,
         seed=seed & 0xFFFFFFFFFFFFFFFF,
+        solve_empties=search.solve_empties,
+        solve_stop_high=search.solve_stop_high,
+        solve_stop_low=search.solve_stop_low,
+        solve_balance_parity=int(search.solve_balance_parity),
+        solve_past_labels=1 if search.solve_past_labels == "exact" else 0,
+        solve_exact=int(search.solve_exact),
     )
     if openings is not None and len(openings.me):
         cfg.xot_me = openings.me.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
@@ -287,6 +306,7 @@ class CtypesSelfplayEngine:
             moves=raw.moves,
             games=raw.games,
             samples=raw.samples,
+            solves=raw.solves,
             active_weight_version=raw.active_weight_version,
         )
 

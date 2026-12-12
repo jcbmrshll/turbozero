@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from core.distributed import (
+    MARGIN_UNKNOWN,
     SAMPLE_BYTES,
     SAMPLE_DTYPE,
     Control,
@@ -130,6 +131,14 @@ def test_unpack_samples_bitboards_and_player_signs():
     assert np.allclose(u.score[1], [6.0, -6.0])
     assert list(u.cur_player_id) == [0, 1]
     assert list(u.weight_version) == [5, 6]
+
+    # WDL-only solved sample: margin == MARGIN_UNKNOWN (-128) unpacks to NaN scores
+    samples[0]["margin"] = MARGIN_UNKNOWN
+    samples[1]["margin"] = MARGIN_UNKNOWN
+    u_wdl = unpack_samples(samples)
+    assert np.allclose(u_wdl.reward[0], [1.0, -1.0])
+    assert np.allclose(u_wdl.reward[1], [1.0, -1.0])
+    assert np.isnan(u_wdl.score).all()
 
 
 def test_local_dir_transport_lifecycle(tmp_path: Path):

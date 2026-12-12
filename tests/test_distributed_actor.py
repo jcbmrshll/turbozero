@@ -53,12 +53,19 @@ def test_c_sample_matches_sample_dtype():
 
 def test_c_config_and_stats_layout():
     # CONTRACT.md §4 under the x86-64 SysV ABI
-    assert ctypes.sizeof(CSelfplayConfig) == 96
+    assert ctypes.sizeof(CSelfplayConfig) == 120
     assert CSelfplayConfig.seed.offset == 56
     assert CSelfplayConfig.xot_me.offset == 64
     assert CSelfplayConfig.num_xot.offset == 88
-    assert ctypes.sizeof(CSelfplayStats) == 40
-    assert CSelfplayStats.active_weight_version.offset == 32
+    assert CSelfplayConfig.solve_empties.offset == 92
+    assert CSelfplayConfig.solve_stop_high.offset == 96
+    assert CSelfplayConfig.solve_stop_low.offset == 100
+    assert CSelfplayConfig.solve_balance_parity.offset == 104
+    assert CSelfplayConfig.solve_past_labels.offset == 108
+    assert CSelfplayConfig.solve_exact.offset == 112
+    assert ctypes.sizeof(CSelfplayStats) == 48
+    assert CSelfplayStats.solves.offset == 32
+    assert CSelfplayStats.active_weight_version.offset == 40
 
 
 def test_c_sample_round_trips_through_numpy():
@@ -94,7 +101,18 @@ def test_c_config_from_search():
         np.array([4, 8], dtype=np.uint64),
         np.array([8, 8], dtype=np.uint8),
     )
-    search = SearchConfig(sims=200, fpu="parent-0.2", root_fpu="-1", c_init=1.5)
+    search = SearchConfig(
+        sims=200,
+        fpu="parent-0.2",
+        root_fpu="-1",
+        c_init=1.5,
+        solve_empties=18,
+        solve_stop_high=12,
+        solve_stop_low=6,
+        solve_balance_parity=False,
+        solve_past_labels="exact",
+        solve_exact=True,
+    )
     cfg = c_config(search, seed=-1, openings=openings)
     assert (cfg.sims, cfg.pcr_fast_sims) == (200, 32)
     assert cfg.c_init == pytest.approx(1.5)
@@ -104,7 +122,17 @@ def test_c_config_from_search():
     assert cfg.seed == 2**64 - 1
     assert cfg.num_xot == 2
     assert (cfg.xot_me[1], cfg.xot_opp[1], cfg.xot_ply[0]) == (2, 8, 8)
-    assert c_config(SearchConfig(), 0, None).has_root_fpu == 0
+    assert (
+        cfg.solve_empties,
+        cfg.solve_stop_high,
+        cfg.solve_stop_low,
+        cfg.solve_balance_parity,
+        cfg.solve_past_labels,
+        cfg.solve_exact,
+    ) == (18, 12, 6, 0, 1, 1)
+    default_cfg = c_config(SearchConfig(), 0, None)
+    assert default_cfg.has_root_fpu == 0
+    assert default_cfg.solve_empties == 0
 
 
 # --- the mock engine ---
@@ -474,3 +502,51 @@ def test_library_path_prefers_v4_where_it_runs(tmp_path, monkeypatch):
     assert modal_actor.library_path(tmp_path).parent.name == "v4"
     monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", {"avx2"}))
     assert modal_actor.library_path(tmp_path).parent.name == "v3"
+
+
+def test_modal_learner_solver_cli_flags():
+    (modal_learner,) = load_example("othello", "modal_learner")
+    parser = modal_learner.learn_parser()
+    defaults = parser.parse_args(["--run-id", "r", "--net", "resnet:2x64"])
+    assert defaults.solve_empties == 0
+    assert defaults.solve_stop_empties == (12, 6)
+    assert defaults.solve_balance_parity is True
+    assert defaults.solve_past_labels == "outcome"
+    assert defaults.solve_exact is False
+
+    parsed = parser.parse_args(
+        [
+            "--run-id",
+            "r",
+            "--net",
+            "resnet:2x64",
+            "--solve-empties",
+            "18",
+            "--solve-stop-empties",
+            "14:8",
+            "--no-solve-balance-parity",
+            "--solve-past-labels",
+            "exact",
+            "--solve-exact",
+        ]
+    )
+    assert parsed.solve_empties == 18
+    assert parsed.solve_stop_empties == (14, 8)
+    assert parsed.solve_balance_parity is False
+    assert parsed.solve_past_labels == "exact"
+    assert parsed.solve_exact is True
+
+    off = parser.parse_args(
+        [
+            "--run-id",
+            "r",
+            "--net",
+            "resnet:2x64",
+            "--solve-empties",
+            "off",
+            "--solve-stop-empties",
+            "end",
+        ]
+    )
+    assert off.solve_empties == 0
+    assert off.solve_stop_empties == (0, 0)

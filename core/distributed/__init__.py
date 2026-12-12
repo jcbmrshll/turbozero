@@ -1,6 +1,7 @@
 """Distributed actor-learner training primitives (wire contract, shards, transport)."""
 
 from core.distributed.contract import (
+    MARGIN_UNKNOWN,
     SAMPLE_BYTES,
     SAMPLE_DTYPE,
     SHARD_MAGIC,
@@ -21,6 +22,7 @@ from core.distributed.transport import (
 )
 
 __all__ = [
+    "MARGIN_UNKNOWN",
     "SAMPLE_BYTES",
     "SAMPLE_DTYPE",
     "SHARD_MAGIC",
