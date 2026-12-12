@@ -19,12 +19,9 @@ All the games of a level move in step: the solver moves in all of them, then our
 are searched together on the accelerator. The solver's processes run on the cores this process may
 use (e.g. with `taskset`).
 
-With --monitor and --run, a checkpoint's results are logged to its training run, at the checkpoint's epoch, as
-`solver_level{L}_sims{S}` (the score, and `_se`, `_win`, `_draw` and `_loss`).
-
-Logged to a run, the first game at each level goes with them, as `solver_level{L}_sims{S}_game`:
-its positions, what our agent's search made of each, and the truth about each: how every legal
-move's game ends under perfect play, with the line that gets there.
+Under armada ($ARM_RUN_DIR), each level's result is a row of the run's metrics
+(core/monitoring/armlog.py), `solver_level{L}_sims{S}` (the score, and `_se`, `_win`, `_draw` and
+`_loss`), at the checkpoint's epoch when it's named after one (as train.py's N.eqx), else 0.
 """
 
 import argparse
@@ -47,17 +44,11 @@ from game import (
     step_fn,
 )
 from openings import OPENINGS_PATH, load_openings
-from seaglass import Arrays
-from solver import ILLEGAL, PERFECT_LEVEL, Solver, choose_move, sequence, wins_now
+from solver import PERFECT_LEVEL, Solver, choose_move, sequence, wins_now
 
-from core.common import GameFrame
 from core.evaluators.evaluation_fns import make_nn_eval_fn
 from core.evaluators.mcts.mcts import MCTS
-from core.monitoring import DEFAULT_URL, Monitor
-from core.monitoring.episodes import LineRecord, line_record, pgx_two_player_episode
-
-# moves of each line a recorded game shows
-LINE_PLIES = 8
+from core.monitoring import armlog
 
 
 def select(which, on_true, on_false):
@@ -70,133 +61,6 @@ def select(which, on_true, on_false):
     )
 
 
-def stack(trees):
-    """Trees stacked along a new leading axis."""
-    return jax.tree.map(lambda *x: np.stack(x), *trees)
-
-
-def perfect_lines(
-    solver, position: str, max_plies: int = LINE_PLIES
-) -> list[tuple[list[int], float, int]]:
-    """What the solver knows of a position: for each legal move, the line it expects after it
-    (each side's best move, the lowest column of those equally good), up to `max_plies` moves, and
-    how the game ends, for the player making the move (+1, 0 or -1, always exact), as
-    `line_record` takes them."""
-    scores = solver.analyse([position])[0]
-    ply = len(position)
-    lines = []
-    for column in np.flatnonzero(scores != ILLEGAL):
-        column = int(column)
-        line = [column]
-        score = int(scores[column])
-        at = position
-        step = ply
-        while len(line) < max_plies and not (
-            wins_now(score, step) or step + 1 == PERFECT_LEVEL
-        ):
-            at += sequence(line[-1:])
-            step += 1
-            next_scores = solver.analyse([at])[0]
-            best = int(np.argmax(next_scores))
-            line.append(best)
-            score = int(next_scores[best])
-        lines.append((line, float(np.sign(scores[column])), 0))
-    return lines
-
-
-class GameRecorder:
-    """One game of a batch, recorded for the monitor: each position, what our agent's search
-    made of it (its search, if it moved, else the tree it kept from its last one), and the
-    solver's verdict on it."""
-
-    def __init__(self, game: int, evaluator):
-        self.game = game
-        self.search_record = jax.jit(evaluator.search_record)
-        self.states = []
-        # what our agent made of each position played from, None for nothing
-        self.trees = []
-
-    def take(self, batch):
-        return jax.device_get(jax.tree.map(lambda x: x[self.game], batch))
-
-    def start(self, states, our_id: int, opening: int) -> None:
-        """The game's first position, in `states`, where our agent is player `our_id`, and
-        the players start playing after `opening` moves played for them."""
-        self.our_id = our_id
-        self.opening = opening
-        self.states.append(self.take(states))
-
-    def moved(self, states, trees=None) -> None:
-        """The game's next position, in `states`, after a move from the last, which our
-        agent had `trees` of."""
-        tree = None if trees is None else self.search_record(self.take(trees))
-        self.trees.append(None if tree is None else jax.device_get(tree))
-        self.states.append(self.take(states))
-
-    def records(self, solver, position: str) -> list[LineRecord]:
-        """The solver's verdict on each position played from, `position` being the whole game's
-        moves."""
-        lines = [
-            perfect_lines(solver, position[:t]) for t in range(len(self.states) - 1)
-        ]
-        capacity = 1 + max(sum(len(line) for line, _, _ in ls) for ls in lines)
-        return [
-            line_record(
-                ls,
-                PERFECT_LEVEL - t,
-                num_actions=env.num_actions,
-                capacity=capacity,
-            )
-            for t, ls in enumerate(lines)
-        ]
-
-    def episode(self, solver, position: str) -> Arrays:
-        """The game, for the monitor, from the whole game's moves as `position`."""
-        records = self.records(solver, position)
-        # each one's value of each position, from its own side, as of its last look; a
-        # root's q is for the player to move
-        values = np.zeros((len(self.states), 2), dtype=np.float32)
-        for t, state in enumerate(self.states):
-            values[t] = values[t - 1] if t else 0
-            ours = int(state.current_player) == self.our_id
-            if t < len(self.trees) and self.trees[t] is not None:
-                q = float(self.trees[t].q[0])
-                values[t, 0] = q if ours else -q
-            if t < len(records):
-                q = float(records[t].q[0])
-                values[t, 1] = -q if ours else q
-        empty = jax.tree.map(
-            np.zeros_like, next(t for t in self.trees if t is not None)
-        )
-        # frame t + 1 holds what each made of position t
-        frames = GameFrame(
-            env_state=stack(self.states),
-            p1_value_estimate=jnp.asarray(values[:, 0]),
-            p2_value_estimate=jnp.asarray(values[:, 1]),
-            completed=jnp.array([bool(s.terminated) for s in self.states]),
-            outcomes=jnp.stack([s.rewards for s in self.states]),
-            p1_search=stack(
-                [empty] + [t if t is not None else empty for t in self.trees]
-            ),
-            p2_search=stack(
-                [
-                    line_record(
-                        None,
-                        num_actions=env.num_actions,
-                        capacity=records[0].parents.shape[0],
-                    )
-                ]
-                + records
-            ),
-        )
-        return pgx_two_player_episode()(
-            frames,
-            np.array([self.our_id, 1 - self.our_id]),
-            step_fn,
-            start=self.opening,
-        )
-
-
 def play_games(
     solver,
     level,
@@ -207,10 +71,9 @@ def play_games(
     evaluator,
     keys,
     rngs,
-    recorder=None,
 ) -> tuple[np.ndarray, list[str]]:
     """Plays one game per row of `openings` against the solver at `level`, with our agent moving
-    first in the games marked `we_first`, recording one of them with `recorder`. Each game has
+    first in the games marked `we_first`. Each game has
     its own key, of `keys`, and generator, of `rngs`, so that its moves don't depend on the other
     games.
 
@@ -224,8 +87,6 @@ def play_games(
     # pgx picks which player id moves first at random
     first_id = np.asarray(states.current_player)
     our_id = np.where(we_first, first_id, 1 - first_id)
-    if recorder is not None:
-        recorder.start(states, int(our_id[recorder.game]), openings.shape[1])
 
     positions = [""] * num_games
     # play the openings
@@ -234,8 +95,6 @@ def play_games(
         assert np.asarray(states.legal_action_mask)[np.arange(num_games), moves].all()
         trees, states = advance(trees, states, jnp.asarray(moves))
         positions = [p + sequence([m]) for p, m in zip(positions, moves)]
-        if recorder is not None:
-            recorder.moved(states)
 
     # the games step in turn: wherever it's the solver's move, the solver moves, and only once it
     # has moved in every game is our agent's move searched, in all of them at once
@@ -245,8 +104,6 @@ def play_games(
         to_move = np.asarray(states.current_player)
         theirs = (to_move != our_id) & ~done
         moves = np.zeros(num_games, dtype=np.int32)
-        # our agent's tree of each position moved from: the one it kept, or its search
-        trees_before = trees
         if theirs.any():
             movers = theirs
             games = np.flatnonzero(theirs)
@@ -268,7 +125,7 @@ def play_games(
                 jax.vmap(jax.random.fold_in)(keys, states._step_count), trees, states
             )
             moves[movers] = np.asarray(out.action)[movers]
-            trees = trees_before = select(movers, out.eval_state, trees)
+            trees = select(movers, out.eval_state, trees)
         assert mask[movers, moves[movers]].all(), "an illegal move"
         # step the games that moved; the others stay as they are
         new_trees, new_states = advance(trees, states, jnp.asarray(moves))
@@ -282,8 +139,6 @@ def play_games(
             assert (ended == (np.array(won) | full)).all(), (
                 "the solver and the environment disagree on how a game ended"
             )
-        if recorder is not None and movers[recorder.game]:
-            recorder.moved(states, trees_before)
 
     return np.asarray(states.rewards)[np.arange(num_games), our_id], positions
 
@@ -302,30 +157,25 @@ class LevelResult:
         level: the solver's level
         results: our result in each game: +1 win, 0 draw, -1 loss
         we_first: which games we moved first in
-        seconds: how long the games took (and recording the first, if it was)
-        episode: the first game, for the monitor, if it was recorded
+        seconds: how long the games took
     """
 
     level: int
     results: np.ndarray
     we_first: np.ndarray
     seconds: float
-    episode: Arrays | None = None
 
-    def metrics(self, name: str) -> dict[str, Any]:
-        """What the monitor logs of it, under `name` (`SolverMatch.name`): the score, its
-        standard error, the fractions of games won, drawn and lost, and the game."""
+    def metrics(self, name: str) -> dict[str, float]:
+        """The metrics it's logged as, under `name` (`SolverMatch.name`): the score, its
+        standard error, and the fractions of games won, drawn and lost."""
         mean, se = score(self.results)
-        metrics: dict[str, Any] = {
+        return {
             name: float(mean),
             f"{name}_se": float(se),
             f"{name}_win": float((self.results > 0).mean()),
             f"{name}_draw": float((self.results == 0).mean()),
             f"{name}_loss": float((self.results < 0).mean()),
         }
-        if self.episode is not None:
-            metrics[f"{name}_game"] = self.episode
-        return metrics
 
     def record(self, **extra: Any) -> dict[str, Any]:
         """The result as a line of a results file: `extra` (e.g. which checkpoint played),
@@ -439,9 +289,9 @@ class SolverMatch:
         """What a level's result is logged as: `solver_level42_sims256` and so on."""
         return f"{self.solver.name}_level{level}_sims{self.sims}"
 
-    def play(self, params: Any, level: int, record: bool = False) -> LevelResult:
+    def play(self, params: Any, level: int) -> LevelResult:
         """Plays the games at `level`, our agent's network with `params` (as
-        `make_nn_eval_fn` takes them); with `record`, records the first for the monitor."""
+        `make_nn_eval_fn` takes them)."""
         start = time.perf_counter()
         we_first = np.arange(self.num_games) % 2 == 0
         keys = jax.random.split(
@@ -454,8 +304,7 @@ class SolverMatch:
         def search(k, trees, states):
             return self.search(k, trees, states, params)
 
-        recorder = GameRecorder(0, self.evaluator) if record else None
-        results, positions = play_games(
+        results, _ = play_games(
             self.solver,
             level,
             self.openings[level],
@@ -465,15 +314,8 @@ class SolverMatch:
             self.evaluator,
             keys,
             rngs,
-            recorder=recorder,
         )
-        episode = None
-        if recorder is not None:
-            episode = recorder.episode(self.solver, positions[recorder.game])
-            episode.attrs = {"opponent": f"{self.solver.name} level {level}"}
-        return LevelResult(
-            level, results, we_first, time.perf_counter() - start, episode
-        )
+        return LevelResult(level, results, we_first, time.perf_counter() - start)
 
     def describe(self) -> dict[str, Any]:
         """The match's settings, for a run's configuration."""
@@ -484,15 +326,6 @@ class SolverMatch:
             "openings": self.num_openings,
             "seed": self.seed,
         }
-
-
-def describe_scores(monitor: Monitor, names: list[str]) -> None:
-    """Tells `monitor` that the metrics `names`, scores against the solver, are better
-    higher and headline numbers. declared.json describes them, but can't say which way is
-    better: its patterns for them also match the standard errors and fractions of draws
-    logged beside them, which would take it up."""
-    for name in names:
-        monitor.describe(name, better="higher", headline=True)
 
 
 def main():
@@ -546,31 +379,10 @@ def main():
         default=None,
         help="also append each level's result to this file, as a line of JSON",
     )
-    parser.add_argument(
-        "--monitor",
-        nargs="?",
-        const=DEFAULT_URL,
-        default=None,
-        metavar="URL",
-        help="also log each level's result, and a game at it, to the checkpoint's training "
-        f"run on a seaglass server (default {DEFAULT_URL}), at the checkpoint's epoch",
-    )
-    parser.add_argument(
-        "--run",
-        default=None,
-        help="with --monitor, the training run's id on the server",
-    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-    epoch = None
-    if args.monitor:
-        if not args.run:
-            parser.error("--monitor needs --run, the id in train.py's seaglass link")
-        if not Path(args.checkpoint).stem.isdigit():
-            parser.error(
-                f"{args.checkpoint} isn't named after its epoch (as train.py's N.eqx)"
-            )
-        epoch = int(Path(args.checkpoint).stem)
+    stem = Path(args.checkpoint).stem
+    epoch = int(stem) if stem.isdigit() else 0
 
     network, params = load_checkpoint(args.checkpoint, args.net, args.dtype)
     try:
@@ -586,18 +398,15 @@ def main():
         seed=args.seed,
         openings_path=args.openings_path,
     )
-    monitor = None
-    if args.monitor:
-        monitor = Monitor(args.monitor, project="connect_four")
-        monitor.run_id = args.run
-        describe_scores(monitor, [match.name(level) for level in args.levels])
+    armlog.config({"args": vars(args), "match": match.describe()})
     print(
         f"{args.checkpoint}: {args.sims} MCTS iterations a move in {args.dtype}, against the "
         f"solver at levels {args.levels}; {args.openings} openings x both colors per level",
         flush=True,
     )
     for level in args.levels:
-        result = match.play(params, level, record=monitor is not None)
+        armlog.status(f"level {level} of {args.levels}")
+        result = match.play(params, level)
         if args.results is not None:
             with open(args.results, "a") as f:
                 record = result.record(
@@ -607,11 +416,8 @@ def main():
                     dtype=args.dtype,
                 )
                 f.write(json.dumps(record) + "\n")
-        if monitor is not None and epoch is not None:
-            monitor.log(epoch, result.metrics(match.name(level)))
+        armlog.log(epoch, **result.metrics(match.name(level)))
         print(f"  solver {result.summary()}", flush=True)
-    if monitor is not None:
-        monitor.flush()
     solver.close()
 
 

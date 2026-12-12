@@ -6,9 +6,8 @@ compile nothing. A few compile the real thing on the smallest configuration that
 test: self-play's cycles, and (on one shared trainer, see `real`) a whole run, its exact
 resumption, and the donation of the replay buffer."""
 
-import fnmatch
+import contextlib
 import gc
-import itertools
 import json
 import os
 import re
@@ -17,6 +16,7 @@ import zipfile
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import equinox as eqx
 import jax
@@ -25,7 +25,6 @@ import numpy as np
 import optax
 import pytest
 from conftest import collect_cycle
-from seaglass import Monitor
 from test_mcts import outer_loop_bodies
 
 import core.training.train as train_module
@@ -35,7 +34,7 @@ from core.evaluators.evaluator import EvalOutput, Evaluator
 from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import BaseExperience, EpisodeReplayBuffer
-from core.monitoring import DECLARED, armlog
+from core.monitoring import armlog
 from core.networks.azresnet import batch_norm
 from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.training.endgame_solve import EndgameSolve, Solved
@@ -286,54 +285,47 @@ def save_a_state(trainer, **changes):
     return snapshot(output), trainer.save_state(output)
 
 
-class FakeMonitor(Monitor):
-    """Records what the training loop tells its monitor, in host arrays. Starting a run names it
-    (a new name each time) unless it has one already."""
+class FakeRun:
+    """Records what the training loop writes to armada's run files (`armlog`): each config, each
+    row of metrics, as (step, metrics), and each status."""
 
-    names = itertools.count()
-
-    def __init__(self, run_id: str | None = None):  # pylint: disable=super-init-not-called
-        self.run_id = run_id
-        self.started, self.totals, self.logged = [], [], []
-        self.activities, self.finished = [], []
-
-    def start(self, config=None, total=None):
-        if self.run_id is None:
-            self.run_id = f"run-{next(self.names)}"
-        self.started.append(config)
-        self.totals.append(total)
-        return self
-
-    def log(self, step, data):
-        self.logged.append(
-            (
-                step,
-                {
-                    k: np.array(v) if isinstance(v, jax.Array) else v
-                    for k, v in data.items()
-                },
-            )
-        )
-
-    def activity(self, text):
-        self.activities.append(text)
-
-    def finish(self, status="finished"):
-        self.finished.append(status)
+    def __init__(self):
+        self.configs, self.rows, self.statuses = [], [], []
 
     def by_epoch(self):
-        """Everything logged, merged by epoch."""
+        """Every row, merged by epoch."""
         logged = {}
-        for epoch, data in self.logged:
-            logged.setdefault(epoch, {}).update(data)
+        for epoch, metrics in self.rows:
+            logged.setdefault(epoch, {}).update(metrics)
         return logged
 
 
-def logged(monitor, name):
+@contextlib.contextmanager
+def recording():
+    """A `FakeRun` recording armlog's calls while in the block."""
+    run = FakeRun()
+    with (
+        mock.patch.object(armlog, "config", run.configs.append),
+        mock.patch.object(armlog, "status", run.statuses.append),
+        mock.patch.object(
+            armlog, "log", lambda step, **metrics: run.rows.append((step, metrics))
+        ),
+    ):
+        yield run
+
+
+@pytest.fixture
+def arm_run():
+    """A `FakeRun` recording what the test's training loops write to armada's run files."""
+    with recording() as run:
+        yield run
+
+
+def logged(run, name):
     """The values `name` was logged with, by epoch."""
     return {
         epoch: float(metrics[name])
-        for epoch, metrics in monitor.by_epoch().items()
+        for epoch, metrics in run.by_epoch().items()
         if name in metrics
     }
 
@@ -504,8 +496,9 @@ def test_config_records_the_loss_validators_and_injected_hyperparameters(env, tm
 # the training loop, with fake self-play and training
 
 
-def test_each_epoch_averages_plays_trains_validates_and_saves(env, tmp_path, fake_loop):
-    monitor = FakeMonitor()
+def test_each_epoch_averages_plays_trains_validates_and_saves(
+    env, tmp_path, fake_loop, arm_run
+):
     validator = FakeValidator()
     trainer = make_trainer(
         env,
@@ -513,7 +506,6 @@ def test_each_epoch_averages_plays_trains_validates_and_saves(env, tmp_path, fak
         validators=[validator],
         validate_every=2,
         save_weights_every=2,
-        monitor=monitor,
     )
     calls = fake_loop(trainer)
 
@@ -522,7 +514,7 @@ def test_each_epoch_averages_plays_trains_validates_and_saves(env, tmp_path, fak
     assert [c.kind for c in calls] == ["collect", "train"] * 3
     assert [c.num_cycles for c in of_kind(calls, "collect")] == [STEPS] * 3
     assert [c.num_steps for c in of_kind(calls, "train")] == [1] * 3
-    assert monitor.activities == [
+    assert arm_run.statuses == [
         "epoch 0/3: self-play",
         "epoch 0/3: training",
         "epoch 0/3: validation",
@@ -533,13 +525,13 @@ def test_each_epoch_averages_plays_trains_validates_and_saves(env, tmp_path, fak
         "epoch 2/3: training",
         "epoch 2/3: validation",
         "epoch 2/3: saving weights",
+        "finished: 3 epochs",
     ]
     # validated every other epoch, logged under the average's name
-    assert logged(monitor, "top1") == {0: 1.0, 2: 1.0}
+    assert logged(arm_run, "top1") == {0: 1.0, 2: 1.0}
     assert len(validator.calls) == 2
     assert checkpoint_epochs(trainer.weights_dir) == [0, 2]
     assert trainer.weights_dir == os.path.join(str(tmp_path), "avg1")
-    assert monitor.finished == ["finished"]
 
 
 @pytest.mark.parametrize(
@@ -611,54 +603,6 @@ def test_an_epoch_that_doesnt_train_leaves_the_average_as_it_is(
     assert ("epoch 0: the replay buffer can't sample a batch yet" in said) == (
         why == "no batch"
     )
-
-
-def test_train_loop_reports_to_the_monitor(env, tmp_path, fake_loop):
-    monitor = FakeMonitor()
-    trainer = make_trainer(
-        env,
-        tmp_path,
-        validators=[FakeValidator()],
-        monitor=monitor,
-        extra_config={"note": "hello"},
-    )
-    fake_loop(trainer)
-
-    trainer.train_loop(seed=3, num_epochs=2)
-
-    (config,) = monitor.started
-    assert config["run"] == {"seed": 3, "num_epochs": 2}
-    # it ends at epoch 1
-    assert monitor.totals == [1]
-    assert config["batch_size"] == 2 and config["note"] == "hello"
-    assert "parent" not in config
-    for epoch in range(2):
-        metrics = monitor.by_epoch()[epoch]
-        assert metrics["loss"] == 0 and metrics["top1"] == 1
-        assert metrics["fake_episodes"] == 2
-    assert monitor.finished == ["finished"]
-
-
-@pytest.mark.parametrize(
-    "error, status",
-    [(RuntimeError("boom"), "crashed"), (KeyboardInterrupt(), "stopped")],
-)
-def test_an_interrupted_train_loop_tells_the_monitor(
-    env, tmp_path, fake_loop, monkeypatch, error, status
-):
-    monitor = FakeMonitor()
-    trainer = make_trainer(env, tmp_path, monitor=monitor)
-    fake_loop(trainer)
-
-    def interrupt(*args, **kwargs):
-        raise error
-
-    monkeypatch.setattr(trainer, "train_epoch", interrupt)
-
-    with pytest.raises(type(error)):
-        trainer.train_loop(seed=0, num_epochs=1)
-
-    assert monitor.finished == [status]
 
 
 def test_a_continued_run_gets_the_keys_it_would_have_without_stopping(
@@ -816,6 +760,7 @@ def test_under_armada_the_loop_writes_the_runs_files(
     config = json.loads((run_dir / "config.json").read_text())
     assert config["run"] == {"seed": 3, "num_epochs": 2}
     assert config["batch_size"] == 2 and config["note"] == "hello"
+    assert "parent" not in config
     rows = [
         json.loads(line)
         for line in (run_dir / "metrics.jsonl").read_text().splitlines()
@@ -837,19 +782,18 @@ def test_under_armada_the_loop_writes_the_runs_files(
     assert (run_dir / "status").read_text() == "finished: 2 epochs"
 
 
-def test_epoch_seconds_are_logged_each_epoch(env, tmp_path, fake_loop):
-    monitor = FakeMonitor()
-    trainer = make_trainer(env, tmp_path, monitor=monitor)
+def test_epoch_seconds_are_logged_each_epoch(env, tmp_path, fake_loop, arm_run):
+    trainer = make_trainer(env, tmp_path)
     fake_loop(trainer)
 
     trainer.train_loop(seed=0, num_epochs=2)
 
-    seconds = logged(monitor, "epoch_seconds")
+    seconds = logged(arm_run, "epoch_seconds")
     assert set(seconds) == {0, 1} and all(s > 0 for s in seconds.values())
 
 
 def test_resume_loads_the_newest_state_and_drops_the_weights_after_it(env, tmp_path):
-    trainer = make_trainer(env, tmp_path, monitor=FakeMonitor(run_id="the-run"))
+    trainer = make_trainer(env, tmp_path)
     trainer.parent = {"path": "elsewhere"}
     for epoch in range(4):
         weights = (trainer.init_train_state().params, trainer.nn_state)
@@ -857,7 +801,7 @@ def test_resume_loads_the_newest_state_and_drops_the_weights_after_it(env, tmp_p
         trainer.save_weights(weights, epoch, trainer.raw_dir)
     saved, _ = save_a_state(trainer)
     # as in a new process
-    resumed = make_trainer(env, tmp_path, monitor=FakeMonitor())
+    resumed = make_trainer(env, tmp_path)
 
     state = resumed.resume()
 
@@ -866,8 +810,7 @@ def test_resume_loads_the_newest_state_and_drops_the_weights_after_it(env, tmp_p
     # the continued run saves its weights from the state on again
     assert checkpoint_epochs(resumed.weights_dir) == [0, 1]
     assert checkpoint_epochs(resumed.raw_dir) == [0, 1]
-    # it goes on logging to the run's monitor run, and records the same parent
-    assert resumed.monitor is not None and resumed.monitor.run_id == "the-run"
+    # it records the same parent
     assert resumed.parent == {"path": "elsewhere"}
 
 
@@ -1118,10 +1061,9 @@ def test_a_fork_without_the_replay_buffer(env, tmp_path):
     assert not np.asarray(start.collection_state.buffer_state.populated).any()
 
 
-def test_a_fork_records_its_parent(env, tmp_path, fake_loop):
+def test_a_fork_records_its_parent(env, tmp_path, fake_loop, arm_run):
     saved, path = save_a_state(make_trainer(env, tmp_path / "trunk"))
-    monitor = FakeMonitor()
-    fork = make_trainer(env, tmp_path / "fork", monitor=monitor, save_state_at=[1])
+    fork = make_trainer(env, tmp_path / "fork", save_state_at=[1])
     calls = fake_loop(fork)
 
     # a directory: its newest state
@@ -1131,10 +1073,9 @@ def test_a_fork_records_its_parent(env, tmp_path, fake_loop):
         "path": os.path.abspath(path),
         "epoch": 2,
         "replay_buffer": True,
-        "monitor_run": None,
         "parent": None,
     }
-    assert monitor.started[0]["parent"] == parent
+    assert arm_run.configs[0]["parent"] == parent
     # it trains on the saved replay buffer, with the games that were in progress
     np.testing.assert_array_equal(
         of_kind(calls, "train")[0].buffer_state.populated,
@@ -1142,17 +1083,16 @@ def test_a_fork_records_its_parent(env, tmp_path, fake_loop):
     )
     # its own saved states record it, for forks of the fork
     meta = read_state_meta(state_path(fork.ckpt_dir, 1))
-    assert (meta["parent"], meta["monitor_run"]) == (parent, monitor.run_id)
-    # a resumed fork goes on logging to its monitor run, and records the same parent
-    resumed = make_trainer(env, tmp_path / "fork", monitor=FakeMonitor())
+    assert meta["parent"] == parent
+    # a resumed fork records the same parent
+    resumed = make_trainer(env, tmp_path / "fork")
     fake_loop(resumed)
     resumed.train_loop(seed=1, num_epochs=2, initial_state=resumed.resume())
-    assert resumed.monitor is not None and resumed.monitor.run_id == monitor.run_id
     assert resumed.parent == parent
 
 
 def test_a_branch_with_the_runs_own_settings_carries_on_exactly(
-    env, tmp_path, fake_loop
+    env, tmp_path, fake_loop, arm_run
 ):
     straight = make_trainer(env, tmp_path / "straight", average_epochs=2)
     straight_calls = fake_loop(straight)
@@ -1166,12 +1106,10 @@ def test_a_branch_with_the_runs_own_settings_carries_on_exactly(
     )
     fake_loop(trunk)
     trunk.train_loop(seed=0, num_epochs=2)
-    monitor = FakeMonitor()
     branch = make_trainer(
         env,
         tmp_path / "branch",
         average_epochs=2,
-        monitor=monitor,
         save_weights_every=1,
     )
     calls = fake_loop(branch)
@@ -1188,14 +1126,13 @@ def test_a_branch_with_the_runs_own_settings_carries_on_exactly(
     for call, straight_call in zip(calls, straight_calls[-4:], strict=True):
         assert call.kind == straight_call.kind
         np.testing.assert_array_equal(call.key, straight_call.key)
-    # in its own directory and monitor run, which records where it branched from
+    # in its own directory, its config recording where it branched from
     assert checkpoint_epochs(branch.weights_dir) == [2, 3]
     assert checkpoint_epochs(trunk.weights_dir) == [0, 1]
-    assert monitor.started[0]["parent"] == {
+    assert arm_run.configs[-1]["parent"] == {
         "path": os.path.abspath(state_path(str(tmp_path / "trunk"), 2)),
         "epoch": 2,
         "branch": True,
-        "monitor_run": None,
         "parent": None,
     }
 
@@ -2209,11 +2146,10 @@ def assert_solved(solved, expected):
 
 
 def test_games_waiting_for_solves_are_solved_during_self_play_and_labelled_after(
-    env, tmp_path, fake_loop, monkeypatch
+    env, tmp_path, fake_loop, monkeypatch, arm_run
 ):
-    monitor = FakeMonitor()
     # a batch of the 2 positions each self-play leaves to train on
-    trainer = solving_trainer(env, tmp_path, monitor=monitor, train_batch_size=2)
+    trainer = solving_trainer(env, tmp_path, train_batch_size=2)
     calls = fake_loop(trainer, can_train=None)
     fake_collect = trainer.collect_cycles
     solved = []
@@ -2254,8 +2190,8 @@ def test_games_waiting_for_solves_are_solved_during_self_play_and_labelled_after
     assert [c.kind for c in calls] == ["collect", "label", "train"] * 2
     for c in of_kind(calls, "label"):
         np.testing.assert_array_equal(c.counts, [1, 0])
-    assert logged(monitor, "solve_positions") == {0: 1.0, 1: 1.0}
-    assert logged(monitor, "solve_draw") == {0: 0.0, 1: 0.0}
+    assert logged(arm_run, "solve_positions") == {0: 1.0, 1: 1.0}
+    assert logged(arm_run, "solve_draw") == {0: 0.0, 1: 0.0}
 
 
 def labelling_fakes(trainer, monkeypatch, written_by_label, first_written=0):
@@ -2318,11 +2254,9 @@ def test_without_a_batch_to_train_on_the_games_just_stopped_are_solved_at_once(
     train_batch_size,
     first_written,
     written_by_label,
+    arm_run,
 ):
-    monitor = FakeMonitor()
-    trainer = solving_trainer(
-        env, tmp_path, monitor=monitor, train_batch_size=train_batch_size
-    )
+    trainer = solving_trainer(env, tmp_path, train_batch_size=train_batch_size)
     calls = fake_loop(trainer, can_train=None)
     solved = labelling_fakes(trainer, monkeypatch, written_by_label, first_written)
 
@@ -2331,7 +2265,7 @@ def test_without_a_batch_to_train_on_the_games_just_stopped_are_solved_at_once(
     # epoch 0: none waiting during its self-play, then the games it stopped, at once; epoch 1:
     # none left over, then its own, for epoch 2
     assert_solved(solved, [[0, 0], [1, 1], [1, 1], [2, 2]])
-    assert logged(monitor, "solve_positions") == {0: 2.0, 1: 0.0}
+    assert logged(arm_run, "solve_positions") == {0: 2.0, 1: 0.0}
     # both epochs train, once the games are labelled
     assert [c.kind for c in calls] == ["collect", "train"] * 2
 
@@ -2714,9 +2648,8 @@ def test_a_buffer_smaller_than_the_sample_is_scored_whole(env, tmp_path, capacit
         assert metrics[f"memorized_{short}_se"] == pytest.approx(expected, rel=1e-4)
 
 
-def test_the_average_is_scored_on_held_out_games(env, tmp_path, monkeypatch):
-    monitor = FakeMonitor()
-    trainer = held_out_trainer(env, tmp_path, average_epochs=2, monitor=monitor)
+def test_the_average_is_scored_on_held_out_games(env, tmp_path, monkeypatch, arm_run):
+    trainer = held_out_trainer(env, tmp_path, average_epochs=2)
     played, scored = [], []
     collect_cycles, holdout_metrics = trainer.collect_cycles, trainer.holdout_metrics
 
@@ -2753,16 +2686,16 @@ def test_the_average_is_scored_on_held_out_games(env, tmp_path, monkeypatch):
     assert leaves_equal(scored[1][0], trained[0])
     assert not leaves_equal(scored[2][0], scored[1][0])
     for name, short in (("policy_kl", "policy"), ("value_loss", "value")):
-        held = logged(monitor, f"heldout_{name}")
-        seen = logged(monitor, f"seen_{name}")
-        memorized = logged(monitor, f"memorized_{short}")
+        held = logged(arm_run, f"heldout_{name}")
+        seen = logged(arm_run, f"seen_{name}")
+        memorized = logged(arm_run, f"memorized_{short}")
         assert held and set(held) == set(seen) == set(memorized)
         for epoch in held:
             assert memorized[epoch] == pytest.approx(
                 held[epoch] - seen[epoch], abs=1e-6
             )
     # epoch 0's 3 trained-on positions are fewer than a batch: it trains from epoch 1
-    assert set(logged(monitor, "loss")) == {1, 2}
+    assert set(logged(arm_run, "loss")) == {1, 2}
 
 
 # the real thing: one trainer with every piece real, on the smallest configuration, compiled once
@@ -2786,8 +2719,7 @@ class SumValidator:
 @pytest.fixture(scope="module")
 def real(env, tmp_path_factory):
     """A Trainer with AlphaZero self-play, a network with BatchNorm, gradient accumulation, a
-    data transform, a 2-epoch weight average with its own statistics, a validator, and a (fake)
-    monitor. It saves its weights every epoch, and its state after 2 epochs."""
+    data transform, a 2-epoch weight average with its own statistics and a validator. It saves its weights every epoch, and its state after 2 epochs."""
     network = eqx.nn.make_with_state(NormMLP)(
         2, env.num_actions, key=jax.random.PRNGKey(0)
     )
@@ -2797,7 +2729,6 @@ def real(env, tmp_path_factory):
         tmp_path_factory.mktemp("real"),
         network=network,
         evaluator=tiny_mcts(env, num_iterations=2, eval_fn=eval_fn),
-        monitor=FakeMonitor(),
         memory_buffer=EpisodeReplayBuffer(capacity=REAL_CAPACITY),
         data_transform_fns=[swap_actions],
         grad_accum_steps=2,
@@ -2813,11 +2744,11 @@ def real(env, tmp_path_factory):
 def real_run(real):
     """A 4-epoch run of the real trainer: a host copy of its output, what it logged by epoch, its
     weights and saved states, and the path of the state it saved after epoch 2."""
-    real.monitor = FakeMonitor()
-    output = snapshot(real.train_loop(seed=0, num_epochs=4))
+    with recording() as run:
+        output = snapshot(real.train_loop(seed=0, num_epochs=4))
     return SimpleNamespace(
         output=output,
-        logged=real.monitor.by_epoch(),
+        logged=run.by_epoch(),
         weights=checkpoint_epochs(real.weights_dir),
         states=state_epochs(real.ckpt_dir),
         path=state_path(real.ckpt_dir, 2),
@@ -2855,24 +2786,9 @@ def test_a_real_run_trains_and_reports_its_metrics(real_run):
     assert real_run.weights == [0, 1, 2, 3] and real_run.states == [2]
 
 
-def test_runs_describe_every_metric_a_real_run_logs(real_run):
-    logged = {name for metrics in real_run.logged.values() for name in metrics}
-    undescribed = {
-        name
-        for name in logged
-        if not any(
-            fnmatch.fnmatchcase(name, p) and "description" in d
-            for p, d in DECLARED.items()
-        )
-    }
-    assert not undescribed
-
-
 def test_a_run_resumed_from_its_saved_state_is_bit_identical(
-    real, real_run, tmp_path, monkeypatch
+    real, real_run, tmp_path, monkeypatch, arm_run
 ):
-    monitor = FakeMonitor()
-    monkeypatch.setattr(real, "monitor", monitor)
     monkeypatch.setattr(real, "ckpt_dir", str(tmp_path))
     played, collect_cycles = [], real.collect_cycles
 
@@ -2896,7 +2812,7 @@ def test_a_run_resumed_from_its_saved_state_is_bit_identical(
     assert not leaves_equal(played[0][1], real.nn_state)
     # train state, weight average, replay buffer, games, search trees, rng
     assert jax.tree.all(jax.tree.map(np.array_equal, snapshot(output), real_run.output))
-    logged = monitor.by_epoch()
+    logged = arm_run.by_epoch()
     assert logged.keys() == {2, 3}
     for epoch in (2, 3):
         assert logged[epoch].keys() == real_run.logged[epoch].keys()
@@ -2938,24 +2854,21 @@ def held_out_real(env, ckpt_dir, **kwargs):
 
 @pytest.mark.parametrize("how", ["resume", "branch"])
 def test_the_memorization_probe_carries_on_across_a_saved_state(env, tmp_path, how):
-    straight_monitor, monitor = FakeMonitor(), FakeMonitor()
-    held_out_real(env, tmp_path / "straight", monitor=straight_monitor).train_loop(
-        seed=0, num_epochs=4
-    )
-    expected = straight_monitor.by_epoch()
+    with recording() as straight:
+        held_out_real(env, tmp_path / "straight").train_loop(seed=0, num_epochs=4)
+    expected = straight.by_epoch()
     trunk = held_out_real(env, tmp_path / "trunk", save_state_at=[2])
     trunk.train_loop(seed=0, num_epochs=2)
     path = state_path(str(tmp_path / "trunk"), 2)
-    after = held_out_real(
-        env, tmp_path / ("trunk" if how == "resume" else "after"), monitor=monitor
-    )
+    after = held_out_real(env, tmp_path / ("trunk" if how == "resume" else "after"))
 
     start = after.resume(path) if how == "resume" else after.branch(path)
-    after.train_loop(seed=0, num_epochs=4, initial_state=start)
+    with recording() as run:
+        after.train_loop(seed=0, num_epochs=4, initial_state=start)
 
     # the held-out games before the save are still there, so the probe reads as if the run
     # hadn't stopped
-    logged = monitor.by_epoch()
+    logged = run.by_epoch()
     for epoch in (2, 3):
         assert "memorized_value" in expected[epoch]
         for name in ("heldout_stored", "memorized_value", "memorized_policy"):
@@ -3147,11 +3060,10 @@ def test_data_metrics_are_off_by_default_and_empty_when_nothing_was_stored(
 
 
 def test_data_metrics_are_logged_with_the_weights_self_play_played_with(
-    env, tmp_path, monkeypatch
+    env, tmp_path, monkeypatch, arm_run
 ):
-    monitor = FakeMonitor()
     trainer = make_trainer(
-        env, tmp_path, average_epochs=2, data_positions=4, data_pairs=2, monitor=monitor
+        env, tmp_path, average_epochs=2, data_positions=4, data_pairs=2
     )
     played, scored = [], []
     collect_cycles, data_metrics = trainer.collect_cycles, trainer.data_metrics
@@ -3172,16 +3084,15 @@ def test_data_metrics_are_logged_with_the_weights_self_play_played_with(
     assert len(scored) == len(played) == 2
     for p, s in zip(played, scored, strict=True):
         jax.tree.map(np.testing.assert_array_equal, p, s)
-    assert set(logged(monitor, "data_target_entropy")) == {0, 1}
-    assert set(logged(monitor, "data_stored")) == {0, 1}
+    assert set(logged(arm_run, "data_target_entropy")) == {0, 1}
+    assert set(logged(arm_run, "data_stored")) == {0, 1}
 
 
-def test_a_validator_with_its_own_interval_runs_on_it(env, tmp_path, fake_loop):
-    monitor = FakeMonitor()
+def test_a_validator_with_its_own_interval_runs_on_it(
+    env, tmp_path, fake_loop, arm_run
+):
     every_epoch, every_third = FakeValidator(), FakeValidator("costly", every=3)
-    trainer = make_trainer(
-        env, tmp_path, validators=[every_epoch, every_third], monitor=monitor
-    )
+    trainer = make_trainer(env, tmp_path, validators=[every_epoch, every_third])
     fake_loop(trainer)
 
     trainer.train_loop(seed=0, num_epochs=4)
@@ -3212,8 +3123,9 @@ class ParamSumValidator:
         return {"name": self.name}
 
 
-def test_average_probe_logs_raw_avg_and_long_avg_gaps(env, tmp_path, fake_loop):
-    monitor = FakeMonitor()
+def test_average_probe_logs_raw_avg_and_long_avg_gaps(
+    env, tmp_path, fake_loop, arm_run
+):
     validator = ParamSumValidator("engine")
     trainer = make_trainer(
         env,
@@ -3224,49 +3136,48 @@ def test_average_probe_logs_raw_avg_and_long_avg_gaps(env, tmp_path, fake_loop):
         validators=[validator],
         average_probe_validator=validator,
         average_probe_every=2,
-        monitor=monitor,
     )
     calls = fake_loop(trainer)
 
     trainer.train_loop(seed=0, num_epochs=5)
 
     # probe runs on epochs 0, 2, 4 (reusing avg validation call rather than re-running it)
-    assert set(logged(monitor, "raw_engine_value_mse")) == {0, 2, 4}
-    assert set(logged(monitor, "raw_gain_over_avg_value_mse")) == {0, 2, 4}
+    assert set(logged(arm_run, "raw_engine_value_mse")) == {0, 2, 4}
+    assert set(logged(arm_run, "raw_gain_over_avg_value_mse")) == {0, 2, 4}
     # the long average only from epoch 4: the first 4 epochs' shares (1, 1/2, 1/3, 1/4) are
     # the same in both averages, so until then its weights are the average's
-    assert set(logged(monitor, "long_avg_engine_value_mse")) == {4}
-    assert set(logged(monitor, "long_gain_over_avg_value_mse")) == {4}
-    assert set(logged(monitor, "long_average_epochs")) == {4}
+    assert set(logged(arm_run, "long_avg_engine_value_mse")) == {4}
+    assert set(logged(arm_run, "long_gain_over_avg_value_mse")) == {4}
+    assert set(logged(arm_run, "long_average_epochs")) == {4}
     # grouped suffixes are excluded from the probe
-    assert logged(monitor, "raw_engine_value_mse_opening") == {}
+    assert logged(arm_run, "raw_engine_value_mse_opening") == {}
     # 5 regular avg calls + 3 probe epochs of raw + 1 of long = 9 total
     assert validator.calls == 9
 
     # raw is the weights the epoch trained, as the averages took them in
     trains = of_kind(calls, "train")
     for epoch in (0, 2, 4):
-        assert float(logged(monitor, "raw_engine_value_mse")[epoch]) == pytest.approx(
+        assert float(logged(arm_run, "raw_engine_value_mse")[epoch]) == pytest.approx(
             float(jnp.sum(jax.tree.leaves(trains[epoch].result.params)[0]))
         )
     # epoch 0's training is the first in the average, share 1: raw == avg
-    assert float(logged(monitor, "raw_gain_over_avg_value_mse")[0]) == pytest.approx(
+    assert float(logged(arm_run, "raw_gain_over_avg_value_mse")[0]) == pytest.approx(
         0.0
     )
 
     # at epoch 4, fake_loop adds +1 to every param each epoch, so raw > avg > long_avg
     # (and the gains match the logged values' differences, signed so that lower value_mse,
     # the better, is a positive gain)
-    avg4 = float(logged(monitor, "engine_value_mse")[4])
-    raw4 = float(logged(monitor, "raw_engine_value_mse")[4])
-    long4 = float(logged(monitor, "long_avg_engine_value_mse")[4])
-    assert float(logged(monitor, "raw_gain_over_avg_value_mse")[4]) == pytest.approx(
+    avg4 = float(logged(arm_run, "engine_value_mse")[4])
+    raw4 = float(logged(arm_run, "raw_engine_value_mse")[4])
+    long4 = float(logged(arm_run, "long_avg_engine_value_mse")[4])
+    assert float(logged(arm_run, "raw_gain_over_avg_value_mse")[4]) == pytest.approx(
         avg4 - raw4, abs=1e-4
     )
-    assert float(logged(monitor, "long_gain_over_avg_value_mse")[4]) == pytest.approx(
+    assert float(logged(arm_run, "long_gain_over_avg_value_mse")[4]) == pytest.approx(
         avg4 - long4, abs=1e-4
     )
-    assert float(logged(monitor, "long_average_epochs")[4]) == pytest.approx(16.0)
+    assert float(logged(arm_run, "long_average_epochs")[4]) == pytest.approx(16.0)
 
 
 def test_average_probe_does_not_alter_training_or_rng(env, tmp_path):

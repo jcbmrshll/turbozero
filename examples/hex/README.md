@@ -43,14 +43,11 @@ included, and they stay each other's images to the end.
 ## Training
 
 ```
-uv run --extra cuda examples/hex/train.py --size 11 --monitor --ckpt-dir runs/hex11 \
-    --notes "the baseline"
-uv run --extra cuda examples/hex/train.py --size 7 --monitor --ckpt-dir runs/hex7 \
-    --notes "the baseline"
+uv run --extra cuda examples/hex/train.py --size 11 --ckpt-dir runs/hex11
+uv run --extra cuda examples/hex/train.py --size 7 --ckpt-dir runs/hex7
 ```
 
-A fresh worktree's jax is CPU-only: run `./install.sh` first. `--name` names the run on the server,
-and `--notes` says what it's testing and why, at the top of its page.
+A fresh worktree's jax is CPU-only: run `./install.sh` first.
 
 Each size's defaults (`game.SIZES`) keep Othello's protocol: 1024 games at once, 64 MCTS iterations
 a move, an epoch of 128 moves in each game and 128 training steps of 4096 samples, so 4 passes per
@@ -106,10 +103,8 @@ At level L MoHex searches L playouts a move, on one thread, however long they ta
 machine doesn't weaken it. Each process takes about 500 MB, so `vs_engine.py` runs as many as fit
 in a quarter of the available memory, on the cores it may use (`taskset`). Our agent searches at
 temperature 0, without root noise. Each result is checked against MoHex's own board.
-`--monitor --run ID` logs a checkpoint's results to its training run.
-
-Logged to a run, each level's score is `mohex_level1000_sims256` with `_se`, `_win` and `_loss`,
-and a game to step through as `mohex_level1000_sims256_game`.
+Under armada each level's score is a row of the run's metrics, at the checkpoint's epoch, as
+`mohex_level1000_sims256` with `_se`, `_win` and `_loss`.
 
 ### Against MoHex's scores of fixed positions
 

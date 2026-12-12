@@ -21,11 +21,10 @@ the solver is a far better yardstick.
 
 ```
 examples/connect_four/setup_solver.sh     # once
-uv run examples/connect_four/train.py --monitor --ckpt-dir runs/connect_four --notes "the baseline"
+uv run examples/connect_four/train.py --ckpt-dir runs/connect_four
 ```
 
-`--name` names the run on the server, and `--notes` says what it's testing and why, at the
-top of its page. On a GPU, install with `./install.sh`, and use `uv run --extra cuda` in place of
+On a GPU, install with `./install.sh`, and use `uv run --extra cuda` in place of
 `uv run`.
 
 Self-play runs in 1024 games at once, searching 64 MCTS iterations a move, for 32 moves in each an
@@ -42,8 +41,7 @@ A run is tracked by the solver-labelled set: every `--validate-every` epochs (1 
 [below](#against-the-solvers-scores-of-fixed-positions)). Games against the solver measure the
 saved weights' strength afterwards (see [Evaluating a checkpoint](#evaluating-a-checkpoint)).
 
-With `--monitor` the run's page shows the metrics. It also plots `episode_draw`, the fraction of
-self-play games drawn, which `game.py`'s `episode_metrics` reports through the Trainer's
+Each epoch's metrics include `episode_draw`, the fraction of self-play games drawn, which `game.py`'s `episode_metrics` reports through the Trainer's
 `episode_metrics_fn`.
 
 `--search weighted` searches with weighted MCTS
@@ -52,7 +50,7 @@ AlphaZero's PUCT MCTS in self-play: it backs up a softmax-weighted
 sum of child Q-values, with its temperature set by `--q-temperature`, instead of a plain average.
 
 ```
-uv run examples/connect_four/train.py --search weighted --monitor
+uv run examples/connect_four/train.py --search weighted
 ```
 
 The rest of the flags are the Othello example's, and work the same: see [its
@@ -105,12 +103,9 @@ missing from it is games our agent let slip.
 ### Logged to a run
 
 By default `vs_solver.py` plays 512 games (256 openings) at each level, the same openings every
-time. With `--monitor --run ID` (the id in the run's seaglass link) each level's result is logged to
-the checkpoint's training run at its epoch, as `solver_level42_sims256`, the score, with its standard
-error `solver_level42_sims256_se` and the fractions of games won, drawn and lost (`_win`, `_draw`,
-`_loss`), and a game at that level, `solver_level42_sims256_game`, to step through: our agent's
-search of each position, and the solver's verdict on it, how every legal move's game ends under
-perfect play with the line that gets there. The solver's processes (8 at most, 120 MB each) run on
+time. Under armada each level's result is a row of the run's metrics, at the checkpoint's epoch,
+as `solver_level42_sims256`, the score, with its standard error `solver_level42_sims256_se` and the
+fractions of games won, drawn and lost (`_win`, `_draw`, `_loss`). The solver's processes (8 at most, 120 MB each) run on
 the cores the process may use, so `taskset -c 0-7` keeps them on those 8.
 
 ### Against the solver's scores of fixed positions

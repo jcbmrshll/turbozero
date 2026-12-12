@@ -13,7 +13,6 @@ HexGame = game_module.HexGame
 
 from core.evaluators.evaluation_fns import make_nn_eval_fn
 from core.memory.replay_memory import BaseExperience
-from core.monitoring.episodes import BOARDS
 
 SIZE = 5
 GAME = HexGame(SIZE)
@@ -299,19 +298,6 @@ def test_load_checkpoint_names_the_net_on_mismatch(tmp_path):
     assert jax.tree.all(jax.tree.map(lambda a, b: (a == b).all(), loaded, params))
     with pytest.raises(ValueError, match="doesn't hold a resnet:1x4,heads=pooled"):
         game.load_checkpoint(str(path), "resnet:1x4,heads=pooled")
-
-
-def test_board_for_the_views():
-    moves = [7, GAME.swap, 0]
-    state = STEP(STEP(STEP(INIT(jax.random.PRNGKey(0)), 7), GAME.swap), 0)
-    batch = jax.tree.map(lambda x: np.asarray(x)[None], state._x)
-    board, to_move = BOARDS["hex"](batch)
-    assert board.shape == (1, SIZE, SIZE)
-    assert int(to_move[0]) == 1
-    # colour 0's a1, colour 1's stone reflected from c2 to b3
-    assert board[0, 0, 0] == 1
-    assert board[0, 2, 1] == 2
-    assert (board != 0).sum() == len(moves) - 1
 
 
 def test_openings_start_games_after_their_moves(tmp_path):

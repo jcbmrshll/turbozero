@@ -9,7 +9,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Protocol, Self
+from typing import Any, Protocol, Self
 
 import equinox as eqx
 import jax
@@ -17,7 +17,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import zstandard
-from seaglass.client import to_number
 
 from core.common import step_with_output
 from core.evaluators.evaluator import Evaluator
@@ -45,10 +44,6 @@ from core.types import (
     StepMetadata,
     TrainState,
 )
-
-if TYPE_CHECKING:
-    # only a type: the trainer logs to whatever it's given
-    from seaglass import Monitor
 
 
 class Validator(Protocol):
@@ -257,7 +252,7 @@ def latest_state_path(path: str) -> str:
 
 def read_state_meta(path: str) -> dict:
     """The metadata of a saved state (see `Trainer.save_state`): the epochs done, the run's
-    configuration, its monitor run and parent, and what each array is."""
+    configuration, its parent, and what each array is."""
     with SavedState(path) as saved:
         return json.loads(str(saved["meta"]))
 
@@ -613,7 +608,6 @@ class Trainer:
         | None = None,
         advance_every: int | None = None,
         moves_at_once: int = 32,
-        monitor: "Monitor | None" = None,
         ckpt_dir: str = "/tmp/turbozero_checkpoints",
         save_weights_every: int | None = None,
         save_raw_every: int | None = None,
@@ -724,9 +718,6 @@ class Trainer:
             moves_at_once: when self-play plays moves, the evaluator's states (e.g. the search
                 trees) of the environments that played move on this many at a time (see
                 `core.pytree.map_where`). Doesn't change the results
-            monitor: (optional) `seaglass.Monitor` to log metrics to, e.g.
-                `core.monitoring.Monitor`; a run is created on the first `train_loop`, and later
-                calls (e.g. continuing from `initial_state`) keep logging to it
             ckpt_dir: directory to save to
             save_weights_every: (optional) save the average's weights and network state, all
                 a player needs, every this many epochs, to `<ckpt_dir>/avg<horizon>/<epoch>.eqx`
@@ -741,7 +732,7 @@ class Trainer:
                 from. A state takes as much disk as the replay buffer's device memory
             save_state_at: (optional) numbers of epochs done after which to save the whole
                 training state too, to branch or fork from. Kept
-            extra_config: (optional) extra config to record with the monitor's run
+            extra_config: (optional) extra config to record in the run's config
         """
         # environment
         self.env_step_fn = env_step_fn
@@ -875,11 +866,9 @@ class Trainer:
         self.save_state_every = save_state_every
         self.save_state_at = frozenset(save_state_at)
         os.makedirs(self.weights_dir, exist_ok=True)
-        # monitor
-        self.monitor = monitor
         self.extra_config = extra_config if extra_config is not None else {}
-        # the saved state this run was forked or branched from, recorded in the monitor's
-        # config and in states the run saves
+        # the saved state this run was forked or branched from, recorded in the run's config
+        # and in states the run saves
         self.parent: dict | None = None
 
     @property
@@ -917,7 +906,7 @@ class Trainer:
         return replace(train_state, opt_state=opt_state)
 
     def get_config(self) -> dict:
-        """The trainer's configuration, recorded with the monitor's run and saved states."""
+        """The trainer's configuration, recorded in the run's config and saved states."""
         return {
             "batch_size": self.batch_size,
             "train_batch_size": self.train_batch_size,
@@ -1934,28 +1923,23 @@ class Trainer:
     # logging
 
     def log_metrics(self, metrics: dict, epoch: int):
-        """Logs metrics to the console, the monitor and, under armada, a row of the run's
-        metrics.jsonl (`armlog`), its scalars at step `epoch`."""
+        """Logs metrics' scalars to the console and, under armada, as a row of the run's
+        metrics.jsonl (`armlog`) at step `epoch`."""
         numbers = {
             k: number
             for k, v in metrics.items()
-            if (number := to_number(v)) is not None
+            if (number := armlog.scalar(v)) is not None
         }
         metrics_str = {k: f"{number:.4f}" for k, number in numbers.items()}
         print(f"Epoch {epoch}: {metrics_str}")
         armlog.log(epoch, **numbers)
-        if self.monitor is not None:
-            self.monitor.log(epoch, metrics)
 
     def set_activity(self, text: str | None, echo: bool = False) -> None:
-        """Tells the monitor (and, under armada, the run's status file) what the training loop
-        is doing now, so the run's page can show what a slow step is busy with; with `echo`,
-        prints it too."""
+        """Under armada, writes what the training loop is doing now to the run's status file,
+        so the run's page can show what a slow step is busy with; with `echo`, prints it too."""
         if echo and text is not None:
             print(text, flush=True)
         armlog.status(text)
-        if self.monitor is not None:
-            self.monitor.activity(text)
 
     # saving and loading
 
@@ -1987,7 +1971,7 @@ class Trainer:
         train state, the weight average, the collection state (with the replay buffer), the
         epochs done and the loop's rng. The run continues from it exactly (see `resume`), and
         others branch or fork from it (see `branch` and `train_loop`'s `fork_from`). It also
-        records the run's configuration, its monitor run, and its parent, if any (see
+        records the run's configuration and its parent, if any (see
         `read_state_meta`).
 
         With `save_state_every`, deletes the states saved before it at multiples of it, besides
@@ -2005,7 +1989,6 @@ class Trainer:
             "num_envs": int(state.collection_state.episodes.shape[0]),
             "buffer_capacity": buffer_capacity(state.collection_state.buffer_state),
             "averaged": state.averaged,
-            "monitor_run": self.monitor.run_id if self.monitor is not None else None,
             "parent": self.parent,
             "config": {**self.get_config(), **self.extra_config},
             "leaves": {part: _describe(tree) for part, tree in parts.items()},
@@ -2239,15 +2222,12 @@ class Trainer:
     def resume(self, path: str | None = None) -> TrainLoopOutput:
         """Loads the newest state saved in `ckpt_dir` (or `path`, a saved state or a directory
         of them) to continue its run exactly, as `train_loop`'s `initial_state`: given
-        deterministic computations, the same as if it hadn't stopped. It logs to the run's
-        monitor run, and deletes the weights saved after the state, which it saves again."""
+        deterministic computations, the same as if it hadn't stopped. It deletes the weights saved after the state, which it saves again."""
         path = latest_state_path(path if path is not None else self.ckpt_dir)
         state = self.load_state(path)
         meta = read_state_meta(path)
         self._check_config(path, meta)
         self.parent = meta["parent"]
-        if self.monitor is not None and self.monitor.run_id is None:
-            self.monitor.run_id = meta["monitor_run"]
         for directory in (self.weights_dir, self.raw_dir):
             for epoch in checkpoint_epochs(directory):
                 if epoch >= state.cur_epoch:
@@ -2261,8 +2241,8 @@ class Trainer:
         e.g. at a lower learning rate, or searching more. The run goes on from where it was
         saved: its epochs, network, optimizer state, weight average, replay buffer (resized to
         this trainer's capacity), games in progress and rng; its search states are kept if
-        they fit this trainer's search, else the moves in progress are searched again. It logs
-        to a monitor run of its own, whose config records the state as its parent."""
+        they fit this trainer's search, else the moves in progress are searched again. Its config
+        records the state as its parent."""
         path = latest_state_path(path)
         with SavedState(path) as saved:
             meta = self._read_state(path, saved)
@@ -2278,7 +2258,6 @@ class Trainer:
             "path": os.path.abspath(path),
             "epoch": meta["epoch"],
             "branch": True,
-            "monitor_run": meta["monitor_run"],
             "parent": meta["parent"],
         }
         search = "its search's states kept" if kept_search else "new search states"
@@ -2329,7 +2308,6 @@ class Trainer:
             "path": os.path.abspath(path),
             "epoch": meta["epoch"],
             "replay_buffer": replay_buffer,
-            "monitor_run": meta["monitor_run"],
             "parent": meta["parent"],
         }
         return TrainLoopOutput(
@@ -2527,19 +2505,7 @@ class Trainer:
             **self.extra_config,
         }
         armlog.config(config)
-        if self.monitor is not None:
-            # the last epoch
-            self.monitor.start(config=config, total=num_epochs - 1)
-        try:
-            output = self._train_loop(state, num_epochs)
-        except BaseException as e:
-            if self.monitor is not None:
-                self.monitor.finish(
-                    "stopped" if isinstance(e, KeyboardInterrupt) else "crashed"
-                )
-            raise
-        if self.monitor is not None:
-            self.monitor.finish()
+        output = self._train_loop(state, num_epochs)
         armlog.status(f"finished: {output.cur_epoch} epochs")
         return output
 

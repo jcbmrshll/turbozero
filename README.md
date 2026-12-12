@@ -42,13 +42,7 @@ uv run examples/tic_tac_toe.py     # sanity check: trains in a minute or two on 
 Pass `--help` to see their options.
 
 ## Monitoring runs
-Training runs can log their metrics, config and test games to a [seaglass](https://github.com/jcbmrshll/seaglass) server. The training loop hands off raw test games (the board after each move, each player's value estimates, and what their searches explored) and the run's page plays them in the browser, so training never waits on drawing or the network:
-```
-uv run examples/othello/train.py --monitor   # logs to $SEAGLASS_URL, else slick's server (http://slick/seaglass)
-```
-Inside a slick task `$SEAGLASS_URL` and `$SEAGLASS_TAGS` are set, so the run lists under the task that started it. `--monitor URL` logs to another server, e.g. a standalone one: `uv run seaglass serve --dir runs` serves http://localhost:8008, storing runs in `./runs`. `--notes "..."` says what a run is testing and why, on its page (or set `$SEAGLASS_NOTES`, which any run reads).
-
-In your own scripts, pass `monitor=Monitor(project="...")` (from `core.monitoring`) to the `Trainer`, and `episode_fn=pgx_two_player_episode()` (from `core.monitoring.episodes`) to testers of Othello, Hex, Connect Four or tic-tac-toe to see their games. `core.monitoring.Monitor` is a `seaglass.Monitor` that ships turbozero's views (`core/monitoring/views/`, a seaglass bundle) with each run, so any seaglass server draws its games and search trees. Another game needs a board in `core.monitoring.episodes.BOARDS`, and a view in `core/monitoring/views/renderers.js` with its episode type in `layout.json`. Each run declares what the metrics turbozero logs are, from `core/monitoring/declared.json`: a description the run's page shows by each, which way is better, and the headline metrics its tiles show. A new metric needs a description there. Logging never interrupts training: if the server is down, the run keeps going and says so once.
+The training loop prints each epoch's metrics. Under [armada](https://github.com/jcbmrshll/armada) (with `$ARM_RUN_DIR` set), it also writes the run's files there with `core.monitoring.armlog`: a row of `metrics.jsonl` an epoch, a `status` line saying what it's doing, and `config.json`. The run's page charts them. Outside armada, nothing is written.
 
 ## Issues
 If you use this project and encounter an issue, error, or undesired behavior, please submit a [GitHub Issue](https://github.com/jcbmrshll/turbozero/issues) and I will do my best to resolve it as soon as I can. You may also contact me directly via `hello@jacob.land`.

@@ -10,12 +10,23 @@ import json
 import math
 import os
 import time
+from numbers import Real
 from typing import Any
 
 
 def _path(*name: str) -> str | None:
     d = os.environ.get("ARM_RUN_DIR")
     return os.path.join(d, *name) if d else None
+
+
+def scalar(value: Any) -> float | None:
+    """A plain float for a scalar (python, numpy or jax), None for anything else."""
+    if isinstance(value, Real):
+        return float(value)
+    if getattr(value, "shape", None) == () and hasattr(value, "item"):
+        item = value.item()
+        return float(item) if isinstance(item, Real) else None
+    return None
 
 
 def log(step: int, **metrics: Any) -> None:

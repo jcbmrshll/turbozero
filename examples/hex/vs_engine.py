@@ -17,10 +17,9 @@ moves are searched together on the accelerator. Each game's result is checked ag
 engine's own board. The engine processes run on the cores this process may use (e.g. with
 `taskset`), as many searching at once as there are cores.
 
-With --monitor and --run, a checkpoint's results are logged to its training run, at the checkpoint's epoch, as
-`{engine}_level{L}_sims{S}` (the score, and `_se`, `_win`, `_draw` and `_loss`), the first game at
-each level with them, as `{engine}_level{L}_sims{S}_game`: its positions, what our agent's search
-made of each, and what the engine's made of those it moved from (see `engines.MoHex.analysis`).
+Under armada ($ARM_RUN_DIR), each level's result is a row of the run's metrics
+(core/monitoring/armlog.py), `{engine}_level{L}_sims{S}` (the score, and `_se`, `_win`, `_draw`
+and `_loss`), at the checkpoint's epoch when it's named after one (as train.py's N.eqx), else 0.
 """
 
 import argparse
@@ -36,15 +35,12 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from engines import ENGINES, Analysis, MoHex
+from engines import ENGINES, MoHex
 from game import SIZES, HexGame, metadata, state_to_nn_input
 from openings import NO_MOVE, load_openings
-from seaglass import Arrays
 
-from core.common import GameFrame
 from core.evaluators.evaluation_fns import make_nn_eval_fn
-from core.monitoring import DEFAULT_URL, Monitor
-from core.monitoring.episodes import line_record, pgx_two_player_episode
+from core.monitoring import armlog
 
 
 def select(which, on_true, on_false):
@@ -57,98 +53,10 @@ def select(which, on_true, on_false):
     )
 
 
-def stack(trees):
-    """Trees stacked along a new leading axis."""
-    return jax.tree.map(lambda *x: np.stack(x), *trees)
-
-
 def first_stones(states) -> np.ndarray:
     """Each game's first stone, for a game on its second move (see `MoHex.play`); else 0."""
     # the opponent's, the only one on the board
     return np.asarray(states._x.board < 0).argmax(axis=1)
-
-
-class GameRecorder:
-    """One game of a batch, recorded for the monitor: each position, what our agent's search made
-    of it (its search, if it moved, else the tree it kept from its last one) and what the
-    engine's made of those it moved from. Its engine has to be analysing (`analyse`)."""
-
-    def __init__(self, game: int, hex_game: HexGame, evaluator):
-        self.game = game
-        self.hex_game = hex_game
-        self.search_record = jax.jit(evaluator.search_record)
-        self.states = []
-        # what each made of each position played from, None for nothing
-        self.trees, self.analyses = [], []
-
-    def take(self, batch):
-        return jax.device_get(jax.tree.map(lambda x: x[self.game], batch))
-
-    def start(self, states, our_id: int) -> None:
-        """The game's first position, in `states`, where our agent is player `our_id`."""
-        self.our_id = our_id
-        self.states.append(self.take(states))
-
-    def moved(self, states, trees=None, analysis: list[Analysis] | None = None) -> None:
-        """The game's next position, in `states`, after a move from the last, which our agent
-        had `trees` of and the engine made `analysis` of."""
-        tree = None if trees is None else self.search_record(self.take(trees))
-        self.trees.append(None if tree is None else jax.device_get(tree))
-        self.analyses.append(analysis)
-        self.states.append(self.take(states))
-
-    def episode(self, opening: int) -> Arrays:
-        """The game, for the monitor; the players started playing after `opening` moves played
-        for them."""
-        num_actions = self.hex_game.env.num_actions
-        capacity = 1 + max(
-            (sum(len(a.line) for a in moves) for moves in self.analyses if moves),
-            default=0,
-        )
-        records = [
-            line_record(
-                moves and [(a.line, a.score, 0) for a in moves],
-                num_actions=num_actions,
-                capacity=capacity,
-            )
-            for moves in self.analyses
-        ]
-        # each one's value of each position, from its own side, as of its last look; a root's q
-        # is for the player to move
-        values = np.zeros((len(self.states), 2), dtype=np.float32)
-        for t, state in enumerate(self.states):
-            values[t] = values[t - 1] if t else 0
-            ours = int(state.current_player) == self.our_id
-            if t < len(self.trees) and self.trees[t] is not None:
-                q = float(self.trees[t].q[0])
-                values[t, 0] = q if ours else -q
-            if t < len(records) and self.analyses[t]:
-                q = float(records[t].q[0])
-                values[t, 1] = -q if ours else q
-        empty = jax.tree.map(
-            np.zeros_like, next(t for t in self.trees if t is not None)
-        )
-        # frame t + 1 holds what each made of position t
-        frames = GameFrame(
-            env_state=stack(self.states),
-            p1_value_estimate=jnp.asarray(values[:, 0]),
-            p2_value_estimate=jnp.asarray(values[:, 1]),
-            completed=jnp.array([bool(s.terminated) for s in self.states]),
-            outcomes=jnp.stack([s.rewards for s in self.states]),
-            p1_search=stack(
-                [empty] + [t if t is not None else empty for t in self.trees]
-            ),
-            p2_search=stack(
-                [line_record(None, num_actions=num_actions, capacity=capacity)]
-                + records
-            ),
-        )
-        return pgx_two_player_episode()(
-            frames,
-            np.array([self.our_id, 1 - self.our_id]),
-            self.hex_game.step_fn,
-            start=opening,
-        )
 
 
 def play_games(
@@ -161,12 +69,10 @@ def play_games(
     pool,
     keys,
     game: HexGame,
-    recorder=None,
 ):
     """Plays one game per engine process, from `openings` (one per game, padded with NO_MOVE),
-    with our agent as colour 0 in the games marked `we_first`, recording one of them with
-    `recorder`. Each game has its own key, of `keys`, so that its moves don't depend on the other
-    games.
+    with our agent as colour 0 in the games marked `we_first`. Each game has its own key, of
+    `keys`, so that its moves don't depend on the other games.
 
     Returns:
         our result in each game: +1 win, -1 loss
@@ -177,8 +83,6 @@ def play_games(
     # pgx picks which player id is colour 0 at random
     first_id = np.asarray(states.current_player)
     our_id = np.where(we_first, first_id, 1 - first_id)
-    if recorder is not None:
-        recorder.start(states, int(our_id[recorder.game]))
 
     # play the openings
     for ply in range(openings.shape[1]):
@@ -198,8 +102,6 @@ def play_games(
         new_trees, new_states = advance(trees, states, jnp.asarray(moves.clip(0)))
         trees = select(playing, new_trees, trees)
         states = select(playing, new_states, states)
-        if recorder is not None and playing[recorder.game]:
-            recorder.moved(states)
 
     # the games step in turn: wherever it's the engine's move, the engine moves, and only once it
     # has moved in every game is our agent's move searched, in all of them at once. The players
@@ -212,8 +114,6 @@ def play_games(
         stones = first_stones(states)
         theirs = (to_move != our_id) & ~done
         moves = np.zeros(num_games, dtype=np.int32)
-        # our agent's tree of each position moved from: the one it kept, or its search
-        trees_before = trees
         if theirs.any():
             # the engine's moves, all games at once
             movers = theirs
@@ -244,17 +144,12 @@ def play_games(
                     stones[moved].tolist(),
                 )
             )
-            trees = trees_before = select(movers, out.eval_state, trees)
+            trees = select(movers, out.eval_state, trees)
         assert mask[movers, moves[movers]].all(), "an illegal move"
         # step the games that moved; the others stay as they are
         new_trees, new_states = advance(trees, states, jnp.asarray(moves))
         trees = select(movers, new_trees, trees)
         states = select(movers, new_states, states)
-        if recorder is not None and movers[recorder.game]:
-            g = recorder.game
-            recorder.moved(
-                states, trees_before, engines[g].analysis if theirs[g] else None
-            )
 
     results = np.asarray(states.rewards)[np.arange(num_games), our_id]
     # check every result against the engine's own board
@@ -308,30 +203,25 @@ class LevelResult:
         level: the engine's level
         results: our result in each game: +1 win, -1 loss
         we_first: which games we played colour 0 in
-        seconds: how long the games took (and recording the first, if it was)
-        episode: the first game, for the monitor, if it was recorded
+        seconds: how long the games took
     """
 
     level: int
     results: np.ndarray
     we_first: np.ndarray
     seconds: float
-    episode: Arrays | None = None
 
-    def metrics(self, name: str) -> dict[str, Any]:
-        """What the monitor logs of it, under `name` (`EngineMatch.name`): the score, its
-        standard error, the fractions of games won and lost, none being drawn, and the game."""
+    def metrics(self, name: str) -> dict[str, float]:
+        """The metrics it's logged as, under `name` (`EngineMatch.name`): the score, its
+        standard error, and the fractions of games won and lost, none being drawn."""
         mean, se = score(self.results)
-        metrics: dict[str, Any] = {
+        return {
             name: float(mean),
             f"{name}_se": float(se),
             f"{name}_win": float((self.results > 0).mean()),
             f"{name}_draw": 0.0,
             f"{name}_loss": float((self.results < 0).mean()),
         }
-        if self.episode is not None:
-            metrics[f"{name}_game"] = self.episode
-        return metrics
 
     def record(self, **extra: Any) -> dict[str, Any]:
         """The result as a line of a results file: `extra` (e.g. which checkpoint played), then
@@ -465,9 +355,9 @@ class EngineMatch:
         """What a level's result is logged as: `mohex_level1000_sims1000` and so on."""
         return f"{self.engine.name}_level{level}_sims{self.sims}"
 
-    def play(self, params: Any, level: int, record: bool = False) -> LevelResult:
+    def play(self, params: Any, level: int) -> LevelResult:
         """Plays the games at `level`, our agent's network with `params` (as `make_nn_eval_fn`
-        takes them); with `record`, records the first for the monitor."""
+        takes them)."""
         start = time.perf_counter()
         num_games = self.num_games
         openings = self.openings[level]
@@ -481,23 +371,16 @@ class EngineMatch:
             return self.search(k, trees, states, params)
 
         parallel = self.parallel
-        # the first game of the first batch, its engine analysing
-        recorder = GameRecorder(0, self.game, self.evaluator) if record else None
         with ThreadPoolExecutor(max_workers=available_cpus()) as pool:
             for begin in range(0, num_games, parallel):
                 games = slice(begin, min(begin + parallel, num_games))
                 count = games.stop - games.start
-                recording = recorder if begin == 0 else None
                 engines = list(
                     pool.map(
                         self.engine,
                         [self.engine_dir] * count,
                         [self.game] * count,
                         [level] * count,
-                        [
-                            recording is not None and g == recording.game
-                            for g in range(count)
-                        ],
                         range(1 + begin, 1 + begin + count),
                     )
                 )
@@ -512,18 +395,11 @@ class EngineMatch:
                         pool,
                         keys[games],
                         self.game,
-                        recorder=recording,
                     )
                 finally:
                     for e in engines:
                         e.close()
-        episode = None
-        if recorder is not None:
-            episode = recorder.episode(int((openings[0] != NO_MOVE).sum()))
-            episode.attrs = {"opponent": f"{self.engine.name} level {level}"}
-        return LevelResult(
-            level, results, we_first, time.perf_counter() - start, episode
-        )
+        return LevelResult(level, results, we_first, time.perf_counter() - start)
 
     def describe(self) -> dict[str, Any]:
         """The match's settings, for a run's configuration."""
@@ -534,15 +410,6 @@ class EngineMatch:
             "openings": self.num_openings,
             "seed": self.seed,
         }
-
-
-def describe_scores(monitor: Monitor, names: list[str]) -> None:
-    """Tells `monitor` that the metrics `names`, scores against an engine, are better higher and
-    headline numbers. declared.json describes them, but can't say which way is better: its
-    patterns for them also match the standard errors logged beside them, which would take it
-    up."""
-    for name in names:
-        monitor.describe(name, better="higher", headline=True)
 
 
 def main():
@@ -616,31 +483,10 @@ def main():
         default=None,
         help="also append each level's result to this file, as a line of JSON",
     )
-    parser.add_argument(
-        "--monitor",
-        nargs="?",
-        const=DEFAULT_URL,
-        default=None,
-        metavar="URL",
-        help="also log each level's result, and a game at it, to the checkpoint's training run "
-        f"on a seaglass server (default {DEFAULT_URL}), at the checkpoint's epoch",
-    )
-    parser.add_argument(
-        "--run",
-        default=None,
-        help="with --monitor, the training run's id on the server",
-    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-    epoch = None
-    if args.monitor:
-        if not args.run:
-            parser.error("--monitor needs --run, the id in train.py's seaglass link")
-        if not Path(args.checkpoint).stem.isdigit():
-            parser.error(
-                f"{args.checkpoint} isn't named after its epoch (as train.py's N.eqx)"
-            )
-        epoch = int(Path(args.checkpoint).stem)
+    stem = Path(args.checkpoint).stem
+    epoch = int(stem) if stem.isdigit() else 0
 
     game = HexGame(args.size)
     network, params = game.load_checkpoint(args.checkpoint, args.net, args.dtype)
@@ -659,11 +505,7 @@ def main():
         )
     except ValueError as e:
         parser.error(str(e))
-    monitor = None
-    if args.monitor:
-        monitor = Monitor(args.monitor, project="hex")
-        monitor.run_id = args.run
-        describe_scores(monitor, [match.name(level) for level in args.levels])
+    armlog.config({"args": vars(args), "match": match.describe()})
     print(
         f"{args.checkpoint}: {args.sims} MCTS iterations a move in {args.dtype}, against "
         f"{args.engine} at levels {args.levels}; {args.openings} openings x both colours per "
@@ -673,7 +515,8 @@ def main():
     for level in args.levels:
         if level in args.skip_levels:
             continue
-        result = match.play(params, level, record=monitor is not None)
+        armlog.status(f"level {level} of {args.levels}")
+        result = match.play(params, level)
         if args.results is not None:
             with open(args.results, "a") as f:
                 record = result.record(
@@ -683,13 +526,10 @@ def main():
                     dtype=args.dtype,
                 )
                 f.write(json.dumps(record) + "\n")
-        if monitor is not None and epoch is not None:
-            monitor.log(epoch, result.metrics(match.name(level)))
+        armlog.log(epoch, **result.metrics(match.name(level)))
         print(f"  {args.engine} {result.summary()}", flush=True)
         if score(result.results)[0] < args.stop_below:
             break
-    if monitor is not None:
-        monitor.flush()
 
 
 if __name__ == "__main__":

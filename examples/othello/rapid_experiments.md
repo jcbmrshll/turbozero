@@ -14,7 +14,7 @@ uv run --extra cuda examples/othello/train.py \
   --solve-empties 18 --solve-threads 20 --solve-stop-empties 12:6 --solve-balance-parity --solve-past-labels outcome \
   --train-batch 4096 --train-steps 128 --buffer 2250 --buffer-window 540 \
   --optimizer adamw --lr 1e-3 --weight-decay 0.5 --average-epochs 4 \
-  --epochs 120 --monitor --ckpt-dir RUN_DIR
+  --epochs 120 --ckpt-dir RUN_DIR
 ```
 
 About 8.8 s an epoch (7.7 s self-play, 1.1 s training), so about 120 epochs fit in 20 minutes

@@ -6,15 +6,15 @@ network (--average-epochs); the network then trains on minibatches sampled from 
 Self-play games start from the empty board, with the swap rule, or from openings (see
 openings.py and --standard-starts).
 
-    uv run --extra cuda examples/hex/train.py --size 11 --monitor
+    uv run --extra cuda examples/hex/train.py --size 11
 
 If there's an engine-labelled set (see engine_set.py and --engine-set), every --validate-every
 epochs the average is scored on it, logged as `engine_*`. Games against MoHex
 (vs_engine.py) and pgx's pretrained model (eval_pgx.py) evaluate saved weights afterwards (see
 README.md).
 
-With --monitor the run logs to slick's seaglass server ($SEAGLASS_URL, set in a slick task;
---monitor URL for another, e.g. `uv run seaglass serve --dir runs` at http://localhost:8008).
+Each epoch's metrics print, and under armada ($ARM_RUN_DIR) they go to the run's files too
+(core/monitoring/armlog.py).
 
 The first epoch is slow: nearly all of the training loop is JIT-compiled the first time it runs.
 The average's weights go to --ckpt-dir/avg<H>/<epoch>.eqx every --save-weights-every epochs.
@@ -44,7 +44,6 @@ from core.evaluators.evaluation_fns import make_nn_eval_fn
 from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS
 from core.memory.replay_memory import EpisodeReplayBuffer
-from core.monitoring import DEFAULT_URL, Monitor
 from core.training.exploration import Exploration
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import Trainer
@@ -279,20 +278,6 @@ def main():
         help="continue the run in --ckpt-dir from its newest saved state, exactly as if it "
         "hadn't stopped; pass the run's own arguments",
     )
-    parser.add_argument("--name", default=None, help="the run's name on the server")
-    parser.add_argument(
-        "--notes",
-        default=None,
-        help="what the run is testing and why, shown on its seaglass page (else $SEAGLASS_NOTES)",
-    )
-    parser.add_argument(
-        "--monitor",
-        nargs="?",
-        const=DEFAULT_URL,
-        default=None,
-        metavar="URL",
-        help=f"log to a seaglass server (default {DEFAULT_URL}: $SEAGLASS_URL, else slick's)",
-    )
     args = parser.parse_args()
     game = HexGame(args.size)
     defaults = SIZES[args.size]
@@ -344,11 +329,6 @@ def main():
             )
         )
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix=f"turbozero-hex{args.size}-")
-    monitor = (
-        Monitor(args.monitor, project="hex", name=args.name, notes=args.notes)
-        if args.monitor
-        else None
-    )
 
     # each epoch collects `collection_steps_per_epoch` self-play steps in each of
     # `batch_size` environments, then takes `train_steps_per_epoch` training steps
@@ -371,7 +351,6 @@ def main():
         state_to_nn_input_fn=state_to_nn_input,
         # training maps each sample through one of the board's 4 symmetries, at random
         data_transform_fns=game.symmetry_transform_fns,
-        monitor=monitor,
         ckpt_dir=ckpt_dir,
         average_epochs=args.average_epochs,
         validators=validators,
@@ -388,7 +367,7 @@ def main():
             "args": {
                 k: v
                 for k, v in vars(args).items()
-                if k not in ("resume", "init_from", "init_without_buffers", "notes")
+                if k not in ("resume", "init_from", "init_without_buffers")
             }
         },
     )

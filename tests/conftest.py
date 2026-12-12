@@ -10,9 +10,6 @@ if "PYTEST_XDIST_WORKER" in os.environ:
         os.environ.get("XLA_FLAGS", "") + " --xla_cpu_multi_thread_eigen=false"
     ).strip()
 
-import json
-import threading
-import urllib.request
 from dataclasses import dataclass, replace
 from functools import cache, partial
 from types import SimpleNamespace
@@ -24,7 +21,6 @@ import jax.numpy as jnp
 import optax
 import pgx
 import pytest
-from seaglass.server import make_server
 
 from core.evaluators.alphazero import AlphaZero
 from core.evaluators.evaluator import EvalOutput, Evaluator
@@ -356,30 +352,3 @@ def scripted():
         first_legal=ScriptedEvaluator("first_legal"),
         resign=ScriptedEvaluator("resign"),
     )
-
-
-@pytest.fixture
-def seaglass_server(tmp_path):
-    """A seaglass server on a free port, storing runs in a temporary directory.
-
-    Returns a namespace with its `url`, `dir`, `get(path)` to read its API as JSON, and
-    `file(path)` to read a file's bytes.
-    """
-    server = make_server("127.0.0.1", 0, str(tmp_path / "runs"))
-    # polls for shutdown often, so that it takes no time
-    thread = threading.Thread(
-        target=partial(server.serve_forever, poll_interval=0.01), daemon=True
-    )
-    thread.start()
-    url = f"http://127.0.0.1:{server.server_address[1]}"
-
-    def file(path):
-        with urllib.request.urlopen(url + path) as resp:
-            return resp.read()
-
-    def get(path):
-        return json.loads(file(path))
-
-    yield SimpleNamespace(url=url, dir=tmp_path / "runs", get=get, file=file)
-    server.shutdown()
-    server.server_close()

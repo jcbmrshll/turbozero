@@ -81,12 +81,7 @@ def parse_count(text: str) -> int:
 
 
 class MoHex:
-    """A MoHex process playing one game. Moves are the game's actions.
-
-    Attributes:
-        analysis: with `analyse`, what its search made of each move of the position it last
-            moved from, best first; None if it answered without searching
-    """
+    """A MoHex process playing one game. Moves are the game's actions."""
 
     name = "mohex"
     setup_script = "setup_mohex.sh"
@@ -100,12 +95,9 @@ class MoHex:
         engine_dir: Path,
         game: HexGame,
         level: int,
-        analyse: bool = False,
         seed: int = 1,
     ):
         self.game = game
-        self.analyse = analyse
-        self.analysis: list[Analysis] | None = None
         # it writes no log file with --use-logfile 0
         self.process = subprocess.Popen(
             [
@@ -194,27 +186,11 @@ class MoHex:
         reply = self.command(f"reg_genmove {color}").strip().lower()
         if reply == "swap-pieces":
             assert stone is not None
-            self.analysis = None
             self.swapped(stone)
             return self.game.swap
-        if self.analyse:
-            self.analysis = self.read_analysis(reply)
         move = self.game.action(reply)
         self.command(f"play {color} {reply}")
         return move
-
-    def read_analysis(self, move: str) -> list[Analysis] | None:
-        """What the search that chose `move` made of the position: nothing if it needed none."""
-        try:
-            analysis = parse_values(self.command("mohex-values"), self.game)
-        except RuntimeError:
-            return None
-        action = self.game.action(move)
-        return (
-            analysis
-            if analysis and any(a.line[0] == action for a in analysis)
-            else None
-        )
 
     def winner(self) -> str:
         """Who has connected their sides on the engine's board: "b", "w", or "" for nobody."""

@@ -62,3 +62,13 @@ def test_without_a_run_dir_nothing_is_written(monkeypatch, tmp_path):
     armlog.media("board-0.svg", "<svg/>")
 
     assert os.listdir(tmp_path) == []
+
+
+def test_scalar_takes_python_numpy_and_jax_scalars_only():
+    import jax.numpy as jnp
+
+    assert armlog.scalar(2) == 2.0 and armlog.scalar(True) == 1.0
+    assert armlog.scalar(np.float32(0.5)) == 0.5
+    assert armlog.scalar(jnp.array(3, dtype=jnp.int32)) == 3.0
+    assert armlog.scalar(np.zeros(2)) is None
+    assert armlog.scalar("text") is None and armlog.scalar(None) is None

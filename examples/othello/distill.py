@@ -8,7 +8,7 @@ game's outcome, the search's value stored with each position, the value a teache
     uv run examples/othello/distill.py train --data state-188.npz --heldout state-3.npz \\
         --net resnet:4x64,pool_every=2,heads=pooled,pool_channels=16 \\
         --value-source teacher --value-target-q 1 --teacher-values teacher-values \\
-        --ckpt-dir runs/student --monitor --notes "does a student learn from its teacher?"
+        --ckpt-dir runs/student
 
 --data and --heldout also take a dataset's directory (see teacher_dataset.py): --data trains on
 its training games, --heldout measures on its held-out ones, full searches' positions only unless
@@ -53,7 +53,7 @@ from game import (
 from teacher_dataset import column, load_rows, select
 
 from core.memory.replay_memory import BaseExperience, transform_randomly
-from core.monitoring import DEFAULT_URL, Monitor
+from core.monitoring import armlog
 from core.networks.utils import apply_nn
 from core.training.loss_fns import az_default_loss_fn
 
@@ -415,45 +415,32 @@ def train_command(args) -> None:
         with open(args.init_from, "rb") as f:
             params, nn_state = eqx.tree_deserialise_leaves(f, (params, nn_state))
         network = eqx.combine(params, static)
-    monitor = (
-        Monitor(args.monitor, project="othello", name=args.name, notes=args.notes)
-        if args.monitor
-        else None
-    )
-    if monitor is not None:
-        monitor.start(config={"args": vars(args)}, total=args.passes)
+    armlog.config({"args": vars(args)})
 
     def log(finished: int, metrics: dict[str, float]) -> None:
         print(f"pass {finished}: {json.dumps(metrics)}", flush=True)
-        if monitor is not None:
-            monitor.log(finished, metrics)
+        armlog.log(finished, **metrics)
+        armlog.status(f"pass {finished} of {args.passes}")
 
-    try:
-        train(
-            network,
-            nn_state,
-            positions,
-            heldout,
-            heldout_teacher,
-            passes=args.passes,
-            batch_size=args.batch,
-            lr=args.lr,
-            lr_final=args.lr_final,
-            weight_decay=args.weight_decay,
-            warmup_steps=args.warmup_steps,
-            value_target_q=args.value_target_q,
-            seed=args.seed,
-            eval_every=args.eval_every,
-            train_probe_size=args.heldout_size,
-            ckpt_dir=Path(args.ckpt_dir) if args.ckpt_dir else None,
-            log=log,
-        )
-    except BaseException as e:
-        if monitor is not None:
-            monitor.finish("stopped" if isinstance(e, KeyboardInterrupt) else "crashed")
-        raise
-    if monitor is not None:
-        monitor.finish()
+    train(
+        network,
+        nn_state,
+        positions,
+        heldout,
+        heldout_teacher,
+        passes=args.passes,
+        batch_size=args.batch,
+        lr=args.lr,
+        lr_final=args.lr_final,
+        weight_decay=args.weight_decay,
+        warmup_steps=args.warmup_steps,
+        value_target_q=args.value_target_q,
+        seed=args.seed,
+        eval_every=args.eval_every,
+        train_probe_size=args.heldout_size,
+        ckpt_dir=Path(args.ckpt_dir) if args.ckpt_dir else None,
+        log=log,
+    )
 
 
 def main():
@@ -551,16 +538,6 @@ def main():
     fit.add_argument("--seed", type=int, default=0)
     fit.add_argument("--eval-every", type=int, default=2, help="in passes")
     fit.add_argument("--ckpt-dir", default=None)
-    fit.add_argument("--name", default=None, help="the run's name on the server")
-    fit.add_argument("--notes", default=None, help="what the run tests and why")
-    fit.add_argument(
-        "--monitor",
-        nargs="?",
-        const=DEFAULT_URL,
-        default=None,
-        metavar="URL",
-        help=f"log to a seaglass server (default {DEFAULT_URL})",
-    )
     fit.set_defaults(run=train_command)
 
     args = parser.parse_args()

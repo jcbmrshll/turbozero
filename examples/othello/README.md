@@ -26,11 +26,8 @@ engines, chiefly [Edax](https://github.com/abulmo/edax-reversi) and
 ## Training
 
 ```
-uv run examples/othello/train.py --monitor --ckpt-dir runs/othello --notes "the baseline"
+uv run examples/othello/train.py --ckpt-dir runs/othello
 ```
-
-`--name` names the run on the server, and `--notes` says what it's testing and why, at the
-top of its page.
 
 Self-play runs in 1024 games at once, searching 128 MCTS iterations a move. Replay memory
 stores each position once, and training maps each position it samples through one of the
@@ -347,9 +344,8 @@ per 375 positions per environment.
 
 `--resume` continues the run in `--ckpt-dir` from its newest state; pass the run's own
 arguments. It carries on exactly as if it hadn't stopped (on the CPU the result is
-bit-identical; on a GPU, convolution autotuning may differ between processes). It logs
-to the same seaglass run, which then holds the epochs between the state and the stop
-twice, and deletes the weights saved after the state, which it saves again.
+bit-identical; on a GPU, convolution autotuning may differ between processes). It deletes the
+weights saved after the state, which it saves again.
 
 ```
 uv run examples/othello/train.py --epochs 200 --save-state-every 10 --ckpt-dir runs/long
@@ -372,8 +368,7 @@ with the network, its optimizer state (taking the branch's `--lr`, `--weight-dec
 another size starts its trees anew, its moves in progress searched again; with the run's own
 settings a branch continues it exactly. A different `--buffer` resizes the replay buffer at the
 branch's start, each environment keeping its newest positions; a different `--buffer-window` only
-changes which of them training samples. The branch logs to a seaglass run of its own, whose config
-records the state as `parent`.
+changes which of them training samples. The branch's config records the state as `parent`.
 
 ```
 uv run examples/othello/train.py --epochs 250 --lr 1e-4 --weight-decay 0.05 \
@@ -393,8 +388,8 @@ the newest from). The fork is a run of its own: it starts at epoch 0, with its o
 state, weight average and replay buffer, games in progress included, so its first epochs train
 on as much data as the run it was forked from did. `--init-without-buffers` starts with an empty
 buffer and new games instead. The network size and `--envs` must match. The replay memory may
-differ in size: each environment's newest samples are kept, as many as fit. The seaglass run's
-config records the parent state as `parent`, and so does every state the fork saves.
+differ in size: each environment's newest samples are kept, as many as fit. The fork's config
+records the parent state as `parent`, and so does every state the fork saves.
 
 This makes it cheap to compare settings late in training. Short runs from scratch only
 show which settings learn fastest early on. Instead, train one long trunk, save its state, and
@@ -485,7 +480,7 @@ paths a local run would write them to, so analysis and the Elo league don't need
 ```sh
 # steps run in order on one GPU, from the commit named (it must be on GitHub)
 uv run examples/othello/modal_jobs.py launch --name trunk-a --gpu L40S --hours 4 --commit 7b52872 \
-    --step "examples/othello/train.py --epochs 93 --save-state-at 93 --monitor --name a --notes why --ckpt-dir $C/trunk > $L/trunk.log" \
+    --step "examples/othello/train.py --epochs 93 --save-state-at 93 --ckpt-dir $C/trunk > $L/trunk.log" \
     --step "examples/othello/train.py --epochs 112 --lr 1e-4 --weight-decay 0.05 --branch-from $C/trunk/state-93.npz --ckpt-dir $C/branch > $L/branch.log"
 uv run examples/othello/modal_jobs.py list [--billed today]
 uv run examples/othello/modal_jobs.py stop trunk-a       # or --all; --now doesn't wait for the run to end as stopped
@@ -506,9 +501,7 @@ A step is the command as you'd write it here, with `> LOG`; paths must be under
 `~/.cache/turbozero`. `--init-from` and `--branch-from` name a `state-<EPOCH>.npz`, here, in the
 bucket, or from an earlier step: a staircase of learning rates is steps that each branch from the
 last one's final state. A job runs without this machine.
-Files go to the bucket as they're written: the sync brings them here, and a `--monitor` run appears
-on slick's seaglass while it runs, tagged with `$SEAGLASS_TAGS` and `modal`, its chip in its
-provenance. `modal-job.json` beside the weights records commit, chip, flags and wall time.
+Files go to the bucket as they're written, and the sync brings them here. `modal-job.json` beside the weights records commit, chip, flags and wall time.
 Nothing leaves the bucket on its own. An interrupted job continues from its newest state, saved
 every `--resume-every` epochs (10) and kept in the bucket only; it repeats the epochs since, so its
 log and metrics hold those epochs twice, the later ones the ones that count, as with `--resume`.

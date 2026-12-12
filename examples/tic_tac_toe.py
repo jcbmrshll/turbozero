@@ -15,10 +15,8 @@ few drawn games as the network sharpens, rarely reaches the positions a random
 opponent's blunders create, and the agent keeps losing some of its games.
 
     uv run examples/tic_tac_toe.py
-    uv run examples/tic_tac_toe.py --monitor
 
-With --monitor the run logs to slick's seaglass server ($SEAGLASS_URL, set in a slick task;
---monitor URL for another). See examples/othello.py for a walk-through of each component.
+See examples/othello.py for a walk-through of each component.
 """
 
 import argparse
@@ -36,7 +34,6 @@ from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS
 from core.evaluators.random_evaluator import RandomEvaluator
 from core.memory.replay_memory import EpisodeReplayBuffer
-from core.monitoring import DEFAULT_URL, Monitor
 from core.networks.azresnet import AZResnet, AZResnetConfig
 from core.training.exploration import Exploration
 from core.training.loss_fns import az_default_loss_fn
@@ -100,19 +97,6 @@ def main():
         type=float,
         default=0.3,
         help="probability that a self-play move is uniformly random, to keep self-play varied",
-    )
-    parser.add_argument(
-        "--monitor",
-        nargs="?",
-        const=DEFAULT_URL,
-        default=None,
-        metavar="URL",
-        help=f"log to a seaglass server (default {DEFAULT_URL}: $SEAGLASS_URL, else slick's)",
-    )
-    parser.add_argument(
-        "--notes",
-        default=None,
-        help="what the run is testing and why, shown on its seaglass page (else $SEAGLASS_NOTES)",
     )
     args = parser.parse_args()
 
@@ -182,9 +166,6 @@ def main():
             )
         ],
         validate_every=args.validate_every,
-        monitor=Monitor(args.monitor, project="tic_tac_toe", notes=args.notes)
-        if args.monitor
-        else None,
         # a fresh directory each run
         ckpt_dir=tempfile.mkdtemp(prefix="turbozero-tic-tac-toe-"),
         extra_config={"args": vars(args)},

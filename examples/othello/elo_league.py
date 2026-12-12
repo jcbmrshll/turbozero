@@ -57,7 +57,6 @@ from core.league.store import (
     Player,
     Search,
 )
-from core.monitoring.episodes import BOARDS
 
 
 def color(first: bool) -> str:
@@ -210,9 +209,13 @@ class Othello(LeagueGame):
         return max_parallel_games(ENGINES[player.external])
 
     def scores(self, states: Any, first: np.ndarray) -> np.ndarray:
-        board, _ = BOARDS["othello"](states._x)
-        black = (board == 1).sum(axis=(1, 2))
-        white = (board == 2).sum(axis=(1, 2))
+        # pgx's board is +1 for the player to move and -1 for the other; turn 0 is black's
+        x = states._x
+        board = np.where(
+            np.asarray(x.turn)[:, None] == 0, x.board, -np.asarray(x.board)
+        )
+        black = (board > 0).sum(axis=1)
+        white = (board < 0).sum(axis=1)
         return np.stack([black, white], axis=1).astype(float)
 
 

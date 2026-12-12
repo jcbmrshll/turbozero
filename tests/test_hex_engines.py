@@ -22,7 +22,6 @@ class FakeEngine(engines.MoHex):
 
     def __init__(self, game, swaps=False):  # pylint: disable=super-init-not-called
         self.game = game
-        self.analysis = None
         self.swaps = swaps
         self.state = GAME.env.init(jax.random.PRNGKey(0))
         self.commands = []
@@ -117,8 +116,6 @@ class Scripted(engines.MoHex):
 
     def __init__(self, game, replies=()):  # pylint: disable=super-init-not-called
         self.game = game
-        self.analyse = False
-        self.analysis = None
         self.sent = []
         self.replies = list(replies)
 

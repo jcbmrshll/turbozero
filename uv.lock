@@ -1982,14 +1982,6 @@ wheels = [
 ]
 
 [[package]]
-name = "seaglass"
-version = "0.3.0"
-source = { git = "https://github.com/jcbmrshll/seaglass?rev=v0.3.0#79745a2aeec0dbd7e2f7bf9416cf649edc08992d" }
-dependencies = [
-    { name = "numpy" },
-]
-
-[[package]]
 name = "svgwrite"
 version = "1.4.3"
 source = { registry = "https://pypi.org/simple" }
@@ -2036,7 +2028,6 @@ dependencies = [
     { name = "equinox" },
     { name = "jax" },
     { name = "optax" },
-    { name = "seaglass" },
     { name = "zstandard" },
 ]
 
@@ -2064,7 +2055,6 @@ requires-dist = [
     { name = "jax", specifier = ">=0.11.2" },
     { name = "jax", extras = ["cuda13"], marker = "extra == 'cuda'" },
     { name = "optax", specifier = ">=0.2.8" },
-    { name = "seaglass", git = "https://github.com/jcbmrshll/seaglass?rev=v0.3.0" },
     { name = "zstandard", specifier = ">=0.23" },
 ]
 provides-extras = ["cuda"]
