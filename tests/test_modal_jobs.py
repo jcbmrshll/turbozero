@@ -946,6 +946,7 @@ def test_a_cancelled_run_stops_its_job_at_once(scene, monkeypatch):
     monkeypatch.setenv("ARM_RUN_DIR", str(scene.tmp))
     monkeypatch.setattr(modal_jobs, "open_store", lambda: (scene.store, {}))
     monkeypatch.setattr(modal_jobs, "keep_ca_bundle", lambda: None)
+    monkeypatch.setattr(modal_jobs, "STOP_SETTLE_SECONDS", 0.0)
     stopped: list[dict] = []
     monkeypatch.setattr(modal_jobs, "stop_app", stopped.append)
 
@@ -1005,3 +1006,21 @@ def test_modals_word_on_a_call(scene, monkeypatch, result, outcome):
     key = modal_spec.job_key("p", "app.json")
     modal_store.put_json(scene.store, key, {"app_id": "ap-1", "call_id": "fc-1"})
     assert modal_jobs.call_outcome(scene.store, "p") == outcome
+
+
+def test_a_stop_now_outlasts_the_dying_containers_heartbeats(scene, monkeypatch):
+    scene.job(step("a"), name="p")
+    key = modal_spec.job_key("p", "status.json")
+    running = {"state": "running", "attempts": [{"start": 0.0, "seconds": 1.0}]}
+    modal_store.put_json(scene.store, key, running)
+    modal_store.put_json(scene.store, modal_spec.job_key("p", "app.json"), {"app_id": "ap-1", "call_id": "fc-1"})  # fmt: skip
+    monkeypatch.setattr(modal_jobs, "stop_app", lambda app: None)
+    beats = iter([True, False, True, False])
+
+    def sleep(_seconds):
+        if next(beats, False):  # the container's heartbeat, after the stop's
+            modal_store.put_json(scene.store, key, running)
+
+    assert modal_jobs.stop_job(scene.store, "p", now=True, settle=12.0, sleep=sleep)
+    assert modal_store.get_json(scene.store, key)["state"] == "stopped"
+    assert modal_store.get_json(scene.store, key)["attempts"] == running["attempts"]

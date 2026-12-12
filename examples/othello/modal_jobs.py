@@ -69,6 +69,9 @@ SYNC_LOG = Path.home() / ".local" / "state" / "turbozero-modal" / "sync.log"
 MAX_ATTEMPT_HOURS = 24
 # how often `run` copies the job's run files here
 FOLLOW_SECONDS = 30.0
+# how long a stop with --now keeps saying stopped over a dying container's last heartbeats
+STOP_SETTLE_SECONDS = 60.0
+STOP_SETTLE_EVERY = 3.0
 
 
 def open_store() -> tuple[Store, dict[str, str]]:
@@ -427,9 +430,17 @@ def stop_app(app: dict[str, str]) -> None:
         pass
 
 
-def stop_job(store: Store, name: str, now: bool) -> bool:
+def stop_job(
+    store: Store,
+    name: str,
+    now: bool,
+    settle: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
     """Asks a job to stop: the runner sees it within a minute, and its run ends as stopped.
-    With `now`, its app stops at once too. Whether it hadn't already ended."""
+    With `now`, its app stops at once too, and the job's status says stopped: for `settle`
+    seconds (STOP_SETTLE_SECONDS) that's said again over whatever the dying container's heartbeat writes. Whether it
+    hadn't already ended."""
     status = get_json(store, job_key(name, "status.json")) or {}
     if status.get("state") in TERMINAL:
         return False
@@ -439,7 +450,14 @@ def stop_job(store: Store, name: str, now: bool) -> bool:
     if now and app:
         stop_app(app)
         # its runner, killed, may not get to say so (it says the same if it does)
-        put_json(store, job_key(name, "status.json"), {**status, "state": "stopped"})
+        key = job_key(name, "status.json")
+        put_json(store, key, {**status, "state": "stopped"})
+        settle = STOP_SETTLE_SECONDS if settle is None else settle
+        for _ in range(int(settle / STOP_SETTLE_EVERY)):
+            sleep(STOP_SETTLE_EVERY)
+            status = get_json(store, key) or {}
+            if status.get("state") != "stopped":
+                put_json(store, key, {**status, "state": "stopped"})
     return True
 
 
