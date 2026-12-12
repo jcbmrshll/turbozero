@@ -119,3 +119,23 @@ def test_copy_remote_without_a_run_dir_reads_nothing(monkeypatch, tmp_path):
     reads = []
     assert armlog.copy_remote(lambda name, start: reads.append(name)) is None
     assert reads == [] and os.listdir(tmp_path) == []
+
+
+def test_copy_remote_takes_nothing_zero_filled(monkeypatch, tmp_path):
+    """A store that knows a file's size before its bytes reads NULs there for a while."""
+    monkeypatch.setenv("ARM_RUN_DIR", str(tmp_path))
+    remote = _Remote()
+    remote.files["metrics.jsonl"] = b'{"step": 0}\n' + b"\0" * 12 + b'{"step": 2}\n'
+    remote.files["config.json"] = b"\0" * 8
+    remote.files["status"] = b"\0" * 20
+    assert armlog.copy_remote(remote.read) is None
+    assert (tmp_path / "metrics.jsonl").read_bytes() == b'{"step": 0}\n'
+    assert not (tmp_path / "config.json").exists()
+    # once the bytes are there, the copy carries on from where it stopped
+    remote.files["metrics.jsonl"] = b'{"step": 0}\n{"step": 1}\n{"step": 2}\n'
+    remote.files["status"] = b"epoch 3/4: training"
+    assert armlog.copy_remote(remote.read) == "epoch 3/4: training"
+    rows = [
+        json.loads(x) for x in (tmp_path / "metrics.jsonl").read_text().splitlines()
+    ]
+    assert [row["step"] for row in rows] == [0, 1, 2]
