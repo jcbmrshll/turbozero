@@ -1185,7 +1185,12 @@ class Cli:
                 try:
                     self._sync(state, None, states=False)
                 except Exception as error:  # noqa: BLE001 - slick or Modal away
-                    self.out(f"[{run_id}] sync failed: {error!r}")
+                    msg = (
+                        f"{type(error).__name__}: {error.reason}"
+                        if isinstance(error, UnicodeDecodeError)
+                        else repr(error)
+                    )
+                    self.out(f"[{run_id}] sync failed: {msg}")
             if finished:
                 return
             self.sleep(poll)

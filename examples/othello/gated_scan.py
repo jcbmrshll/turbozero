@@ -85,7 +85,7 @@ class GatedScan(eqx.Module):
         self.gate_conv = conv(channels, gates, 1, keys[1])
         norm = make_norm(gates, stats, 1)
         self.gate_norm = eqx.tree_at(
-            lambda n: n.bias, norm, jnp.full((gates,), GATE_OFFSET)
+            lambda n: n.bias, norm, jnp.full((gates,), GATE_OFFSET, dtype=jnp.float32)
         )
 
     @property
