@@ -28,6 +28,7 @@ See README.md's "Training on Modal" for what a job costs and which chip to pick.
 """
 
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -95,10 +96,11 @@ def setup(args: argparse.Namespace) -> None:
 
 
 def git(*argv: str) -> bytes:
-    """A git command in this repo; its output."""
-    here = Path(__file__).resolve().parent
+    """A git command at this repo's root (`git archive` takes the directory it's run in); its
+    output."""
+    root = Path(__file__).resolve().parents[2]
     return subprocess.run(
-        ["git", "-C", str(here), *argv], capture_output=True, check=True
+        ["git", "-C", str(root), *argv], capture_output=True, check=True
     ).stdout
 
 
@@ -219,7 +221,8 @@ def spawn(job: Job, store: Store) -> None:
         scaledown_window=2,
         serialized=True,
     )(run_job)
-    with workdir, app.run(detach=True):
+    # the image build and the launch, in this process's output
+    with workdir, modal.enable_output(), app.run(detach=True):
         call = function.spawn(job.name)
     put_json(
         store,
@@ -405,12 +408,23 @@ def list_jobs(args: argparse.Namespace) -> None:
         )
 
 
-def stop_app(app_id: str) -> None:
-    subprocess.run(
-        [sys.executable, "-m", "modal", "app", "stop", "--yes", app_id],
-        capture_output=True,
-        check=False,
-    )
+def stop_app(app: dict[str, str]) -> None:
+    """Stops a job's app now: its call first, in this process (a cancelled armada run's
+    directory, this environment with it, is being deleted), then the app, as the CLI does."""
+    import modal
+
+    try:
+        modal.FunctionCall.from_id(app["call_id"]).cancel(terminate_containers=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"modal-jobs: can't cancel {app['call_id']}: {e!r}", file=sys.stderr)
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "modal", "app", "stop", "--yes", app["app_id"]],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        pass
 
 
 def stop_job(store: Store, name: str, now: bool) -> bool:
@@ -423,7 +437,7 @@ def stop_job(store: Store, name: str, now: bool) -> bool:
     put_json(store, job_key(name, "stop.json"), {"stop": True})
     app = get_json(store, job_key(name, "app.json"))
     if now and app:
-        stop_app(app["app_id"])
+        stop_app(app)
         if not status.get("attempts"):  # it never started, so nothing else will say so
             put_json(store, job_key(name, "status.json"), {"state": "stopped"})
     return True
@@ -478,10 +492,6 @@ def status_line(line: dict[str, Any], job_status: str | None, over: bool) -> str
     return f"modal job {line['job']}: {state} ({spent})"
 
 
-class Cancelled(BaseException):
-    """A signal to end `run`, as armada cancels a run: not an error a pass retries."""
-
-
 def follow(
     store: Store,
     name: str,
@@ -520,8 +530,14 @@ def follow(
         sleep(every)
 
 
+def hard_exit(code: int) -> None:
+    os._exit(code)
+
+
 def run(args: argparse.Namespace) -> None:
-    """Launches a job and follows it to its end (`follow`); a signal stops it at once."""
+    """Launches a job and follows it to its end (`follow`). A signal stops the job at once and
+    ends this process: in the handler itself, as it may come while Modal's client is waiting
+    on its own threads, which wouldn't pass an exception through."""
     job = build_job(args)
     store, _ = open_store()
     signals = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
@@ -529,7 +545,15 @@ def run(args: argparse.Namespace) -> None:
     def cancel(signum: int, _frame: Any) -> None:
         for sig in signals:
             signal.signal(sig, signal.SIG_IGN)
-        raise Cancelled(signal.Signals(signum).name)
+        name = signal.Signals(signum).name
+        try:
+            stop_job(store, job.name, now=True)
+            armlog.status(f"modal job {job.name}: stopped ({name})")
+        except Exception as e:  # noqa: BLE001
+            with contextlib.suppress(OSError):  # the terminal may be gone
+                print(f"modal-jobs: stopping {job.name}: {e!r}", file=sys.stderr)
+        finally:
+            hard_exit(128 + signum)
 
     before = {sig: signal.signal(sig, cancel) for sig in signals}
     try:
@@ -541,10 +565,6 @@ def run(args: argparse.Namespace) -> None:
             flush=True,
         )
         state = follow(store, job.name, args.every)
-    except Cancelled as e:
-        stop_job(store, job.name, now=True)
-        armlog.status(f"modal job {job.name}: stopped ({e})")
-        raise SystemExit(f"{e}: stopped {job.name}") from None
     finally:
         for sig, handler in before.items():
             signal.signal(sig, handler)

@@ -918,8 +918,13 @@ def test_a_cancelled_run_stops_its_job_at_once(scene, monkeypatch):
     monkeypatch.setenv("HOME", str(scene.home))
     monkeypatch.setenv("ARM_RUN_DIR", str(scene.tmp))
     monkeypatch.setattr(modal_jobs, "open_store", lambda: (scene.store, {}))
-    stopped: list[str] = []
+    stopped: list[dict] = []
     monkeypatch.setattr(modal_jobs, "stop_app", stopped.append)
+
+    def hard_exit(code):
+        raise SystemExit(code)
+
+    monkeypatch.setattr(modal_jobs, "hard_exit", hard_exit)
 
     def spawn(job, store):
         modal_store.put_json(store, modal_spec.job_key(job.name, "app.json"), {"app_id": "ap-1", "call_id": "fc-1"})  # fmt: skip
@@ -937,10 +942,11 @@ def test_a_cancelled_run_stops_its_job_at_once(scene, monkeypatch):
         states_in_bucket=False, every=30.0,
     )  # fmt: skip
     before = signal.getsignal(signal.SIGHUP)
-    with pytest.raises(SystemExit, match="SIGHUP: stopped arm-7"):
+    with pytest.raises(SystemExit) as exited:
         modal_jobs.run(args)
+    assert exited.value.code == 128 + signal.SIGHUP
     assert signal.getsignal(signal.SIGHUP) == before
-    assert stopped == ["ap-1"]
+    assert stopped == [{"app_id": "ap-1", "call_id": "fc-1"}]
     stop = modal_store.get_json(scene.store, modal_spec.job_key("arm-7", "stop.json"))
     assert stop == {"stop": True}
     # it never started, so the stop says it ended
