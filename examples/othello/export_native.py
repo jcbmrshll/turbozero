@@ -1,7 +1,6 @@
 """A donnager network's -native.npz (`donnager/src/weights.h` reads it), quantized in JAX on the
-device that trains it: what `cpu_net.py`'s `extract`, `quantize` and `save` compute in NumPy, as
-one compiled function, so a distributed learner can push weights every few minutes (a 9x64 took
-78 s in NumPy, and its calibration leaves 119 s more).
+device that trains it, as one compiled function, so a distributed learner can push weights every
+few minutes (a NumPy export of a 9x64 took 78 s, and its calibration 119 s more).
 
     uv run examples/othello/export_native.py --checkpoint RUN/avg4/210.eqx --spec SPEC \
         --positions LEAVES.npy --out net-native.npz
@@ -12,17 +11,19 @@ parity and orbit biases, and pooled heads with the pooled value features' norm, 
 win/draw/loss value and optionally a margin head. Any depth, and any width of a multiple of 16
 (weights.h itself takes 64).
 
-The quantization is cpu_net's: 16-bit stem weights; 8-bit inputs and weights elsewhere, each
-input channel scaled by SmoothQuant's alpha, the ConvNeXt 1x1s searching their alpha and clip
-on calibration squares; biases corrected through the network in order; the trunk's and scans'
-calibrated ranges (`x_absmax`, `scan_absmax`); and each block's hidden channels sorted by how
-often they're positive. `NativeExporter` keeps each layer's alpha and clip between exports and
-searches them again only every `search_every` exports: the rest cost a forward pass or two.
+The quantization: 16-bit stem weights; 8-bit inputs and weights elsewhere, each input channel
+scaled by SmoothQuant's alpha, the ConvNeXt 1x1s searching their alpha and clip on calibration
+squares; biases corrected through the network in order; the trunk's and scans' calibrated ranges
+(`x_absmax`, `scan_absmax`); and each block's hidden channels sorted by how often they're
+positive. `NativeExporter` keeps each layer's alpha and clip between exports and searches them
+again only every `search_every` exports: the rest cost a forward pass or two. `native_outputs`
+computes a file's network as weights.h does, its gated scans in float.
 """
 
 import argparse
 import io
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
 import equinox as eqx
@@ -37,30 +38,32 @@ from core.networks.azresnet import (
     PreActConvNeXt,
     inference_affine,
 )
+from core.networks.utils import wdl_value
 
 HIGHEST = jax.lax.Precision.HIGHEST
 
-# as cpu_net's (which see): the gated scan's directions in the C++'s order, SmoothQuant's alpha of
-# the head, the stem's weights' steps a side, and the alphas and clips the ConvNeXt 1x1s search
+# the gated scan's directions in the C++'s order (`SCAN_DY`, `SCAN_DX` in donnager's `cpu_net.h`),
+# SmoothQuant's alpha of the head, the stem's weights' steps a side (up to 18 weights a sum in
+# int16), and the alphas and clips the ConvNeXt 1x1s search
 SCAN_DIRECTIONS = tuple((dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx)
 ALPHA = 0.75
 STEM_LEVELS = 32767 // 18
 ALPHAS = (0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0)
 CLIPS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5)
-# the search's grid, alpha by alpha then clip by clip (cpu_net's order, so ties go the same way);
-# 1 - alpha from float64, as NumPy's
+# the search's grid, alpha by alpha then clip by clip (ties go to the earlier); 1 - alpha from
+# float64
 GRID_ALPHA = np.repeat(np.array(ALPHAS, np.float32), len(CLIPS))
 GRID_REST = np.repeat((1 - np.array(ALPHAS)).astype(np.float32), len(CLIPS))
 GRID_CLIP = np.tile(np.array(CLIPS, np.float32), len(ALPHAS))
-# the squares of the calibration's first positions the search runs on (all those of cpu_net's
-# 256, `layer_inputs`)
+# the squares of the calibration's first positions the search runs on
 SEARCH_POSITIONS = 256
 NORM_NONE, NORM_AFFINE = 0, 1
 NORM_EPS = 1e-5
 
 
 def board_orbits() -> np.ndarray:
-    """(64), each square's orbit under the board's 8 symmetries (`cpu_net.BOARD_ORBITS`)."""
+    """(64), each square's orbit under the board's 8 symmetries: 0 to 9, by its distances from
+    the nearest edges, the smaller then the larger (`ORBIT` in donnager's `cpu_net.h`)."""
     rows, cols = np.indices((8, 8))
     a, b = np.minimum(rows, 7 - rows), np.minimum(cols, 7 - cols)
     _, orbit = np.unique(np.minimum(a, b) * 8 + np.maximum(a, b), return_inverse=True)
@@ -143,7 +146,7 @@ def architecture(network: AZResnet) -> Shape:
     )
     assert isinstance(first, PreActConvNeXt) and isinstance(first.dw, GatedScan)
     hidden = first.expand.out_channels
-    # the 1x1s' integer sums exact in float32 (cpu_net takes them in float64)
+    # the 1x1s' integer sums exact in float32
     need(255 * 127 * max(channels, hidden) < 2**24, "1x1s of at most 517 inputs")
     return Shape(
         channels=channels,
@@ -165,12 +168,13 @@ def architecture(network: AZResnet) -> Shape:
 
 
 # the program: the network's layers as arrays, its normalizations folded in, by the names the
-# .npz gives them (`cpu_net.save`'s); its quantized convolutions are "q.{name}.{field}"
+# .npz gives them; its quantized convolutions are "q.{name}.{field}"
 Arrays = dict[str, jax.Array]
 
 
 def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
-    """`cpu_net.extract` of a donnager network, as arrays on its device."""
+    """A donnager network's layers as arrays on its device, its normalizations folded into the
+    convolutions and linears they follow."""
     p: Arrays = {}
 
     def zeros(n: int) -> jax.Array:
@@ -241,6 +245,8 @@ def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
 
 
 # features are (n, 8, 8, channels)
+# a quantized convolution's arrays, "q.{name}.{field}" in the program
+FIELDS = ("q", "scale", "bias", "inverse", "zero_point")
 
 
 def float_conv(w: jax.Array, b: jax.Array, x: jax.Array) -> jax.Array:
@@ -261,8 +267,9 @@ def float_conv(w: jax.Array, b: jax.Array, x: jax.Array) -> jax.Array:
 
 
 def int8_conv(q: Arrays, x: jax.Array) -> jax.Array:
-    """`cpu_net.int8_conv`: a quantized convolution of q's "q", "scale", "bias", "inverse" and
-    "zero_point", as the C++ computes it, its integer sums exact in float32."""
+    """A quantized convolution of q's "q", "scale", "bias", "inverse" and "zero_point", as the
+    C++ computes it: inputs scaled by "inverse" to uint8 about "zero_point", int8 weights (the
+    stem's int16), its integer sums exact in float32."""
     weights = q["q"].astype(jnp.float32)
     pad = weights.shape[1] - x.shape[-1]
     if pad:
@@ -289,7 +296,7 @@ def int8_conv(q: Arrays, x: jax.Array) -> jax.Array:
 
 
 def pointwise(q: Arrays, x: jax.Array) -> jax.Array:
-    """`cpu_net.pointwise`: a quantized 1x1 convolution of (rows, cin) inputs."""
+    """`int8_conv` of a 1x1 on (rows, cin) inputs."""
     u = jnp.clip(
         jnp.round(x * q["inverse"]) + q["zero_point"].astype(jnp.float32), 0, 255
     )
@@ -298,8 +305,8 @@ def pointwise(q: Arrays, x: jax.Array) -> jax.Array:
 
 
 def weights_int(w: jax.Array, levels: int) -> tuple[jax.Array, jax.Array]:
-    """`cpu_net.weights_int`: (out, ...) weights as integers from -levels to levels (in float32),
-    and each output channel's scale."""
+    """(out, ...) weights as integers from -levels to levels (in float32), and each output
+    channel's scale."""
     flat = jnp.abs(w.reshape(len(w), -1)).max(1)
     scale = jnp.where(flat > 0, flat / levels, 1).astype(jnp.float32)
     q = jnp.clip(
@@ -316,7 +323,9 @@ def quantize_conv(
     alpha: jax.Array,
     rest: jax.Array,
 ) -> Arrays:
-    """`cpu_net.quantize_conv`, `rest` 1 - `alpha`."""
+    """A convolution quantized for inputs from `low` to `high`, channel by channel: each input
+    channel scaled by SmoothQuant's reach**alpha / weights**rest (`rest` 1 - `alpha`), one uint8
+    range for the scaled inputs, and int8 weights scaled by output channel."""
     reach = jnp.maximum(jnp.maximum(-low, high), 1e-3)
     weights = jnp.maximum(jnp.abs(w).max((0, 2, 3)), 1e-6)
     channel = reach**alpha / weights**rest
@@ -341,7 +350,7 @@ def quantize_conv(
 
 
 def quantize_stem(w: jax.Array, b: jax.Array) -> Arrays:
-    """`cpu_net.quantize_stem`: inputs 0 or 1, taken as they are, padded to 4; 16-bit weights."""
+    """The stem quantized: inputs 0 or 1, taken as they are, padded to 4; 16-bit weights."""
     pad = -w.shape[1] % 4
     w = jnp.pad(w, ((0, 0), (0, pad), (0, 0), (0, 0)))
     q, scale = weights_int(w, STEM_LEVELS)
@@ -376,7 +385,8 @@ def scan_inputs(p: Arrays, i: int, x: jax.Array, shape: Shape):
 
 
 def gated_scan(p: Arrays, i: int, x: jax.Array, shape: Shape) -> jax.Array:
-    """`cpu_net.gated_scan`, its bias added."""
+    """Block i's gated scan, its bias added: each direction's taps along the ray, each gated by
+    the product of the gates of the squares it passes."""
     w, xp, gp, shifted = scan_inputs(p, i, x, shape)
     n = shape.scan_length
     out = p[f"b{i}.dw_bias"] + w[:, 0] * x
@@ -396,10 +406,10 @@ def scan_partials(
     p: Arrays, i: int, x: jax.Array, shape: Shape
 ) -> tuple[jax.Array, jax.Array]:
     """Block i's gated scan summed as the fast path's int16 scan sums it, each direction from its
-    far end inward (`scan_dir_i16`'s order), its bias added; and `cpu_net.scan_partials_absmax`,
-    (channels) the largest magnitude of any of those partial sums, the bias left out. The sums
-    are `gated_scan`'s in another order, computed once for both: a 9x64's export on 4000
-    positions took 0.36 s on an RTX 5080 scanning again, 0.13 s so."""
+    far end inward (`scan_dir_i16`'s order), its bias added; and (channels) the largest magnitude
+    of any of those partial sums, the bias left out (`scan_absmax`). The sums are `gated_scan`'s
+    in another order, computed once for both: a 9x64's export on 4000 positions took 0.36 s on
+    an RTX 5080 scanning again, 0.13 s so."""
     w, xp, gp, shifted = scan_inputs(p, i, x, shape)
     n = shape.scan_length
 
@@ -431,11 +441,12 @@ def dense(p: Arrays, name: str, x: jax.Array) -> jax.Array:
 def forward(
     p: Arrays, observations: jax.Array, shape: Shape, conv, record, scan=None
 ) -> None:
-    """`cpu_net.forward` of (n, 8, 8, 2) observations: `conv(name, x)` computes each convolution,
-    stem, "{i}.expand", "{i}.project" and head, of its input, and `scan(i, x)` block i's gated
-    scan (by default `gated_scan`); `record(name, x)` sees the trunk
-    before each block ("trunk.{i}") and before the final norm ("trunk.final"), the value head's
-    outputs ("value") and the score head's ("score")."""
+    """The network of program `p` on (n, 8, 8, 2) observations: `conv(name, x)` computes each
+    convolution, stem, "{i}.expand", "{i}.project" and head, of its input, and `scan(i, x)` block
+    i's gated scan (by default `gated_scan`); `record(name, x)` sees the trunk before each block
+    ("trunk.{i}") and before the final norm ("trunk.final"), the (n, 65) policy logits
+    ("logits"), the value head's outputs ("value", before tanh or win/draw/loss's softmax) and
+    the score head's ("score")."""
     x = conv("stem", observations.astype(jnp.float32))
     if shape.parity:
         odd = (jnp.count_nonzero(observations, axis=(1, 2, 3)) & 1).astype(jnp.float32)
@@ -457,6 +468,16 @@ def forward(
     h = shape.head_channels
     heads = conv("head", x)
     pooled = board_pool(jnp.maximum(heads[..., h : 2 * h], 0))
+    policy = heads[..., :h] + dense(p, "pool_linear", pooled)[:, None, None, :]
+    squares = jnp.einsum(
+        "nyxc,c->nyx", jnp.maximum(policy, 0), p["square_w"], precision=HIGHEST
+    )
+    record(
+        "logits",
+        jnp.concatenate(
+            [squares.reshape(len(x), 64), dense(p, "pass_linear", pooled)], -1
+        ),
+    )
     value = board_pool(jnp.maximum(heads[..., 2 * h :], 0))
     hidden = jnp.maximum(dense(p, "value_hidden", value), 0)
     record("value", dense(p, "value_out", hidden))
@@ -483,10 +504,10 @@ def export_arrays(
     search: jax.Array,
     shape: Shape,
 ) -> tuple[Arrays, jax.Array]:
-    """`cpu_net.quantize` and its `bias_corrected` of `network` on (n, 8, 8, 2) observations, the
-    program's arrays as the .npz holds them (in float32, the integers too) but for those of its
-    architecture alone, and each ConvNeXt 1x1's alpha and clip, (layers,) indices into the search's
-    grid: searched with `search`, else `choices`."""
+    """`network` quantized and its biases corrected on (n, 8, 8, 2) observations, the program's
+    arrays as the .npz holds them (in float32, the integers too) but for those of its architecture
+    alone, and each ConvNeXt 1x1's alpha and clip, (layers,) indices into the search's grid:
+    searched with `search`, else `choices`."""
     p = extract(network, state, shape)
     names = searched_names(shape)
 
@@ -567,7 +588,7 @@ def export_arrays(
             shifts[name] = x.mean(0) - means[name]
         elif name == "trunk.final":
             x_absmax[-1] = jnp.abs(x).max((0, 1, 2))
-        else:
+        elif name.startswith("trunk."):
             i = int(name.split(".")[1])
             x_absmax[i] = jnp.abs(x).max((0, 1, 2))
 
@@ -604,8 +625,8 @@ def export_arrays(
 
 
 def to_npz(p: dict[str, np.ndarray], shape: Shape) -> dict[str, np.ndarray]:
-    """The program's arrays from the device, `export_arrays`', as `cpu_net.save` saves them, in
-    its order and dtypes."""
+    """The program's arrays from the device, `export_arrays`', as the .npz holds them, in its
+    order and the dtypes weights.h reads."""
     f32 = lambda name: np.asarray(p[name], np.float32)
     norm = lambda kind: np.array([kind, NORM_EPS], np.float64)
     out: dict[str, np.ndarray] = {
@@ -669,9 +690,10 @@ class NativeExporter:
     """Exports a donnager network's -native.npz from its parameters, again and again as training
     updates them, compiled once for its architecture and calibration size.
 
-    Each layer's alpha and clip (`cpu_net.searched_conv`) are searched on the first export and
-    every `search_every`th after, and the others reuse the last search's (1 searches every time).
-    The search is a branch of the one compiled function, so it costs no compilation either way.
+    Each ConvNeXt 1x1's alpha and clip (those of the least squared error on the calibration's
+    squares) are searched on the first export and every `search_every`th after, and the others
+    reuse the last search's (1 searches every time). The search is a branch of the one compiled
+    function, so it costs no compilation either way.
     """
 
     def __init__(self, network: AZResnet, search_every: int = 10):
@@ -750,6 +772,63 @@ def save_native(
     exporter = NativeExporter(network)
     params = eqx.filter(network, eqx.is_inexact_array)
     exporter.save_native(path, params, state, observations)
+
+
+def file_shape(arrays: Mapping[str, np.ndarray]) -> Shape:
+    """The `Shape` of a -native.npz's network (its scans' taps already in `SCAN_DIRECTIONS`'
+    order)."""
+    channels, _, head_channels, blocks = (int(m) for m in arrays["meta"])
+    return Shape(
+        channels=channels,
+        head_channels=head_channels,
+        blocks=blocks,
+        hidden=arrays["b0.expand.w"].shape[0],
+        pool_channels=int(arrays["b0.pool_channels"]),
+        film="b0.pool_gamma.w" in arrays,
+        scan_length=int(arrays["b0.scan_length"]),
+        gates=arrays["b0.scan_gate_w"].shape[0],
+        scan_order=tuple(range(len(SCAN_DIRECTIONS))),
+        parity="parity_bias" in arrays,
+        orbit="orbit_bias" in arrays,
+        value_outputs=arrays["value_out.w"].shape[0],
+        score="score_out.w" in arrays,
+        draw_value=float(arrays["draw_value"]) if "draw_value" in arrays else 0.0,
+        score_bins=tuple(arrays["score_bins"]) if "score_bins" in arrays else None,
+    )
+
+
+def native_outputs(
+    arrays: Mapping[str, np.ndarray], observations, quantized: bool = True
+) -> dict[str, jax.Array]:
+    """The network of a -native.npz's arrays (e.g. `np.load`'s) on (n, 8, 8, 2) observations, as
+    weights.h computes it, its gated scans in float; or with `quantized` False, the float network
+    its float arrays hold (its value's and score's last biases as corrected). By name: "logits",
+    (n, 65) the policy's; "value", (n, outputs) the value head's outputs (see `forward`), and
+    "values", (n) what a search reads of them (tanh, or p_win - p_loss + draw_value * p_draw);
+    and "score", the score head's, with one."""
+    shape = file_shape(arrays)
+    p = {name: jnp.asarray(a, jnp.float32) for name, a in arrays.items()}
+
+    def conv(name, x):
+        if quantized:
+            return int8_conv({f: p[f"q.{name}.{f}"] for f in FIELDS}, x)
+        prefix = float_weights(name)
+        return float_conv(p[f"{prefix}.w"], p[f"{prefix}.b"], x)
+
+    out: dict[str, jax.Array] = {}
+
+    def record(name, x):
+        if name in ("logits", "value", "score"):
+            out[name] = x
+
+    forward(p, jnp.asarray(observations, jnp.float32), shape, conv, record)
+    value = out["value"]
+    out["values"] = (
+        jnp.tanh(value[:, 0])
+        if shape.value_outputs == 1
+        else wdl_value(value, shape.draw_value)
+    )
+    return out
 
 
 def observations_from(positions: np.ndarray) -> np.ndarray:

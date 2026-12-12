@@ -14,11 +14,8 @@ engines, chiefly [Edax](https://github.com/abulmo/edax-reversi) and
 | `clock_match.py` | The referee of `evaluate.py`'s games: each side on its own clock or budget, stopped and solved at a depth if asked |
 | `ggs.py` | GGS's random starts, its archive's, and its clock and scoring |
 | `gcp_cpu_jobs.py`, `gcp_cpu_runner.py`, `modal_hosts.py` | Commands on Google Cloud Spot VMs of one CPU model (8 Zen 5 cores, AVX-512 VNNI), for timed games, or in Modal containers |
-| `cpu_net.py` | The int8 network's NumPy reference (extract, quantize, save), which donnager's C++ forward pass matches |
+| `export_native.py` | Exports a network as the int8 -native.npz that donnager plays with, quantized in JAX on the training device |
 | `endgame.py`, `endgame.cpp` | The endgame solved exactly in C++, in batches for labels |
-| `export_onnx.py` | Exports a checkpoint's network to ONNX |
-| `bench_cpu_backends.py` | Evals a second by CPU backend and batch, each checked against JAX's outputs |
-| `quantize.py` | Quantizes a network to int8 with NNCF, as an OpenVINO model |
 | `engine_set.py`, `label_positions.py`, `score_engine_set.py` | The engine-labelled set: fixed positions with every legal move scored by a strong engine, to build, and to score checkpoints on (train.py validates the weight average on it every epoch) |
 | `distill.py` | Trains a network on a saved training state's replay buffer or a dataset, with no self-play, on a teacher network's values or the games' outcomes |
 | `teacher_dataset.py` | A dataset of whole self-play games from a kept move log (see `core/memory/move_log.py`), labelled with exact endgame results |
@@ -872,8 +869,8 @@ call runs about an eighth of the search cycles of an epoch's self-play.
 ## Playing on CPU
 
 A network's single-game play on CPU (its MCTS in C++, the int8 forward pass, the endgame solve
-within a game, the GGS client) lives in donnager. `cpu_net.py` stays here as the int8 network's
-NumPy reference.
+within a game, the GGS client) lives in donnager. `export_native.py` writes the int8 network it
+loads.
 
 ### What a player costs
 

@@ -19,9 +19,9 @@ newest saved state on the weights volume.
         --shards-root /tmp/al/shards --net resnet:2x32,... --monitor
 
 The weights it publishes are those `--exporter` makes: `jax` (default, JIT-compiled GPU
-quantization via `export_native.NativeExporter`, ~0.16 s), `numpy` (`cpu_net`), or
-MODULE:FUNCTION taking (network, network state, (n, 8, 8, 2) calibration observations) and
-returning a `-native.npz`'s bytes (see `core.distributed.learner.ExportWeightsFn`).
+quantization via `export_native.NativeExporter`, ~0.16 s) or MODULE:FUNCTION taking (network,
+network state, (n, 8, 8, 2) calibration observations) and returning a `-native.npz`'s bytes (see
+`core.distributed.learner.ExportWeightsFn`).
 """
 
 from __future__ import annotations
@@ -31,7 +31,6 @@ import importlib
 import os
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -65,30 +64,15 @@ def make_jax_exporter(network_template, search_every: int = 10):
     return export
 
 
-def numpy_exporter(network, nn_state, observations):
-    """cpu_net's quantization (`extract`, `quantize`, `save`) of the network, calibrated on
-    `observations`: tens of seconds for a 9x64."""
-    import numpy as np
-    from cpu_net import extract, quantize, save
-
-    program = extract(network, nn_state)
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "net-native.npz"
-        save(path, *quantize(program, np.moveaxis(np.asarray(observations), -1, 1)))
-        return path.read_bytes()
-
-
 def load_exporter(spec: str, network=None):
-    """--exporter: "jax" (default), "numpy", or MODULE:FUNCTION."""
+    """--exporter: "jax" (default) or MODULE:FUNCTION."""
     if spec == "jax":
         if network is None:
             raise ValueError("jax exporter requires network template")
         return make_jax_exporter(network)
-    if spec == "numpy":
-        return numpy_exporter
     module, _, name = spec.partition(":")
     if not name:
-        raise ValueError(f"--exporter is jax, numpy, or MODULE:FUNCTION, got {spec!r}")
+        raise ValueError(f"--exporter is jax or MODULE:FUNCTION, got {spec!r}")
     return getattr(importlib.import_module(module), name)
 
 

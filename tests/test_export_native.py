@@ -1,5 +1,5 @@
-"""export_native.py's JAX export of donnager's -native.npz, against cpu_net.py's NumPy one, and as
-donnager's `weights.h` reads it."""
+"""export_native.py's JAX export of donnager's -native.npz: the file weights.h reads, its float
+arrays the network's, its quantized network close to the network, and as donnager computes it."""
 
 import os
 import shutil
@@ -10,6 +10,7 @@ from pathlib import Path
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -21,12 +22,14 @@ DONNAGER_SPEC = (
     "scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true"
 )
 OUTCOME_SPEC = DONNAGER_SPEC + ",value_head=wdl,score_head=margin"
+SPECS = pytest.mark.parametrize(
+    "spec", [DONNAGER_SPEC, OUTCOME_SPEC], ids=["tanh", "wdl-margin"]
+)
 
 
 def random_network(spec: str, seed: int = 1):
-    """A network of `spec`, every weight nonzero and its normalizations not the identity
-    (`test_cpu_search.random_network`), its value's last layer scaled down off tanh's
-    saturation; with its state."""
+    """A network of `spec`, every weight nonzero and its normalizations not the identity, its
+    value's last layer scaled down off tanh's saturation; with its state."""
     from game import make_network
 
     network, state = make_network(spec)
@@ -46,15 +49,11 @@ def random_network(spec: str, seed: int = 1):
 
 
 def positions(n: int, seed: int = 0) -> np.ndarray:
-    """(n, 2, 8, 8) float boards, discs of the two sides on distinct squares, odd and even
+    """(n, 8, 8, 2) bool boards, discs of the two sides on distinct squares, odd and even
     counts."""
     rng = np.random.default_rng(seed)
     who = rng.choice(3, size=(n, 8, 8), p=[0.4, 0.3, 0.3])
-    return np.stack([who == 1, who == 2], axis=1).astype(np.float32)
-
-
-def bools(x: np.ndarray) -> np.ndarray:
-    return np.moveaxis(x, 1, -1) > 0.5
+    return np.stack([who == 1, who == 2], axis=-1)
 
 
 def params_of(network):
@@ -62,116 +61,107 @@ def params_of(network):
 
 
 def exported(exporter, network, state, x, path: Path, **kwargs) -> Path:
-    path.write_bytes(
-        exporter.export_bytes(params_of(network), state, bools(x), **kwargs)
-    )
+    path.write_bytes(exporter.export_bytes(params_of(network), state, x, **kwargs))
     return path
 
 
-def errors(path: Path, x: np.ndarray) -> tuple[float, float]:
-    """The mean absolute errors of the logits and values of `path`'s quantized network, as the
-    C++ computes it (`cpu_net.int8_forward`), to its float network."""
-    import cpu_net
+def network_outputs(network, state, x: np.ndarray) -> dict[str, np.ndarray]:
+    """The JAX network's outputs on (n, 8, 8, 2) observations, by `native_outputs`' names."""
 
-    program, quantized = cpu_net.load(path)
-    logits, values = cpu_net.int8_forward(program, quantized, x)
-    float_logits, float_values = cpu_net.float_forward(program, x)
-    return float(np.abs(logits - float_logits).mean()), float(
-        np.abs(values - float_values).mean()
+    def one(observation):
+        (logits, value, outputs), _ = network(observation, state, train_outputs=True)
+        return logits, value[0], outputs
+
+    logits, values, outputs = jax.vmap(one)(jnp.asarray(x))
+    out = {"logits": logits, "values": values}
+    out["value"] = outputs["wdl"] if "wdl" in outputs else jnp.arctanh(values)[:, None]
+    if "score" in outputs:
+        out["score"] = outputs["score"]
+    return {name: np.asarray(a) for name, a in out.items()}
+
+
+def native(path: Path, x: np.ndarray, quantized: bool = True) -> dict[str, np.ndarray]:
+    from export_native import native_outputs
+
+    out = native_outputs(np.load(path), x, quantized)
+    return {name: np.asarray(a) for name, a in out.items()}
+
+
+def errors(path: Path, network, state, x: np.ndarray) -> tuple[float, float]:
+    """The mean absolute errors of the logits and values of `path`'s quantized network to
+    `network`'s."""
+    got, want = native(path, x), network_outputs(network, state, x)
+    return (
+        float(np.abs(got["logits"] - want["logits"]).mean()),
+        float(np.abs(got["values"] - want["values"]).mean()),
     )
 
 
-# the hidden channels' arrays of block i that the export sorts, and the axis it sorts
-SORTED = {
-    "expand.w": 0,
-    "expand.b": 0,
-    "project.w": 1,
-    "pool.w": 0,
-    "pool.b": 0,
-    "pool_gamma.w": 0,
-    "pool_gamma.b": 0,
-}
-SORTED_Q = {
-    "expand.q": 0,
-    "expand.scale": 0,
-    "expand.bias": 0,
-    "project.q": 1,
-    "project.inverse": 0,
-}
-
-
-@pytest.mark.parametrize(
-    "spec", [DONNAGER_SPEC, OUTCOME_SPEC], ids=["tanh", "wdl-margin"]
-)
-def test_the_export_is_cpu_nets(spec, tmp_path):
-    import cpu_net
+@SPECS
+def test_the_quantized_network_is_close_to_the_network(spec, tmp_path):
     from export_native import NativeExporter
 
     network, state = random_network(spec)
     x = positions(64)
-    cpu_net.save(
-        tmp_path / "want.npz", *cpu_net.quantize(cpu_net.extract(network, state), x)
+    path = exported(NativeExporter(network), network, state, x, tmp_path / "net.npz")
+    # about 7e-4 and 1e-5 (the logits about 0.06 in size, the values 0.15), on the calibration
+    # and on positions it wasn't calibrated on
+    for seed in (0, 1):
+        logit_error, value_error = errors(path, network, state, positions(64, seed))
+        assert logit_error < 2e-3, logit_error
+        assert value_error < 5e-5, value_error
+
+
+@SPECS
+def test_the_float_arrays_are_the_network_permuted_and_bias_corrected(spec, tmp_path):
+    from export_native import FIELDS, NativeExporter, file_shape, forward, int8_conv
+
+    network, state = random_network(spec)
+    x = positions(64)
+    path = exported(NativeExporter(network), network, state, x, tmp_path / "net.npz")
+    a = np.load(path)
+    float_network, want = (
+        native(path, x, quantized=False),
+        network_outputs(network, state, x),
     )
-    exporter = NativeExporter(network)
-    got_path = exported(exporter, network, state, x, tmp_path / "got.npz")
-    want, got = np.load(tmp_path / "want.npz"), np.load(got_path)
-    assert list(got.files) == list(want.files)
-    for name in want.files:
-        assert got[name].shape == want[name].shape, name
-        assert got[name].dtype == want[name].dtype, name
-
-    # each block's hidden channels in the same order but where their counts of positive inputs to
-    # project tie differently: matched by their float expand weights
-    orders = {}
-    for i in range(2):
-        w_got, w_want = (
-            got[f"b{i}.expand.w"][:, :, 0, 0],
-            want[f"b{i}.expand.w"][:, :, 0, 0],
-        )
-        distance = np.abs(w_want[:, None] - w_got[None]).sum(-1)
-        order = distance.argmin(1)
-        assert sorted(order) == list(range(len(order)))
-        orders[i] = order
-        assert (order == np.arange(len(order))).mean() > 0.8
-
-    def aligned(name: str) -> np.ndarray:
-        block, _, rest = name.partition(".")
-        if block.startswith("b") and rest in SORTED:
-            return np.take(got[name], orders[int(block[1:])], axis=SORTED[rest])
-        if block == "q":
-            index, _, field = rest.partition(".")
-            if field in SORTED_Q:
-                return np.take(got[name], orders[int(index)], axis=SORTED_Q[field])
-        return got[name]
-
-    for name in want.files:
-        if name.startswith("q."):
+    # each block's hidden channels permuted alike in expand, its pooling and project: the
+    # policy as the network's
+    np.testing.assert_allclose(float_network["logits"], want["logits"], atol=1e-6)
+    # and the value's and score's last biases, only, moved by the correction
+    heads = network.heads
+    for name, linear in [("value", heads.value_linear), ("score", heads.score_linear)]:
+        if linear is None:
+            assert name not in float_network
             continue
-        # the float network's arrays, as extracted (its last value bias as corrected)
+        np.testing.assert_allclose(a[f"{name}_out.w"], linear.weight, rtol=1e-6)
+        shift = a[f"{name}_out.b"] - np.asarray(linear.bias)
         np.testing.assert_allclose(
-            aligned(name), want[name], rtol=1e-4, atol=1e-5, err_msg=name
+            float_network[name] - shift, want[name], atol=1e-5, err_msg=name
         )
-    for name in want.files:
-        if not name.startswith("q."):
-            continue
-        a, b = aligned(name), want[name]
-        if name.endswith(".q"):
-            # a rare input range a rounding apart can move a step
-            assert (a == b).mean() > 0.99, name
-            assert np.abs(a.astype(np.int32) - b).max() <= 1, name
-        else:
-            np.testing.assert_allclose(a, b, rtol=1e-3, atol=1e-3, err_msg=name)
 
-    # and as the C++ computes it, as close to the float network as cpu_net's, and to cpu_net's
-    got_errors, want_errors = errors(got_path, x), errors(tmp_path / "want.npz", x)
-    for g, w in zip(got_errors, want_errors, strict=True):
-        assert g < 1.05 * w + 1e-4
-    program, quantized = cpu_net.load(got_path)
-    want_program, want_quantized = cpu_net.load(tmp_path / "want.npz")
-    logits, values = cpu_net.int8_forward(program, quantized, x)
-    want_logits, want_values = cpu_net.int8_forward(want_program, want_quantized, x)
-    assert np.abs(logits - want_logits).mean() < 0.1 * want_errors[0]
-    assert np.abs(values - want_values).mean() < 0.1 * want_errors[1] + 1e-5
+    # corrected, the quantized network's value and score average the network's on the
+    # calibration
+    quantized = native(path, x)
+    for name in ("value", "score"):
+        if name in want:
+            np.testing.assert_allclose(
+                quantized[name].mean(0), want[name].mean(0), atol=1e-5, err_msg=name
+            )
+
+    # each block's hidden channels by how often they're positive in the quantized network, least
+    # first
+    p = {name: jnp.asarray(v, jnp.float32) for name, v in a.items()}
+    positive = []
+
+    def conv(name, h):
+        if name.endswith(".project"):
+            positive.append(np.asarray((h > 0).sum((0, 1, 2))))
+        return int8_conv({f: p[f"q.{name}.{f}"] for f in FIELDS}, h)
+
+    forward(p, jnp.asarray(x, jnp.float32), file_shape(a), conv, lambda *_: None)
+    assert len(positive) == 2
+    for counts in positive:
+        assert (np.diff(counts) >= 0).all(), counts
 
 
 def test_later_exports_reuse_the_search_without_compiling_again(tmp_path):
@@ -180,14 +170,11 @@ def test_later_exports_reuse_the_search_without_compiling_again(tmp_path):
     network, state = random_network(DONNAGER_SPEC)
     x = positions(64)
     exporter = NativeExporter(network, search_every=3)
-    first = exporter.export_bytes(params_of(network), state, bools(x))
+    first = exporter.export_bytes(params_of(network), state, x)
     assert exporter.choices is not None
     choices = exporter.choices.copy()
     # with the search's own settings, the same file
-    assert (
-        exporter.export_bytes(params_of(network), state, bools(x), search=False)
-        == first
-    )
+    assert exporter.export_bytes(params_of(network), state, x, search=False) == first
     # the weights trained on: still no compilation, and as close to the float network as a search
     trained, _ = random_network(DONNAGER_SPEC, seed=2)
     warm = exported(exporter, trained, state, x, tmp_path / "warm.npz")
@@ -195,7 +182,11 @@ def test_later_exports_reuse_the_search_without_compiling_again(tmp_path):
     assert np.array_equal(exporter.choices, choices)
     searched = exported(exporter, trained, state, x, tmp_path / "searched.npz")
     assert exporter.traces == 1
-    for w, s in zip(errors(warm, x), errors(searched, x), strict=True):
+    for w, s in zip(
+        errors(warm, trained, state, x),
+        errors(searched, trained, state, x),
+        strict=True,
+    ):
         assert w < 1.5 * s + 1e-4
 
 
@@ -281,7 +272,7 @@ def test_the_file_is_what_weights_h_reads(spec, tmp_path):
         assert list(a["score_bins"]) == [2 * k - 64 for k in range(65)]
 
 
-# donnager's sources (src/, with weights.h), for loading the file as the engine does
+# donnager's sources (src/, with core/weights.h), for loading the file as the engine does
 DONNAGER_SRC = os.environ.get("DONNAGER_SRC")
 
 LOAD_CHECK = r"""
@@ -310,11 +301,8 @@ int main(int argc, char** argv) {
     not DONNAGER_SRC or shutil.which("g++") is None,
     reason="needs DONNAGER_SRC (donnager's src/) and g++",
 )
-@pytest.mark.parametrize(
-    "spec", [DONNAGER_SPEC, OUTCOME_SPEC], ids=["tanh", "wdl-margin"]
-)
+@SPECS
 def test_donnager_loads_the_file_and_computes_its_network(spec, tmp_path):
-    import cpu_net
     from export_native import NativeExporter
 
     assert DONNAGER_SRC is not None
@@ -331,13 +319,17 @@ def test_donnager_loads_the_file_and_computes_its_network(spec, tmp_path):
             "-march=native",
             "-fopenmp-simd",
             f"-I{DONNAGER_SRC}",
+            f"-I{DONNAGER_SRC}/core",
         ]
         + [str(source), "-o", str(binary)],
         check=True,
     )
     bits = 1 << np.arange(64, dtype=np.uint64)
-    flat = x.reshape(len(x), 2, 64) > 0.5
-    lines = "".join(f"{bits[me].sum()} {bits[opp].sum()}\n" for me, opp in flat)
+    flat = x.reshape(len(x), 64, 2)
+    lines = "".join(
+        f"{bits[me].sum()} {bits[opp].sum()}\n"
+        for me, opp in zip(flat[..., 0], flat[..., 1])
+    )
     result = subprocess.run(
         [str(binary), str(path)],
         input=lines,
@@ -346,7 +338,14 @@ def test_donnager_loads_the_file_and_computes_its_network(spec, tmp_path):
         check=True,
     )
     out = np.array([line.split() for line in result.stdout.splitlines()], np.float32)
-    want_logits, want_values = cpu_net.int8_forward(*cpu_net.load(path), x)
-    np.testing.assert_allclose(out[:, 0], want_values, atol=2e-2)
-    np.testing.assert_allclose(out[:, 1:], want_logits, atol=5e-2)
-    assert np.abs(out[:, 1:] - want_logits).mean() < 5e-3
+    values, logits = out[:, 0], out[:, 1:]
+    # as export_native computes the file's quantized network, but for the C++'s int16 scans
+    # (logits about 3e-4 apart, at most 2e-3)
+    want = native(path, x)
+    np.testing.assert_allclose(values, want["values"], atol=1e-4)
+    np.testing.assert_allclose(logits, want["logits"], atol=1e-2)
+    assert np.abs(logits - want["logits"]).mean() < 1e-3
+    # and close to the JAX network (about 7e-4 and 1e-5)
+    want = network_outputs(network, state, x)
+    assert np.abs(logits - want["logits"]).mean() < 2e-3
+    assert np.abs(values - want["values"]).mean() < 5e-5
