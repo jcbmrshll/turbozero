@@ -35,7 +35,7 @@ from core.evaluators.evaluator import EvalOutput, Evaluator
 from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import BaseExperience, EpisodeReplayBuffer
-from core.monitoring import DECLARED
+from core.monitoring import DECLARED, armlog
 from core.networks.azresnet import batch_norm
 from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.training.endgame_solve import EndgameSolve, Solved
@@ -523,16 +523,16 @@ def test_each_epoch_averages_plays_trains_validates_and_saves(env, tmp_path, fak
     assert [c.num_cycles for c in of_kind(calls, "collect")] == [STEPS] * 3
     assert [c.num_steps for c in of_kind(calls, "train")] == [1] * 3
     assert monitor.activities == [
-        "epoch 0: self-play",
-        "epoch 0: training",
-        "epoch 0: validation",
-        "epoch 0: saving weights",
-        "epoch 1: self-play",
-        "epoch 1: training",
-        "epoch 2: self-play",
-        "epoch 2: training",
-        "epoch 2: validation",
-        "epoch 2: saving weights",
+        "epoch 0/3: self-play",
+        "epoch 0/3: training",
+        "epoch 0/3: validation",
+        "epoch 0/3: saving weights",
+        "epoch 1/3: self-play",
+        "epoch 1/3: training",
+        "epoch 2/3: self-play",
+        "epoch 2/3: training",
+        "epoch 2/3: validation",
+        "epoch 2/3: saving weights",
     ]
     # validated every other epoch, logged under the average's name
     assert logged(monitor, "top1") == {0: 1.0, 2: 1.0}
@@ -787,6 +787,54 @@ def test_raw_and_average_weights_of_an_epoch_are_counterparts(env, tmp_path, fak
     assert [offset(trainer.weights_dir, e) for e in range(3)] == pytest.approx(
         [1, 1.5, 2.25]
     )
+
+
+def test_under_armada_the_loop_writes_the_runs_files(
+    env, tmp_path, fake_loop, monkeypatch
+):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    monkeypatch.setenv("ARM_RUN_DIR", str(run_dir))
+    trainer = make_trainer(
+        env,
+        tmp_path / "ckpt",
+        validators=[FakeValidator()],
+        extra_config={"note": "hello"},
+    )
+    statuses = []
+    write_status = armlog.status
+
+    def status(text):
+        statuses.append(text)
+        write_status(text)
+
+    monkeypatch.setattr(armlog, "status", status)
+    fake_loop(trainer)
+
+    trainer.train_loop(seed=3, num_epochs=2)
+
+    config = json.loads((run_dir / "config.json").read_text())
+    assert config["run"] == {"seed": 3, "num_epochs": 2}
+    assert config["batch_size"] == 2 and config["note"] == "hello"
+    rows = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text().splitlines()
+    ]
+    # each row has its epoch and when it was written; every metric is a plain number
+    assert all(isinstance(row["time"], float) for row in rows)
+    by_step: dict[int, dict] = {}
+    for row in rows:
+        by_step.setdefault(row.pop("step"), {}).update(row)
+    assert set(by_step) == {0, 1}
+    for metrics in by_step.values():
+        assert metrics["loss"] == 0 and metrics["top1"] == 1
+        assert metrics["fake_episodes"] == 2 and metrics["epoch_seconds"] > 0
+    assert statuses[:3] == [
+        "epoch 0/2: self-play",
+        "epoch 0/2: training",
+        "epoch 0/2: validation",
+    ]
+    assert (run_dir / "status").read_text() == "finished: 2 epochs"
 
 
 def test_epoch_seconds_are_logged_each_epoch(env, tmp_path, fake_loop):
