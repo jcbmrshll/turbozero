@@ -2,6 +2,10 @@
 and the run's volumes as local directories, on a clock the tests move."""
 
 import json
+import os
+import signal
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -458,16 +462,7 @@ def test_status_without_local_state_counts_fresh_heartbeats(tmp_path):
     assert "no control yet" in modal_dist.format_status(status)
 
 
-def seaglass_run(weights_dir: Path, run: str, rows: list[dict]) -> Path:
-    root = weights_dir / "seaglass" / run
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "meta.json").write_text(json.dumps({"id": run, "name": RUN}))
-    with open(root / "metrics.jsonl", "a") as f:
-        f.writelines(json.dumps(row) + "\n" for row in rows)
-    return root
-
-
-def test_sync_brings_checkpoints_and_relays_seaglass(tmp_path):
+def test_sync_brings_checkpoints(tmp_path):
     volumes = modal_dist.LocalVolumes(RUN, tmp_path / "w", tmp_path / "s")
     volumes.put_control(Control(run_id=RUN, version=2))
     ckpt = volumes.weights_dir / "checkpoints"
@@ -475,31 +470,27 @@ def test_sync_brings_checkpoints_and_relays_seaglass(tmp_path):
     (ckpt / "avg4" / "10.eqx").write_bytes(b"net10")
     (ckpt / "state-10.npz").write_bytes(b"big state")
     volumes.put_weights(2, b"native")  # weights/: the actors', not brought
-    run = "20261211-120000-abcd"
-    seaglass_run(volumes.weights_dir, run, [{"epoch": 0}])
-    dest, sg = tmp_path / "dest", tmp_path / "seaglass"
+    (volumes.weights_dir / "arm").mkdir()
+    (volumes.weights_dir / "arm" / "status").write_text(
+        "x"
+    )  # the follower's, not brought
+    dest = tmp_path / "dest"
     sync_state = tmp_path / "state" / f"{RUN}.sync.json"
 
     def sync(**kwargs):
-        return modal_dist.sync_run(volumes, dest, sg, sync_state, gpu="L40S", **kwargs)
+        return modal_dist.sync_run(volumes, dest, sync_state, **kwargs)
 
-    lines = sync()
+    sync()
     assert (dest / "checkpoints" / "avg4" / "10.eqx").read_bytes() == b"net10"
     assert not (dest / "checkpoints" / "state-10.npz").exists()
-    assert not (dest / "weights").exists()
+    assert not (dest / "weights").exists() and not (dest / "arm").exists()
     assert Control.from_bytes((dest / "control.json").read_bytes()).version == 2
-    meta = json.loads((sg / run / "meta.json").read_text())
-    assert meta["provenance"]["modal"] == {"job": RUN, "attempts": 1, "chip": "L40S"}
-    assert any("new seaglass run" in line for line in lines)
     # again: only what's new
-    seaglass_run(volumes.weights_dir, run, [{"epoch": 1}])
     (ckpt / "avg4" / "11.eqx").write_bytes(b"net11")
     volumes.put_control(Control(run_id=RUN, version=3))
     lines = sync()
     assert lines == [str(dest / "checkpoints" / "avg4" / "11.eqx")]
     assert Control.from_bytes((dest / "control.json").read_bytes()).version == 3
-    rows = (sg / run / "metrics.jsonl").read_text().splitlines()
-    assert [json.loads(r)["epoch"] for r in rows] == [0, 1]
     sync(states=True)
     assert (dest / "checkpoints" / "state-10.npz").read_bytes() == b"big state"
 
@@ -543,7 +534,8 @@ def test_cli_watch_replaces_actors_until_the_run_ends(scene, tmp_path):
     def sleep(seconds: float) -> None:
         ticks.append(seconds)
         scene.clock.advance(seconds)
-        if len(ticks) == 2:  # the learner finishes, and the actors leave as told
+        # two passes, 5 s apart in 1 s steps: the learner finishes, the actors leave as told
+        if len(ticks) == 10:
             scene.backend.end_learner()
             for worker in scene.backend.live():
                 scene.backend.end(worker, {"reason": "stop"})
@@ -552,7 +544,7 @@ def test_cli_watch_replaces_actors_until_the_run_ends(scene, tmp_path):
     modal_dist.main(["watch", "--run", RUN, "--poll", "5", "--sync-every", "0"], cli)
     state = modal_dist.load_state(RUN, tmp_path / "state")
     assert "w0004" in scene.backend.spawned
-    assert state.finished is not None and ticks == [5, 5]
+    assert state.finished is not None and ticks == [1] * 10
     assert sum(RUN in line and "workers" in line for line in out) == 3
 
 
@@ -591,6 +583,10 @@ def test_cli_up_parses_the_spec(tmp_path):
     assert spec.threads() == 4
     argv = modal_dist.learner_argv(spec)
     assert argv[:2] == ["--run-id", RUN]
+    # the code the run is made of goes into the learner's config
+    assert spec.donnager_code == f"{donnager.resolve()} (not a git checkout)"
+    learn = modal_dist.modal_learner.learn_parser().parse_args(argv)
+    assert learn.code == ["turbozero=abc123", f"donnager={spec.donnager_code}"]
     assert "--weights-volume" in argv and "tz-al-weights" in argv
     with pytest.raises(SystemExit):
         modal_dist.spec_from_args(args, ["--run-id", "other"])
@@ -609,17 +605,18 @@ def test_cli_watch_ends_a_finished_run_even_if_sync_fails(scene, tmp_path):
     cli, out = cli_for(tmp_path, scene)
 
     def broken_sync(*args, **kwargs):
-        raise ConnectionError("slick away")
+        raise ConnectionError("Modal away")
 
     cli._sync = broken_sync
     scene.orch.request_stop("asked to stop", now=True)
     modal_dist.save_state(scene.state, tmp_path / "state")
-    modal_dist.main(["watch", "--run", RUN, "--sync-every", "60"], cli)
+    # stopped before the learner finished: a failure
+    assert modal_dist.main(["watch", "--run", RUN, "--sync-every", "60"], cli) == 1
     assert any("sync failed" in line for line in out)
 
 
 def test_cli_up_launches_and_frees_the_run_id_if_launch_fails(tmp_path, monkeypatch):
-    monkeypatch.setattr(modal_dist, "resolve_commit", lambda commit: "f" * 40)
+    monkeypatch.setattr(modal_dist, "code_commit", lambda repo: "f" * 40)
     donnager = tmp_path / "donnager"
     donnager.mkdir()
     (donnager / "Makefile").write_text("")
@@ -651,3 +648,228 @@ def test_cli_up_launches_and_frees_the_run_id_if_launch_fails(tmp_path, monkeypa
     assert scene.backend.spawned == ["w0001", "w0002"]
     with pytest.raises(SystemExit):
         modal_dist.main(argv + learner, cli)
+
+
+# --- under armada: the follower ---
+
+
+@pytest.fixture
+def arm_dir(tmp_path, monkeypatch):
+    """$ARM_RUN_DIR set, and the signal handlers a test's follower installs put back."""
+    arm = tmp_path / "arm"
+    arm.mkdir()
+    monkeypatch.setenv("ARM_RUN_DIR", str(arm))
+    # the follower points TLS at its own copy of the CA bundle: put the variables back after
+    for name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+        monkeypatch.delenv(name, raising=False)
+    # a hangup sends the follower's output to /dev/null: put pytest's back after
+    monkeypatch.setattr(sys, "stdout", sys.stdout)
+    monkeypatch.setattr(sys, "stderr", sys.stderr)
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    yield arm
+    for sig, handler in handlers.items():
+        signal.signal(sig, handler)
+
+
+def learner_writes(scene: Scene, rows: list[dict], status: str, tail: str = "") -> None:
+    """What the learner's armlog leaves in `<run>/arm/` on the weights volume."""
+    arm = scene.volumes.weights_dir / "arm"
+    arm.mkdir(exist_ok=True)
+    with open(arm / "metrics.jsonl", "a") as f:
+        f.write("".join(json.dumps(row) + "\n" for row in rows) + tail)
+    (arm / "status").write_text(status)
+    (arm / "config.json").write_text('{"distributed": {"run_id": "al-test"}}')
+
+
+def test_the_follower_copies_the_learners_files_and_exits_0_when_it_finishes(
+    tmp_path, arm_dir
+):
+    scene = Scene(tmp_path, workers=2, max_dollars=5.0, hours=2.0)
+    scene.orch.launch()
+    cli, _ = cli_for(tmp_path, scene)
+    learner_writes(scene, [{"step": 0, "loss": 2.0}], "epoch 1/2: training", '{"st')
+    passes = []
+    sleeps = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        scene.clock.advance(seconds)
+        if len(sleeps) == 1:  # after the first pass, the learner finishes
+            passes.append((arm_dir / "status").read_text())
+            learner_writes(scene, [], "finished: done", 'ep": 1, "loss": 1.0}\n')
+            scene.backend.end_learner("finished: done")
+            for worker in scene.backend.live():
+                scene.backend.end(worker, {"reason": "stop"})
+
+    cli.sleep = sleep
+    code = modal_dist.main(
+        ["watch", "--run", RUN, "--poll", "5", "--sync-every", "0"], cli
+    )
+    assert code == 0
+    # the learner's rows as it wrote them, the half line once whole
+    rows = [json.loads(x) for x in (arm_dir / "metrics.jsonl").read_text().splitlines()]
+    assert rows == [{"step": 0, "loss": 2.0}, {"step": 1, "loss": 1.0}]
+    assert json.loads((arm_dir / "config.json").read_text())["distributed"]
+    # its status, then the fleet's
+    first = passes[0].split(" | ")
+    assert first[:2] == ["epoch 1/2: training", "workers 2 of 2"]
+    assert first[3].startswith("$") and "of $5.00" in first[3]
+    assert first[4].endswith("of 2 h")
+    last = (arm_dir / "status").read_text()
+    assert last.startswith("finished: done | workers 0 of 2")
+    assert "ended: learner returned" in last
+
+
+def test_the_follower_fails_when_the_run_hits_its_budget(tmp_path, arm_dir):
+    scene = Scene(tmp_path, workers=2, max_dollars=1.0, stop_grace_s=0.0)
+    scene.orch.launch()
+    cli, _ = cli_for(tmp_path, scene)
+    ended: list[bool] = []
+
+    def sleep(seconds: float) -> None:
+        scene.clock.advance(seconds)
+        # the learner sees control.stop and leaves early
+        control = scene.volumes.get_control()
+        if control is not None and control.stop and not ended:
+            ended.append(True)
+            learner_writes(scene, [], "stopped: external stop")
+            scene.backend.end_learner("stopped: external stop")
+
+    cli.sleep = sleep
+    code = modal_dist.main(
+        ["watch", "--run", RUN, "--poll", "600", "--sync-every", "0"], cli
+    )
+    assert code == 1
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    assert state.stop_reason is not None and state.stop_reason.startswith("$")
+    assert "ended: $" in (arm_dir / "status").read_text()
+
+
+def test_a_failed_learner_fails_the_run(scene):
+    scene.backend.end_learner(error="CalledProcessError: exit 1")
+    scene.orch.tick()
+    assert modal_dist.exit_code(scene.state) == 1
+
+
+def test_a_learner_that_stopped_early_fails_the_run(scene):
+    scene.backend.end_learner("stopped: no shards for 1800 s")
+    scene.orch.tick()
+    assert scene.state.learner().detail == "stopped: no shards for 1800 s"
+    assert modal_dist.exit_code(scene.state) == 1
+
+
+class Exited(BaseException):
+    """The follower's `os._exit`, for a test to catch."""
+
+
+def test_cancelling_the_follower_stops_the_run_at_once(tmp_path, arm_dir):
+    scene = Scene(tmp_path, workers=2)
+    scene.orch.launch()
+    cli, out = cli_for(tmp_path, scene)
+
+    def exit(code: int) -> None:
+        raise Exited(code)
+
+    cli.exit = exit
+    sleeps = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        scene.clock.advance(seconds)
+        if len(sleeps) == 3:  # armada kills the run's terminal
+            signal.raise_signal(signal.SIGHUP)
+
+    cli.sleep = sleep
+    with pytest.raises(Exited) as exited:
+        modal_dist.main(
+            ["watch", "--run", RUN, "--poll", "60", "--sync-every", "0"], cli
+        )
+    # it stopped from the handler, mid-sleep, and cancelled every call
+    assert exited.value.args == (128 + signal.SIGHUP,)
+    assert sleeps == [1.0] * 3
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    assert state.finished is not None and not state.live_calls()
+    assert state.stop_reason == f"cancelled (signal {int(signal.SIGHUP)})"
+    assert len(scene.backend.cancelled) == 3
+    assert all(terminate for _, terminate in scene.backend.cancelled)
+    assert scene.control().stop
+    # with the terminal gone, what it says goes to the state's directory too
+    log = (tmp_path / "state" / f"{RUN}.log").read_text()
+    assert "stopping the run now" in log and "every call cancelled" in log
+    assert any("stopping the run now" in line for line in out)
+    # TLS's CA bundle is a copy outside the environment armada removes
+    bundle = os.environ["SSL_CERT_FILE"]
+    assert os.environ["REQUESTS_CA_BUNDLE"] == bundle and ".venv" not in bundle
+    assert Path(bundle).stat().st_size > 0
+    os.unlink(bundle)
+
+
+def test_a_cancel_while_launching_stops_the_run_once_it_is_up(tmp_path, arm_dir):
+    donnager = tmp_path / "donnager"
+    donnager.mkdir()
+    (donnager / "Makefile").write_text("")
+    scene = Scene(tmp_path)
+    cli = modal_dist.Cli(
+        make_backend=lambda: scene.backend,
+        state_dir=tmp_path / "state",
+        clock=scene.clock,
+        sleep=scene.clock.advance,
+        out=[].append,
+    )
+    real = scene.backend.launch_learner
+
+    def launch_learner(spec):
+        signal.raise_signal(signal.SIGTERM)  # armada cancels while images build
+        return real(spec)
+
+    scene.backend.launch_learner = launch_learner
+    argv = ["up", "--run-id", RUN, "--workers", "2", "--donnager-dir", str(donnager)]
+    code = modal_dist.main(argv + ["--watch", "--", "--net", "resnet:2x32"], cli)
+    assert code == 128 + signal.SIGTERM
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    # the launch finished, then everything it started was cancelled
+    assert state.learner() is not None and len(state.calls) == 3
+    assert state.finished is not None and not state.live_calls()
+
+
+def test_outside_armada_watch_writes_no_run_files(scene, tmp_path, monkeypatch):
+    monkeypatch.delenv("ARM_RUN_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    cli, _ = cli_for(tmp_path, scene)
+    learner_writes(scene, [{"step": 0}], "epoch 0/1: training")
+    scene.orch.request_stop("asked to stop", now=True)
+    modal_dist.save_state(scene.state, tmp_path / "state")
+    before = sorted(p.name for p in tmp_path.iterdir())
+    modal_dist.main(["watch", "--run", RUN, "--sync-every", "0"], cli)
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    assert cli.cancelled is None
+
+
+def test_the_learners_image_takes_the_tracked_files_as_they_are(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "core" / "sub").mkdir(parents=True)
+    (repo / "core" / "sub" / "a.py").write_text("a = 1\n")
+    (repo / "top.toml").write_text("")
+    (repo / "scratch.txt").write_text("not tracked")
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "x").write_text("")
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init", "-q")
+    git("add", "core", "top.toml")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c")
+    assert modal_dist.code_paths(repo) == {
+        "core",
+        "core/sub",
+        "core/sub/a.py",
+        "top.toml",
+    }
+    head = modal_dist.code_commit(repo)
+    assert len(head) == 40
+    # untracked files don't make it dirty (they aren't shipped); a changed tracked one does
+    (repo / "top.toml").write_text("x = 1\n")
+    assert modal_dist.code_commit(repo) == head + "+dirty"
+    # the actors' donnager is stamped the same way
+    assert modal_dist.donnager_code(repo) == head + "+dirty"

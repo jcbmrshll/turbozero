@@ -29,7 +29,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import equinox as eqx
 import jax
@@ -55,6 +55,7 @@ from core.memory.replay_memory import (
     ReplayBufferState,
     buffer_capacity,
 )
+from core.monitoring import armlog
 from core.training.train import (
     SavedState,
     Trainer,
@@ -64,9 +65,6 @@ from core.training.train import (
     write_state_arrays,
 )
 from core.types import LossFn, StepMetadata, TrainState
-
-if TYPE_CHECKING:
-    from seaglass import Monitor
 
 # the network (the weight average's, in inference mode), its state, and (n, 8, 8, 2) observations
 # to calibrate activation ranges on -> the bytes of a `-native.npz`
@@ -343,7 +341,6 @@ def learner_trainer(
     data_transform_fns: Sequence[DataTransformFn] = (),
     validators: Sequence[Validator] = (),
     ckpt_dir: str = "/tmp/turbozero_checkpoints",
-    monitor: Monitor | None = None,
     **kwargs: Any,
 ) -> Trainer:
     """A `Trainer` for a `Learner`: one environment whose replay buffer holds the run's
@@ -369,7 +366,6 @@ def learner_trainer(
         data_transform_fns=data_transform_fns,
         validators=validators,
         ckpt_dir=ckpt_dir,
-        monitor=monitor,
         **kwargs,
     )
 
@@ -692,9 +688,6 @@ class Learner:
             "ratio": self.ratio.counters(),
             # deleted after the save, and again by a learner resuming from it, in case
             "covered": self.uncovered,
-            "monitor_run": self.trainer.monitor.run_id
-            if self.trainer.monitor is not None
-            else None,
             "config": self.get_config(),
             "leaves": {part: _describe(tree) for part, tree in parts.items()},
         }
@@ -803,16 +796,12 @@ class Learner:
             path = os.path.join(self.ckpt_dir, f"state-{epochs[-1]}.npz")
             meta = self.load_state(path)
             self.prune_shards(meta["covered"])
-            monitor = self.trainer.monitor
-            if monitor is not None and monitor.run_id is None:
-                monitor.run_id = meta["monitor_run"]
             print(
                 f"resuming from {path}: {self.epoch} epochs, weights v{self.version}, "
                 f"{self.ratio.positions_ingested} positions taken",
                 flush=True,
             )
         # no reload: the learner is weights_vol's only writer, so its mount is already current
-        # (and the run's seaglass server may hold files open on it)
         control = self.transport.get_control()
         if control is not None and control.run_id == self.transport.run_id:
             self.version = max(self.version, control.version)
@@ -869,7 +858,11 @@ class Learner:
     def run(self) -> None:
         """Trains until `num_epochs` epochs are done in all, or it's stopped (`request_stop`,
         SIGTERM/SIGINT in the main thread, or `idle_timeout_s`), then saves its state and tells
-        actors to stop. Resumes from the newest saved state in `ckpt_dir` if there is one."""
+        actors to stop. Resumes from the newest saved state in `ckpt_dir` if there is one.
+
+        Under armada ($ARM_RUN_DIR, `armlog`) it writes its config, a metrics row an epoch, what
+        it is doing as the status, and last how it ended: "finished: done", "stopped: <why>"
+        or "crashed"."""
         handlers = {}
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGTERM, signal.SIGINT):
@@ -884,9 +877,8 @@ class Learner:
 
     def _run(self) -> None:
         self.start()
-        trainer, monitor = self.trainer, self.trainer.monitor
-        if monitor is not None:
-            monitor.start(config=self.get_config(), total=self.settings.num_epochs - 1)
+        trainer = self.trainer
+        armlog.config(self.get_config())
         status = "crashed"
         try:
             if (
@@ -971,10 +963,12 @@ class Learner:
                 ):
                     trainer.set_activity("saving the final state")
                     self.save_state()
+                # before the commit `_write_control` makes, so a reader outside sees it
+                armlog.status(f"{status}: {self.stop_reason}")
                 self._write_control(stop=True)
                 print(f"learner stopped: {self.stop_reason}", flush=True)
-            if monitor is not None:
-                monitor.finish(status)
+            else:
+                armlog.status("crashed")
 
 
 def saved_state_epochs(ckpt_dir: str | Path) -> list[int]:

@@ -4,7 +4,7 @@ and whole runs on a tiny Othello net against a fake actor writing shards to loca
 import json
 import threading
 from functools import partial
-from typing import Any, cast
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -245,31 +245,18 @@ def test_ingestor_stages_new_shards_oldest_first_and_sets_aside_bad_ones(tmp_pat
 # whole runs
 
 
-class FakeMonitor:
-    def __init__(self):
-        self.run_id: str | None = None
-        self.logged: list[tuple[int, dict]] = []
-        self.statuses: list[str] = []
-        self.configs: list[dict] = []
+def arm_rows(arm: Path) -> dict[int, dict]:
+    """The learner's metrics rows in $ARM_RUN_DIR (`armlog`), by step."""
+    rows = [json.loads(x) for x in (arm / "metrics.jsonl").read_text().splitlines()]
+    return {row["step"]: row for row in rows}
 
-    def start(self, config=None, total=None):
-        self.configs.append(config or {})
-        self.run_id = self.run_id or "fake-run"
 
-    def log(self, step, data):
-        self.logged.append((step, dict(data)))
-
-    def finish(self, status="finished"):
-        self.statuses.append(status)
-
-    def activity(self, text):
-        pass
-
-    def metrics(self) -> dict[int, dict]:
-        out: dict[int, dict] = {}
-        for step, data in self.logged:
-            out.setdefault(step, {}).update(data)
-        return out
+@pytest.fixture
+def arm(tmp_path, monkeypatch) -> Path:
+    arm = tmp_path / "arm"
+    arm.mkdir()
+    monkeypatch.setenv("ARM_RUN_DIR", str(arm))
+    return arm
 
 
 class FakeValidator:
@@ -310,7 +297,7 @@ class FakeActor(threading.Thread):
             self.transport.put_shard(self.worker, self.seq, data)
 
 
-def make_learner(transport, num_epochs, monitor, validator, **settings):
+def make_learner(transport, num_epochs, validator, **settings):
     network, network_state = game.make_network(TINY_NET)
     trainer = learner_trainer(
         network,
@@ -324,7 +311,6 @@ def make_learner(transport, num_epochs, monitor, validator, **settings):
         data_transform_fns=game.SYMMETRY_TRANSFORM_FNS,
         validators=[validator],
         ckpt_dir=str(transport.weights_local_path("checkpoints")),
-        monitor=cast(Any, monitor),
         average_epochs=2.0,
         average_warmup=1.0,
         average_norm_batches=2,
@@ -356,10 +342,10 @@ def make_learner(transport, num_epochs, monitor, validator, **settings):
     return learner, exports
 
 
-def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path):
+def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path, arm):
     transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
-    monitor, validator = FakeMonitor(), FakeValidator()
-    learner, exports = make_learner(transport, 4, monitor, validator)
+    validator = FakeValidator()
+    learner, exports = make_learner(transport, 4, validator)
     actor = FakeActor(transport)
     actor.start()
     try:
@@ -391,8 +377,8 @@ def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path):
     assert ratio.passes_per_position_run <= 4.0
     assert not ratio.paused
 
-    # metrics, every epoch
-    metrics = monitor.metrics()
+    # metrics, a row every epoch with its time, in armada's run files
+    metrics = arm_rows(arm)
     assert sorted(metrics) == [0, 1, 2, 3]
     for m in metrics.values():
         for k in (
@@ -412,8 +398,12 @@ def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path):
             assert k in m, k
         assert m["weights_lag"] >= 0 and m["weights_lag_max"] >= m["weights_lag"]
     assert [metrics[e]["active_version"] for e in range(4)] == [2, 3, 3, 4]
+    assert all("time" in m for m in metrics.values())
     assert validator.calls == 4
-    assert monitor.statuses == ["finished"]
+    # the learner's config, and how it ended
+    config = json.loads((arm / "config.json").read_text())
+    assert config["distributed"]["run_id"] == "run"
+    assert (arm / "status").read_text() == "finished: done"
 
     # checkpoints, a saved state, and every shard it covers gone
     ckpt = transport.weights_local_path("checkpoints")
@@ -434,8 +424,7 @@ def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path):
     transport.put_shard("w0", int(stale.split("/")[-1].split(".")[0]), b"stale")
     assert stale in transport.list_shards()
 
-    resumed_monitor = FakeMonitor()
-    resumed, exports = make_learner(transport, 6, resumed_monitor, FakeValidator())
+    resumed, exports = make_learner(transport, 6, FakeValidator())
     actor = FakeActor(transport, seed=1)
     actor.seq = 10_000
     actor.start()
@@ -445,9 +434,8 @@ def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path):
         actor.done.set()
         actor.join()
     assert stale not in transport.list_shards()
-    # it carried on: epochs 4 and 5, its first weights v5 from the saved average
-    assert sorted(resumed_monitor.metrics()) == [4, 5]
-    assert resumed_monitor.run_id == "fake-run"
+    # it carried on: epochs 4 and 5 (rows appended), its first weights v5 from the saved average
+    assert sorted(arm_rows(arm)) == [0, 1, 2, 3, 4, 5]
     assert resumed.epoch == 6
     assert resumed.ratio.train_steps == 12
     assert resumed.version == 6
@@ -456,7 +444,7 @@ def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path):
 
 def test_lag_counts_versions_behind_the_published_one(tmp_path):
     transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
-    learner, _ = make_learner(transport, 1, FakeMonitor(), FakeValidator())
+    learner, _ = make_learner(transport, 1, FakeValidator())
     learner.start()
     learner.version = 5
     rng = np.random.default_rng(3)
@@ -474,7 +462,7 @@ def test_lag_counts_versions_behind_the_published_one(tmp_path):
 
 def test_fill_drains_all_staged_shards_without_pausing(tmp_path):
     transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
-    learner, _ = make_learner(transport, 1, FakeMonitor(), FakeValidator())
+    learner, _ = make_learner(transport, 1, FakeValidator())
     learner.start()
     rng = np.random.default_rng(5)
     # Stage far more positions than 1 epoch needs (16): fill must take all of them
@@ -492,7 +480,7 @@ def test_fill_drains_all_staged_shards_without_pausing(tmp_path):
 
 def test_backlog_pauses_actors_through_control(tmp_path):
     transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
-    learner, _ = make_learner(transport, 1, FakeMonitor(), FakeValidator())
+    learner, _ = make_learner(transport, 1, FakeValidator())
     learner.ratio.max_backlog_positions = 20
     learner.start()
     rng = np.random.default_rng(4)

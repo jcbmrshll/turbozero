@@ -7,16 +7,19 @@ publishes quantized weights for them to another (see core/distributed/CONTRACT.m
         --run-id scan9x64-al-01 --net resnet:9x64,... --epochs 300 --passes-per-position 8
 
 `launch` starts a Modal app that keeps going without this machine: one GPU container with both
-volumes mounted, built from the commit (on GitHub) with `uv sync --frozen --extra cuda`. In it a
-seaglass server keeps the run's metrics on the weights volume (`<run_id>/seaglass/`), and the
-learner runs as `learn`. Modal restarts a preempted container, and the learner resumes from its
-newest saved state on the weights volume.
+volumes mounted, built from the commit (on GitHub) with `uv sync --frozen --extra cuda`, where
+the learner runs as `learn`, writing armada's run files (`core.monitoring.armlog`) to
+`<run_id>/arm/` on the weights volume. Modal restarts a preempted container, and the learner
+resumes from its newest saved state on the weights volume. (`modal_dist.py up` starts the learner
+the same way, from this checkout, with its actors, and copies those files into the armada run.)
 
 `learn` runs the learner itself. Without --weights-volume it works on local directories
 (--weights-root, --shards-root), e.g. against a local actor:
 
     uv run examples/othello/modal_learner.py learn --run-id dev --weights-root /tmp/al/weights \\
-        --shards-root /tmp/al/shards --net resnet:2x32,... --monitor
+        --shards-root /tmp/al/shards --net resnet:2x32,...
+
+Its metrics, status and config go to $ARM_RUN_DIR when that is set (an armada run).
 
 The weights it publishes are those `--exporter` makes: `jax` (default, JIT-compiled GPU
 quantization via `export_native.NativeExporter`, ~0.16 s) or MODULE:FUNCTION taking (network,
@@ -31,9 +34,6 @@ import importlib
 import os
 import subprocess
 import sys
-import time
-import urllib.error
-import urllib.request
 from functools import partial
 from pathlib import Path
 
@@ -42,7 +42,6 @@ WEIGHTS_VOLUME = "tz-al-weights"
 SHARDS_VOLUME = "tz-al-shards"
 WEIGHTS_MOUNT = "/vol/weights"
 SHARDS_MOUNT = "/vol/shards"
-SEAGLASS_PORT = 8008
 # each container attempt's limit, as modal_jobs'
 MAX_ATTEMPT_HOURS = 24
 
@@ -241,9 +240,15 @@ def learn_parser() -> argparse.ArgumentParser:
     logs = parser.add_argument_group("validation and logging")
     logs.add_argument("--engine-set", default=None)
     logs.add_argument("--validate-every", type=int, default=1)
-    logs.add_argument("--monitor", nargs="?", const="", default=None, metavar="URL")
-    logs.add_argument("--notes", default=None)
     logs.add_argument("--compile-cache", default=None)
+    logs.add_argument(
+        "--code",
+        action="append",
+        default=[],
+        metavar="NAME=COMMIT",
+        help="the code the run is made of, recorded in its config's `code` (modal_dist.py "
+        "gives turbozero's and the actors' donnager's)",
+    )
     return parser
 
 
@@ -280,7 +285,6 @@ def learn(argv: list[str]) -> None:
 
     from core.distributed.contract import SearchConfig
     from core.distributed.learner import Learner, LearnerSettings, learner_trainer
-    from core.monitoring import Monitor
     from core.training.loss_fns import az_default_loss_fn
     from core.training.validation import ScoredPositionsValidator
 
@@ -311,11 +315,6 @@ def learn(argv: list[str]) -> None:
         if engine_set is not None
         else []
     )
-    monitor = None
-    if args.monitor is not None:
-        monitor = Monitor(
-            args.monitor or None, project="othello", name=args.run_id, notes=args.notes
-        )
     trainer = learner_trainer(
         network,
         network_state,
@@ -338,12 +337,14 @@ def learn(argv: list[str]) -> None:
         data_transform_fns=SYMMETRY_TRANSFORM_FNS,
         validators=validators,
         ckpt_dir=str(transport.weights_local_path("checkpoints")),
-        monitor=monitor,
         grad_accum_steps=args.grad_accum,
         average_epochs=args.average_epochs,
         average_norm_batches=args.average_norm_batches,
         score_thresholds=SCORE_THRESHOLDS,
-        extra_config={"args": vars(args)},
+        extra_config={
+            "args": vars(args),
+            "code": dict(item.split("=", 1) for item in args.code),
+        },
     )
     settings = LearnerSettings(
         num_epochs=args.epochs,
@@ -394,51 +395,26 @@ def learn(argv: list[str]) -> None:
 # Modal
 
 
-def container_main(argv: list[str]) -> None:
+def container_main(argv: list[str]) -> str | None:
     """The GPU container's entry point (in the image's own Python, which has only modal and
-    uv): a seaglass server on the weights volume, and `learn` in the repo's environment. Only
-    the standard library and subprocesses here: this function is shipped by value."""
+    uv): `learn` in the repo's environment, writing armada's run files (`core.monitoring.armlog`)
+    to `<run_id>/arm/` on the weights volume for `modal_dist.py` to copy. Returns their last
+    status, how the learner ended ("finished: done", "stopped: <why>"). Only the standard
+    library and subprocesses here: this function is shipped by value."""
     run_id = argv[argv.index("--run-id") + 1]
-    root = f"{WEIGHTS_MOUNT}/{run_id}/seaglass"
-    os.makedirs(root, exist_ok=True)
-    python = "/src/.venv/bin/python"
-    server = subprocess.Popen(
-        [
-            python,
-            "-m",
-            "seaglass",
-            "serve",
-            "--dir",
-            root,
-            "--port",
-            str(SEAGLASS_PORT),
-        ],
+    arm_dir = f"{WEIGHTS_MOUNT}/{run_id}/arm"
+    os.makedirs(arm_dir, exist_ok=True)
+    subprocess.run(
+        ["/src/.venv/bin/python", "examples/othello/modal_learner.py", "learn", *argv],
         cwd="/src",
+        env={**os.environ, "ARM_RUN_DIR": arm_dir},
+        check=True,
     )
-    url = f"http://127.0.0.1:{SEAGLASS_PORT}"
-    for _ in range(100):
-        try:
-            urllib.request.urlopen(f"{url}/api/runs", timeout=2).close()
-            break
-        except (urllib.error.URLError, OSError):
-            time.sleep(0.2)
     try:
-        subprocess.run(
-            [
-                python,
-                "examples/othello/modal_learner.py",
-                "learn",
-                *argv,
-                "--monitor",
-                url,
-            ],
-            cwd="/src",
-            env={**os.environ, "SEAGLASS_URL": url},
-            check=True,
-        )
-    finally:
-        server.terminate()
-        server.wait()
+        with open(f"{arm_dir}/status") as f:
+            return f.read().strip()
+    except OSError:
+        return None
 
 
 def launch(argv: list[str]) -> None:
