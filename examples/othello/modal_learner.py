@@ -241,6 +241,14 @@ def learn_parser() -> argparse.ArgumentParser:
     logs.add_argument("--engine-set", default=None)
     logs.add_argument("--validate-every", type=int, default=1)
     logs.add_argument("--compile-cache", default=None)
+    logs.add_argument(
+        "--code",
+        action="append",
+        default=[],
+        metavar="NAME=COMMIT",
+        help="the code the run is made of, recorded in its config's `code` (modal_dist.py "
+        "gives turbozero's and the actors' donnager's)",
+    )
     return parser
 
 
@@ -333,7 +341,10 @@ def learn(argv: list[str]) -> None:
         average_epochs=args.average_epochs,
         average_norm_batches=args.average_norm_batches,
         score_thresholds=SCORE_THRESHOLDS,
-        extra_config={"args": vars(args)},
+        extra_config={
+            "args": vars(args),
+            "code": dict(item.split("=", 1) for item in args.code),
+        },
     )
     settings = LearnerSettings(
         num_epochs=args.epochs,

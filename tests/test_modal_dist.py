@@ -583,6 +583,10 @@ def test_cli_up_parses_the_spec(tmp_path):
     assert spec.threads() == 4
     argv = modal_dist.learner_argv(spec)
     assert argv[:2] == ["--run-id", RUN]
+    # the code the run is made of goes into the learner's config
+    assert spec.donnager_code == f"{donnager.resolve()} (not a git checkout)"
+    learn = modal_dist.modal_learner.learn_parser().parse_args(argv)
+    assert learn.code == ["turbozero=abc123", f"donnager={spec.donnager_code}"]
     assert "--weights-volume" in argv and "tz-al-weights" in argv
     with pytest.raises(SystemExit):
         modal_dist.spec_from_args(args, ["--run-id", "other"])
@@ -867,3 +871,5 @@ def test_the_learners_image_takes_the_tracked_files_as_they_are(tmp_path):
     # untracked files don't make it dirty (they aren't shipped); a changed tracked one does
     (repo / "top.toml").write_text("x = 1\n")
     assert modal_dist.code_commit(repo) == head + "+dirty"
+    # the actors' donnager is stamped the same way
+    assert modal_dist.donnager_code(repo) == head + "+dirty"

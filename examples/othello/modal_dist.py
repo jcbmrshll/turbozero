@@ -11,7 +11,8 @@ Volumes v2 (see core/distributed/CONTRACT.md).
     uv run examples/othello/modal_dist.py stop --run scan9x64-al-01 [--now]
 
 `up` deploys the actors' app (`tz-al-actors-<run>`, donnager's self-play library built from a
-local checkout, so unpushed donnager commits run without a GitHub login), starts the learner
+local checkout as it is, so unpushed donnager commits run without a GitHub login; its HEAD, and
+"+dirty" if it differs, is in the run's config as `code.donnager`), starts the learner
 (`tz-al-learner-<run>`, built from this checkout's tracked files as they are: the code that runs
 is the code here, pushed or not), spawns the workers, and keeps what it started in
 `~/.local/state/turbozero-dist/<run>.json`. The run goes on without this machine, but
@@ -109,6 +110,9 @@ class RunSpec:
     commit: str = ""  # of the code the learner runs: HEAD, "+dirty" if it differs
     donnager_dir: str | None = None
     donnager_commit: str | None = None
+    # the donnager the actors are built from: donnager_dir's HEAD ("+dirty" if it differs),
+    # or donnager_commit
+    donnager_code: str = ""
     learner_args: list[str] = field(default_factory=list)
     weights_volume: str = WEIGHTS_VOLUME
     shards_volume: str = SHARDS_VOLUME
@@ -606,12 +610,24 @@ def code_commit(repo: Path) -> str:
     return head + ("+dirty" if dirty else "")
 
 
+def donnager_code(checkout: Path) -> str:
+    """What donnager a local checkout is: `code_commit`'s, or, outside git, a note saying so."""
+    try:
+        return code_commit(checkout)
+    except (OSError, subprocess.CalledProcessError):
+        return f"{checkout} (not a git checkout)"
+
+
 def learner_argv(spec: RunSpec) -> list[str]:
     """`modal_learner.py learn`'s arguments in the container: the run's, on the volumes."""
     return [
         "--run-id",
         spec.run_id,
         *spec.learner_args,
+        "--code",
+        f"turbozero={spec.commit}",
+        "--code",
+        f"donnager={spec.donnager_code}",
         "--weights-volume",
         spec.weights_volume,
         "--shards-volume",
@@ -1152,6 +1168,11 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
         commit=args.commit,
         donnager_dir=donnager_dir,
         donnager_commit=args.donnager_commit if donnager_dir is None else None,
+        donnager_code=(
+            donnager_code(Path(donnager_dir))
+            if donnager_dir is not None
+            else args.donnager_commit or ""
+        ),
         learner_args=learner_args,
         weights_volume=args.weights_volume,
         shards_volume=args.shards_volume,
