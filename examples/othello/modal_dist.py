@@ -458,6 +458,8 @@ class ModalBackend:
             modal.Image.debian_slim(python_version="3.12")
             .apt_install("git", "g++")
             .pip_install("uv")
+            # no GPU ("CPU": a tiny net, to try the harness out): JAX on the CPU
+            .env({"JAX_PLATFORMS": "cpu"} if spec.gpu == "CPU" else {})
             # the dependencies first, a layer that only changes with the lock
             .add_local_file(REPO / "pyproject.toml", "/src/pyproject.toml", copy=True)
             .add_local_file(REPO / "uv.lock", "/src/uv.lock", copy=True)
@@ -481,7 +483,7 @@ class ModalBackend:
         app = modal.App(learner_app_name(spec.run_id))
         function = app.function(
             image=image,
-            gpu=spec.gpu,
+            gpu=None if spec.gpu == "CPU" else spec.gpu,
             cpu=spec.learner_cpu,
             memory=spec.learner_mem * 1024,
             volumes={
