@@ -31,12 +31,11 @@ venvPath = "."
 venv = ".venv"
 # the examples' scripts import their sibling modules
 executionEnvironments = [
-    { root = "examples/othello/ggs_client", extraPaths = ["examples/othello/ggs_client", "examples/othello"] },
     { root = "examples/othello", extraPaths = ["examples/othello"] },
     { root = "examples/hex", extraPaths = ["examples/hex"] },
     { root = "examples/connect_four", extraPaths = ["examples/connect_four"] },
     # tests of the Othello example's modules import them as its scripts do
-    { root = "tests", extraPaths = ["examples/othello", "examples/othello/ggs_client"] },
+    { root = "tests", extraPaths = ["examples/othello"] },
 ]
 
 [tool.ruff]
@@ -48,10 +47,6 @@ dev = [
     "dm-haiku>=0.0.17",
     "google-cloud-storage>=3.17.1",
     "modal>=1.6.3",
-    "nncf>=3.4.0",
-    "onnx>=1.23.2",
-    "onnxruntime>=1.31.1",
-    "openvino>=2026.4.1",
     "pgx>=2.6.0",
     "pre-commit>=4.6.2",
     "pyright>=1.1.414",

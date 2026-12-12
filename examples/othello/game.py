@@ -215,7 +215,7 @@ MAX_DEPTH = 128
 # the softmax temperature of the prior in every search that plays to win (test games,
 # evaluation, contests; see MCTS.prior_temperature), not self-play's, which trains at 1. On a
 # 4x64 against Edax, 2 beat 1 by about 57-101 Elo at 128 visits and 43 at 9,700, and was the
-# best of 1-4 at both. Also cpu_search.SearchSettings' and eval_players' default
+# best of 1-4 at both. Also eval_players' default
 PLAY_PRIOR_TEMPERATURE = 2.0
 
 # the network every script here defaults to: a ResNet of 6 blocks of 128 channels with

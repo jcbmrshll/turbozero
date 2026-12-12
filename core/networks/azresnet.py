@@ -1157,7 +1157,7 @@ class PooledHeads(eqx.Module):
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
     ) -> tuple[HeadOutputs, eqx.nn.State]:
         """As `AlphaZeroHeads.__call__`."""
-        # the three convolutions of the trunk's output as one (as cpu_net.py's)
+        # the three convolutions of the trunk's output as one
         (policy, pooled, value), state = conv_norms(
             [self.policy_conv, self.policy_pool_conv, self.value_conv],
             [self.policy_norm, self.policy_pool_norm, self.value_norm],

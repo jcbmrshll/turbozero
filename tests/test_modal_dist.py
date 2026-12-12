@@ -1,0 +1,653 @@
+"""The distributed-run orchestrator, offline: a fake Modal (calls that run until a test ends them)
+and the run's volumes as local directories, on a clock the tests move."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from example_modules import load_example
+
+from core.distributed.contract import Control, WorkerStatus
+
+modal_dist, modal_hosts, modal_spec = load_example(
+    "othello", "modal_dist", "modal_hosts", "modal_spec"
+)
+CallResult = modal_dist.CallResult
+WRONG = f"{modal_hosts.WRONG_CPU}AuthenticAMD-25-1 in ta-123"
+RUN = "al-test"
+
+
+class Clock:
+    def __init__(self, t: float = 1_000_000.0) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+class FakeBackend:
+    """Modal's calls as records a test ends by hand."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.results: dict[str, Any] = {}
+        self.kinds: dict[str, str] = {}
+        self.worker_ids: dict[str, str] = {}
+        self.spawned: list[str] = []
+        self.cancelled: list[tuple[str, bool]] = []
+        self.stopped_apps: list[str] = []
+        self.fail_spawns = 0
+        self._volumes: Any = None
+
+    def _new(self, kind: str) -> str:
+        call_id = f"fc-{len(self.results) + 1}"
+        self.results[call_id] = CallResult(False)
+        self.kinds[call_id] = kind
+        return call_id
+
+    def deploy_actors(self, spec: Any) -> str:
+        return "ap-actors"
+
+    def launch_learner(self, spec: Any) -> tuple[str, str]:
+        return "ap-learner", self._new("learner")
+
+    def spawn_actor(self, spec: Any, worker_id: str) -> str:
+        if self.fail_spawns:
+            self.fail_spawns -= 1
+            raise ConnectionError("Modal away")
+        call_id = self._new("actor")
+        self.worker_ids[worker_id] = call_id
+        self.spawned.append(worker_id)
+        return call_id
+
+    def poll(self, call_id: str) -> Any:
+        return self.results[call_id]
+
+    def cancel(self, call_id: str, terminate: bool) -> None:
+        self.cancelled.append((call_id, terminate))
+        self.results[call_id] = CallResult(True, error="InputCancellation")
+
+    def stop_app(self, app_id: str) -> None:
+        self.stopped_apps.append(app_id)
+
+    def volumes(self, spec: Any) -> Any:
+        if self._volumes is None:
+            self._volumes = modal_dist.LocalVolumes(
+                spec.run_id, self.root / "weights", self.root / "shards"
+            )
+        return self._volumes
+
+    # for the tests
+
+    def end(self, worker_id: str, value: Any = None, error: str | None = None) -> None:
+        self.results[self.worker_ids[worker_id]] = CallResult(True, value, error)
+
+    def end_learner(self, value: Any = None, error: str | None = None) -> None:
+        (call_id,) = [c for c, k in self.kinds.items() if k == "learner"]
+        self.results[call_id] = CallResult(True, value, error)
+
+    def live(self) -> list[str]:
+        return [w for w, c in self.worker_ids.items() if not self.results[c].done]
+
+
+class Scene:
+    def __init__(self, tmp_path: Path, workers: int = 3, **spec: Any) -> None:
+        self.clock = Clock()
+        self.backend = FakeBackend(tmp_path)
+        self.lines: list[str] = []
+        self.state = modal_dist.RunState(
+            modal_dist.RunSpec(RUN, **spec), workers, self.clock()
+        )
+        self.volumes = self.backend.volumes(self.state.spec)
+        self.orch = modal_dist.Orchestrator(
+            self.state,
+            self.backend,
+            self.volumes,
+            clock=self.clock,
+            log=self.lines.append,
+        )
+
+    def slot(self, worker_id: str) -> Any:
+        (rec,) = [r for r in self.state.calls.values() if r.worker_id == worker_id]
+        return self.state.slots[rec.slot]
+
+    def record(self, worker_id: str) -> Any:
+        return self.state.calls[self.backend.worker_ids[worker_id]]
+
+    def control(self) -> Control:
+        control = self.volumes.get_control()
+        assert control is not None
+        return control
+
+
+@pytest.fixture
+def scene(tmp_path: Path) -> Scene:
+    scene = Scene(tmp_path)
+    scene.orch.launch()
+    return scene
+
+
+def test_launch_starts_the_learner_then_workers_with_unique_ids(scene, tmp_path):
+    assert scene.backend.spawned == ["w0001", "w0002", "w0003"]
+    assert [slot.call_id for slot in scene.state.slots] == [
+        scene.backend.worker_ids[w] for w in ("w0001", "w0002", "w0003")
+    ]
+    assert scene.state.learner_app_id == "ap-learner"
+    assert scene.state.actors_app_id == "ap-actors"
+    learner = scene.state.learner()
+    assert learner is not None and learner.kind == "learner"
+    # the state survives a save and a load whole
+    modal_dist.save_state(scene.state, tmp_path / "state")
+    again = modal_dist.load_state(RUN, tmp_path / "state")
+    assert again == scene.state
+
+
+def test_a_learner_that_wont_start_takes_the_actors_app_down(tmp_path):
+    scene = Scene(tmp_path)
+
+    def fail(spec):
+        raise RuntimeError("image build failed")
+
+    scene.backend.launch_learner = fail
+    with pytest.raises(RuntimeError):
+        scene.orch.launch()
+    assert scene.backend.stopped_apps == ["ap-actors"]
+    assert scene.backend.spawned == []
+
+
+def test_an_actor_on_the_wrong_cpu_is_replaced_by_a_fresh_worker(scene):
+    scene.backend.end("w0002", WRONG)
+    scene.orch.tick()
+    assert scene.backend.spawned == ["w0001", "w0002", "w0003", "w0004"]
+    old = scene.record("w0002")
+    assert (old.outcome, old.cpu_model) == ("wrong_cpu", "AuthenticAMD-25-1")
+    slot = scene.slot("w0004")
+    assert slot.index == 1 and slot.rerolls == 1 and slot.restarts == 0
+
+
+def test_rerolls_stop_at_the_cap_and_reset_once_one_lands(tmp_path):
+    scene = Scene(tmp_path, workers=2, rerolls=2)
+    scene.orch.launch()
+    worker = "w0001"
+    for expected in ("w0003", "w0004"):
+        scene.backend.end(worker, WRONG)
+        scene.orch.tick()
+        assert scene.backend.spawned[-1] == expected
+        worker = expected
+    scene.backend.end(worker, WRONG)
+    scene.orch.tick()
+    # the third in a row: the slot is given up, the other slot goes on
+    assert scene.backend.spawned[-1] == "w0004"
+    assert scene.state.slots[0].retired is not None
+    assert scene.state.slots[0].call_id is None
+    assert scene.state.slots[1].call_id is not None
+    status = scene.orch.status()
+    assert (status.retired_slots, status.wrong_cpu) == (1, 3)
+    # a container that lands (and later dies) resets its slot's count
+    scene.backend.end("w0002", WRONG)
+    scene.orch.tick()
+    scene.backend.end("w0005", error="preempted")
+    scene.orch.tick()
+    assert scene.state.slots[1].rerolls == 0
+    assert scene.state.slots[1].restarts == 1
+
+
+def test_a_dead_actor_is_replaced_while_the_learner_lives(scene):
+    scene.backend.end("w0001", error="ExecutionError: preempted")
+    scene.backend.end("w0003", {"reason": "signal", "shards": 4})
+    scene.orch.tick()
+    assert scene.backend.spawned[3:] == ["w0004", "w0005"]
+    assert scene.record("w0001").outcome == "failed"
+    assert scene.record("w0003").outcome == "returned"
+    assert scene.slot("w0004").restarts == 1
+    assert sorted(scene.backend.live()) == ["w0002", "w0004", "w0005"]
+
+
+def test_a_slot_that_keeps_losing_actors_is_given_up(tmp_path):
+    scene = Scene(tmp_path, workers=1, restarts=1)
+    scene.orch.launch()
+    scene.backend.end("w0001", error="crash")
+    scene.orch.tick()
+    scene.backend.end("w0002", error="crash")
+    scene.orch.tick()
+    assert scene.backend.spawned == ["w0001", "w0002"]
+    assert scene.state.slots[0].retired == "2 actors lost"
+
+
+def test_spawning_that_fails_is_tried_again_next_tick(scene):
+    scene.backend.end("w0001", error="crash")
+    scene.backend.fail_spawns = 1
+    scene.orch.tick()
+    assert scene.backend.spawned == ["w0001", "w0002", "w0003"]
+    assert scene.state.slots[0].call_id is None
+    scene.orch.tick()
+    assert scene.backend.spawned[-1] == "w0004"
+    assert scene.state.slots[0].call_id == scene.backend.worker_ids["w0004"]
+
+
+def test_no_replacements_once_the_learner_has_ended(scene):
+    scene.volumes.put_control(Control(run_id=RUN, version=7))
+    scene.backend.end_learner(error="FunctionTimeoutError")
+    scene.backend.end("w0001", error="crash")
+    scene.orch.tick()
+    assert scene.backend.spawned == ["w0001", "w0002", "w0003"]
+    assert scene.state.stop_reason == "learner failed"
+    # the actors are told to stop, keeping the learner's control otherwise
+    control = scene.control()
+    assert control.stop and control.version == 7
+
+
+def test_no_replacements_while_stopping(scene):
+    scene.orch.request_stop("asked to stop")
+    assert scene.control().stop
+    scene.backend.end("w0001", {"reason": "stop"})
+    scene.backend.end("w0002", error="crash")
+    scene.orch.tick()
+    assert scene.backend.spawned == ["w0001", "w0002", "w0003"]
+    assert scene.backend.cancelled == []  # within the grace period
+    assert scene.state.finished is None
+
+
+def test_scale_up_takes_fresh_ids_and_down_cancels_the_newest(scene):
+    scene.orch.scale(5)
+    assert scene.backend.spawned[3:] == ["w0004", "w0005"]
+    scene.orch.scale(2)
+    cancelled = [call for call, _ in scene.backend.cancelled]
+    assert cancelled == [
+        scene.backend.worker_ids[w] for w in ("w0005", "w0004", "w0003")
+    ]
+    # gently: the actor gets to flush its games
+    assert not any(terminate for _, terminate in scene.backend.cancelled)
+    assert scene.record("w0005").outcome == "cancelled"
+    assert len(scene.state.slots) == 2
+    scene.orch.tick()
+    assert len(scene.backend.spawned) == 5
+    assert sorted(scene.backend.live()) == ["w0001", "w0002"]
+    # ids are never reused
+    scene.orch.scale(3)
+    assert scene.backend.spawned[-1] == "w0006"
+    assert len(set(scene.backend.spawned)) == len(scene.backend.spawned)
+
+
+def test_scale_down_prefers_younger_rerolling_slots_over_landed_workers(tmp_path):
+    scene = Scene(tmp_path, workers=3, rerolls=5)
+    scene.orch.launch()
+    # Slot 0 rerolls later while slot 2 stays landed from t=0
+    scene.clock.advance(60)
+    scene.backend.end("w0001", WRONG)
+    scene.orch.tick()
+    assert scene.backend.spawned[-1] == "w0004"  # slot 0's younger reroll
+    scene.orch.scale(2)
+    cancelled = [call for call, _ in scene.backend.cancelled]
+    assert cancelled == [scene.backend.worker_ids["w0004"]]
+    assert sorted(scene.backend.live()) == ["w0002", "w0003"]
+
+
+def test_scale_gives_given_up_slots_another_chance(tmp_path):
+    scene = Scene(tmp_path, workers=1, rerolls=0)
+    scene.orch.launch()
+    scene.backend.end("w0001", WRONG)
+    scene.orch.tick()
+    assert scene.state.slots[0].retired is not None
+    scene.orch.scale(1)
+    assert scene.backend.spawned == ["w0001", "w0002"]
+
+
+def test_budget_stops_the_run_then_cancels_what_stays(tmp_path):
+    scene = Scene(tmp_path, max_dollars=1.0, stop_grace_s=60, learner_grace_s=300)
+    scene.orch.launch()
+    scene.volumes.put_control(Control(run_id=RUN, version=3))
+    spec = scene.state.spec
+    per_s = spec.learner_dollars_per_s() + 3 * spec.worker_dollars_per_s()
+    scene.clock.advance(0.99 / per_s)
+    scene.orch.tick()
+    assert scene.state.stop_requested is None
+    scene.clock.advance(0.02 / per_s)
+    scene.orch.tick()
+    assert scene.state.stop_reason is not None
+    assert scene.state.stop_reason.startswith("$1.0")
+    assert scene.control().stop and scene.control().version == 3
+    # one actor leaves as told; the others are cancelled after the grace
+    scene.backend.end("w0001", {"reason": "stop"})
+    scene.clock.advance(30)
+    scene.orch.tick()
+    assert scene.backend.cancelled == []
+    scene.clock.advance(31)
+    scene.orch.tick()
+    learner_call = scene.state.learner_call
+    assert sorted(scene.backend.cancelled) == sorted(
+        (scene.backend.worker_ids[w], True) for w in ("w0002", "w0003")
+    )
+    assert scene.state.finished is None  # the learner has its own grace
+    scene.clock.advance(300)
+    scene.orch.tick()
+    assert scene.backend.cancelled[-1] == (learner_call, True)
+    assert scene.state.finished is not None
+    assert scene.backend.stopped_apps == ["ap-actors", "ap-learner"]
+    assert scene.backend.spawned == ["w0001", "w0002", "w0003"]
+    # a finished run's spend stops growing
+    spent = scene.state.dollars_spent(scene.clock())
+    scene.clock.advance(1000)
+    assert scene.state.dollars_spent(scene.clock()) == spent
+
+
+def test_hours_limit_stops_the_run(tmp_path):
+    scene = Scene(tmp_path, hours=0.5)
+    scene.orch.launch()
+    scene.clock.advance(1799)
+    scene.orch.tick()
+    assert scene.state.stop_requested is None
+    scene.clock.advance(1)
+    scene.orch.tick()
+    assert scene.state.stop_reason == "0.5 hours up"
+    assert scene.control().stop
+
+
+def test_a_learner_that_finishes_ends_the_run(scene):
+    scene.volumes.put_control(Control(run_id=RUN, version=9, stop=True))
+    scene.backend.end_learner()
+    for worker in ("w0001", "w0002", "w0003"):
+        scene.backend.end(worker, {"reason": "stop"})
+    scene.orch.tick()
+    assert scene.state.stop_reason == "learner returned"
+    assert scene.state.finished is not None
+    assert scene.backend.cancelled == []
+
+
+def test_stop_is_kept_when_the_learner_writes_over_it(scene):
+    scene.orch.request_stop("asked to stop")
+    # the learner publishes another version, its control without the stop
+    scene.volumes.put_control(Control(run_id=RUN, version=4))
+    scene.orch.tick()
+    assert scene.control().stop and scene.control().version == 4
+
+
+def test_stop_now_cancels_everything_at_once(scene):
+    scene.orch.request_stop("asked to stop", now=True)
+    assert len(scene.backend.cancelled) == 4
+    assert all(terminate for _, terminate in scene.backend.cancelled)
+    assert scene.state.finished is not None
+    assert scene.backend.stopped_apps == ["ap-actors", "ap-learner"]
+    # nothing more happens to a finished run
+    scene.orch.tick()
+    assert len(scene.backend.spawned) == 3
+
+
+def heartbeat(worker_id: str, cpu: str, ts: float, **rates: Any) -> WorkerStatus:
+    return WorkerStatus(
+        worker_id=worker_id,
+        cpu_model=cpu,
+        isa=["avx512f"],
+        threads=8,
+        weight_version=rates.pop("version", 5),
+        evals_per_s=rates.get("evals", 0.0),
+        games_per_s=rates.get("games", 0.0),
+        samples_per_s=rates.get("samples", 0.0),
+        total_evals=0,
+        total_games=0,
+        total_samples=0,
+        paused=rates.get("paused", False),
+        ts=ts,
+    )
+
+
+def test_status_sums_the_live_workers_and_prices_the_run(scene):
+    now = scene.clock()
+    volumes = scene.volumes
+    volumes.put_control(Control(run_id=RUN, version=5, paused=True))
+    sapphire, genoa = "GenuineIntel-6-143", "AuthenticAMD-25-17"
+    volumes.put_worker_status(
+        heartbeat("w0001", sapphire, now, evals=1000, games=2, samples=100)
+    )
+    volumes.put_worker_status(
+        heartbeat("w0002", sapphire, now, evals=1500, games=3, samples=150, version=4)
+    )
+    volumes.put_worker_status(
+        heartbeat("w0003", genoa, now, evals=500, games=1, samples=50, paused=True)
+    )
+    # a worker that's gone (its call ended) doesn't count, however fresh its heartbeat
+    volumes.put_worker_status(
+        heartbeat("w0099", genoa, now, evals=9999, games=99, samples=999)
+    )
+    for seq in (1, 2):
+        volumes.put_shard("w0001", seq, b"shard")
+    scene.clock.advance(100)
+    status = scene.orch.status()
+    assert status.workers_by_cpu == {sapphire: 2, genoa: 1}
+    assert (status.evals_per_s, status.games_per_s, status.samples_per_s) == (
+        3000,
+        6,
+        300,
+    )
+    assert status.weight_versions == [4, 5]
+    assert (status.version, status.paused, status.paused_workers) == (5, True, 1)
+    assert status.shards == 2
+    assert (status.live_workers, status.target_workers, status.reporting) == (3, 3, 3)
+    # L40S + 8 cores + 64 GiB, and three workers of 8 cores + 4 GiB
+    learner = 0.000542 + 8 * 0.0000131 + 64 * 0.00000222
+    worker = 8 * 0.0000131 + 4 * 0.00000222
+    assert status.dollars_per_hour == pytest.approx(3600 * (learner + 3 * worker))
+    assert status.dollars_spent == pytest.approx(100 * (learner + 3 * worker))
+    assert learner == pytest.approx(
+        modal_spec.GPU_PER_SECOND["L40S"]
+        + 8 * modal_spec.CORE_PER_SECOND
+        + 64 * modal_spec.GIB_PER_SECOND
+    )
+    line = modal_dist.format_status(status)
+    for part in ("v5 paused", f"{sapphire}: 2", "3.00k evals/s", "shards 2", "/h $"):
+        assert part in line, line
+    # a worker that dies stops costing and counting
+    scene.backend.end("w0003", error="crash")
+    scene.orch.tick()
+    status = scene.orch.status()
+    assert genoa not in status.workers_by_cpu or status.workers_by_cpu[genoa] == 0
+    assert status.dollars_per_hour == pytest.approx(3600 * (learner + 3 * worker))
+
+
+def test_status_without_local_state_counts_fresh_heartbeats(tmp_path):
+    volumes = modal_dist.LocalVolumes(RUN, tmp_path / "w", tmp_path / "s")
+    volumes.put_worker_status(heartbeat("a", "x", 1000.0, evals=10))
+    volumes.put_worker_status(heartbeat("b", "x", 800.0, evals=20))
+    status = modal_dist.read_status(volumes, 1010.0)
+    assert (status.reporting, status.evals_per_s, status.version) == (1, 10, None)
+    assert status.dollars_per_hour is None
+    assert "no control yet" in modal_dist.format_status(status)
+
+
+def seaglass_run(weights_dir: Path, run: str, rows: list[dict]) -> Path:
+    root = weights_dir / "seaglass" / run
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "meta.json").write_text(json.dumps({"id": run, "name": RUN}))
+    with open(root / "metrics.jsonl", "a") as f:
+        f.writelines(json.dumps(row) + "\n" for row in rows)
+    return root
+
+
+def test_sync_brings_checkpoints_and_relays_seaglass(tmp_path):
+    volumes = modal_dist.LocalVolumes(RUN, tmp_path / "w", tmp_path / "s")
+    volumes.put_control(Control(run_id=RUN, version=2))
+    ckpt = volumes.weights_dir / "checkpoints"
+    (ckpt / "avg4").mkdir(parents=True)
+    (ckpt / "avg4" / "10.eqx").write_bytes(b"net10")
+    (ckpt / "state-10.npz").write_bytes(b"big state")
+    volumes.put_weights(2, b"native")  # weights/: the actors', not brought
+    run = "20261211-120000-abcd"
+    seaglass_run(volumes.weights_dir, run, [{"epoch": 0}])
+    dest, sg = tmp_path / "dest", tmp_path / "seaglass"
+    sync_state = tmp_path / "state" / f"{RUN}.sync.json"
+
+    def sync(**kwargs):
+        return modal_dist.sync_run(volumes, dest, sg, sync_state, gpu="L40S", **kwargs)
+
+    lines = sync()
+    assert (dest / "checkpoints" / "avg4" / "10.eqx").read_bytes() == b"net10"
+    assert not (dest / "checkpoints" / "state-10.npz").exists()
+    assert not (dest / "weights").exists()
+    assert Control.from_bytes((dest / "control.json").read_bytes()).version == 2
+    meta = json.loads((sg / run / "meta.json").read_text())
+    assert meta["provenance"]["modal"] == {"job": RUN, "attempts": 1, "chip": "L40S"}
+    assert any("new seaglass run" in line for line in lines)
+    # again: only what's new
+    seaglass_run(volumes.weights_dir, run, [{"epoch": 1}])
+    (ckpt / "avg4" / "11.eqx").write_bytes(b"net11")
+    volumes.put_control(Control(run_id=RUN, version=3))
+    lines = sync()
+    assert lines == [str(dest / "checkpoints" / "avg4" / "11.eqx")]
+    assert Control.from_bytes((dest / "control.json").read_bytes()).version == 3
+    rows = (sg / run / "metrics.jsonl").read_text().splitlines()
+    assert [json.loads(r)["epoch"] for r in rows] == [0, 1]
+    sync(states=True)
+    assert (dest / "checkpoints" / "state-10.npz").read_bytes() == b"big state"
+
+
+# --- the CLI, with the fake Modal ---
+
+
+def cli_for(tmp_path: Path, scene: Scene) -> tuple[Any, list[str]]:
+    out: list[str] = []
+    cli = modal_dist.Cli(
+        make_backend=lambda: scene.backend,
+        state_dir=tmp_path / "state",
+        clock=scene.clock,
+        sleep=lambda s: scene.clock.advance(s),
+        out=out.append,
+    )
+    modal_dist.save_state(scene.state, tmp_path / "state")
+    return cli, out
+
+
+def test_cli_scale_status_and_stop(scene, tmp_path):
+    cli, out = cli_for(tmp_path, scene)
+    modal_dist.main(["scale", "--run", RUN, "--workers", "4"], cli)
+    assert scene.backend.spawned[-1] == "w0004"
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    assert state.target_workers == 4 and len(state.live_actors()) == 4
+    out.clear()
+    modal_dist.main(["status", "--run", RUN, "--json"], cli)
+    status = json.loads(out[-1])
+    assert (status["live_workers"], status["learner"]) == (4, "running")
+    modal_dist.main(["stop", "--run", RUN, "--now"], cli)
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    assert state.finished is not None and not state.live_calls()
+
+
+def test_cli_watch_replaces_actors_until_the_run_ends(scene, tmp_path):
+    cli, out = cli_for(tmp_path, scene)
+    scene.backend.end("w0002", WRONG)
+    ticks = []
+
+    def sleep(seconds: float) -> None:
+        ticks.append(seconds)
+        scene.clock.advance(seconds)
+        if len(ticks) == 2:  # the learner finishes, and the actors leave as told
+            scene.backend.end_learner()
+            for worker in scene.backend.live():
+                scene.backend.end(worker, {"reason": "stop"})
+
+    cli.sleep = sleep
+    modal_dist.main(["watch", "--run", RUN, "--poll", "5", "--sync-every", "0"], cli)
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    assert "w0004" in scene.backend.spawned
+    assert state.finished is not None and ticks == [5, 5]
+    assert sum(RUN in line and "workers" in line for line in out) == 3
+
+
+def test_cli_up_parses_the_spec(tmp_path):
+    donnager = tmp_path / "donnager"
+    donnager.mkdir()
+    (donnager / "Makefile").write_text("")
+    args = modal_dist.parser().parse_args(
+        [
+            "up",
+            "--run-id",
+            RUN,
+            "--gpu",
+            "H100",
+            "--workers",
+            "6",
+            "--worker-cpus",
+            "4",
+            "--cpu-req",
+            "",
+            "--max-dollars",
+            "25",
+            "--donnager-dir",
+            str(donnager),
+        ]
+    )
+    args.commit = "abc123"
+    spec = modal_dist.spec_from_args(args, ["--net", "resnet:2x32", "--epochs", "3"])
+    assert (spec.gpu, spec.worker_cpus, spec.cpu_req, spec.max_dollars) == (
+        "H100",
+        4.0,
+        None,
+        25.0,
+    )
+    assert spec.donnager_dir == str(donnager.resolve()) and spec.donnager_commit is None
+    assert spec.threads() == 4
+    argv = modal_dist.learner_argv(spec)
+    assert argv[:2] == ["--run-id", RUN]
+    assert "--weights-volume" in argv and "tz-al-weights" in argv
+    with pytest.raises(SystemExit):
+        modal_dist.spec_from_args(args, ["--run-id", "other"])
+    args.gpu = "TPU"
+    with pytest.raises(SystemExit):
+        modal_dist.spec_from_args(args, [])
+
+
+def test_wrong_cpu_model_reads_the_actors_message():
+    assert modal_dist.wrong_cpu_model(WRONG) == "AuthenticAMD-25-1"
+    assert modal_dist.wrong_cpu_model({"reason": "stop"}) is None
+    assert modal_dist.wrong_cpu_model("fine") is None
+
+
+def test_cli_watch_ends_a_finished_run_even_if_sync_fails(scene, tmp_path):
+    cli, out = cli_for(tmp_path, scene)
+
+    def broken_sync(*args, **kwargs):
+        raise ConnectionError("slick away")
+
+    cli._sync = broken_sync
+    scene.orch.request_stop("asked to stop", now=True)
+    modal_dist.save_state(scene.state, tmp_path / "state")
+    modal_dist.main(["watch", "--run", RUN, "--sync-every", "60"], cli)
+    assert any("sync failed" in line for line in out)
+
+
+def test_cli_up_launches_and_frees_the_run_id_if_launch_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(modal_dist, "resolve_commit", lambda commit: "f" * 40)
+    donnager = tmp_path / "donnager"
+    donnager.mkdir()
+    (donnager / "Makefile").write_text("")
+    scene = Scene(tmp_path)
+    out: list[str] = []
+    cli = modal_dist.Cli(
+        make_backend=lambda: scene.backend,
+        state_dir=tmp_path / "state",
+        clock=scene.clock,
+        out=out.append,
+    )
+    argv = ["up", "--run-id", RUN, "--workers", "2", "--donnager-dir", str(donnager)]
+    learner = ["--", "--net", "resnet:2x32", "--epochs", "3"]
+
+    def fail(spec):
+        raise RuntimeError("image build failed")
+
+    real, scene.backend.launch_learner = scene.backend.launch_learner, fail
+    with pytest.raises(RuntimeError):
+        modal_dist.main(argv + learner, cli)
+    assert not modal_dist.state_path(RUN, tmp_path / "state").exists()
+    scene.backend.launch_learner = real
+    modal_dist.main(argv + learner, cli)
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    assert state.spec.commit == "f" * 40 and state.spec.learner_args[:2] == [
+        "--net",
+        "resnet:2x32",
+    ]
+    assert scene.backend.spawned == ["w0001", "w0002"]
+    with pytest.raises(SystemExit):
+        modal_dist.main(argv + learner, cli)

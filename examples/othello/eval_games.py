@@ -10,18 +10,14 @@ or with `solve_exact` the margin). Start `i`'s games are numbers 2i, a black, an
 
 Games are played one way or the other:
 
-- one at a time (`play_sequential`), each side charged its own moves, on its own clock or at its
-  fixed budget, by fresh players (a network's shared), each move timed; with `synchro`, a
-  start's two games at once on the same cores, as GGS plays them
+- one at a time (`play_sequential`), between engines, each side charged its own moves, on its
+  own clock or at its fixed budget, by fresh players, each move timed; with `synchro`, a start's
+  two games at once on the same cores, as GGS plays them
 - in batches on the GPU (`play_batched`), when a network plays on `gpu-batched`: many games
   moving in step, as the Elo league plays them (`core.league.match`), against engines at a level
   (a process a game) or another such network. Moves aren't timed alone: a batch's timing is the
   match's. A game to be solved is played out and cut where it would have stopped, which at fixed
   budgets is the same game
-
-With `record_search` (on by default), each move a network searched keeps its root's legal
-actions, their priors and their visits in the game's `move_info` (`cpu_match.NetPlayer.info`):
-games played one at a time or in parallel; batched games keep no move's search.
 """
 
 import threading
@@ -69,9 +65,7 @@ class Opening:
 @dataclass(frozen=True)
 class MatchSpec:
     """A match: its players and its games' setup (see the module's docstring). `tag` sets apart
-    matches otherwise the same, to play them again rather than continue them. `record_search`
-    keeps more of what networks' searches made of their moves; as it doesn't change how they
-    play, it isn't part of the match's id, and a match continued with it on or off is the same."""
+    matches otherwise the same, to play them again rather than continue them."""
 
     a: PlayerSpec
     b: PlayerSpec
@@ -84,16 +78,10 @@ class MatchSpec:
     match_type: str = "s8r14"
     since: str = ""
     tag: str = ""
-    record_search: bool = True
 
     def __post_init__(self) -> None:
         if self.batched:
             for p in (self.a, self.b):
-                if p.config["kind"] == "net" and p.device != "gpu-batched":
-                    raise ValueError(
-                        f"{p.label}: a gpu-batched network's opponent plays in its batches, "
-                        "so a network must be gpu-batched too"
-                    )
                 if p.clock is not None:
                     raise ValueError(f"{p.label}: batched games are at fixed budgets")
                 if p.config["kind"] == "engine" and p.config["threads"] != 1:
@@ -258,13 +246,13 @@ def play_sequential(
     ends; games stopped at a depth are scored by `solve`."""
     openings = spec.choose_openings()
     host = hardware.describe()
-    build = make or (lambda p, clock: maker(p.runtime, clock, spec.record_search))
+    build = make or (lambda p, clock: maker(p.runtime, clock))
     clocks = {p.id: p.clock or UNTIMED for p in (spec.a, spec.b)}
     a, b = (build(p, clocks[p.id]) for p in (spec.a, spec.b))
     wanted = set(numbers)
     second = None
     if spec.synchro:
-        # the pair's second game needs its own players: a network can't search two trees at once
+        # the pair's second game needs its own makers, as GGS's two games have their own players
         second = (build(spec.a, clocks[spec.a.id]), build(spec.b, clocks[spec.b.id]))
 
     def run(make_a, make_b, opening: Opening, a_black: bool, made: list) -> GameRun:
@@ -321,18 +309,14 @@ def play_parallel(
     solve: Solve | None = None,
 ) -> None:
     """Plays the games `numbers` `parallel` at a time, each in a thread by fresh players, on
-    the same cores: for players a game's thread can have to itself, engines (a process a game).
-    At fixed budgets the moves are the same as one at a time; on a clock, games slow each other.
-    Games stopped at a depth are scored by `solve`, which the threads share."""
-    if any(p.device == "cpu" for p in (spec.a, spec.b)):
-        raise ValueError(
-            "networks on the CPU play one game at a time (--jobs: processes)"
-        )
+    the same cores: engines, a process a game. At fixed budgets the moves are the same as one at
+    a time; on a clock, games slow each other. Games stopped at a depth are scored by `solve`,
+    which the threads share."""
     if spec.synchro:
         raise ValueError("synchro pairs are already two games at once")
     openings = spec.choose_openings()
     host = hardware.describe()
-    build = make or (lambda p, clock: maker(p.runtime, clock, spec.record_search))
+    build = make or (lambda p, clock: maker(p.runtime, clock))
     clocks = {p.id: p.clock or UNTIMED for p in (spec.a, spec.b)}
     a, b = (build(p, clocks[p.id]) for p in (spec.a, spec.b))
 

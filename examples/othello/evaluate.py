@@ -1,21 +1,18 @@
 """Evaluation games between any two players, here, on the GPU, on Google Cloud or on Modal, all
 kept in one store (`core.evals.store`, in ~/.cache/turbozero/othello/evals/evals.db).
 
-    uv run examples/othello/evaluate.py run --a net:net=NAME,visits=26400,engine=1,backend=native \\
-        --b edax:level=24 --openings 50 --solve-at 24 --cores 16-23
-    uv run examples/othello/evaluate.py run --a net:net=NAME,clock=10,engine=1,backend=native \\
-        --b edax:clock=10 --openings 50 --on gcp --jobs 4
-    uv run examples/othello/evaluate.py run --a net:net=NAME,clock=30,engine=1,backend=native \\
-        --b neural-reversi:clock=30,threads=8 --openings 150 --solve-at 28 --on modal
     uv run --extra cuda examples/othello/evaluate.py run \\
         --a net:net=NAME,device=gpu-batched,visits=1000 --b edax:level=20 --openings 256
+    uv run examples/othello/evaluate.py run --a edax:level=24 --b egaroucid:level=20 \\
+        --openings 50 --solve-at 24 --cores 16-23
+    uv run examples/othello/evaluate.py run --a edax:clock=10 \\
+        --b neural-reversi:clock=10,threads=8 --openings 50 --on gcp --jobs 4
     uv run examples/othello/evaluate.py run --config match.toml
     uv run examples/othello/evaluate.py show MATCH          # what a match showed; matches, players
     uv run examples/othello/evaluate.py page                # the web page, on port 8031
 
-A player is `kind:key=value,...` (see `eval_players.py`): a network (`net:`) at `visits` a move
-or on a `clock`, on the CPU, the GPU a game at a time, or the GPU in batches; or an engine at a
-`level` or on a `clock`. Each side has its own budget. Its id is its config's digest, so the same
+A player is `kind:key=value,...` (see `eval_players.py`): a network (`net:`) at `visits` a move,
+in batches on the GPU; or an engine at a `level` or on a `clock`. Each side has its own budget. Its id is its config's digest, so the same
 settings are the same player wherever they play, and a changed one is a new player.
 
 A match (see `eval_games.py`) plays `--openings` starts, each with both colors, from `--starts`
@@ -38,8 +35,7 @@ Where (`--on`):
 Cloud hosts write their games to the bucket as they go, and they're brought into the store while
 the match runs; `sync MATCH` brings in what's there later. Every game records its moves, each
 move's seconds (when timed alone), what each side's search said of them, how it ended, and the
-host it ran on; a network's searched moves also the root's legal actions with their priors and
-visits (not in GPU batches), unless `--no-record-search`.
+host it ran on.
 """
 
 import argparse
@@ -100,7 +96,6 @@ MATCH_KEYS = (
     "match_type",
     "since",
     "tag",
-    "record_search",
 )
 SYNC_SECONDS = 60.0
 # `run --require-idle`: over which a CPU (or its SMT sibling) is too busy to start on, and how
@@ -926,12 +921,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="a start's two games at once, on the same cores, as GGS plays them",
-    )
-    p.add_argument(
-        "--record-search",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="keep each network move's root actions, priors and visits (on by default)",
     )
     p.add_argument("--match-type", help="a file's starts of (GGS archives)")
     p.add_argument("--since", help="a file's starts from, e.g. 2024")

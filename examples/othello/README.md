@@ -14,13 +14,8 @@ engines, chiefly [Edax](https://github.com/abulmo/edax-reversi) and
 | `clock_match.py` | The referee of `evaluate.py`'s games: each side on its own clock or budget, stopped and solved at a depth if asked |
 | `ggs.py` | GGS's random starts, its archive's, and its clock and scoring |
 | `gcp_cpu_jobs.py`, `gcp_cpu_runner.py`, `modal_hosts.py` | Commands on Google Cloud Spot VMs of one CPU model (8 Zen 5 cores, AVX-512 VNNI), for timed games, or in Modal containers |
-| `cpu_search.py`, `cpu_search.cpp` | A single game's MCTS for playing on CPU: a tree in C++, its leaves evaluated in batches by OpenVINO or ONNX Runtime, or searched by a thread to a core (`Engine`) |
-| `cpu_net.py`, `cpu_net.h` | A network's int8 forward pass in C++ (AVX-512 VNNI, AVX2 or ARM's NEON), for `Engine`: no OpenVINO, closer to the float network |
-| `cpu_match.py` | Our player on the CPU, and its speed in evals a second |
-| `endgame.py`, `endgame.cpp` | The endgame solved exactly in C++, for a player (`solve=N`) and in batches for labels |
-| `export_onnx.py` | Exports a checkpoint's network to ONNX |
-| `bench_cpu_backends.py` | Evals a second by CPU backend and batch, each checked against JAX's outputs |
-| `quantize.py`, `fidelity.py`, `bench_quantized.py` | Quantizes a network to int8 for playing on CPU, and measures its outputs and speed against bf16 |
+| `export_native.py` | Exports a network as the int8 -native.npz that donnager plays with, quantized in JAX on the training device |
+| `endgame.py`, `endgame.cpp` | The endgame solved exactly in C++, in batches for labels |
 | `engine_set.py`, `label_positions.py`, `score_engine_set.py` | The engine-labelled set: fixed positions with every legal move scored by a strong engine, to build, and to score checkpoints on (train.py validates the weight average on it every epoch) |
 | `distill.py` | Trains a network on a saved training state's replay buffer or a dataset, with no self-play, on a teacher network's values or the games' outcomes |
 | `teacher_dataset.py` | A dataset of whole self-play games from a kept move log (see `core/memory/move_log.py`), labelled with exact endgame results |
@@ -548,12 +543,12 @@ kept in one store, `~/.cache/turbozero/othello/evals/evals.db`:
 examples/othello/setup_edax.sh                      # once
 examples/othello/setup_egaroucid.sh                 # once
 
-# a network on the CPU at fixed visits, against Edax at level 24, every game solved from 24 empties
+# two engines at fixed levels, every game solved from 24 empties
 uv run examples/othello/evaluate.py run --cores 16-23 --openings 50 --solve-at 24 \
-    --a net:net=NAME,visits=26400,engine=1,backend=native,virtual_loss=visit --b edax:level=24
+    --a egaroucid:level=20 --b edax:level=24
 # each on a 10 s clock, on 4 Google Cloud VMs
 uv run examples/othello/evaluate.py run --on gcp --jobs 4 --openings 100 \
-    --a net:net=NAME,clock=10,engine=1,backend=native --b edax:clock=10
+    --a egaroucid:clock=10 --b edax:clock=10
 # a checkpoint on the GPU, many games at once, against Edax at level 8 (the league's way)
 uv run --extra cuda examples/othello/evaluate.py run --openings 256 \
     --a net:checkpoint=runs/othello/avg4/199.eqx,spec=resnet:8x128,device=gpu-batched,visits=400 \
@@ -572,17 +567,17 @@ different pools don't compare.
 **Players.** A player is `kind:key=value,...` (`eval_players.py`), or a table of a `--config` file
 (TOML or JSON, with the match's other settings): a network, `net:`, the league's by `net=NAME` or
 any checkpoint by `checkpoint=PATH,spec=NET`; or an engine, `edax`, `egaroucid`, `melody`,
-`neural-reversi`, `ymatioun` or `edax-fm`. Each side has its own budget: a network `visits` a move
-or a `clock`, an engine a `level` or a `clock`, a contest's seconds for the whole game (`10`) or
-GGS's (`01:00//02:00`). A network plays on a `device`: `cpu` (`cpu_search.py`, with `engine`,
-`backend`, `batch` and the rest, see [Playing on CPU](#playing-on-cpu)) or `gpu-batched` (core's
-MCTS, many games moving in step, at fixed visits against engines at a level or other such networks, with a tree of 4 x visits
-nodes). On every device `prior_temperature` is the softmax temperature of the search's prior,
-default 2: flatter than the network's policy, which self-play trains at 1.
+`neural-reversi`, `ymatioun` or `edax-fm`. Each side has its own budget: a network `visits` a move,
+an engine a `level` or a `clock`, a contest's seconds for the whole game (`10`) or GGS's
+(`01:00//02:00`). A network plays on `device=gpu-batched` (core's MCTS, many games moving in step,
+at fixed visits against engines at a level or other such networks, with a tree of 4 x visits
+nodes); `prior_temperature` is the softmax temperature of the search's prior, default 2: flatter
+than the network's policy, which self-play trains at 1. A network's single-game CPU play, on a
+clock, is donnager's.
 Engines get `threads` (all the cores by default, one in batched games) and `args`.
 
 **Ids.** A player is everything that decides how it plays: its config, defaults filled in, with a
-network's checkpoint by its sha256 (and a quantized model by its file's), and an engine's build by
+network's checkpoint by its sha256, and an engine's build by
 its files'. Its id is the config's digest, so the same settings are the same player wherever they
 play, and any change, a level, a thread, a rebuilt engine, is a new player. What it ran on isn't
 part of it: each game records its host (CPU model and ISA extensions, the cores it had, the GPU,
@@ -705,7 +700,7 @@ plays them:
 
 ```
 uv run examples/othello/evaluate.py run --cores 16-23 --starts random:14 --openings 50 \
-    --a net:net=NAME,engine=1,clock=01:00//02:00 --b edax:threads=8,clock=01:00//02:00
+    --a egaroucid:threads=8,clock=01:00//02:00 --b edax:threads=8,clock=01:00//02:00
 ```
 
 - **The starts are far from XOT's.** The server makes half of them by dropping discs near the
@@ -714,22 +709,20 @@ uv run examples/othello/evaluate.py run --cores 16-23 --starts random:14 --openi
   2024-2026 (disc balance, squares filled, and how lopsided Edax finds them). Edax at level 12
   puts a third of them at 8 discs or more for one side, where every XOT opening is within 2.
   None can be reached from the standard start, so each player is given the board
-  (`set_position`): Edax by `loadsgf` of a GGF file, Egaroucid by its console's `setboard`, a
-  network by a fresh tree.
+  (`set_position`): Edax by `loadsgf` of a GGF file, Egaroucid by its console's `setboard`.
 - **Pairs are the unit.** Top programs split 90-95% of GGS's pairs 1-1, so a match's signal is in
   the decisive pairs and in the two games' disc results summed, which is how GGS scores a pair.
   `evaluate.py show` reports both (`pairs`), with the Elo of the decisive pairs alone.
 - **One game at a time by default.** On GGS a pair's games run at once, in lockstep: each round,
   the player to move in each game moves, at the same time. `--synchro` plays them so, on the
-  same cores, with a second network for a net player.
+  same cores.
 - `ggs.py extract` takes an archive's starts (e.g. `Othello.2010-11-2026.ggf.bz2` from
   https://skatgame.net/mburo/ggs/game-archive/Othello/) for `--starts file:PATH`, and `ggs.py
   compare` sets them beside `ggs.random_start`'s.
 
 ### On Google Cloud CPUs
 
-Timed games need the same CPU every time, and Modal's are a mix (some AMD Zen 3 without AVX-512,
-where the native network runs its AVX2 kernel at about a quarter of the speed). `gcp_cpu_jobs.py`
+Timed games need the same CPU every time, and Modal's are a mix (some AMD Zen 3 without AVX-512). `gcp_cpu_jobs.py`
 runs commands on Spot VMs of one model: `n4d-highcpu-16` with one thread a core, 8 physical cores
 of AMD Turin (EPYC 9B45, Zen 5, AVX-512 VNNI), the same generation as razorback's 9900X3D but at a
 lower clock (4.1 GHz at most). `evaluate.py run --on gcp` plays a match on them; underneath, any
@@ -738,7 +731,7 @@ command can run there:
 ```sh
 uv run examples/othello/gcp_cpu_jobs.py setup --project PROJECT        # once; the bucket is modal_jobs.py's
 uv run examples/othello/gcp_cpu_jobs.py run --name check-1 --jobs jobs.json --out results.jsonl \
-    --vms 2 --files quantized/4x64-...-native.npz
+    --vms 2
 uv run examples/othello/gcp_cpu_jobs.py follow check-1                 # lines jobs add to their outputs
 uv run examples/othello/gcp_cpu_jobs.py list
 uv run examples/othello/gcp_cpu_jobs.py cleanup                        # every job's VMs
@@ -875,39 +868,9 @@ call runs about an eighth of the search cycles of an epoch's self-play.
 
 ## Playing on CPU
 
-Self-play's search is built for thousands of games at once on a GPU. Alone on CPU it spends about
-12 times what the network costs: 86 evals a second for an 8x128 net whose forward pass alone does
-1056. `cpu_search.py` plays one game on CPU instead: `evaluate.py` plays it, as `net:`, against
-another or an engine, on a per-game clock or at fixed visits.
-
-```
-uv run examples/othello/evaluate.py run --cores 16-23 --openings 20 --b edax:clock=10,threads=8 \
-    --a net:net=8x128-128s-8p-w1125-274m,clock=10,batch=16,virtual_loss=visit,random_symmetry=1,taper=24
-```
-
-The network is named as in the league's store. Its search collects 16 traversals at a time, each
-steered off the others by virtual visits, and evaluates their leaves together, split over a stream
-per core of OpenVINO, in bfloat16. With `random_symmetry=1` it shows the network each leaf in a
-random one of the board's 8 symmetries, which costs nothing measurable and gained about 30 Elo at
-4000 visits a move, in self-play and against Edax, though nothing shown at 1000. On eight physical cores of a Ryzen 9 9900X3D, one game at a time:
-
-| 8x128, evals a second | batch 1 | 8 | 16 | 32 |
-|---|---|---|---|---|
-| With the search, OpenVINO bf16 | 2796 | 9906 | 11002 | 12358 |
-
-| Network only, batch 1 / 8 / 64 | 4x64 | 6x96 | 8x128 | 10x128 |
-|---|---|---|---|---|
-| JAX | 5077 / 15133 / 29386 | 2051 / 5936 / 10819 | 1056 / 3158 / 5191 | 703 / 2462 / 3940 |
-| ONNX Runtime, f32 | 6552 / 12253 / 16418 | 5088 / 9902 / 13898 | 2266 / 4775 / 6839 | 1600 / 3335 / 3658 |
-| OpenVINO bf16 | 6289 / 43221 / 97480 | 4296 / 22975 / 34898 | 3210 / 12192 / 16458 | 2777 / 11204 / 13189 |
-
-Each of these is one run, on a machine with other work on it. Batch 1 is on one stream, the others
-on a stream per core. Physical cores matter more than the CPU's cache: the same net at batch 32 does
-12358 on eight cores and 8556 on six with two of them doubled up, V-cache or not.
-
-At 1000 visits a move, batches of 8 and 16 lost nothing against sequential search in 200 games each
-(+17 and +19, standard errors 16 and 18), batch 32 lost 28 and batch 64 lost 60. On a 4 s clock
-batch 16 took 86.5% of 100 games from the same net searching sequentially.
+A network's single-game play on CPU (its MCTS in C++, the int8 forward pass, the endgame solve
+within a game, the GGS client) lives in donnager. `export_native.py` writes the int8 network it
+loads.
 
 ### What a player costs
 
@@ -925,195 +888,19 @@ uv run examples/othello/evaluate.py timings --host HOST --name razorback-8t-16-2
 
 `--publish` puts the host's run in the league's `timings.json`, replacing one of the same name: each
 player at a fixed budget that played itself there, its games played out. One side's seconds a game
-on 8 threads of those cores, with bf16 networks, on 2026-11-01:
-
-| Sims | 4x64 | 6x96 | 8x128 | 10x128 |
-|---|---|---|---|---|
-| 128, sequential | 0.52 | 0.73 | 0.92 | 1.11 |
-| 1000, sequential | 3.58 | 4.98 | 6.50 | 7.73 |
-| 1000, batch 16 | 0.46 | 0.90 | 1.67 | 2.05 |
-| 4000, batch 32 | 1.35 | 3.02 | 5.26 | 6.53 |
-| 16000, batch 32 | 4.91 | 11.4 | 22.8 | 26.4 |
+on 8 threads of those cores, on 2026-11-01:
 
 | Level | 8 | 12 | 16 | 20 | 24 | 28 |
 |---|---|---|---|---|---|---|
 | Edax | 0.087 | 0.240 | 0.268 | 1.07 | 2.54 | 14.0 |
 | Egaroucid | 0.021 | 0.188 | 0.392 | 1.25 | 4.15 | 18.4 |
 
-A line through 128, 1000 and 4000 sims predicted seconds a move at 16000 to within 9.1%. An engine's
-slowest move at L20 and up took 33-97 times its mean.
+An engine's slowest move at L20 and up took 33-97 times its mean.
 
-### Int8
+### The endgame solver
 
-Quantized after training, a network plays stronger on a clock than in bf16, where its leaves come in
-batches. Build the model, calibrated on the leaves of its own searches, and play it as a `backend`:
-
-```
-uv run examples/othello/fidelity.py leaves --net 8x128-128s-8p-w1125-274m --out LEAVES
-uv run examples/othello/quantize.py --net 8x128-128s-8p-w1125-274m --positions LEAVES/calibration.npy
-uv run examples/othello/evaluate.py run --cores 16-23 --openings 100 --b edax:clock=4,threads=8 \
-    --a net:net=8x128-128s-8p-w1125-274m,clock=4,batch=16,virtual_loss=visit,taper=24,backend=int8-performance_leaves_heads_minmax
-```
-
-Int8 against bf16, on the same eight cores with nothing else running, batch 16 with the search; games
-from XOT openings, 1000 visits a move, or 4 s a side:
-
-| Network | Evals a second | Elo, equal visits | Elo, equal clock |
-|---|---|---|---|
-| 4x64 | 52827 vs 41778, 1.26x | | |
-| 6x96 | 28019 vs 20302, 1.38x | -3 ± 19 (200 games) | +63 ± 19 (200) |
-| 8x128 | 17298 vs 10429, 1.66x | -9 ± 12 (400) | +83 ± 21 (200) |
-| 10x128 | 14146 vs 8876, 1.59x | | |
-
-At a batch of 1 it's no faster (0.94-0.99x). The gain is OpenVINO's int8 kernels on AVX512_VNNI: on
-ONNX Runtime int8 only matched bf16, and a CPU without VNNI will differ. The 4x64 net's outputs follow
-bf16's least closely, and it hasn't played.
-
-### The engine and the native network
-
-A network's `engine=1` searches with a thread to a core, all in C++ (`cpu_search.Engine`): each
-collects its own few leaves, evaluates them on its own core while the others carry on, and backs them
-up, the tree shared under a lock. The batch above waits on its slowest stream, and goes through Python,
-at every step; here the network's time is 90-97% of the search's. `backend=native` evaluates with
-`cpu_net.py`'s network, our own int8 convolutions with float between them, a leaf at a time, so each
-thread needs only one leaf in flight. The library is built for a standard level of the CPU's
-architecture, as engines ship builds for (`native_target.py`). On x86: AVX-512 with VNNI (x86-64-v4)
-where the CPU has them, else AVX2 (x86-64-v3), with AVX-VNNI where the CPU has it (Intel's client
-chips from Alder Lake, which lack AVX-512). On ARM: ARMv8.2 with the dot product and the 8-bit matrix
-multiply (i8mm: Apple's M2 on, Graviton 3 on, Axion), else with the dot product alone (Apple's M1,
-Graviton 2). `TURBOZERO_CPU_LEVEL` (`v4`, `v3-vnni`, `v3`, `arm-i8mm`, `arm-dotprod`) picks one,
-e.g. to play as an AVX2 build would. Every kernel sums exactly the same integers:
-
-- AVX2's 3x3 convolutions run Winograd's F(2x2, 3x3) in integers: each 2x2 tile's 4x4 input patch and
-  the weights are transformed into values that fit 16 bits, multiplied in pairs summed into 32 bits,
-  and transformed back, in 16 products where the direct convolution takes 36. With AVX-VNNI they run
-  directly, as AVX-512's do at half the width: `vpdpbusd` takes 4 byte products a lane, so the direct
-  convolution's 36 products cost 9 instructions where Winograd's 16 cost 8, without the transforms.
-- NEON's multiply signed bytes: the inputs go in less 128, and 128 times each output's weight sum is
-  added back. `sdot` takes 4 channels of a square against 4 outputs' weights; i8mm's `smmla` takes 8
-  channels of two neighbouring squares against two outputs' weights, twice the products an instruction,
-  from the input laid out in such pairs.
-
-Evals a second on one core, a leaf at a time:
-
-| Core, kernel | 8x128 | 4x64 |
-|---|---|---|
-| Zen 5, AVX-512 VNNI | 3615 | 22264 |
-| Zen 5, AVX2 Winograd (a direct 16-bit kernel) | 1729 (933) | 11618 (6650) |
-| Axion (Neoverse V2), i8mm (`sdot`) | 1442 (974) | 7868 (5931) |
-| Apple M4, i8mm (`sdot`) | 1450 (1490) | 9330 (9690) |
-
-Our engine's seconds a game over the engine's, at the visits that tie with each level on Zen 5 (the
-8 pairings of Edax and Egaroucid at levels 20 and 24 with 8x128 and 4x64 nets, 4 threads a side, whole
-cores):
-
-| Machine, our build | Against Edax | Against Egaroucid |
-|---|---|---|
-| Zen 5 (EPYC 9B45), AVX-512 | 0.89-1.05 | 0.89-1.02 |
-| Zen 3 (EPYC 7B13), AVX2 Winograd (direct 16-bit) | 1.92-2.34 (3.29-4.61) | 2.06-2.43 (3.60-4.25) |
-| Axion, i8mm (`sdot`) | 1.34-1.61 (1.94-2.35) | 0.84-1.08 (1.20-1.43) |
-| Apple M4 (MacBook Air, in use during the run), i8mm | 2.08-2.72 | 2.10-2.58 |
-
-Egaroucid's SIMD is x86's: on ARM it runs its generic build, as it ships for Apple's chips. The
-engines' branchy search runs best on Apple's cores (Edax at level 20 1.9 s a game, Zen 5 2.0-2.3,
-Axion 2.6), while the network's 128-bit NEON doesn't, so the M4 is our worst case.
-Build it once a network, calibrated as `quantize.py` is:
-
-```
-uv run examples/othello/cpu_net.py --net 8x128-128s-8p-w1125-274m --positions LEAVES/calibration.npy
-uv run examples/othello/evaluate.py run --cores 16-23 --openings 100 --b edax:clock=4,threads=8 \
-    --a net:net=8x128-128s-8p-w1125-274m,clock=4,engine=1,backend=native,batch=1,virtual_loss=visit,taper=24
-```
-
-A leaf whose position the game's searches have already evaluated, reached by another order of moves,
-takes that evaluation from the tree rather than the network's (`reuse`, on by default): 14-17% of
-leaves at 1000-4000 visits, about 27% under 10 empties. Without random symmetry the search is
-otherwise the same.
-
-The native network's convolutions take each input channel's own scale, folded into the weights
-(SmoothQuant, alpha 0.75), then the tensor's, from the minimum and maximum seen in calibration; their
-normalization of each square's channels runs in the pass that quantizes the next one's input, where
-OpenVINO runs separate ops (`profile_native.cpp` times each stage). The stem's weights take 16 bits,
-since its sums are looked up from a table of 16-bit integers anyway. After quantizing, each
-convolution's biases, in order through the network, and the value's last bias are moved so that their
-outputs' means on the calibration leaves match the float network's (bias correction): rounding errors
-that don't average out otherwise add up to a shift of the whole value. On five ray and 4x64 nets (2026-11),
-the two cut the value's mean error on held-out search leaves from 0.017-0.028 to 0.013-0.017, and on
-the engine-labelled set from 0.014-0.024 to 0.010-0.014; a normalized ray 9x64's from 0.028 to 0.015,
-of which its 8-bit stem's rounding had made a shift of about -0.012. Against the float
-network on 2000 search leaves, before both (value's mean error, its 99th percentile, top move):
-
-| Network | Native | OpenVINO int8 |
-|---|---|---|
-| 8x128 | 0.010 / 0.052 / 97.9% | 0.043 / 0.191 / 96.6% |
-| 4x64 | 0.017 / 0.095 / 96.7% | 0.079 / 0.323 / 91.1% |
-| 8x128, channel norm | 0.024 / 0.116 / 95.2% | 0.078 / 0.352 / 86.7% |
-| 4x64, channel norm | 0.024 / 0.094 / 92.8% | 0.058 / 0.223 / 80.2% |
-
-Evals a second on one core, the native network a leaf at a time against OpenVINO int8's best batch:
-8x128 3908 against 4060 at 4; 4x64 26362 against 24840; 8x128 with channel norm 3548 against 3345;
-4x64 with channel norm 21970 against 16170. Channel norm costs OpenVINO int8 19-37% over BatchNorm,
-the native network 9-17%.
-
-On a 4 s clock, 4 physical cores (both sides the same 4 threads), XOT openings with both colours, 200
-games each (standard errors over the openings' pairs of games):
-
-| Player a against player b | Network | Elo for a |
-|---|---|---|
-| Engine, OpenVINO int8, 2 leaves a thread, reuse; against the batch of 16, no reuse | 8x128 | +133 ± 18 |
-| The same engine, reuse against none | 8x128 | +44 ± 14 |
-| Engine with the native network, 1 leaf a thread; against OpenVINO's engine, 2 a thread | 8x128 | -2 ± 17 |
-| The same | 8x128, channel norm | +31 ± 20 |
-| Engine, native network, 1 leaf a thread, reuse; against the batch of 16, no reuse | 6x96 | +141 ± 19 |
-| The same | 4x64 | +215 ± 21 |
-
-Leaves in flight cost a little search quality, and how much depends on the net and the visits. At
-equal visits, 8 threads against the batch of 16, the native network on both sides, 300-400 games each:
-
-| Leaves a thread | 1 | 2 | 4 |
-|---|---|---|---|
-| 8x128, 1000 visits | +9 ± 11 | -10 ± 13 | |
-| 8x128, 4000 | +9 ± 9 | +5 ± 12 | -9 ± 11 |
-| 6x96, 4000 | -13 ± 12 | -6 ± 12 | -22 ± 11 |
-| 4x64, 4000 | -31 ± 12 | -9 ± 12 | +13 ± 14 |
-
-The native network costs nothing per core to run a leaf at a time, so the choice is search quality
-alone: 1 a thread for 8x128; small nets at high visits want 2-4. It matched bf16 at
-equal visits: -3 ± 12 on 4x64 and on 8x128 with channel norm, 400 games each.
-
-Against engines the gain is smaller than against the same net. At 10 s a game, 4 physical cores and
-4 threads a side, the 700-minute 8x128 scored 35.5% against Edax with the engine and native network
-(1 leaf a thread) and 31.5% with the batch of 16, on the same 100 games' openings and colours: +4.0
-± 3.8 points, about +31 ± 30 Elo. With random symmetry it scored 37.5%, and against Egaroucid 41%.
-Edax spent 0.03 s a game on the last 23 empty squares, the net 1.6 s, but the games were decided
-earlier: solved exactly, perfect play from 24 empties would have scored 36% instead of 34% (100
-games), and from 28, 37.5%. The net gives up about 5 discs from 24 empties, and rarely the result.
-
-Below AVX2 (or the dot product on ARM) the library builds without the native network, and `Engine` runs OpenVINO.
-
-### Solving the endgame
-
-With `solve=N`, a `net:` player solves positions with N or fewer empty squares exactly instead of
-searching them (`endgame.py`), on the same threads, its time charged to the clock:
-
-```bash
-uv run examples/othello/evaluate.py run --cores 16-23 --openings 100 --b edax:clock=10,threads=8 \
-    --a net:net=8x128-128s-8p-w1125-274m,clock=10,engine=1,backend=native,batch=1,virtual_loss=visit,solve=20
-```
-
-By default it solves for a win, a draw or a loss, about ten times faster than the margin
-(`solve_exact=1`) and all a result needs: it plays a winning or drawing move, and a lost position is
-searched as usual, the network's best try against a fallible opponent. On a clock the game plans
-its solve as Edax does: from the most empties, up to N, whose expected solve takes at most a quarter
-of the game's clock (`solve_share`), the moves before it sharing the clock less what's kept for
-it: that expected cost, at least 4 s or 5% of what's left (`Solving.kept`). The expected
-cost (`solve_cost`, seconds at 24 empties on 8 threads, doubling each empty more) is by default
-Edax's own exact solver's, 0.19 s, the speed we assume ours will reach; ours took about 2.0 s for a
-win, a draw or a loss there (2026-11-10). A solve may take all but a tenth of what's left, else it
-gives up and the move is searched; once one succeeds the moves after it take milliseconds, its
-transposition table kept from move to move. With `--solve-at N`, give the network `solve=N` too: it
-then budgets its clock for the moves before it. `solve_batch`
-solves many positions at once, a thread to each, for training labels.
+`endgame.py` solves positions exactly (`solve_batch`, many at once, a thread to each), for training
+labels. By default it solves for a win, a draw or a loss, about ten times faster than the margin.
 
 The solver is alpha-beta over bitboards: the last four empties tried in place, odd quadrants
 first; above them moves ordered fastest first (fewest replies), principal variation search, cuts by

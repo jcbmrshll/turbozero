@@ -89,8 +89,7 @@ def levels() -> list[str]:
 def target_flags() -> list[str]:
     """The fastest level the CPU runs: on x86, x86-64-v4 (AVX-512) with VNNI, x86-64-v3 (AVX2) with
     AVX-VNNI, x86-64-v3, or v2; on ARM, ARMv8.2 with the dot product and i8mm, with the dot product,
-    or ARMv8. The last of each has
-    no native network (`cpu_net.h`). $TURBOZERO_CPU_LEVEL (one of `LEVELS`) picks one, e.g. to play
+    or ARMv8. $TURBOZERO_CPU_LEVEL (one of `LEVELS`) picks one, e.g. to play
     as an AVX2 build would."""
     level = os.environ.get("TURBOZERO_CPU_LEVEL")
     return LEVELS[level or levels()[0]]
