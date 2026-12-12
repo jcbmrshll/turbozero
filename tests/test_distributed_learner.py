@@ -136,6 +136,26 @@ def test_backlog_pauses_with_hysteresis():
     assert not ratio.update_pause(499)
     assert not ratio.update_pause(900)
 
+    # None disables actor pausing altogether
+    no_pause = RatioController(passes_per_position=8.0, train_batch=64)
+    assert not no_pause.update_pause(10**9)
+
+
+def test_ratio_caps_banked_credit_when_actors_outrun_learner():
+    # 1 epoch = 2 steps * 64 / 8 = 16 positions; cap surplus credit at 1 epoch
+    ratio = RatioController(
+        passes_per_position=8.0, train_batch=64, max_credit_positions=16.0
+    )
+    ratio.ingested(1000)
+    ratio.trained(2)
+    # Surplus credit capped at 16, so only 1 more epoch can run before pacing resumes
+    assert ratio.credit_positions == pytest.approx(16.0)
+    assert ratio.positions_needed(2) == 0
+    ratio.trained(2)
+    assert ratio.credit_positions == pytest.approx(0.0)
+    assert ratio.positions_needed(2) == 16
+    assert ratio.passes_per_position_run == pytest.approx(256 / 1000)
+
 
 def test_ratio_counters_restore():
     ratio = RatioController(
@@ -324,7 +344,6 @@ def make_learner(transport, num_epochs, monitor, validator, **settings):
             num_epochs=num_epochs,
             # 2 steps x 32 samples at 4 passes: 16 new positions an epoch
             passes_per_position=4.0,
-            max_backlog_positions=10_000,
             ingest_poll_seconds=0.02,
             publish_early_epochs=2,
             publish_every_epochs=2,
@@ -364,12 +383,13 @@ def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path):
         "weights/v000004-native.npz",
     )
 
-    # the ratio: 8 epochs' samples over 4 passes, from the 32 positions the first batch
-    # needed, overshooting by less than a shard
+    # the ratio: 8 epochs' samples over 4 passes, always draining all arrived shards
+    # so passes_per_position_run stays at or below target and actors never pause
     ratio = learner.ratio
     assert ratio.train_steps == 8
-    assert 64 <= ratio.positions_ingested < 64 + 40
+    assert ratio.positions_ingested >= 64
     assert ratio.passes_per_position_run <= 4.0
+    assert not ratio.paused
 
     # metrics, every epoch
     metrics = monitor.metrics()
@@ -450,6 +470,24 @@ def test_lag_counts_versions_behind_the_published_one(tmp_path):
     assert data.lag_sum / data.positions == pytest.approx(1.5)
     assert data.lag_max == 3
     assert learner.ratio.positions_ingested == 8
+
+
+def test_fill_drains_all_staged_shards_without_pausing(tmp_path):
+    transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
+    learner, _ = make_learner(transport, 1, FakeMonitor(), FakeValidator())
+    learner.start()
+    rng = np.random.default_rng(5)
+    # Stage far more positions than 1 epoch needs (16): fill must take all of them
+    transport.put_shard("w", 1, shard_bytes("w", 1, make_samples(rng, 40, 1)))
+    transport.put_shard("w", 2, shard_bytes("w", 2, make_samples(rng, 50, 1)))
+    learner.ingestor.poll()
+    assert learner.ingestor.staged_positions == 90
+    data = _EpochData()
+    assert learner.fill(2, data)
+    assert data.positions == 90
+    assert learner.ingestor.staged_positions == 0
+    assert learner.ratio.positions_ingested == 90
+    assert not learner.ratio.paused
 
 
 def test_backlog_pauses_actors_through_control(tmp_path):

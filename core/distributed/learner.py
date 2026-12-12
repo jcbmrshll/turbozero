@@ -251,6 +251,14 @@ class ShardIngestor:
             self.staged_positions -= got
         return taken
 
+    def take_all(self) -> list[StagedShard]:
+        """Every staged shard currently queued, oldest first."""
+        with self._queue_lock:
+            taken = list(self._queue)
+            self._queue.clear()
+            self.staged_positions = 0
+        return taken
+
     def take_bad(self) -> list[str]:
         with self._queue_lock:
             bad, self._bad = self._bad, []
@@ -291,7 +299,7 @@ class LearnerSettings:
 
     num_epochs: int
     passes_per_position: float
-    max_backlog_positions: int
+    max_backlog_positions: int | None = None
     min_buffer_positions: int | None = None
     ingest_poll_seconds: float = 3.0
     publish_early_epochs: int = 20
@@ -427,6 +435,7 @@ class Learner:
             settings.passes_per_position,
             trainer.train_batch_size,
             settings.max_backlog_positions,
+            max_credit_positions=self.epoch_positions,
         )
         self.splicer = ReplaySplicer(self.capacity, settings.splice_chunk)
         self._weights_lock = threading.Lock()
@@ -635,23 +644,18 @@ class Learner:
         self.uncovered.extend(s.relpath for s in shards)
 
     def fill(self, steps: int, data: _EpochData) -> bool:
-        """Takes staged shards into the buffer until `steps` steps are allowed and the buffer
-        holds `min_buffer_positions`, waiting for actors as needed. False if the learner is told
-        to stop (or times out idle) first."""
+        """Always drains all arrived shards into the replay buffer, waiting until `steps` steps
+        are allowed by `passes_per_position` and the buffer holds `min_buffer_positions`. False
+        if the learner is told to stop (or times out idle) first."""
         started = time.monotonic()
         try:
             while True:
+                self.splice(self.ingestor.take_all(), data)
                 needed = max(
                     self.ratio.positions_needed(steps),
                     self.min_buffer_positions - self.ratio.positions_ingested,
                 )
                 if needed <= 0:
-                    return True
-                self.splice(self.ingestor.take(needed), data)
-                if (
-                    self.ratio.positions_needed(steps) <= 0
-                    and self.ratio.positions_ingested >= self.min_buffer_positions
-                ):
                     return True
                 timeout = self.settings.idle_timeout_s
                 if (
@@ -931,25 +935,27 @@ class Learner:
                     self.save_state()
                 now = time.monotonic()
                 read = self.ingestor.positions_read
-                metrics.update(
-                    {
-                        "passes_per_position_run": self.ratio.passes_per_position_run,
-                        "positions_taken": data.positions,
-                        "weights_lag": data.lag_sum / max(data.positions, 1),
-                        "weights_lag_max": data.lag_max,
-                        "ingest_pos_per_s": (read - last_read)
-                        / max(now - last_time, 1e-3),
-                        "backlog_positions": self.ingestor.staged_positions,
-                        "buffer_positions": min(
-                            self.ratio.positions_ingested, self.capacity
-                        ),
-                        "active_version": self.version,
-                        "paused": int(self.ratio.paused),
-                        "actors_seen": len(data.workers),
-                        "learner_wait_seconds": data.wait_seconds,
-                        "epoch_seconds": time.perf_counter() - started,
-                    }
-                )
+                epoch_metrics: dict[str, Any] = {
+                    "passes_per_position_run": self.ratio.passes_per_position_run,
+                    "positions_taken": data.positions,
+                    "weights_lag": data.lag_sum / max(data.positions, 1),
+                    "weights_lag_max": data.lag_max,
+                    "ingest_pos_per_s": (read - last_read) / max(now - last_time, 1e-3),
+                    "backlog_positions": self.ingestor.staged_positions,
+                    "buffer_positions": min(
+                        self.ratio.positions_ingested, self.capacity
+                    ),
+                    "active_version": self.version,
+                    "paused": int(self.ratio.paused),
+                    "actors_seen": len(data.workers),
+                    "learner_wait_seconds": data.wait_seconds,
+                    "epoch_seconds": time.perf_counter() - started,
+                }
+                if data.positions > 0:
+                    epoch_metrics["passes_per_position_epoch"] = (
+                        trainer.train_steps_per_epoch * trainer.train_batch_size
+                    ) / data.positions
+                metrics.update(epoch_metrics)
                 last_read, last_time = read, now
                 trainer.log_metrics(metrics, epoch)
             if self.epoch >= self.settings.num_epochs:

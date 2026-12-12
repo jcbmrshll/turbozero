@@ -180,7 +180,7 @@ def learn_parser() -> argparse.ArgumentParser:
         "--max-backlog-positions",
         type=int,
         default=None,
-        help="positions waiting before actors pause (default an epoch's)",
+        help="optional backlog cap to pause actors (default None: never pause actors)",
     )
     ratio.add_argument("--min-buffer-positions", type=int, default=None)
     ratio.add_argument("--ingest-poll-seconds", type=float, default=3.0)
@@ -345,11 +345,10 @@ def learn(argv: list[str]) -> None:
         score_thresholds=SCORE_THRESHOLDS,
         extra_config={"args": vars(args)},
     )
-    epoch_positions = args.train_steps * args.train_batch / args.passes_per_position
     settings = LearnerSettings(
         num_epochs=args.epochs,
         passes_per_position=args.passes_per_position,
-        max_backlog_positions=args.max_backlog_positions or round(epoch_positions),
+        max_backlog_positions=args.max_backlog_positions,
         min_buffer_positions=args.min_buffer_positions,
         ingest_poll_seconds=args.ingest_poll_seconds,
         publish_early_epochs=args.publish_early_epochs,
