@@ -362,6 +362,8 @@ class MCTS(Evaluator):
             if self.pcr_fast_prob > 0:
                 mixed = jnp.where(tree.fast, prior, jax.lax.optimization_barrier(mixed))
             prior = mixed
+        # every legal action's positive, where the softmax or the noise underflowed too
+        prior = self.legal_prior(prior, mask)
         node = tree.data_at(tree.ROOT_INDEX)
         visited = node.n > 0
         node = replace(
@@ -372,6 +374,16 @@ class MCTS(Evaluator):
             embedding=root_embedding,
         )
         return tree.set_root(node, write=write)
+
+    @staticmethod
+    def legal_prior(prior: jax.Array, action_mask: jax.Array) -> jax.Array:
+        """`prior` with every legal action's at least the dtype's smallest normal number and every
+        illegal one's 0: positive exactly where the action is legal, so the prior a node keeps is
+        its legal-action mask too (see `PUCTSelector`). A softmax underflows to 0 for a legal
+        action whose logit is about 87 below the highest (float32's range; GPUs flush
+        subnormals to 0); the floor changes the prior by less than 1e-36."""
+        tiny = jnp.finfo(prior.dtype).tiny
+        return jnp.where(action_mask, jnp.maximum(prior, tiny), 0.0).astype(prior.dtype)
 
     def prior(self, policy_logits: jax.Array, action_mask: jax.Array) -> jax.Array:
         """Computes a node's prior: the softmax of `policy_logits` divided by
@@ -461,7 +473,9 @@ class MCTS(Evaluator):
         node = MCTSNode(
             n=jnp.where(exists, node.n + 1, 1),
             q=jnp.where(exists, (node.q * node.n + value) / (node.n + 1), value),
-            p=self.prior(policy_logits, metadata.action_mask),
+            p=self.legal_prior(
+                self.prior(policy_logits, metadata.action_mask), metadata.action_mask
+            ),
             terminated=metadata.terminated,
             embedding=embedding,
         )
