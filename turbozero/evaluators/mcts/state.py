@@ -13,7 +13,7 @@ class MCTSNode:
     """A search tree node's data."""
 
     n: jax.Array  # () visit count
-    p: jax.Array  # (F,) prior over the node's actions
+    p: jax.Array  # (F,) prior over the actions, positive exactly where legal
     q: jax.Array  # () mean value, for the player to move at the node
     terminated: jax.Array  # () whether the environment state is terminal
     embedding: Any  # the environment state
