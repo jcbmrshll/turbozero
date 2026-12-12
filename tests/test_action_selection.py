@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from turbozero.evaluators.mcts.action_selection import PUCTSelector
+from turbozero.evaluators.mcts.action_selection import PUCTSelector, random_argmax
 from turbozero.evaluators.mcts.state import MCTSNode, init_mcts_tree
 
 KEY = jax.random.PRNGKey(0)
@@ -105,6 +105,43 @@ def test_tie_breaking_never_overturns_a_strict_preference():
     select = jax.jit(lambda key: selector(key, tree, tree.ROOT_INDEX, -1.0))
 
     assert {int(select(jax.random.PRNGKey(seed))) for seed in range(32)} == {2}
+
+
+def tie_noise(key, shape):
+    """`random_argmax`'s noise: murmur3's finalizer of the key and each index."""
+    bits = jax.random.key_data(key).astype(jnp.uint32)
+    index = jax.lax.broadcasted_iota(jnp.uint32, shape, len(shape) - 1)
+    x = bits[0] ^ (index * jnp.uint32(0x9E3779B1)) ^ (bits[1] * jnp.uint32(0x85EBCA77))
+    x = (x ^ (x >> 16)) * jnp.uint32(0x85EBCA6B)
+    x = (x ^ (x >> 13)) * jnp.uint32(0xC2B2AE35)
+    x = x ^ (x >> 16)
+    return (x >> 8).astype(jnp.float32) / (1 << 24)
+
+
+def test_random_argmax_picks_the_highest_noise_of_the_highest_scores():
+    # scores from a few levels, so most rows tie; the reference is a max, then an argmax of the
+    # same noise among the tied
+    keys = jax.random.split(KEY, 256)
+    scores = jax.random.randint(KEY, (256, 65), 0, 4).astype(jnp.float32) / 3
+
+    def reference(key, row):
+        noise = tie_noise(key, row.shape)
+        return jnp.where(row == row.max(), noise, -1.0).argmax()
+
+    assert np.array_equal(
+        jax.vmap(random_argmax)(keys, scores), jax.vmap(reference)(keys, scores)
+    )
+
+
+def test_ties_are_broken_evenly():
+    # 4 tied of 6, over 4000 keys as a traversal makes them (folded in): each about a quarter
+    scores = jnp.array([1.0, 0.5, 1.0, 1.0, 0.0, 1.0])
+    keys = jax.vmap(lambda i: jax.random.fold_in(KEY, i))(jnp.arange(4000))
+    picks = np.asarray(jax.vmap(random_argmax, (0, None))(keys, scores))
+
+    counts = np.bincount(picks, minlength=6)
+    assert counts[1] == counts[4] == 0
+    assert np.all(np.abs(counts[[0, 2, 3, 5]] - 1000) < 100)
 
 
 ALL_VISITED = [4, 10, 1, 3]

@@ -8,11 +8,43 @@ from turbozero.evaluators.mcts.state import MCTSTree
 def random_argmax(key: jax.Array, scores: jax.Array) -> jax.Array:
     """Returns the index of the highest score over the last axis, breaking
     exact ties at random rather than to the lowest index.
+
+    Of the highest scores, takes the one with the highest noise, a hash
+    (murmur3's finalizer) of the key and each index, in a single reduce over
+    (score, noise, index). On GPU that is one kernel: `jax.random.uniform`
+    would compile into a kernel of its own, and a max, then an argmax among the
+    tied, into two more. Different keys give unrelated noise, all a tie-break
+    needs.
     """
-    noise = jax.random.uniform(key, scores.shape)
-    return jnp.where(scores == scores.max(axis=-1, keepdims=True), noise, -1.0).argmax(
-        axis=-1
+    bits = jax.random.key_data(key).astype(jnp.uint32)
+    axis = scores.ndim - 1
+    index = jax.lax.broadcasted_iota(jnp.uint32, scores.shape, axis)
+    x = bits[0] ^ (index * jnp.uint32(0x9E3779B1)) ^ (bits[1] * jnp.uint32(0x85EBCA77))
+    x = (x ^ (x >> 16)) * jnp.uint32(0x85EBCA6B)
+    x = (x ^ (x >> 13)) * jnp.uint32(0xC2B2AE35)
+    x = x ^ (x >> 16)
+    noise = (x >> 8).astype(jnp.float32) / (1 << 24)
+
+    def higher(a, b):
+        (score_a, noise_a, index_a), (score_b, noise_b, index_b) = a, b
+        # equal noise (never, in practice) goes to the lower index
+        take_a = (score_a > score_b) | (
+            (score_a == score_b)
+            & ((noise_a > noise_b) | ((noise_a == noise_b) & (index_a < index_b)))
+        )
+        return (
+            jnp.where(take_a, score_a, score_b),
+            jnp.where(take_a, noise_a, noise_b),
+            jnp.where(take_a, index_a, index_b),
+        )
+
+    lowest = (
+        jnp.array(-jnp.inf, scores.dtype),
+        jnp.array(-jnp.inf, noise.dtype),
+        jnp.array(jnp.iinfo(jnp.int32).max, jnp.int32),
     )
+    operands = (scores, noise, index.astype(jnp.int32))
+    return jax.lax.reduce(operands, lowest, higher, (axis,))[2]
 
 
 class MCTSActionSelector:
