@@ -1182,15 +1182,22 @@ class Cli:
             finished = state.finished is not None
             if sync_every and (finished or self.clock() - last_sync >= sync_every):
                 last_sync = self.clock()
-                try:
-                    self._sync(state, None, states=False)
-                except Exception as error:  # noqa: BLE001 - slick or Modal away
-                    msg = (
-                        f"{type(error).__name__}: {error.reason}"
-                        if isinstance(error, UnicodeDecodeError)
-                        else repr(error)
-                    )
-                    self.out(f"[{run_id}] sync failed: {msg}")
+                for attempt in range(2):
+                    try:
+                        self._sync(state, None, states=False)
+                        break
+                    except UnicodeDecodeError as error:
+                        # Modal Volume v2 background commit can briefly expose a zero-filled
+                        # meta.json; one short retry usually catches the committed version.
+                        if attempt == 0:
+                            self.sleep(2.0)
+                            continue
+                        self.out(
+                            f"[{run_id}] sync failed: {type(error).__name__}: {error.reason}"
+                        )
+                    except Exception as error:  # noqa: BLE001 - slick or Modal away
+                        self.out(f"[{run_id}] sync failed: {error!r}")
+                        break
             if finished:
                 return
             self.sleep(poll)

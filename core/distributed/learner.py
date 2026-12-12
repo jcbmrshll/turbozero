@@ -463,6 +463,9 @@ class Learner:
         self.last_publish_epoch = 0
         # a pause change the ingestion thread couldn't write yet
         self._control_stale = False
+        # pre-compiled `Trainer.train_epoch` (built before publishing v1 so actors don't
+        # flood the buffer with v1 games while XLA compiles)
+        self._compiled_train_epoch: Any = None
 
     # configuration
 
@@ -829,9 +832,14 @@ class Learner:
         trainer.set_activity(f"epoch {self.epoch}: training")
         started = time.perf_counter()
         train_key, self.key = jax.random.split(self.key)
-        self.train_state, train_metrics = trainer.train_epoch(
-            train_key, self.buffer_state, self.train_state, steps
-        )
+        if self._compiled_train_epoch is not None:
+            self.train_state, train_metrics = self._compiled_train_epoch(
+                train_key, self.buffer_state, self.train_state
+            )
+        else:
+            self.train_state, train_metrics = trainer.train_epoch(
+                train_key, self.buffer_state, self.train_state, steps
+            )
         metrics: dict[str, Any] = {
             k: float(v) for k, v in jax.device_get(train_metrics).items()
         }
@@ -877,6 +885,19 @@ class Learner:
             monitor.start(config=self.get_config(), total=self.settings.num_epochs - 1)
         status = "crashed"
         try:
+            if (
+                self.epoch < self.settings.num_epochs
+                and isinstance(trainer, Trainer)
+                and self._compiled_train_epoch is None
+            ):
+                trainer.set_activity("compiling train_epoch")
+                self._compiled_train_epoch = Trainer.train_epoch.lower(
+                    trainer,
+                    self.key,
+                    self.buffer_state,
+                    self.train_state,
+                    trainer.train_steps_per_epoch,
+                ).compile()
             self.publish()
             self._thread = threading.Thread(
                 target=self._ingest_loop, name="shard-ingest", daemon=True
