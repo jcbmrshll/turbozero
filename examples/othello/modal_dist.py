@@ -434,6 +434,8 @@ class ModalBackend:
 
     def __init__(self) -> None:
         self._actor_fns: dict[str, Any] = {}
+        # {app id: name} of the apps this process deployed
+        self._deployed: dict[str, str] = {}
 
     def deploy_actors(self, spec: RunSpec) -> str:
         import modal
@@ -446,9 +448,12 @@ class ModalBackend:
             os.environ["TZ_DONNAGER_COMMIT"] = spec.donnager_commit
         import modal_actor
 
+        name = actors_app_name(spec.run_id)
         with modal.enable_output():
-            modal_actor.app.deploy(name=actors_app_name(spec.run_id))
-        return modal_actor.app.app_id or actors_app_name(spec.run_id)
+            modal_actor.app.deploy(name=name)
+        app_id = modal_actor.app.app_id or name
+        self._deployed[app_id] = name
+        return app_id
 
     def launch_learner(self, spec: RunSpec) -> tuple[str, str]:
         import modal
@@ -545,8 +550,19 @@ class ModalBackend:
         modal.FunctionCall.from_id(call_id).cancel(terminate_containers=terminate)
 
     def stop_app(self, app_id: str) -> None:
-        # (its calls are cancelled already: this tidies up, and may find no `modal` to run
-        # when armada has removed a cancelled run's environment)
+        # (its calls are cancelled already: this tidies up.) An app this process deployed is
+        # stopped through the SDK, which needs nothing from an environment armada has removed
+        # by then; any other with `modal app stop`, which may be gone with it (a cancelled
+        # learner's app stops by itself).
+        import modal
+
+        if name := self._deployed.get(app_id):
+            try:
+                modal.App.lookup(name).stop()
+            except Exception as error:  # noqa: BLE001 - the CLI then
+                print(f"stopping {name}: {error!r}", flush=True)
+            else:
+                return
         try:
             subprocess.run(
                 ["modal", "app", "stop", "--yes", app_id],
