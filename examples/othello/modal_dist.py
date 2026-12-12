@@ -12,8 +12,9 @@ Volumes v2 (see core/distributed/CONTRACT.md).
 
 `up` deploys the actors' app (`tz-al-actors-<run>`, donnager's self-play library built from a
 local checkout, so unpushed donnager commits run without a GitHub login), starts the learner
-(`tz-al-learner-<run>`, from a turbozero commit on GitHub), spawns the workers, and keeps what it
-started in `~/.local/state/turbozero-dist/<run>.json`. The run goes on without this machine, but
+(`tz-al-learner-<run>`, built from this checkout's tracked files as they are: the code that runs
+is the code here, pushed or not), spawns the workers, and keeps what it started in
+`~/.local/state/turbozero-dist/<run>.json`. The run goes on without this machine, but
 only `watch` (or any of `scale`, `status`... which do one pass of it) replaces actors: one on a
 CPU that doesn't meet --cpu-req (`modal_hosts.WRONG_CPU`) at once, up to --rerolls times a slot;
 one that dies (preempted, crashed) while the learner lives, up to --restarts times a slot.
@@ -23,6 +24,13 @@ and each call's time since it was spawned), or when its learner ends. Stopping w
 `control.stop` for the actors to flush their last games and leave; actors still there after
 --stop-grace seconds are cancelled, and the learner after --learner-grace more. `stop --now`
 cancels everything at once.
+
+Under armada ($ARM_RUN_DIR set), `up --watch` and `watch` are the run: each pass copies the
+learner's run files (`<run>/arm/` on the weights volume, see `modal_learner.container_main`) into
+$ARM_RUN_DIR and writes a status line with the fleet's state and spend; they exit 0 when the
+learner finished its epochs and non-zero otherwise (it failed or stopped early, or the run hit
+--max-dollars or --hours), and SIGTERM or SIGHUP (armada cancelling the run) stops the run at
+once, as `stop --now`. Anywhere, `watch` exits that way once the run has ended.
 
 Orchestration (`Orchestrator`) only talks to Modal through a `Backend` and to the volumes
 through `RunVolumes`, so the tests run it offline against fakes and local directories.
@@ -36,6 +44,8 @@ import io
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator
@@ -46,12 +56,14 @@ from typing import Any, Protocol
 
 import modal_learner
 from modal_hosts import WRONG_CPU
-from modal_jobs import resolve_commit
 from modal_spec import CORE_PER_SECOND, GIB_PER_SECOND, GPU_PER_SECOND
 
 from core.distributed.contract import Control, WorkerStatus
 from core.distributed.transport import LocalDirTransport
+from core.monitoring import armlog
 
+# this checkout, which the learner's image is built from
+REPO = Path(__file__).resolve().parents[2]
 STATE_DIR = Path.home() / ".local" / "state" / "turbozero-dist"
 SYNC_ROOT = Path.home() / ".cache" / "turbozero" / "dist"
 WEIGHTS_VOLUME = "tz-al-weights"
@@ -94,7 +106,7 @@ class RunSpec:
     # after control.stop: seconds actors have to leave, then the learner more on top
     stop_grace_s: float = 180.0
     learner_grace_s: float = 600.0
-    commit: str = ""
+    commit: str = ""  # of the code the learner runs: HEAD, "+dirty" if it differs
     donnager_dir: str | None = None
     donnager_commit: str | None = None
     learner_args: list[str] = field(default_factory=list)
@@ -441,15 +453,21 @@ class ModalBackend:
     def launch_learner(self, spec: RunSpec) -> tuple[str, str]:
         import modal
 
+        keep = code_paths(REPO)
         image = (
             modal.Image.debian_slim(python_version="3.12")
             .apt_install("git", "g++")
             .pip_install("uv")
+            # the dependencies first, a layer that only changes with the lock
+            .add_local_file(REPO / "pyproject.toml", "/src/pyproject.toml", copy=True)
+            .add_local_file(REPO / "uv.lock", "/src/uv.lock", copy=True)
             .run_commands(
-                f"git clone {modal_learner.REPO_URL} /src",
-                f"git -C /src checkout {spec.commit}",
-                "cd /src && uv sync --frozen --extra cuda",
+                "cd /src && uv sync --frozen --extra cuda --no-install-project"
             )
+            .add_local_dir(
+                REPO, "/src", copy=True, ignore=lambda p: _relative(p) not in keep
+            )
+            .run_commands("cd /src && uv sync --frozen --extra cuda")
             .add_local_file(
                 Path(modal_learner.__file__).resolve(), "/root/modal_learner.py"
             )
@@ -536,6 +554,35 @@ class ModalBackend:
 
     def volumes(self, spec: RunSpec) -> RunVolumes:
         return ModalVolumes(spec.run_id, spec.weights_volume, spec.shards_volume)
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def code_paths(repo: Path) -> set[str]:
+    """What of `repo` the learner's image takes: its tracked files as they are in the working
+    tree, and the directories holding them (relative paths)."""
+    keep = set()
+    for name in _git(repo, "ls-files", "-z").split("\0"):
+        if name:
+            keep.add(name)
+            keep.update(str(parent) for parent in Path(name).parents if parent.parts)
+    return keep
+
+
+def _relative(path: Path) -> str:
+    """`path` relative to the repo, as Modal's `ignore` may get it either way."""
+    return str(path.relative_to(REPO) if path.is_absolute() else path)
+
+
+def code_commit(repo: Path) -> str:
+    """The commit the learner's code is: HEAD, with "+dirty" if a tracked file differs."""
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    dirty = _git(repo, "status", "--porcelain", "--untracked-files=no").strip()
+    return head + ("+dirty" if dirty else "")
 
 
 def learner_argv(spec: RunSpec) -> list[str]:
@@ -706,6 +753,35 @@ def format_status(status: RunStatus) -> str:
     return " | ".join(parts)
 
 
+def arm_status(learner: str | None, status: RunStatus, spec: RunSpec) -> str:
+    """The run's status line under armada: the learner's own (what it is doing, or how it
+    ended), then the fleet's workers, self-play rate, spend and time against the limits."""
+    parts = [learner or f"learner {status.learner}"]
+    parts.append(f"workers {status.live_workers} of {status.target_workers}")
+    parts.append(f"{status.games_per_s:.1f} games/s")
+    spent = f"${status.dollars_spent or 0:.2f}"
+    if spec.max_dollars is not None:
+        spent += f" of ${spec.max_dollars:.2f}"
+    parts.append(f"{spent} at ${status.dollars_per_hour or 0:.2f}/h")
+    parts.append(f"{status.hours or 0:.2f} of {spec.hours:g} h")
+    if status.finished:
+        parts.append(f"ended: {status.stopping}")
+    elif status.stopping:
+        parts.append(f"stopping: {status.stopping}")
+    return " | ".join(parts)
+
+
+def exit_code(state: RunState) -> int:
+    """0 if the run's learner finished its epochs (its call returned "finished: ..."), else 1."""
+    learner = state.learner()
+    finished = (
+        learner is not None
+        and learner.outcome == "returned"
+        and learner.detail.startswith("finished")
+    )
+    return 0 if finished else 1
+
+
 # --- the orchestrator ---
 
 
@@ -863,7 +939,9 @@ class Orchestrator:
                 model,
             )
         else:
-            rec.outcome, rec.detail = "returned", repr(result.value)[-500:]
+            value = result.value
+            text = value if isinstance(value, str) else repr(value)
+            rec.outcome, rec.detail = "returned", text[-500:]
         if rec.kind == "learner":
             self.log(f"learner {rec.outcome}: {rec.detail}")
             return
@@ -1077,6 +1155,8 @@ class Cli:
         self.sleep = sleep
         self.out = out
         self._backend: Backend | None = None
+        # the signal that cancelled the run (under armada), once one has
+        self.cancelled: int | None = None
 
     @property
     def backend(self) -> Backend:
@@ -1098,10 +1178,31 @@ class Cli:
         with locked_state(run_id, self.state_dir) as state:
             yield self.orchestrator(state)
 
-    def up(self, args: argparse.Namespace, learner_args: list[str]) -> None:
+    def catch_cancel(self) -> None:
+        """Under armada: SIGTERM and SIGHUP (armada cancelling the run kills its terminal) mark
+        the run cancelled, for `watch` to stop it. Output has nowhere to go after a hangup, so
+        from then on it's dropped, rather than failing what stops the run."""
+        out = self.out
+
+        def safe_out(line: str) -> None:
+            try:
+                out(line)
+            except OSError:
+                pass
+
+        def cancel(signum: int, _frame: Any) -> None:
+            self.cancelled = self.cancelled or signum
+            self.out = safe_out
+            if signum == signal.SIGHUP:
+                sys.stdout = sys.stderr = open(os.devnull, "w")  # noqa: SIM115
+
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, cancel)
+
+    def up(self, args: argparse.Namespace, learner_args: list[str]) -> int:
         if state_path(args.run_id, self.state_dir).exists():
             raise SystemExit(f"run {args.run_id} exists: pick another --run-id")
-        args.commit = resolve_commit(args.commit)
+        args.commit = code_commit(REPO)
         spec = spec_from_args(args, learner_args)
         modal_learner.learn_parser().parse_args(learner_argv(spec))
         state = RunState(spec, args.workers, self.clock())
@@ -1111,6 +1212,10 @@ class Cli:
                 f"{spec.run_id} has a control.json already: the learner resumes it"
             )
         save_state(state, self.state_dir)
+        if args.watch and os.environ.get("ARM_RUN_DIR"):
+            # a cancel while launching stops the run once it's up, so nothing is left behind
+            self.catch_cancel()
+        armlog.status(f"launching: building images, {spec.commit[:12]}")
         try:
             orch.launch()
         except BaseException:
@@ -1119,21 +1224,67 @@ class Cli:
             raise
         save_state(state, self.state_dir)
         if args.watch:
-            self.watch(spec.run_id, args.poll, args.sync_every)
+            return self.watch(spec.run_id, args.poll, args.sync_every)
+        return 0
 
-    def watch(self, run_id: str, poll: float, sync_every: float = 0.0) -> None:
+    def _pause(self, seconds: float) -> None:
+        """Sleeps `seconds`, in steps short enough to see a cancel soon."""
+        end = self.clock() + seconds
+        while self.cancelled is None and (left := end - self.clock()) > 0:
+            self.sleep(min(left, 1.0))
+
+    def _follow(self, orch: Orchestrator, status: RunStatus) -> None:
+        """Under armada, copies the learner's run files into $ARM_RUN_DIR and writes the run's
+        status line (`arm_status`)."""
+        if not os.environ.get("ARM_RUN_DIR"):
+            return
+        volumes = orch.volumes
+        try:
+            learner = armlog.copy_remote(
+                lambda name, start: volumes.read_weights_file(f"arm/{name}", start)
+            )
+        except Exception as error:  # noqa: BLE001 - Modal away: the next pass copies it
+            self.out(f"[{orch.state.run_id}] copying the run's files failed: {error!r}")
+            learner = None
+        armlog.status(arm_status(learner, status, orch.spec))
+
+    def _stop_now(self, run_id: str, signum: int) -> int:
+        """Stops a cancelled run at once (`stop --now`); the exit status a signal gives."""
+        self.out(f"[{run_id}] signal {signum}: stopping the run now")
+        for attempt in range(3):
+            try:
+                with self.run(run_id) as orch:
+                    try:
+                        orch.tick()
+                    except Exception as error:  # noqa: BLE001 - cancel what's known anyway
+                        self.out(f"[{run_id}] poll failed: {error!r}")
+                    orch.request_stop(f"cancelled (signal {signum})", now=True)
+                    self._follow(orch, orch.status())
+                break
+            except Exception as error:  # noqa: BLE001 - Modal away: try again
+                self.out(f"[{run_id}] stopping failed: {error!r}")
+                self.sleep(5.0 * (attempt + 1))
+        return 128 + signum
+
+    def watch(self, run_id: str, poll: float, sync_every: float = 0.0) -> int:
+        """Keeps the run going until it ends (see the module); its exit status."""
+        if os.environ.get("ARM_RUN_DIR") and self.cancelled is None:
+            self.catch_cancel()
         last_sync = -float("inf")
         while True:
+            if self.cancelled is not None:
+                return self._stop_now(run_id, self.cancelled)
             try:
                 with self.run(run_id) as orch:
                     orch.tick()
                     status = orch.status()
                     state = orch.state
+                    self._follow(orch, status)
             except SystemExit:
                 raise
             except Exception as error:  # noqa: BLE001 - Modal away: the next poll tries again
                 self.out(f"[{run_id}] poll failed: {error!r}")
-                self.sleep(poll)
+                self._pause(poll)
                 continue
             self.out(format_status(status))
             finished = state.finished is not None
@@ -1144,8 +1295,8 @@ class Cli:
                 except Exception as error:  # noqa: BLE001 - Modal away: the next sync
                     self.out(f"[{run_id}] sync failed: {error!r}")
             if finished:
-                return
-            self.sleep(poll)
+                return exit_code(state)
+            self._pause(poll)
 
     def scale(self, run_id: str, workers: int) -> None:
         with self.run(run_id) as orch:
@@ -1194,9 +1345,6 @@ def parser() -> argparse.ArgumentParser:
 
     up = commands.add_parser("up", help="start a run; the learner's arguments after --")
     up.add_argument("--run-id", required=True)
-    up.add_argument(
-        "--commit", default="HEAD", help="turbozero's, on GitHub, for the learner"
-    )
     up.add_argument("--gpu", default="L40S", help=", ".join(GPU_PER_SECOND))
     up.add_argument("--hours", type=float, default=12.0, help="the run's limit")
     up.add_argument("--learner-cpu", type=float, default=8.0, help="physical cores")
@@ -1250,7 +1398,8 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None, cli: Cli | None = None) -> None:
+def main(argv: list[str] | None = None, cli: Cli | None = None) -> int:
+    """Runs a subcommand; its exit status (`up --watch` and `watch`: see the module)."""
     argv = list(sys.argv[1:] if argv is None else argv)
     learner_args: list[str] = []
     if "--" in argv:
@@ -1259,12 +1408,12 @@ def main(argv: list[str] | None = None, cli: Cli | None = None) -> None:
     args = parser().parse_args(argv)
     cli = cli or Cli()
     if args.command == "up":
-        cli.up(args, learner_args)
-    elif learner_args:
+        return cli.up(args, learner_args)
+    if learner_args:
         raise SystemExit("only up takes arguments after --")
-    elif args.command == "watch":
-        cli.watch(args.run, args.poll, args.sync_every)
-    elif args.command == "scale":
+    if args.command == "watch":
+        return cli.watch(args.run, args.poll, args.sync_every)
+    if args.command == "scale":
         cli.scale(args.run, args.workers)
     elif args.command == "status":
         cli.status(args.run, args.json)
@@ -1272,7 +1421,8 @@ def main(argv: list[str] | None = None, cli: Cli | None = None) -> None:
         cli.sync(args.run, args.dest, args.states)
     elif args.command == "stop":
         cli.stop(args.run, args.now)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
