@@ -467,7 +467,7 @@ def call_outcome(store: Store, name: str) -> str | None:
         return modal.FunctionCall.from_id(app["call_id"]).get(timeout=0)
     except FunctionTimeoutError:
         return "timeout"
-    except StillRunning:
+    except (StillRunning, TimeoutError):  # get's own wait is the builtin one
         return None
     except Exception as e:  # noqa: BLE001
         # the container lost (the runner raises for Modal to try again) or interrupted

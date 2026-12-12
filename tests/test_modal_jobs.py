@@ -953,3 +953,27 @@ def test_a_cancelled_run_stops_its_job_at_once(scene, monkeypatch):
     status = modal_store.get_json(scene.store, modal_spec.job_key("arm-7", "status.json"))  # fmt: skip
     assert status == {"state": "stopped"}
     assert (scene.tmp / "status").read_text() == "modal job arm-7: stopped (SIGHUP)"
+
+
+@pytest.mark.parametrize(
+    "result, outcome",
+    [
+        (TimeoutError(), None),  # what get(timeout=0) raises while the call runs
+        ("done", "done"),
+        (RuntimeError("step 0 lost: try again"), "lost"),
+    ],
+)
+def test_modals_word_on_a_call(scene, monkeypatch, result, outcome):
+    modal = pytest.importorskip("modal")
+
+    class Call:
+        def get(self, timeout=None):
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+    monkeypatch.setattr(modal.FunctionCall, "from_id", lambda _id: Call())
+    assert modal_jobs.call_outcome(scene.store, "p") is None  # no call yet
+    key = modal_spec.job_key("p", "app.json")
+    modal_store.put_json(scene.store, key, {"app_id": "ap-1", "call_id": "fc-1"})
+    assert modal_jobs.call_outcome(scene.store, "p") == outcome
