@@ -341,10 +341,10 @@ class MCTS(Evaluator):
         """Writes the evaluation of the root into the tree.
 
         The root gets the `prior` of `policy_logits`, with the search's
-        Dirichlet noise mixed in, as its prior, and `root_embedding` as its
-        state. A new root also gets `value` and one visit; a root kept from the
-        previous move keeps its visits and value. Does nothing if `write` is
-        False (see `Tree.set_root`).
+        Dirichlet noise mixed in and floored by `legal_prior`, as its prior,
+        and `root_embedding` as its state. A new root also gets `value` and one
+        visit; a root kept from the previous move keeps its visits and value.
+        Does nothing if `write` is False (see `Tree.set_root`).
         """
         mask = root_metadata.action_mask
         prior = self.prior(policy_logits, mask)
@@ -362,6 +362,8 @@ class MCTS(Evaluator):
             if self.pcr_fast_prob > 0:
                 mixed = jnp.where(tree.fast, prior, jax.lax.optimization_barrier(mixed))
             prior = mixed
+        # positive for every legal action, where the softmax or the noise underflowed
+        prior = self.legal_prior(prior, mask)
         node = tree.data_at(tree.ROOT_INDEX)
         visited = node.n > 0
         node = replace(
@@ -372,6 +374,20 @@ class MCTS(Evaluator):
             embedding=root_embedding,
         )
         return tree.set_root(node, write=write)
+
+    @staticmethod
+    def legal_prior(prior: jax.Array, action_mask: jax.Array) -> jax.Array:
+        """Floors each legal action's prior at the dtype's smallest normal
+        number and sets each illegal one's to 0, so a node's prior is positive
+        exactly where its action is legal: `PUCTSelector` reads the legal actions
+        from it, and the tree stores no mask.
+
+        A softmax underflows to 0 for a legal action whose logit is about 87
+        below the highest (float32), as can the root noise's share, and GPUs
+        flush subnormals to 0. The floor changes a prior by at most 1.2e-38.
+        """
+        tiny = jnp.finfo(prior.dtype).tiny
+        return jnp.where(action_mask, jnp.maximum(prior, tiny), 0.0)
 
     def prior(self, policy_logits: jax.Array, action_mask: jax.Array) -> jax.Array:
         """Computes a node's prior: the softmax of `policy_logits` divided by
@@ -441,14 +457,14 @@ class MCTS(Evaluator):
         """Adds `leaf` (from `find_leaf`) to the tree and backpropagates its
         value up to the root.
 
-        The new node's prior is the `prior` of `policy_logits`, and its value
-        is `value`, or the reward if the leaf is terminal. If the action leads
-        to a terminal node already in the tree, no node is added: that node gets
-        one more visit, valued at the game's outcome. In a full tree the new
-        node replaces an evicted leaf; if there's none to evict, nothing
-        changes. Then every node from the parent up to the root gets one more
-        visit and the value, negated (or discounted) once per level. Does
-        nothing if `write` is False.
+        The new node's prior is the `prior` of `policy_logits`, floored by
+        `legal_prior`, and its value is `value`, or the reward if the leaf is
+        terminal. If the action leads to a terminal node already in the tree, no
+        node is added: that node gets one more visit, valued at the game's
+        outcome. In a full tree the new node replaces an evicted leaf; if
+        there's none to evict, nothing changes. Then every node from the parent
+        up to the root gets one more visit and the value, negated (or
+        discounted) once per level. Does nothing if `write` is False.
         """
         parent, action, embedding, metadata = leaf
         player_reward = metadata.rewards[metadata.cur_player_id]
@@ -461,7 +477,9 @@ class MCTS(Evaluator):
         node = MCTSNode(
             n=jnp.where(exists, node.n + 1, 1),
             q=jnp.where(exists, (node.q * node.n + value) / (node.n + 1), value),
-            p=self.prior(policy_logits, metadata.action_mask),
+            p=self.legal_prior(
+                self.prior(policy_logits, metadata.action_mask), metadata.action_mask
+            ),
             terminated=metadata.terminated,
             embedding=embedding,
         )
