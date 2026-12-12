@@ -13,7 +13,11 @@ import numpy as np
 import pytest
 from conftest import copies_in_loop, open_loops_in_loop
 
-from turbozero.evaluators.mcts.action_selection import MCTSActionSelector, PUCTSelector
+from turbozero.evaluators.mcts.action_selection import (
+    FPU,
+    MCTSActionSelector,
+    PUCTSelector,
+)
 from turbozero.evaluators.mcts.mcts import MCTS
 from turbozero.evaluators.mcts.state import MCTSNode
 
@@ -692,6 +696,39 @@ def test_evaluate_gives_every_consumer_an_independent_key(env):
         assert not children & set(keys)
 
 
+def test_folding_in_an_iterations_number_is_taking_its_key_from_a_split():
+    # the iterations' keys are folded in, which with JAX's (partitionable) threefry are a
+    # split's keys bit for bit: the searches are those that split the keys off
+    key = jax.random.PRNGKey(5)
+    for n in [1, 7, 64]:
+        folded = jax.vmap(lambda i: jax.random.fold_in(key, i))(jnp.arange(n))
+        np.testing.assert_array_equal(folded, jax.random.split(key, n))
+
+
+@pytest.mark.parametrize("max_depth, same", [(4, True), (3, False)])
+def test_a_search_capped_at_its_episodes_depth_is_the_same(
+    fixed_length_env, max_depth, same
+):
+    # episodes of 4 steps: no node is deeper than 4, and with room for 30 iterations some are
+    short = fixed_length_env(length=4, num_actions=3)
+    state, meta = short.init_fn(jax.random.PRNGKey(0))
+
+    def search(**kwargs):
+        mcts = make_mcts(
+            max_nodes=32, leaf_eval_fn=state_eval_fn, num_iterations=30, **kwargs
+        )
+        tree = mcts.init(template_embedding=state)
+        return jax.jit(mcts.evaluate, static_argnames="env_step_fn")(
+            jax.random.PRNGKey(0), tree, state, meta, None, env_step_fn=short.step_fn
+        ).eval_state
+
+    capped, uncapped = search(max_depth=max_depth), search()
+
+    assert int(uncapped.next_free_idx) > 4
+    equal = jax.tree.map(lambda a, b: bool((a == b).all()), capped, uncapped)
+    assert all(jax.tree.leaves(equal)) == same
+
+
 # trees of different depths
 SHAPES = [
     [(None, None, 1, 0.0)],
@@ -818,6 +855,9 @@ def search_until_done(search, env):
             "pcr_fast_iterations": 2,
             "traversal_unroll": 3,
             "prior_temperature": 2.0,
+            "selector": PUCTSelector(
+                fpu=FPU(0.2, relative=True), root_fpu=FPU(0.0, relative=True)
+            ),
         },
     ],
     ids=[
@@ -913,6 +953,10 @@ ALL_OPTIONS: dict[str, Any] = {
     "pcr_fast_iterations": 2,
     "traversal_unroll": 3,
     "prior_temperature": 2.0,
+    "max_depth": 10,
+    "selector": PUCTSelector(
+        fpu=FPU(0.2, relative=True), root_fpu=FPU(0.0, relative=True)
+    ),
 }
 
 
@@ -1031,6 +1075,109 @@ def test_searches_in_a_tree_too_small_for_them(make_search, ttt):
     # and values still reach the root
     out, _ = run_search(search, jax.random.PRNGKey(0), WIN_MOVES, ttt)
     assert out.action == WINNING_ACTION and root(out.eval_state).q > 0
+
+
+# legal moves under any first-play urgency
+
+TINY = np.finfo(np.float32).tiny
+
+
+def test_a_legal_moves_prior_stays_positive_however_low_its_logit(fixed_length_env):
+    # logits 300 apart: the softmax underflows to 0 for moves 1 and 3
+    mask = np.array([True, True, False, True])
+    env = fixed_length_env(length=10, num_actions=4, action_mask=mask)
+    logits = jnp.array([0.0, -300.0, 5.0, -300.0])
+    search = make_mcts(num_actions=4, logits=logits, dirichlet_epsilon=0.0)
+    state, meta = env.init_fn(jax.random.PRNGKey(0))
+    tree = evaluate_root(
+        search, env, search.init(template_embedding=state), state, meta
+    )
+
+    tree = iterate(search, env)(jax.random.PRNGKey(0), tree)
+
+    for index in (tree.ROOT_INDEX, 1):
+        p = np.asarray(tree.data_at(index).p)
+        np.testing.assert_array_equal(p > 0, mask)
+        np.testing.assert_array_equal(p, [1.0, TINY, 0.0, TINY])
+
+
+@pytest.mark.parametrize("alpha", [0.03, 0.3])
+def test_a_noisy_roots_legal_priors_stay_positive(fixed_length_env, alpha):
+    # the noise's Gamma draws underflow for small alphas, and its mix scales the policy's floor down
+    mask = np.array([True, True, False, True, True, False])
+    env = fixed_length_env(length=10, num_actions=6, action_mask=mask)
+    logits = jnp.array([0.0, -300.0, 0.0, -300.0, -200.0, 0.0])
+    search = make_mcts(
+        num_actions=6, logits=logits, dirichlet_alpha=alpha, dirichlet_epsilon=0.25
+    )
+    state, meta = env.init_fn(jax.random.PRNGKey(0))
+    tree = search.init(template_embedding=state)
+
+    priors = jax.jit(
+        jax.vmap(
+            lambda key: (
+                root(
+                    search.search_cycle(
+                        key,
+                        search.start_search(key, tree),
+                        jnp.array(0),
+                        state,
+                        meta,
+                        None,
+                        env.step_fn,
+                    )
+                ).p
+            )
+        )
+    )(jax.random.split(jax.random.PRNGKey(0), 256))
+
+    np.testing.assert_array_equal(
+        np.asarray(priors) > 0, np.broadcast_to(mask, priors.shape)
+    )
+
+
+def sparse_lost_eval_fn(state, params, key):
+    """Every position looks won for its player to move (so every child lost for the parent), and
+    half the moves' priors underflow."""
+    logits = jnp.where(jnp.arange(9) % 2 == 0, 0.0, -300.0)
+    return logits, jnp.array(0.9, dtype=jnp.float32)
+
+
+# one instance each, so that their searches share a compiled function
+SELECTORS = {
+    str(fpu): PUCTSelector(fpu=fpu)
+    for fpu in (
+        FPU(-1.0),
+        FPU(0.0),
+        FPU(1.0),
+        FPU(0.2, relative=True),
+        FPU(-1.0, relative=True),
+    )
+}
+SELECTORS["parent-0.2 root parent"] = PUCTSelector(
+    fpu=FPU(0.2, relative=True), root_fpu=FPU(0.0, relative=True)
+)
+
+
+@pytest.mark.parametrize("selector", SELECTORS, ids=str)
+@pytest.mark.parametrize("leaf_eval_fn", ["uniform", "sparse-lost"])
+def test_searches_never_visit_illegal_moves(make_search, ttt, leaf_eval_fn, selector):
+    kwargs = {} if leaf_eval_fn == "uniform" else {"leaf_eval_fn": sparse_lost_eval_fn}
+    search = make_search(action_selector=SELECTORS[selector], **kwargs)
+    state, meta = ttt.play(MIDGAME_MOVES)
+
+    out = search.evaluate(jax.random.PRNGKey(0), search.init(), state, meta)
+
+    tree = out.eval_state
+    assert root(tree).n == 1 + search.evaluator.num_iterations
+    assert_consistent(tree)
+    np.testing.assert_array_equal(root_child_visits(tree)[~meta.action_mask], 0)
+    assert meta.action_mask[out.action]
+    legal = np.asarray(tree.data.embedding.board == 0)
+    has_child = np.asarray(tree.edge_map != tree.NULL_INDEX)
+    assert not (has_child & ~legal).any()
+    # and no move's reward is the illegal move's loss
+    assert jnp.isfinite(tree.data.q).all()
 
 
 # playout cap randomization
