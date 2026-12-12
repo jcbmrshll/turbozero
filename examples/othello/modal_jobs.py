@@ -438,8 +438,8 @@ def stop_job(store: Store, name: str, now: bool) -> bool:
     app = get_json(store, job_key(name, "app.json"))
     if now and app:
         stop_app(app)
-        if not status.get("attempts"):  # it never started, so nothing else will say so
-            put_json(store, job_key(name, "status.json"), {"state": "stopped"})
+        # its runner, killed, may not get to say so (it says the same if it does)
+        put_json(store, job_key(name, "status.json"), {**status, "state": "stopped"})
     return True
 
 
@@ -534,10 +534,23 @@ def hard_exit(code: int) -> None:
     os._exit(code)
 
 
+def keep_ca_bundle() -> None:
+    """Points the bucket's and Modal's clients at a copy of the CA bundle outside this
+    environment: a cancelled armada run's directory, this venv in it, is deleted while its
+    follower stops the job, and each new TLS connection reads the bundle."""
+    import certifi
+
+    fd, path = tempfile.mkstemp(prefix="modal-jobs-ca-", suffix=".pem")
+    with os.fdopen(fd, "wb") as f:
+        f.write(Path(certifi.where()).read_bytes())
+    os.environ["REQUESTS_CA_BUNDLE"] = os.environ["SSL_CERT_FILE"] = path
+
+
 def run(args: argparse.Namespace) -> None:
     """Launches a job and follows it to its end (`follow`). A signal stops the job at once and
     ends this process: in the handler itself, as it may come while Modal's client is waiting
     on its own threads, which wouldn't pass an exception through."""
+    keep_ca_bundle()
     job = build_job(args)
     store, _ = open_store()
     signals = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)

@@ -442,6 +442,33 @@ def test_a_stop_in_the_bucket_stops_a_job(scene):
     assert scene.runner("s").run() == "stopped"
 
 
+def test_a_job_whose_app_is_stopped_ends_as_stopped(scene):
+    """`stop --now`: the stop asked for, then the container interrupted before the runner
+    has looked at it."""
+    import os
+    import signal
+
+    scene.job(step("t", "--epochs 4 --hang-at 0"), name="s")
+    place = dataclasses.replace(scene.place(), mirror_seconds=60)
+    runner = modal_run.Runner(scene.store, "s", place, describe_gpu=dict)
+    log = scene.root / "l" / "t.log"
+
+    def stop_now():
+        deadline = time.time() + 20
+        while time.time() < deadline and not log.exists():  # the step has begun
+            time.sleep(0.02)
+        modal_store.put_json(scene.store, modal_spec.job_key("s", "stop.json"), {"stop": True})  # fmt: skip
+        os.kill(os.getpid(), signal.SIGINT)
+
+    thread = threading.Thread(target=stop_now)
+    thread.start()
+    with pytest.raises(KeyboardInterrupt):
+        runner.run()
+    thread.join()
+    status = modal_store.get_json(scene.store, modal_spec.job_key("s", "status.json"))
+    assert status["state"] == "stopped"
+
+
 def test_a_bucket_outage_doesnt_stop_training(scene):
     scene.job(step("t", "--epochs 3"), name="o")
 
@@ -918,6 +945,7 @@ def test_a_cancelled_run_stops_its_job_at_once(scene, monkeypatch):
     monkeypatch.setenv("HOME", str(scene.home))
     monkeypatch.setenv("ARM_RUN_DIR", str(scene.tmp))
     monkeypatch.setattr(modal_jobs, "open_store", lambda: (scene.store, {}))
+    monkeypatch.setattr(modal_jobs, "keep_ca_bundle", lambda: None)
     stopped: list[dict] = []
     monkeypatch.setattr(modal_jobs, "stop_app", stopped.append)
 
@@ -949,7 +977,7 @@ def test_a_cancelled_run_stops_its_job_at_once(scene, monkeypatch):
     assert stopped == [{"app_id": "ap-1", "call_id": "fc-1"}]
     stop = modal_store.get_json(scene.store, modal_spec.job_key("arm-7", "stop.json"))
     assert stop == {"stop": True}
-    # it never started, so the stop says it ended
+    # it never started, so only the stop says it ended
     status = modal_store.get_json(scene.store, modal_spec.job_key("arm-7", "status.json"))  # fmt: skip
     assert status == {"state": "stopped"}
     assert (scene.tmp / "status").read_text() == "modal job arm-7: stopped (SIGHUP)"

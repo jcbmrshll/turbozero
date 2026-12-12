@@ -544,6 +544,12 @@ class Runner:
         stop = get_json(self.store, job_key(self.name, "stop.json"))
         return bool(stop and stop["stop"])
 
+    def _stopped_safely(self) -> bool:
+        try:
+            return self._stop_asked()
+        except Exception:  # noqa: BLE001
+            return False
+
     @staticmethod
     def _interrupt(child: subprocess.Popen[bytes]) -> None:
         os.killpg(child.pid, signal.SIGINT)
@@ -595,7 +601,10 @@ class Runner:
                 outcome = "stopped"  # while it waited for more steps
             self.status["state"] = "lost" if outcome == "lost" else outcome
         except BaseException:
-            self.status["state"] = "interrupted"
+            # its app stopped (`stop --now`, a cancelled armada run) or the machine lost
+            self.status["state"] = (
+                "stopped" if self._stopped_safely() else "interrupted"
+            )
             raise
         finally:
             # the final status is the last word: a heartbeat still on its way, of a status from
