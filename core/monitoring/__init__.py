@@ -1,5 +1,6 @@
-"""Logging training runs to a seaglass server (https://github.com/jcbmrshll/seaglass), drawn
-with turbozero's views.
+"""Logging training runs. A `Trainer` logs to any `RunMonitor`: `RunDirMonitor` writes plain
+files into a directory (`core.monitoring.run_dir`), and `Monitor` logs to a seaglass server
+(https://github.com/jcbmrshll/seaglass), drawn with turbozero's views.
 
     # the server is $SEAGLASS_URL, else slick's (SLICK_URL); tags add $SEAGLASS_TAGS; notes are
     # what the run is testing and why (else $SEAGLASS_NOTES)
@@ -20,6 +21,9 @@ from pathlib import Path
 from typing import Any
 
 import seaglass
+
+from core.monitoring.run_dir import RunDirMonitor
+from core.monitoring.run_monitor import RunMonitor
 
 # the bundle runs are drawn with: layout.json and the modules it names
 VIEWS = Path(__file__).with_name("views")
@@ -51,4 +55,12 @@ class Monitor(seaglass.Monitor):
             self.describe(pattern, **declaration)
 
 
-__all__ = ["DECLARED", "DEFAULT_URL", "SLICK_URL", "VIEWS", "Monitor"]
+__all__ = [
+    "DECLARED",
+    "DEFAULT_URL",
+    "SLICK_URL",
+    "VIEWS",
+    "Monitor",
+    "RunDirMonitor",
+    "RunMonitor",
+]

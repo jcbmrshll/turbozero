@@ -9,7 +9,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Protocol, Self
+from typing import Any, Protocol, Self
 
 import equinox as eqx
 import jax
@@ -29,6 +29,7 @@ from core.memory.replay_memory import (
     buffer_capacity,
     transform_randomly,
 )
+from core.monitoring.run_monitor import RunMonitor
 from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.pytree import map_where, where_tree
 from core.training import selfplay_data
@@ -44,10 +45,6 @@ from core.types import (
     StepMetadata,
     TrainState,
 )
-
-if TYPE_CHECKING:
-    # only a type: the trainer logs to whatever it's given
-    from seaglass import Monitor
 
 
 class Validator(Protocol):
@@ -612,7 +609,7 @@ class Trainer:
         | None = None,
         advance_every: int | None = None,
         moves_at_once: int = 32,
-        monitor: "Monitor | None" = None,
+        monitor: RunMonitor | None = None,
         ckpt_dir: str = "/tmp/turbozero_checkpoints",
         save_weights_every: int | None = None,
         save_raw_every: int | None = None,
@@ -723,9 +720,11 @@ class Trainer:
             moves_at_once: when self-play plays moves, the evaluator's states (e.g. the search
                 trees) of the environments that played move on this many at a time (see
                 `core.pytree.map_where`). Doesn't change the results
-            monitor: (optional) `seaglass.Monitor` to log metrics to, e.g.
-                `core.monitoring.Monitor`; a run is created on the first `train_loop`, and later
-                calls (e.g. continuing from `initial_state`) keep logging to it
+            monitor: (optional) a `RunMonitor` to log the run to, e.g.
+                `core.monitoring.RunDirMonitor` (files in a directory) or
+                `core.monitoring.Monitor` (a seaglass server); a run is started on the first
+                `train_loop`, and later calls (e.g. continuing from `initial_state`) keep
+                logging to it
             ckpt_dir: directory to save to
             save_weights_every: (optional) save the average's weights and network state, all
                 a player needs, every this many epochs, to `<ckpt_dir>/avg<horizon>/<epoch>.eqx`
@@ -2613,7 +2612,7 @@ class Trainer:
             while cur_epoch < num_epochs:
                 started = time.perf_counter()
                 # 1. self-play, with the average
-                self.set_activity(f"epoch {cur_epoch}: self-play")
+                self.set_activity(f"epoch {cur_epoch}/{num_epochs}: self-play")
                 before = CollectionStats.of(collection_state)
                 collect_key, key = jax.random.split(key)
                 collection_state = self.collect_cycles(
@@ -2625,7 +2624,9 @@ class Trainer:
                 # 2. the last epoch's exact solves
                 solve_metrics: dict[str, jax.Array] = {}
                 if solver is not None and solving is not None:
-                    self.set_activity(f"epoch {cur_epoch}: waiting for solves")
+                    self.set_activity(
+                        f"epoch {cur_epoch}/{num_epochs}: waiting for solves"
+                    )
                     solved = [solving.result()]
                     collection_state = self.label_solved_games(
                         collection_state, solved[0]
@@ -2636,7 +2637,7 @@ class Trainer:
                         jax.tree.map(np.asarray, collection_state.pending),
                     )
                     if not self.can_train(collection_state.buffer_state):
-                        self.set_activity(f"epoch {cur_epoch}: solving")
+                        self.set_activity(f"epoch {cur_epoch}/{num_epochs}: solving")
                         solved.append(solving.result())
                         collection_state = self.label_solved_games(
                             collection_state, solved[-1]
@@ -2664,7 +2665,7 @@ class Trainer:
                 if self.train_steps_per_epoch and self.can_train(
                     collection_state.buffer_state
                 ):
-                    self.set_activity(f"epoch {cur_epoch}: training")
+                    self.set_activity(f"epoch {cur_epoch}/{num_epochs}: training")
                     train_key, key = jax.random.split(key)
                     train_state, train_metrics = self.train_epoch(
                         train_key,
@@ -2729,7 +2730,7 @@ class Trainer:
                     if cur_epoch % getattr(validator, "every", self.validate_every) == 0
                 ]
                 if due or probe_due:
-                    self.set_activity(f"epoch {cur_epoch}: validation")
+                    self.set_activity(f"epoch {cur_epoch}/{num_epochs}: validation")
                     validation: dict[str, Any] = {}
                     avg_probe_out: dict[str, jax.Array] | None = None
                     for validator in due:
@@ -2749,7 +2750,7 @@ class Trainer:
                     self.save_weights_every is not None
                     and cur_epoch % self.save_weights_every == 0
                 ):
-                    self.set_activity(f"epoch {cur_epoch}: saving weights")
+                    self.set_activity(f"epoch {cur_epoch}/{num_epochs}: saving weights")
                     self.save_weights(params, cur_epoch)
                 if (
                     self.save_raw_every is not None
@@ -2759,7 +2760,7 @@ class Trainer:
                 cur_epoch += 1
                 if self.should_save_state(cur_epoch):
                     self.set_activity(
-                        f"epoch {cur_epoch - 1}: saving the training state"
+                        f"epoch {cur_epoch - 1}/{num_epochs}: saving the training state"
                     )
                     self.save_state(
                         TrainLoopOutput(

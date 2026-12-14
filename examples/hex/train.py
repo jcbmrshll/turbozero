@@ -15,6 +15,7 @@ README.md).
 
 With --monitor the run logs to slick's seaglass server ($SEAGLASS_URL, set in a slick task;
 --monitor URL for another, e.g. `uv run seaglass serve --dir runs` at http://localhost:8008).
+With --log-dir DIR it writes its metrics, status and config as files in DIR instead.
 
 The first epoch is slow: nearly all of the training loop is JIT-compiled the first time it runs.
 The average's weights go to --ckpt-dir/avg<H>/<epoch>.eqx every --save-weights-every epochs.
@@ -44,7 +45,7 @@ from core.evaluators.evaluation_fns import make_nn_eval_fn
 from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS
 from core.memory.replay_memory import EpisodeReplayBuffer
-from core.monitoring import DEFAULT_URL, Monitor
+from core.monitoring import DEFAULT_URL, Monitor, RunDirMonitor
 from core.training.exploration import Exploration
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import Trainer
@@ -285,13 +286,21 @@ def main():
         default=None,
         help="what the run is testing and why, shown on its seaglass page (else $SEAGLASS_NOTES)",
     )
-    parser.add_argument(
+    logs = parser.add_mutually_exclusive_group()
+    logs.add_argument(
         "--monitor",
         nargs="?",
         const=DEFAULT_URL,
         default=None,
         metavar="URL",
         help=f"log to a seaglass server (default {DEFAULT_URL}: $SEAGLASS_URL, else slick's)",
+    )
+    logs.add_argument(
+        "--log-dir",
+        default=None,
+        metavar="DIR",
+        help="log the run as files in DIR: metrics.jsonl, status and config.json "
+        "(see core/monitoring/run_dir.py)",
     )
     args = parser.parse_args()
     game = HexGame(args.size)
@@ -345,7 +354,9 @@ def main():
         )
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix=f"turbozero-hex{args.size}-")
     monitor = (
-        Monitor(args.monitor, project="hex", name=args.name, notes=args.notes)
+        RunDirMonitor(args.log_dir)
+        if args.log_dir
+        else Monitor(args.monitor, project="hex", name=args.name, notes=args.notes)
         if args.monitor
         else None
     )
