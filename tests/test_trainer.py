@@ -1227,6 +1227,108 @@ def test_a_branch_keeps_the_search_states_only_if_they_fit_its_search(
     assert leaves_equal(start.train_state, trained_state(branch))
 
 
+def pcr_mcts(env, **changes):
+    """A `tiny_mcts` with a playout cap, in trees of 10 nodes; `changes` its settings."""
+    kwargs = {
+        "num_iterations": 3,
+        "max_nodes": 10,
+        "playout_cap": PlayoutCap(0.5, 1),
+        **changes,
+    }
+    return tiny_mcts(env, **kwargs)
+
+
+def saved_mid_fast_search(trainer):
+    """Saves a state of `trainer`'s run after 2 epochs with every environment's move one
+    search cycle in, the first environment's a fast search (see `PlayoutCap`). Returns its
+    host copy and its path."""
+    output = a_saved_run(trainer)
+    state = output.collection_state
+    state = replace(
+        state,
+        search_cycles=jnp.ones_like(state.search_cycles),
+        eval_state=replace(state.eval_state, fast=jnp.array([True, False])),
+    )
+    output = replace(output, collection_state=state)
+    return snapshot(output), trainer.save_state(output)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"playout_cap": None},
+        {"playout_cap": PlayoutCap(0.25, 1)},
+        {"num_iterations": 5},
+        {"dirichlet_epsilon": 0.5},
+    ],
+)
+@pytest.mark.parametrize("start", ["branch", "fork"])
+def test_a_search_with_other_settings_starts_new_search_states(
+    env, tmp_path, capsys, changes, start
+):
+    # trees of the same size, so the saved search states' arrays fit: e.g. a branch from
+    # searches with a playout cap to full ones, whose saved fast flags would stop it storing
+    # the positions of the moves in progress
+    _, path = saved_mid_fast_search(
+        make_trainer(env, tmp_path / "trunk", evaluator=pcr_mcts(env))
+    )
+    trainer = make_trainer(env, tmp_path / start, evaluator=pcr_mcts(env, **changes))
+
+    loaded = (
+        trainer.branch(path)
+        if start == "branch"
+        else trainer.fork(path, jax.random.PRNGKey(0))
+    )
+
+    state = loaded.collection_state
+    assert capacity(state) == 10
+    np.testing.assert_array_equal(state.search_cycles, [0, 0])
+    assert not np.asarray(state.eval_state.fast).any()
+    out = capsys.readouterr().out
+    assert ("new search states" if start == "branch" else "searched again") in out
+    # the rest of the run as it was saved
+    assert int(state.moves[0]) == 11 and int(state.episodes[0]) == 3
+
+
+@pytest.mark.parametrize("start", ["resume", "branch"])
+def test_the_same_search_keeps_its_saved_search_states(env, tmp_path, start, capsys):
+    saved, path = saved_mid_fast_search(
+        make_trainer(env, tmp_path / "trunk", evaluator=pcr_mcts(env))
+    )
+    ckpt_dir = tmp_path / ("trunk" if start == "resume" else "branch")
+    trainer = make_trainer(env, ckpt_dir, evaluator=pcr_mcts(env))
+
+    loaded = trainer.resume(path) if start == "resume" else trainer.branch(path)
+
+    # every array of it, the fast flags too
+    assert leaves_equal(loaded.collection_state, saved.collection_state)
+    np.testing.assert_array_equal(loaded.collection_state.eval_state.fast, [1, 0])
+    if start == "branch":
+        assert "its search's states kept" in capsys.readouterr().out
+
+
+def test_full_searches_store_every_environments_positions_whatever_their_fast_flags(
+    env, tmp_path
+):
+    # self-play without a playout cap, from search states with fast flags left in them (e.g.
+    # loaded from a run with one): every environment's moves are stored
+    trainer = make_trainer(
+        env, tmp_path, evaluator=pcr_mcts(env, playout_cap=None), batch_size=4
+    )
+    state = trainer.init_collection_state(jax.random.PRNGKey(0))
+    state = replace(
+        state,
+        eval_state=replace(state.eval_state, fast=jnp.array([True, False, True, True])),
+    )
+    keys = jax.random.split(jax.random.PRNGKey(1), 4)
+
+    state = trainer.collect_steps(keys, state, None, 2)
+
+    np.testing.assert_array_equal(state.moves, [2] * 4)
+    np.testing.assert_array_equal(state.buffer_state.next_idx, [2] * 4)
+    assert not np.asarray(state.eval_state.fast).any()
+
+
 def test_a_branch_takes_its_trainers_buffer_capacity(env, tmp_path, capsys):
     saved, path = save_a_state(make_trainer(env, tmp_path / "trunk"))
     branch = make_trainer(

@@ -2060,11 +2060,26 @@ class Trainer:
             [_to_device(saved[f"{part}.{i}"]) for i in range(len(expected))],
         )
 
+    def _same_search(self, meta: dict) -> bool:
+        """Whether a saved state's run searched as this trainer's evaluator does: the same
+        evaluator, configured the same."""
+        current = json.loads(
+            json.dumps(
+                {
+                    "evaluator": self.evaluator.__class__.__name__,
+                    "evaluator_config": self.evaluator.get_config(),
+                },
+                default=str,
+            )
+        )
+        return all(meta["config"].get(k) == v for k, v in current.items())
+
     def _load_collection_state(
         self, path: str, saved: Any, meta: dict, strict: bool = False
     ) -> tuple[CollectionState, bool]:
         """A saved collection state, at its saved capacity: its search states if they have this
-        evaluator's shapes, else new ones, the moves in progress searched again; with
+        evaluator's shapes and its run searched as this evaluator does (see `_same_search`),
+        else new ones, the moves in progress searched again; with
         `endgame_solve`, the saved pending solves if they have this run's shapes, else none
         waiting. With `strict`, every array must fit, as an exact continuation needs. Returns
         it, and whether the search states were kept."""
@@ -2096,6 +2111,10 @@ class Trainer:
             ]
 
         kept = {name: fits(name) for name in groups}
+        if not strict and not self._same_search(meta):
+            # a search state of another search's (e.g. a playout cap's fast flags, root noise
+            # drawn with other settings) isn't one of this search's, however its arrays fit
+            kept[".eval_state"] = False
         mismatched = [
             f"  {leaf_path}: saved "
             + (
@@ -2254,7 +2273,8 @@ class Trainer:
         e.g. at a lower learning rate, or searching more. The run goes on from where it was
         saved: its epochs, network, optimizer state, weight average, replay buffer (resized to
         this trainer's capacity), games in progress and rng; its search states are kept if
-        they fit this trainer's search, else the moves in progress are searched again. It logs
+        it searched as this trainer does (see `_same_search`) in trees of the same size, else
+        the moves in progress are searched again. It logs
         to a monitor run of its own, whose config records the state as its parent."""
         path = latest_state_path(path)
         with SavedState(path) as saved:
