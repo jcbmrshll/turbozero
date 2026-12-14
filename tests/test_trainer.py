@@ -2192,6 +2192,105 @@ def test_an_averages_own_statistics_follow_its_weights(env, tmp_path):
     )
 
 
+def debiased(bn, state):
+    """`bn`'s running averages in `state` as inference reads them: the mean and variance."""
+    steps = state.get(bn.batch_counter)
+    debias = 1 - bn.momentum**steps
+    mean, var = state.get(bn.batch_state_index)
+    return np.asarray(mean / debias), np.asarray(var / debias)
+
+
+def test_an_averages_statistics_weigh_every_micro_batch_alike(env, tmp_path):
+    # a loss function whose BatchNorm's i-th update is of the i-th of these statistics, whatever
+    # the batch: the average's are those of all the micro-batches' samples together, in any
+    # order, not a running average's weighted toward the last
+    rng = np.random.default_rng(0)
+    means = rng.normal(size=(4, 8)).astype(np.float32) * 3
+    variances = rng.uniform(0.1, 2.0, size=(4, 8)).astype(np.float32)
+    trainer = norm_trainer(env, tmp_path, average_norm_batches=4)
+    buffer_state = written(
+        trainer.init_collection_state(jax.random.PRNGKey(0)).buffer_state, 2
+    )
+    params = trainer.init_train_state().params
+    bn = eqx.combine(params, trainer.nn_static).norm
+
+    def scripted(order):
+        def loss_fn(nn, state, batch):
+            counter = state.get(bn.batch_counter)
+            i = jnp.asarray(order)[counter]
+            mean, var = jnp.asarray(means)[i], jnp.asarray(variances)[i]
+            running_mean, running_var = state.get(bn.batch_state_index)
+            m = bn.momentum
+            state = state.set(bn.batch_counter, counter + 1)
+            state = state.set(
+                bn.batch_state_index,
+                (m * running_mean + (1 - m) * mean, m * running_var + (1 - m) * var),
+            )
+            return jnp.float32(0), ({}, state)
+
+        return loss_fn
+
+    pooled_mean = means.astype(np.float64).mean(0)
+    pooled_var = (variances + np.square(means)).astype(np.float64).mean(0) - np.square(
+        pooled_mean
+    )
+    for order in ([0, 1, 2, 3], [3, 1, 0, 2]):
+        trainer = norm_trainer(env, tmp_path, average_norm_batches=4)
+        trainer.loss_fn = scripted(order)
+        state = trainer.average_norm_state(jax.random.PRNGKey(1), buffer_state, params)
+        mean, var = debiased(bn, state)
+        np.testing.assert_allclose(mean, pooled_mean, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(var, pooled_var, rtol=1e-5)
+
+
+@pytest.mark.parametrize("grad_accum_steps", [1, 2])
+def test_an_averages_statistics_are_those_of_its_training_batches_samples(
+    env, tmp_path, grad_accum_steps
+):
+    # average_norm_batches training batches, of train_batch_size samples in micro-batches of
+    # the size training normalizes: the statistics of all those samples together
+    trainer = norm_trainer(
+        env,
+        tmp_path,
+        average_norm_batches=3,
+        train_batch_size=8,
+        grad_accum_steps=grad_accum_steps,
+    )
+    buffer_state = written(
+        trainer.init_collection_state(jax.random.PRNGKey(0)).buffer_state, 8
+    )
+    buffer_state = replace(
+        buffer_state,
+        buffer=replace(
+            buffer_state.buffer,
+            observation_nn=jax.random.normal(
+                jax.random.PRNGKey(3), buffer_state.buffer.observation_nn.shape
+            ),
+        ),
+    )
+    params = trainer.init_train_state().params
+    seen = []
+    loss_fn = trainer.loss_fn
+
+    def recording(nn, state, batch):
+        jax.debug.callback(lambda x: seen.append(np.asarray(x)), batch.observation_nn)
+        return loss_fn(nn, state, batch)
+
+    trainer.loss_fn = recording
+
+    state = trainer.average_norm_state(jax.random.PRNGKey(1), buffer_state, params)
+
+    assert [len(x) for x in seen] == [8 // grad_accum_steps] * 3 * grad_accum_steps
+    nn = eqx.combine(params, trainer.nn_static)
+    x = np.concatenate(seen)
+    hidden = np.asarray(
+        jax.vmap(lambda o: nn.hidden(o.reshape(-1).astype(jnp.float32)))(x), np.float64
+    )
+    mean, var = debiased(nn.norm, state)
+    np.testing.assert_allclose(mean, hidden.mean(0), rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(var, hidden.var(0), rtol=1e-4, atol=1e-6)
+
+
 def test_an_averages_statistics_come_from_micro_batches_of_enough_positions(
     env, tmp_path
 ):

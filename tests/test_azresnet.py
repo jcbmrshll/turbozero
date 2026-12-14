@@ -1402,7 +1402,7 @@ def test_the_value_pool_norm_normalizes_the_pooled_features_by_their_running_ave
         key=jax.random.PRNGKey(0),
         make_norm=norm_maker(),
         stats=(1.0, 1.0),
-        value_pool_norm=True,
+        value_pool_norm=norm_maker(),
     )
     for name in ("value_norm", "value_pool_norm"):
         bn = with_affine(getattr(heads, name), rng)
@@ -1449,6 +1449,51 @@ def test_the_combined_options_leave_the_other_parameters_as_drawn_without_them()
         )
     for a, b in zip(jax.tree.leaves(net), jax.tree.leaves(without), strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+def test_the_value_pool_norm_eps_bounds_its_scale_and_no_other_normalizations():
+    from core.networks.spec import network_config
+
+    spec = "resnet:2x8,heads=pooled,value_pool_norm=true,value_pool_norm_eps=1e-3"
+    config = network_config(spec, 65)
+    assert isinstance(config, AZResnetConfig) and config.value_pool_norm_eps == 1e-3
+    assert (
+        AZResnetConfig(
+            policy_head_out_size=65, num_blocks=1, num_channels=8
+        ).value_pool_norm_eps
+        == 1e-5
+    )
+
+    default, _ = make_board_net()
+    net, state = make_board_net(value_pool_norm_eps=1e-3)
+    norms = lambda n: [
+        x
+        for x in jax.tree.leaves(n, is_leaf=lambda x: isinstance(x, eqx.nn.BatchNorm))
+        if isinstance(x, eqx.nn.BatchNorm)
+    ]
+    assert isinstance(net.heads, PooledHeads)
+    pool_norm = net.heads.value_pool_norm
+    assert isinstance(pool_norm, eqx.nn.BatchNorm)
+    assert [bn.eps for bn in norms(default)] == [1e-5] * len(norms(default))
+    assert sorted(bn.eps for bn in norms(net)) == [1e-5] * (len(norms(net)) - 1) + [
+        1e-3
+    ]
+    # the same parameters, from the same keys
+    for a, b in zip(jax.tree.leaves(net), jax.tree.leaves(default), strict=True):
+        np.testing.assert_array_equal(a, b)
+
+    # a feature that hardly varies: its scale is at most the weight over sqrt(eps)
+    channels = pool_norm.input_size
+    variances = np.full(channels, 1.0)
+    variances[:3] = [7e-5, 1e-6, 0.0]
+    rng = np.random.default_rng(0)
+    pool_norm = with_affine(pool_norm, rng)
+    state = with_statistics(pool_norm, state, rng.normal(size=channels), variances)
+    scale, _ = inference_affine(pool_norm, state)
+    assert pool_norm.weight is not None
+    bound = np.abs(np.asarray(pool_norm.weight)) / np.sqrt(1e-3)
+    assert np.all(np.abs(np.asarray(scale)) <= bound * (1 + 1e-5))
+    np.testing.assert_allclose(scale[2], pool_norm.weight[2] / np.sqrt(1e-3), rtol=1e-5)
 
 
 def test_the_value_pool_norm_belongs_to_the_pooled_heads():
