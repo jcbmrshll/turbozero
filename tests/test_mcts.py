@@ -1434,6 +1434,27 @@ def test_only_full_searches_make_training_positions(env):
     assert bool(plain.trains_on(plain.init(template_embedding=root_state)))
 
 
+def test_without_a_playout_cap_a_saved_fast_flag_is_a_full_search(env):
+    # a search state saved by a run with a playout cap, mid fast search, searched by one
+    # without: e.g. a branch to full searches with trees of the same size
+    root_state, _ = env.init_fn(jax.random.PRNGKey(0))
+    plain = make_mcts(num_iterations=5)
+    trees = jax.vmap(lambda _: plain.init(template_embedding=root_state))(jnp.arange(4))
+    stale = replace(trees, fast=jnp.array([True, False, True, True]))
+
+    # it trains on every search, and searches all its iterations
+    np.testing.assert_array_equal(plain.trains_on(stale), [True] * 4)
+    assert jax.vmap(plain.trains_on)(stale).dtype == jnp.bool_
+    np.testing.assert_array_equal(jax.vmap(plain.iterations)(stale), [5] * 4)
+    # and starting a search clears the flag, whether or not it starts
+    keys = jax.random.split(jax.random.PRNGKey(0), 4)
+    for active in (True, False):
+        started = jax.vmap(lambda k, t, a=active: plain.start_search(k, t, a))(
+            keys, stale
+        )
+        assert not np.asarray(started.fast).any()
+
+
 def test_mean_iterations_mixes_full_and_fast_searches():
     assert capped(
         num_iterations=127, full_probability=0.25, fast_iterations=43
