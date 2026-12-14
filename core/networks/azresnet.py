@@ -83,6 +83,13 @@ class AZResnetConfig:
             maximum) before its hidden layer, each on its own (with BatchNorm, over the batch):
             they come in at very different scales. In inference an affine map, which folds into
             the hidden layer
+        value_pool_norm_eps: what `value_pool_norm` adds to each feature's variance before
+            dividing by its standard deviation (the other normalizations add 1e-5). A pooled
+            feature has one sample a position, not one a square, and the mean of a sparse map
+            can vary very little across positions: an Othello 9x64's least-varying pooled
+            feature had variance 7e-5, and with 1e-5 an inference scale of 289, which
+            multiplied any error in its estimated mean into every position's value. 1e-3 caps
+            the scale at about 32 times the learned one
         value_hidden_size: width of the value head's hidden layer (AlphaZero's: 256)
         value_head: what the value head's hidden layer predicts. "tanh", AlphaZero's: the
             value, tanh of one output. Or "wdl": the game's result, a softmax over three outputs,
@@ -169,6 +176,7 @@ class AZResnetConfig:
     heads: Literal["alphazero", "pooled"] = "alphazero"
     head_channels: int = 32
     value_pool_norm: bool = False
+    value_pool_norm_eps: float = 1e-5
     value_hidden_size: int = 256
     value_head: Literal["tanh", "wdl"] = "tanh"
     draw_value: float = 0.0
@@ -192,8 +200,11 @@ def conv(
     )
 
 
-def batch_norm(channels: int, momentum: float = 0.99) -> eqx.nn.BatchNorm:
-    """BatchNorm whose running averages of the batch statistics both start at 0.
+def batch_norm(
+    channels: int, momentum: float = 0.99, eps: float = 1e-5
+) -> eqx.nn.BatchNorm:
+    """BatchNorm whose running averages of the batch statistics both start at 0, adding `eps`
+    to the variance it divides by.
 
     Equinox (0.13) starts the running variance at 1, but divides both running averages by
     1 - momentum^steps, as if they started at 0 (the zero-debiasing of Adam's moments): in inference
@@ -201,7 +212,7 @@ def batch_norm(channels: int, momentum: float = 0.99) -> eqx.nn.BatchNorm:
     step, a third too large after 128, and only negligibly so after about 1000.
     """
     bn = eqx.nn.BatchNorm(
-        channels, axis_name=BATCH_AXIS, mode="batch", momentum=momentum
+        channels, axis_name=BATCH_AXIS, mode="batch", momentum=momentum, eps=eps
     )
     zeros = jnp.zeros((channels,))
     return eqx.tree_at(
@@ -407,21 +418,23 @@ def norm_maker(
     groups: int = 8,
     bn_momentum: float = 0.9,
     board: tuple[int, int] = (8, 8),
+    eps: float = 1e-5,
 ) -> NormMaker:
     """Makes the normalizations `AZResnetConfig.norm` names, with its `norm_groups` and
-    `bn_momentum`, for convolutions over a board of `board` (height, width) squares."""
+    `bn_momentum`, for convolutions over a board of `board` (height, width) squares; those that
+    divide by a standard deviation add `eps` to the variance."""
 
     def make(channels: int, stats: Stats, kernel: int) -> Norm:
         if norm == "batch":
-            return batch_norm(channels, bn_momentum)
+            return batch_norm(channels, bn_momentum, eps)
         if norm == "layer":
-            return GroupNorm(channels)
+            return GroupNorm(channels, eps=eps)
         if norm == "group":
-            return GroupNorm(channels, math.gcd(groups, channels))
+            return GroupNorm(channels, math.gcd(groups, channels), eps=eps)
         if norm == "rms":
-            return GroupNorm(channels, center=False)
+            return GroupNorm(channels, center=False, eps=eps)
         if norm == "channel":
-            return GroupNorm(channels, over_board=False)
+            return GroupNorm(channels, over_board=False, eps=eps)
         # zero padding: of a kernel's taps, on average this fraction falls on the board
         coverage = math.prod((n - (kernel - 1) / kernel) / n for n in board)
         moment, variance = (coverage * stat for stat in stats)
@@ -1124,12 +1137,14 @@ class PooledHeads(eqx.Module):
         key: jax.Array,
         make_norm: NormMaker,
         stats: Stats,
-        value_pool_norm: bool = False,
+        value_pool_norm: NormMaker | None = None,
         value_outputs: int = 1,
         score_bins: int = 0,
     ):
-        """See `AZResnetConfig.heads` and `value_pool_norm`; `value_outputs` the value head's
-        outputs (see `AZResnetConfig.value_head`), `score_bins` the score head's (0 for none)."""
+        """See `AZResnetConfig.heads`; `value_pool_norm` makes the normalization of the pooled
+        value features (see `AZResnetConfig.value_pool_norm`), None for none; `value_outputs`
+        the value head's outputs (see `AZResnetConfig.value_head`), `score_bins` the score
+        head's (0 for none)."""
         keys = jax.random.split(key, 8)
         self.policy_conv = conv(channels, head_channels, 1, keys[0])
         self.policy_norm = make_norm(head_channels, stats, 1)
@@ -1145,7 +1160,9 @@ class PooledHeads(eqx.Module):
         self.value_conv = conv(channels, head_channels, 1, keys[5])
         self.value_norm = make_norm(head_channels, stats, 1)
         self.value_pool_norm = (
-            make_norm(2 * head_channels, stats, 1) if value_pool_norm else None
+            None
+            if value_pool_norm is None
+            else value_pool_norm(2 * head_channels, stats, 1)
         )
         self.value_hidden = eqx.nn.Linear(
             2 * head_channels, value_hidden_size, key=keys[6]
@@ -1396,7 +1413,15 @@ class AZResnet(eqx.Module):
                 key=heads_key,
                 make_norm=make_norm,
                 stats=stats[-1],
-                value_pool_norm=config.value_pool_norm,
+                value_pool_norm=norm_maker(
+                    config.norm,
+                    config.norm_groups,
+                    config.bn_momentum,
+                    (height, width),
+                    eps=config.value_pool_norm_eps,
+                )
+                if config.value_pool_norm
+                else None,
                 value_outputs=value_outputs,
                 score_bins=score_bins,
             )

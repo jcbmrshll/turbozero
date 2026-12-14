@@ -488,8 +488,9 @@ def make_parser() -> argparse.ArgumentParser:
         type=int,
         default=32,
         metavar="N",
-        help="the weight average gets BatchNorm statistics of its own each epoch, from N "
-        "training micro-batches (--train-batch / --grad-accum) of the replay buffer through "
+        help="the weight average gets BatchNorm statistics of its own each epoch, the "
+        "exact mean and variance over N training batches (--train-batch positions each, in "
+        "--grad-accum micro-batches as training normalizes them) of the replay buffer through "
         "its weights (0: it uses the network's statistics, which fit only its own weights)",
     )
     parser.add_argument(

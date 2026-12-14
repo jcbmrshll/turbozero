@@ -164,6 +164,50 @@ def test_the_float_arrays_are_the_network_permuted_and_bias_corrected(spec, tmp_
         assert (np.diff(counts) >= 0).all(), counts
 
 
+def test_the_value_pool_norms_own_eps_folds_into_the_value_hidden_layer(tmp_path):
+    from export_native import NativeExporter
+
+    from core.networks.azresnet import inference_affine
+
+    network, state = random_network(DONNAGER_SPEC + ",value_pool_norm_eps=1e-3")
+    bn = network.heads.value_pool_norm
+    assert isinstance(bn, eqx.nn.BatchNorm) and bn.eps == 1e-3
+    assert bn.batch_counter is not None and bn.batch_state_index is not None
+    # pooled features of variances about eps and below, where it bounds their scales
+    rng = np.random.default_rng(0)
+    var = (10 ** rng.uniform(-5, -2, size=bn.input_size)).astype(np.float32)
+    mean = (0.1 * rng.normal(size=bn.input_size)).astype(np.float32)
+    steps = 3
+    debias = np.float32(1 - bn.momentum**steps)
+    state = state.set(
+        bn.batch_counter, jnp.zeros_like(state.get(bn.batch_counter)) + steps
+    )
+    state = state.set(
+        bn.batch_state_index, (jnp.asarray(debias * mean), jnp.asarray(debias * var))
+    )
+    scale, offset = inference_affine(bn, state)
+    assert bn.weight is not None
+    assert np.all(np.abs(scale) <= np.abs(bn.weight) / np.sqrt(1e-3) * (1 + 1e-5))
+
+    x = positions(64)
+    path = exported(NativeExporter(network), network, state, x, tmp_path / "net.npz")
+    a = np.load(path)
+    hidden = network.heads.value_hidden
+    np.testing.assert_allclose(
+        a["value_hidden.w"], hidden.weight * scale[None, :], rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        a["value_hidden.b"], hidden.bias + hidden.weight @ offset, rtol=1e-4, atol=1e-5
+    )
+    # the float network's value is the network's, but for the export's bias correction
+    got, want = native(path, x, quantized=False), network_outputs(network, state, x)
+    shift = a["value_out.b"] - np.asarray(network.heads.value_linear.bias)
+    np.testing.assert_allclose(got["value"] - shift, want["value"], atol=1e-5)
+    # whose scales the default eps would have made up to 10 times larger
+    default = np.asarray(bn.weight) / np.sqrt(var + 1e-5)
+    assert np.abs(default).max() > 5 * np.abs(scale).max()
+
+
 def test_later_exports_reuse_the_search_without_compiling_again(tmp_path):
     from export_native import NativeExporter
 

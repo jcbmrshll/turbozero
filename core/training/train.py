@@ -321,6 +321,17 @@ AVERAGE_NORM_SALT = 0x61766E73
 LONG_AVERAGE_NORM_SALT = 0x6C6F6E67
 
 
+def _batch_norms(nn: Any) -> list[eqx.nn.BatchNorm]:
+    """`nn`'s BatchNorms that keep running averages of their batches' statistics (equinox's
+    mode "batch", as `core.networks.azresnet.batch_norm` makes), each once."""
+    found = jax.tree.leaves(nn, is_leaf=lambda x: isinstance(x, eqx.nn.BatchNorm))
+    norms = {}
+    for bn in found:
+        if isinstance(bn, eqx.nn.BatchNorm) and bn.batch_state_index is not None:
+            norms.setdefault(bn.batch_state_index.marker, bn)
+    return list(norms.values())
+
+
 def _describe(tree: Any) -> list[tuple[str, tuple[int, ...], str]]:
     """Each leaf's path, shape and dtype, in the order `jax.tree.leaves` gives them (leaves may
     be `jax.ShapeDtypeStruct`s)."""
@@ -661,8 +672,9 @@ class Trainer:
                 by, from 1 to `average_epochs` (see `average_share`)
             average_norm_batches: for a network with state (e.g. BatchNorm's statistics), the
                 average gets its own each epoch, rather than using the network's: from the
-                network's initial state, those of this many training micro-batches of the replay
-                buffer through the average's weights (see `average_norm_state`). With a
+                network's initial state, those of this many training batches of the replay
+                buffer (in `grad_accum_steps` micro-batches each, as training normalizes them)
+                through the average's weights (see `average_norm_state`). With a
                 normalization after every convolution of an Othello ConvNeXt net, its 4-epoch
                 average lost 0.3-0.5 engine regret on the network's statistics, and with its
                 own its engine value error varied about 8x less from epoch to epoch. 0 for none
@@ -1729,9 +1741,14 @@ class Trainer:
     ) -> Any:
         """The average's own network state (e.g. BatchNorm's statistics), with
         `average_norm_batches`: from the network's initial state, updated in training mode on
-        that many micro-batches of the replay buffer through the average's weights. None
-        without it, for a network without state, or while the buffer holds fewer positions
-        training can sample than a micro-batch: the average then uses the network's state."""
+        that many training batches of the replay buffer, `grad_accum_steps` micro-batches each
+        (the micro-batches training normalizes with), through the average's weights. Each
+        BatchNorm's running averages are then exactly, without the momentum's weighting toward
+        the last micro-batches, the mean and variance of all their samples together: each
+        channel's mean of the micro-batches' means, and mean of their variances plus the
+        variance of their means. None without it, for a network without state, or while the
+        buffer holds fewer positions training can sample than a micro-batch: the average then
+        uses the network's state."""
         if not self.average_norm_batches or self.nn_state is None:
             return None
         mask = self.training_mask(buffer_state)
@@ -1747,9 +1764,14 @@ class Trainer:
         mask: jax.Array,
         params: Any,
     ) -> Any:
+        assert self.nn_state is not None
+        initial: eqx.nn.State = self.nn_state
         nn = eqx.combine(params, self.nn_static)
+        norms = _batch_norms(nn)
+        num_batches = self.average_norm_batches * self.grad_accum_steps
 
-        def one(state: Any, k: jax.Array) -> tuple[Any, None]:
+        def one(carry: tuple, k: jax.Array) -> tuple[tuple, None]:
+            state, n, stats = carry
             sample_key, transform_key = jax.random.split(k)
             indices = jnp.unravel_index(
                 self.memory_buffer.sample_indices(
@@ -1759,12 +1781,48 @@ class Trainer:
             )
             batch = jax.tree.map(lambda x: x[indices], buffer_state.buffer)
             batch = transform_randomly(transform_key, batch, self.transform_fns)
-            _, (_, state) = self.loss_fn(nn, state, batch)
-            return state, None
+            # (read before the update, which leaves the old state unusable)
+            old = [state.get(bn.batch_state_index) for bn in norms]
+            _, (_, new_state) = self.loss_fn(nn, state, batch)
+            assert new_state is not None
+            n = n + 1
+            new_stats = []
+            for bn, (old_mean, old_var), (mean, spread, var_sum) in zip(
+                norms, old, stats, strict=True
+            ):
+                # the micro-batch's own statistics, from its update of the running averages
+                assert bn.batch_state_index is not None
+                new_mean, new_var = new_state.get(bn.batch_state_index)
+                batch_mean = (new_mean - bn.momentum * old_mean) / (1 - bn.momentum)
+                batch_var = (new_var - bn.momentum * old_var) / (1 - bn.momentum)
+                # Welford's update over the micro-batches' means
+                delta = batch_mean - mean
+                mean = mean + delta / n
+                spread = spread + delta * (batch_mean - mean)
+                new_stats.append((mean, spread, var_sum + batch_var))
+            return (new_state, n, new_stats), None
 
-        state, _ = jax.lax.scan(
-            one, self.nn_state, jax.random.split(key, self.average_norm_batches)
+        zeros = []
+        for bn in norms:
+            assert bn.batch_state_index is not None
+            running_mean, _ = initial.get(bn.batch_state_index)
+            zeros.append(tuple(jnp.zeros_like(running_mean) for _ in range(3)))
+        state: eqx.nn.State
+        (state, _, stats), _ = jax.lax.scan(
+            one,
+            (initial, jnp.float32(0), zeros),
+            jax.random.split(key, num_batches),
         )
+        for bn, (mean, spread, var_sum) in zip(norms, stats, strict=True):
+            assert bn.batch_counter is not None and bn.batch_state_index is not None
+            # the variance of all the micro-batches' samples together (the law of total
+            # variance): the mean of their variances, and the variance of their means
+            var = jnp.maximum((var_sum + spread) / num_batches, 0.0)
+            # stored as running averages after the counter's updates, which inference (see
+            # core.networks.azresnet.inference_affine) divides by 1 - momentum^steps
+            steps = state.get(bn.batch_counter)
+            debias = jnp.where(steps == 0, 1, 1 - bn.momentum**steps)
+            state = state.set(bn.batch_state_index, (mean * debias, var * debias))
         return state
 
     # memorization
