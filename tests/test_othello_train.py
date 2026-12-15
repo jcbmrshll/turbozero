@@ -863,3 +863,30 @@ def test_solve_exact_asks_the_solver_for_margins(monkeypatch, options, exact):
     with pytest.raises(BuiltTrainer):
         train.main()
     assert asked == [exact]
+
+
+def test_default_net_and_revive_dead_defaults(monkeypatch):
+    from core.networks.azresnet import AZResnetConfig
+    from core.networks.spec import network_config
+
+    default_cfg = network_config(train.make_parser().parse_args([]).net, 65)
+    assert isinstance(default_cfg, AZResnetConfig)
+    assert default_cfg.value_pool_norm is True
+    assert default_cfg.value_pool_norm_eps == 1e-3
+
+    # omitting value_pool_norm_eps in a spec stays at 1e-5 so older checkpoints load identically
+    legacy_cfg = network_config("resnet:2x8,heads=pooled,value_pool_norm=true", 65)
+    assert isinstance(legacy_cfg, AZResnetConfig)
+    assert legacy_cfg.value_pool_norm_eps == 1e-5
+
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch)
+    assert built.value.kwargs["revive_dead_every"] == 5
+
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch, "--revive-dead-every", "0")
+    assert built.value.kwargs["revive_dead_every"] == 0
+
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch, "--revive-dead-every", "10")
+    assert built.value.kwargs["revive_dead_every"] == 10

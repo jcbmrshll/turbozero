@@ -135,6 +135,9 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
 - `value_pool_norm=true` (`heads=pooled`): BatchNorm on the value head's pooled features
   (each value channel's mean and maximum) before its hidden layer, since the means and maximums
   come in at very different scales. In play it is an affine map that folds into the hidden layer.
+  `value_pool_norm_eps=1e-3` (in `DEFAULT_NET`; `1e-5` when omitted, for existing checkpoints)
+  caps tiny-variance channels' folded gain at `1/√1e-3` (~32×) instead of ~316×, cutting
+  gradient spikes and worst-case INT8 export error while improving value and policy accuracy.
 - `pool_film=true` (`block=convnext` with `pool_every`): the pooled channels also scale each
   block's hidden channels, `h * (1 + tanh(gamma(pooled))) + bias`, with gamma starting at zero
   so the network starts as it would without it. Per board and channel, so in play it folds into
@@ -157,9 +160,9 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   stream grows multiplicatively with depth, and at 4x64, 68 minutes, it lost to
   BatchNorm in direct games by 49 ±12 Elo at 128 visits (`fixed` and `rms` about 110).
 
-The default, `resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true`
+The default, `resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3`
 (`DEFAULT_NET` in `game.py`), has both kinds of global pooling, the stem parity and orbit biases, and
-the normalized pooled value features (`pool_film` needs ConvNeXt blocks). The three were screened on
+the normalized pooled value features with `eps=1e-3` (`pool_film` needs ConvNeXt blocks). The three were screened on
 the scan 2x32 bench, not at this size; the evidence below is for the earlier default,
 `resnet:6x128,pool_every=2,heads=pooled,parity=true`. Trained for 50 epochs at 64 sims a move, then searching
 1000 iterations a move against Edax level 8 (512 games), `resnet:10x128` with the same

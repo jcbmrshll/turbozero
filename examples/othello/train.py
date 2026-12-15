@@ -477,13 +477,14 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--revive-dead-every",
         type=int,
-        default=0,
+        default=5,
         metavar="N",
         help="with ConvNeXt blocks, every N epochs (not epoch 0) revive the hidden channels "
         "that died after training (their ReLU stopped firing and weight decay zeroed their "
         "weights): a fresh expand row and a zero project column, so the network's outputs "
         "don't change, and their optimizer moments reset. The ReLU stays exact, for the native "
-        "net's sparse project. Default 0, never; every epoch logs dead_expand_channels anyway",
+        "net's sparse project. Default 5 (0 to disable); every epoch logs dead_expand_channels "
+        "anyway",
     )
     parser.add_argument(
         "--value-weight",
