@@ -23,6 +23,8 @@
   "grad_norm_spike": {"description": "grad_norm_max / grad_norm_median: how far the epoch's worst gradient stood above its typical one. Above about 10 is a warning sign.", "better": "lower"},
   "loss_spike": {"description": "The largest training step's loss over the median step's, this epoch: a sudden bad step that a mean over the epoch hides.", "better": "lower"},
   "nonfinite_steps": {"description": "Training steps this epoch whose loss or gradient wasn't finite (NaN or infinite). Should always be 0.", "better": "lower"},
+  "dead_expand_channels": {"description": "ConvNeXt nets: hidden channels of the blocks' MLPs that are dead after the epoch's training, their expand row's or project column's norm under 1e-3, counted over all blocks. A channel whose ReLU stops firing on every square gets no gradient, and weight decay takes its weights to exactly 0, where they stay: lost capacity. Counted before any revival (--revive-dead-every).", "better": "lower"},
+  "revived_expand_channels": {"description": "With --revive-dead-every: the dead hidden channels revived after the epoch's training, each given a fresh expand row and a zero project column, so the network's outputs don't change, and its optimizer moments reset."},
   "heldout_value_loss": {"description": "With held-out games (--holdout-envs): the weight average's value loss on positions of games training never samples, in inference mode.", "better": "lower"},
   "heldout_stored": {"description": "With held-out games (--holdout-envs): positions of finished held-out games in the replay buffer, which training never samples."},
   "seen_*": {"description": "With held-out games: as heldout_*, on positions of the games training samples, of the same ages as the held-out ones."},

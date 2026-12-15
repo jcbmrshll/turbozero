@@ -1608,3 +1608,181 @@ def weight_roles(net: AZResnet) -> Any:
     relabel(scales, OTHER, NORM_SCALE)
     relabel(_normalized_weights, UNNORMALIZED, NORMALIZED)
     return roles
+
+
+def _is_convnext(x: Any) -> bool:
+    return isinstance(x, PreActConvNeXt)
+
+
+def convnext_blocks(tree: Any) -> list[PreActConvNeXt]:
+    """Every `PreActConvNeXt` block in `tree`, a network or its parameters (e.g. its inexact
+    arrays, as `eqx.filter` leaves them), in the order of its leaves."""
+    return [x for x in jax.tree.leaves(tree, is_leaf=_is_convnext) if _is_convnext(x)]
+
+
+def dead_hidden_channels(block: PreActConvNeXt, threshold: float = 1e-3) -> jax.Array:
+    """Which of `block`'s hidden channels are dead, (hidden,) booleans: its `expand` row's norm or
+    its `project` column's under `threshold`.
+
+    A hidden channel dies when its pre-activation stops firing on every square (with expand_norm,
+    its scale shrank while its offset stayed negative): its ReLU passes no gradient, and weight
+    decay takes both its rows to exactly 0, a fixed point nothing leaves. Note that a `project`
+    without `project_norm` starts at zero (see `zeroed`), so before any training every channel
+    of such a block counts as dead."""
+    expand = block.expand.weight
+    expand_rows = expand.reshape(expand.shape[0], -1)
+    project_cols = jnp.moveaxis(block.project.weight, 1, 0)
+    project_cols = project_cols.reshape(project_cols.shape[0], -1)
+    return (jnp.linalg.norm(expand_rows, axis=1) < threshold) | (
+        jnp.linalg.norm(project_cols, axis=1) < threshold
+    )
+
+
+def dead_expand_mask(tree: Any, threshold: float = 1e-3) -> list[jax.Array]:
+    """`dead_hidden_channels` of each of `tree`'s `PreActConvNeXt` blocks, in order (see
+    `convnext_blocks`)."""
+    return [dead_hidden_channels(b, threshold) for b in convnext_blocks(tree)]
+
+
+def dead_expand_count(tree: Any, threshold: float = 1e-3) -> jax.Array:
+    """The dead hidden channels of all of `tree`'s `PreActConvNeXt` blocks (see
+    `dead_hidden_channels`), an int32 scalar: 0 for a network without any."""
+    total = jnp.zeros((), jnp.int32)
+    for dead in dead_expand_mask(tree, threshold):
+        total = total + dead.sum(dtype=jnp.int32)
+    return total
+
+
+def _hidden_mask(dead: jax.Array, axis: int, ndim: int) -> jax.Array:
+    """`dead`, (hidden,), shaped to broadcast along `axis` of an array of `ndim` dimensions."""
+    shape = [1] * ndim
+    shape[axis] = dead.shape[0]
+    return dead.reshape(shape)
+
+
+def _revive_block(
+    key: jax.Array,
+    block: PreActConvNeXt,
+    dead: jax.Array,
+    nn_state: eqx.nn.State | None,
+) -> tuple[PreActConvNeXt, PreActConvNeXt, eqx.nn.State | None]:
+    """`block` with its `dead` hidden channels revived (see `revive_dead_expand_channels`), a
+    block of booleans shaped as it is, False at each array element revived, and `nn_state` with
+    `expand_norm`'s running statistics of those channels reset."""
+    expand = block.expand.weight
+    # as equinox initializes a convolution: uniform in +-1/sqrt(fan in)
+    bound = 1 / math.sqrt(math.prod(expand.shape[1:]))
+    fresh = jax.random.uniform(
+        key, expand.shape, expand.dtype, minval=-bound, maxval=bound
+    )
+    # (the array, its hidden channels' axis, what a revived channel's slice becomes)
+    slots: list[tuple[Callable[[Any], Any], int, Any]] = [
+        (lambda b: b.expand.weight, 0, fresh),
+        # contributes exactly 0 at first: the network's outputs don't change
+        (lambda b: b.project.weight, 1, 0.0),
+    ]
+    norm = block.expand_norm
+    if norm is not None:
+        # the normalization as initialized: the channel fires on about half the squares
+        if norm.weight is not None:
+            slots.append((lambda b: b.expand_norm.weight, 0, 1.0))
+        if norm.bias is not None:
+            slots.append((lambda b: b.expand_norm.bias, 0, 0.0))
+    if block.pool_linear is not None:
+        slots.append((lambda b: b.pool_linear.weight, 0, 0.0))
+        if block.pool_linear.bias is not None:
+            slots.append((lambda b: b.pool_linear.bias, 0, 0.0))
+    if block.pool_gamma is not None:
+        slots.append((lambda b: b.pool_gamma.weight, 0, 0.0))
+
+    kept = jax.tree.map(lambda x: jnp.ones(jnp.shape(x), bool), block)
+    for get, axis, value in slots:
+        old = get(block)
+        mask = _hidden_mask(dead, axis, old.ndim)
+        block = eqx.tree_at(get, block, jnp.where(mask, value, old))
+        kept = eqx.tree_at(get, kept, get(kept) & ~mask)
+
+    if isinstance(norm, eqx.nn.BatchNorm) and nn_state is not None:
+        assert norm.batch_counter is not None and norm.batch_state_index is not None
+        steps = nn_state.get(norm.batch_counter)
+        mean, var = nn_state.get(norm.batch_state_index)
+        # the running averages are stored scaled by 1 - momentum^steps (see `inference_affine`):
+        # these read back as mean 0 and variance 1
+        debias = jnp.where(steps == 0, 1, 1 - norm.momentum**steps).astype(var.dtype)
+        nn_state = nn_state.set(
+            norm.batch_state_index,
+            (jnp.where(dead, 0, mean), jnp.where(dead, debias, var)),
+        )
+    return block, kept, nn_state
+
+
+def revive_dead_expand_channels(
+    key: jax.Array,
+    params: Any,
+    nn_state: eqx.nn.State | None,
+    opt_state: Any,
+    threshold: float = 1e-3,
+) -> tuple[Any, eqx.nn.State | None, Any, jax.Array]:
+    """Revives the dead hidden channels (see `dead_hidden_channels`) of every `PreActConvNeXt`
+    block in `params` without changing what the network computes (Continual Backprop's
+    reinitialization of dead units, with the outgoing weights at zero).
+
+    Each dead channel's `expand` row is drawn afresh, as equinox initializes it; its `project`
+    column is set to 0, so the channel adds exactly nothing yet, but its activation, no longer 0
+    everywhere, gives that column a gradient from the next step. `expand_norm`, if any, is reset
+    for it to its initial scale 1 and offset 0, a BatchNorm's running statistics to mean 0 and
+    variance 1 (as `inference_affine` reads them back), and the pooling bias's and FiLM scale's
+    weights for it to 0. The ReLU stays exact: a native kernel may rely on its zeros. Exactly
+    unchanged with a normalization of each hidden channel on its own (BatchNorm, or none); a
+    GroupNorm across them (e.g. norm="layer") takes the fresh channel into its statistics.
+
+    In `opt_state`, every subtree shaped as `params` (e.g. Adam's moments, SGD's momentum) has its
+    revived elements set to 0, the rest unchanged.
+
+    Pure, and compatible with `jax.jit`.
+
+    Args:
+        key: rng for the fresh `expand` rows
+        params: the network's parameters, e.g. `eqx.filter(nn, eqx.is_inexact_array)`
+        nn_state: the network's state (e.g. BatchNorm's running statistics), or None
+        opt_state: the optimizer's state for `params`
+        threshold: see `dead_hidden_channels`
+
+    Returns:
+        tuple: params, nn_state and opt_state revived, and the number of channels revived (an
+        int32 scalar)
+    """
+    if nn_state is not None:
+        # a copy: `State.set` invalidates the state it's called on
+        nn_state = jax.tree.map(lambda x: x, nn_state)
+    leaves, treedef = jax.tree.flatten(params, is_leaf=_is_convnext)
+    new_leaves, kept_leaves = [], []
+    revived = jnp.zeros((), jnp.int32)
+    index = 0
+    for leaf in leaves:
+        if _is_convnext(leaf):
+            dead = dead_hidden_channels(leaf, threshold)
+            leaf, kept, nn_state = _revive_block(
+                jax.random.fold_in(key, index), leaf, dead, nn_state
+            )
+            revived = revived + dead.sum(dtype=jnp.int32)
+            index += 1
+        else:
+            kept = jax.tree.map(lambda x: jnp.ones(jnp.shape(x), bool), leaf)
+        new_leaves.append(leaf)
+        kept_leaves.append(kept)
+    kept_tree = jax.tree.unflatten(treedef, kept_leaves)
+    params_def = jax.tree.structure(params)
+
+    def like_params(x: Any) -> bool:
+        return jax.tree.structure(x) == params_def
+
+    def reset(x: Any) -> Any:
+        if not like_params(x):
+            return x
+        return jax.tree.map(
+            lambda m, k: jnp.where(k, m, jnp.zeros_like(m)), x, kept_tree
+        )
+
+    opt_state = jax.tree.map(reset, opt_state, is_leaf=like_params)
+    return jax.tree.unflatten(treedef, new_leaves), nn_state, opt_state, revived

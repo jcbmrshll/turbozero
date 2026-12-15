@@ -475,6 +475,17 @@ def make_parser() -> argparse.ArgumentParser:
         "does, instead of adding it to the gradient (L2)",
     )
     parser.add_argument(
+        "--revive-dead-every",
+        type=int,
+        default=0,
+        metavar="N",
+        help="with ConvNeXt blocks, every N epochs (not epoch 0) revive the hidden channels "
+        "that died after training (their ReLU stopped firing and weight decay zeroed their "
+        "weights): a fresh expand row and a zero project column, so the network's outputs "
+        "don't change, and their optimizer moments reset. The ReLU stays exact, for the native "
+        "net's sparse project. Default 0, never; every epoch logs dead_expand_channels anyway",
+    )
+    parser.add_argument(
         "--value-weight",
         type=float,
         default=0.5,
@@ -957,6 +968,7 @@ def make_trainer(
             (v for v in validators if isinstance(v, ScoredPositionsValidator)), None
         ),
         average_probe_every=args.noise_probe_every,
+        revive_dead_every=args.revive_dead_every,
         holdout_envs=args.holdout_envs,
         holdout_positions=args.holdout_positions if args.holdout_envs else 0,
         validators=validators,
