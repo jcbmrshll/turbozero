@@ -1508,3 +1508,103 @@ class AZResnet(eqx.Module):
         if train_outputs:
             return (policy, value, outputs), state
         return (policy, value), state
+
+    def weight_roles(self) -> Any:
+        """Each parameter's role, as weight decay sees it (see `weight_roles`)."""
+        return weight_roles(self)
+
+
+# a parameter's role as weight decay sees it (see `weight_roles`)
+NORMALIZED = "normalized"
+UNNORMALIZED = "unnormalized"
+NORM_SCALE = "norm_scale"
+OTHER = "other"
+
+
+def normalizes(norm: Norm | None) -> bool:
+    """Whether `norm` makes the convolution before it scale-invariant, its output the same however
+    its weights are scaled: BatchNorm and `GroupNorm`, and `FixedScale` with `standardize`."""
+    return isinstance(norm, eqx.nn.BatchNorm | GroupNorm) or (
+        isinstance(norm, FixedScale) and norm.standardize
+    )
+
+
+def _normalized_weights(net: AZResnet) -> list[Any]:
+    """The leaves of `net`, or of a tree of its structure, at the weights a normalization follows
+    directly (see `weight_roles`)."""
+    found = []
+
+    def add(weight: Any, norm: Norm | None) -> None:
+        if normalizes(norm):
+            found.append(weight)
+
+    def basic(block: ResidualBlock | PreActBlock) -> None:
+        if isinstance(block, ResidualBlock):
+            add(block.conv1.weight, block.norm1)
+            add(block.conv2.weight, block.norm2)
+        else:
+            # conv2's output joins the residual stream unnormalized
+            add(block.conv1.weight, block.norm2)
+
+    add(net.stem_conv.weight, net.stem_norm)
+    for block in net.blocks:
+        if isinstance(block, ResidualBlock | PreActBlock):
+            basic(block)
+        elif isinstance(block, BottleneckBlock | PreActBottleneck):
+            if isinstance(block, BottleneckBlock):
+                add(block.down_conv.weight, block.down_norm)
+                add(block.up_conv.weight, block.up_norm)
+            for inner in block.inner:
+                basic(inner)
+        else:
+            if isinstance(block.dw, Depthwise):
+                add(block.dw.weight, block.norm)
+            elif normalizes(block.norm):
+                # a mixer's weights all count as its output does, normalized by the block's
+                # norm: `GatedScan`'s filter, and its gate convolution, whose own normalization
+                # the same `make_norm` makes
+                found.extend(jax.tree.leaves(block.dw))
+            add(block.expand.weight, block.expand_norm)
+            add(block.project.weight, block.project_norm)
+    heads = net.heads
+    add(heads.policy_conv.weight, heads.policy_norm)
+    add(heads.value_conv.weight, heads.value_norm)
+    if isinstance(heads, PooledHeads):
+        add(heads.policy_pool_conv.weight, heads.policy_pool_norm)
+    return found
+
+
+def weight_roles(net: AZResnet) -> Any:
+    """Each of `net`'s parameters (its inexact arrays, `eqx.filter(net, eqx.is_inexact_array)`'s
+    structure; `net` may be that already) by its role, for weight decay by role (see
+    `core.training.train.adamw_by_role`):
+    - `NORMALIZED`: weights of 2 or more dimensions a normalization follows directly (see
+      `normalizes`), the convolutions before the trunk's and the heads' norms. Their output doesn't
+      depend on their scale, so AdamW with decay `wd` holds their norm near sqrt(lr / wd)
+    - `UNNORMALIZED`: the other weights of 2 or more dimensions: the heads' linear maps and output
+      convolution, the global pooling's maps, and any convolution no normalization follows (a
+      "pre" layout's unnormalized stem and residual branches' last convolutions). A gradient
+      keeps pushing them outward (e.g. logits growing), so their norm settles near 1 / wd
+    - `NORM_SCALE`: the normalizations' learned per-channel scales
+    - `OTHER`: biases and offsets, and the remaining one-dimensional arrays"""
+    params = eqx.filter(net, eqx.is_inexact_array)
+    roles = jax.tree.map(lambda x: UNNORMALIZED if x.ndim >= 2 else OTHER, params)
+
+    def is_norm(x: Any) -> bool:
+        return isinstance(x, eqx.nn.BatchNorm | GroupNorm | FixedScale)
+
+    def scales(tree: Any) -> list[Any]:
+        norms = jax.tree.leaves(tree, is_leaf=is_norm)
+        return [n.weight for n in norms if is_norm(n) and n.weight is not None]
+
+    def relabel(where: Callable[[Any], list[Any]], old: str, new: str) -> None:
+        nonlocal roles
+        # a mixer's leaves come whole: only those of the role `old` change
+        if where(roles):
+            roles = eqx.tree_at(
+                where, roles, replace_fn=lambda r: new if r == old else r
+            )
+
+    relabel(scales, OTHER, NORM_SCALE)
+    relabel(_normalized_weights, UNNORMALIZED, NORMALIZED)
+    return roles

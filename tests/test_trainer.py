@@ -16,7 +16,7 @@ import warnings
 import zipfile
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import equinox as eqx
 import jax
@@ -1388,6 +1388,97 @@ def test_a_run_from_a_saved_state_takes_its_own_hyperparameters(
         "learning_rate 0.1 -> 0.05, momentum 0.9 -> 0.5, weight_decay 0.5 -> 0.1"
         in capsys.readouterr().out
     )
+
+
+class RoledNormMLP(NormMLP):
+    """`NormMLP` giving its weights' roles (see `train.weight_roles`): its hidden layer's
+    weights normalized, its heads' not."""
+
+    def weight_roles(self):
+        roles = jax.tree.map(lambda _: "other", eqx.filter(self, eqx.is_inexact_array))
+        return eqx.tree_at(
+            lambda n: (n.hidden.weight, n.norm.weight, n.policy.weight, n.value.weight),
+            roles,
+            ("normalized", "norm_scale", "unnormalized", "unnormalized"),
+        )
+
+
+def adamw(learning_rate, weight_decay):
+    return optax.inject_hyperparams(optax.adamw, static_args=("mask",))(
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        mask=train_module.weight_decay_mask,
+    )
+
+
+def adamw_by_role(learning_rate, weight_decay, head_weight_decay, norm_weight_decay):
+    return optax.inject_hyperparams(
+        train_module.adamw_by_role,
+        static_args=("head_weight_decay", "norm_weight_decay"),
+    )(
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        head_weight_decay=head_weight_decay,
+        norm_weight_decay=norm_weight_decay,
+    )
+
+
+def roled_trainer(env, ckpt_dir, optimizer):
+    return make_trainer(
+        env,
+        ckpt_dir,
+        network=eqx.nn.make_with_state(cast(Any, RoledNormMLP))(
+            2, env.num_actions, key=jax.random.PRNGKey(0)
+        ),
+        optimizer=optimizer,
+    )
+
+
+@pytest.mark.parametrize("start", ["branch", "fork"])
+def test_a_run_from_an_adamw_state_decays_by_role(env, tmp_path, start):
+    # a saved AdamW run (weight decay 0.5, as with one optimizer it was) goes on with weight
+    # decay by role: its Adam moments carried on, each role decayed at its new rate
+    saved: Any
+    saved, path = save_a_state(roled_trainer(env, tmp_path / "saved", adamw(1e-3, 0.5)))
+    trainer = roled_trainer(env, tmp_path / "new", adamw_by_role(0.1, 0.05, 0.5, 0.05))
+
+    loaded = (
+        trainer.branch(path)
+        if start == "branch"
+        else trainer.fork(path, jax.random.PRNGKey(1))
+    ).train_state
+    # as `train_loop` starts it: at this run's hyperparameters
+    loaded = trainer.with_fixed_hyperparams(loaded)
+
+    assert leaves_equal(loaded.params, saved.train_state.params)
+    hyperparams = injected_hyperparams(loaded.opt_state)
+    assert float(hyperparams["learning_rate"]) == pytest.approx(0.1)
+    assert float(hyperparams["weight_decay"]) == pytest.approx(0.05)
+    adam = cast(Any, loaded.opt_state).inner_state[0]
+    saved_adam = saved.train_state.opt_state.inner_state[0]
+    assert leaves_equal((adam.mu, adam.nu), (saved_adam.mu, saved_adam.nu))
+    # against plain AdamW at the new rates from the same state, each role's step differs by
+    # its own decay's difference from weight_decay's
+    zeros = jax.tree.map(jnp.zeros_like, loaded.params)
+    ours, _ = trainer.optimizer.update(zeros, loaded.opt_state, loaded.params)
+    plain_adamw = adamw(0.1, 0.05)
+    their_state = jax.tree.unflatten(
+        jax.tree.structure(plain_adamw.init(loaded.params)),
+        jax.tree.leaves(loaded.opt_state),
+    )
+    theirs, _ = plain_adamw.update(zeros, their_state, loaded.params)
+    rates = {"normalized": 0.05, "unnormalized": 0.5, "norm_scale": 0.05, "other": 0.0}
+    plain = {"normalized": 0.05, "unnormalized": 0.05, "norm_scale": 0.0, "other": 0.0}
+    for ours_x, theirs_x, w, role in zip(
+        jax.tree.leaves(ours),
+        jax.tree.leaves(theirs),
+        jax.tree.leaves(loaded.params),
+        jax.tree.leaves(loaded.params.weight_roles()),
+        strict=True,
+    ):
+        np.testing.assert_allclose(
+            ours_x - theirs_x, -0.1 * (rates[role] - plain[role]) * w, atol=1e-7
+        )
 
 
 # resizing the replay buffer

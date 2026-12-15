@@ -452,6 +452,23 @@ def make_parser() -> argparse.ArgumentParser:
         "this rises by as much",
     )
     parser.add_argument(
+        "--head-weight-decay",
+        type=float,
+        default=None,
+        help="AdamW's weight decay of the weights no normalization follows (the output heads' "
+        "linear maps and convolution, global pooling's maps), by default --weight-decay. Their "
+        "norm settles near 1 / decay, not sqrt(lr / decay) as the normalized convolutions' "
+        "does, so a --weight-decay scaled down with --lr grows them: a fixed one here holds "
+        "them across learning rate drops",
+    )
+    parser.add_argument(
+        "--norm-weight-decay",
+        type=float,
+        default=0.0,
+        help="AdamW's weight decay of the normalization layers' per-channel scales, toward 0 "
+        "(by default none)",
+    )
+    parser.add_argument(
         "--decoupled-decay",
         action="store_true",
         help="with --optimizer sgd, apply weight decay to the step after momentum, as AdamW "
@@ -793,6 +810,10 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
         parser.error("--resume needs the run's --ckpt-dir")
     if args.optimizer != "sgd" and args.decoupled_decay:
         parser.error("--decoupled-decay goes with --optimizer sgd")
+    if args.optimizer == "sgd" and (
+        args.head_weight_decay is not None or args.norm_weight_decay
+    ):
+        parser.error("--head-weight-decay and --norm-weight-decay are AdamW's")
     if args.weight_decay is None:
         args.weight_decay = (
             SGD_WEIGHT_DECAY if args.optimizer == "sgd" else WEIGHT_DECAY
@@ -915,6 +936,8 @@ def make_trainer(
             sgd=args.optimizer == "sgd",
             momentum=args.momentum,
             decoupled=args.decoupled_decay,
+            head_weight_decay=args.head_weight_decay,
+            norm_weight_decay=args.norm_weight_decay,
         ),
         evaluator=evaluator,
         # stores `capacity` positions for each of the `batch_size` environments

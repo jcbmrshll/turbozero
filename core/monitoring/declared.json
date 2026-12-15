@@ -15,6 +15,8 @@
   "train_*": {"description": "distill.py: the training step's metric, from the last step before this measurement."},
   "minutes": {"description": "distill.py: training time so far, not counting loading.", "unit": "min"},
   "weight_norm": {"description": "||w||: the norm of the weights weight decay applies to (not biases or BatchNorm scales and offsets)."},
+  "head_weight_norm": {"description": "||w|| of the weights no normalization follows: the output heads' linear maps and convolution, and global pooling's maps. Their norm settles near 1 / weight decay, not sqrt(lr / weight decay), so it grows when weight decay drops with the learning rate (--head-weight-decay holds it)."},
+  "norm_scale_max": {"description": "The largest |scale| of the network's normalization layers, which weight decay leaves alone by default (--norm-weight-decay). A large one amplifies its channel, and the error of a narrow inference dtype or an INT8 export."},
   "grad_norm": {"description": "The global norm of the loss's gradient, over all trained parameters, averaged over the epoch's training steps."},
   "grad_norm_max": {"description": "The largest global gradient norm of the epoch's training steps. A step far above the median (grad_norm_spike) is the usual warning before training blows up; an epoch's mean hides it."},
   "grad_norm_median": {"description": "The median global gradient norm of the epoch's training steps."},

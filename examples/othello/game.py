@@ -19,7 +19,7 @@ from core.evaluators.mcts.mcts import MCTS
 from core.memory.replay_memory import BaseExperience
 from core.networks.spec import make_network as build_network
 from core.networks.spec import network_config
-from core.training.train import sgdw, weight_decay_mask
+from core.training.train import adamw_by_role, sgdw, weight_decay_mask
 from core.types import StepMetadata
 
 # vectorized environments pair well with batched AlphaZero; pgx has many more:
@@ -326,16 +326,25 @@ def make_optimizer(
     sgd: bool = False,
     momentum: float = 0.9,
     decoupled: bool = False,
+    head_weight_decay: float | None = None,
+    norm_weight_decay: float = 0.0,
 ) -> optax.GradientTransformation:
     """AdamW at learning rate `lr`, or with `sgd` SGD with `momentum` (see
     `core.training.train.sgdw`: its weight decay L2 or, with `decoupled`, AdamW's kind), with
     `weight_decay` on the network's weights, not its biases or BatchNorm scales and offsets (see
     `weight_decay_mask`). `lr` may be a schedule (distill.py's cosine); training's is constant.
 
+    AdamW's decay may differ by the weights' role (see `core.training.train.adamw_by_role`):
+    `head_weight_decay` on the weights no normalization follows (the heads, global pooling),
+    by default `weight_decay`, and `norm_weight_decay` on the normalizations' scales. Its state
+    is plain AdamW's whatever they are, so a saved state of either loads into the other.
+
     Its hyperparameters are injected, so the trainer records them, and a run branched or forked
     from a saved state trains at this optimizer's learning rate and weight decay rather than the
     state's (see `core.training.train.with_hyperparams`)."""
     if sgd:
+        if head_weight_decay is not None or norm_weight_decay:
+            raise ValueError("weight decay by role is AdamW's")
         return optax.inject_hyperparams(sgdw, static_args=("mask", "decoupled"))(
             learning_rate=lr,
             momentum=momentum,
@@ -343,10 +352,13 @@ def make_optimizer(
             decoupled=decoupled,
             mask=weight_decay_mask,
         )
-    return optax.inject_hyperparams(optax.adamw, static_args=("mask",))(
+    return optax.inject_hyperparams(
+        adamw_by_role, static_args=("head_weight_decay", "norm_weight_decay")
+    )(
         learning_rate=lr,
         weight_decay=weight_decay,
-        mask=weight_decay_mask,
+        head_weight_decay=head_weight_decay,
+        norm_weight_decay=norm_weight_decay,
     )
 
 
