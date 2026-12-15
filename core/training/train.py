@@ -30,6 +30,11 @@ from core.memory.replay_memory import (
     transform_randomly,
 )
 from core.monitoring.run_monitor import RunMonitor
+from core.networks.azresnet import (
+    convnext_blocks,
+    dead_expand_count,
+    revive_dead_expand_channels,
+)
 from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.pytree import map_where, where_tree
 from core.training import selfplay_data
@@ -319,6 +324,9 @@ class SavedState:
 # `Trainer.average_norm_state`), so that the run's rng is the same with it as without
 AVERAGE_NORM_SALT = 0x61766E73
 LONG_AVERAGE_NORM_SALT = 0x6C6F6E67
+# folded into the run's key for the fresh weights of revived hidden channels (see
+# `Trainer.revive_dead_every`), so that the run's rng is the same with revival as without
+REVIVE_SALT = 0x72657669
 
 
 def _batch_norms(nn: Any) -> list[eqx.nn.BatchNorm]:
@@ -604,6 +612,7 @@ class Trainer:
         long_average_epochs: float | None = None,
         average_probe_validator: Validator | None = None,
         average_probe_every: int = 0,
+        revive_dead_every: int = 0,
         holdout_envs: int = 0,
         holdout_positions: int = 0,
         validators: Sequence[Validator] = (),
@@ -678,6 +687,13 @@ class Trainer:
                 normalization after every convolution of an Othello ConvNeXt net, its 4-epoch
                 average lost 0.3-0.5 engine regret on the network's statistics, and with its
                 own its engine value error varied about 8x less from epoch to epoch. 0 for none
+            revive_dead_every: for a network of ConvNeXt blocks
+                (`core.networks.azresnet.PreActConvNeXt`), revive their dead hidden channels after
+                the training of every this many epochs (not epoch 0's), before the average takes
+                the weights in: each gets a fresh `expand` row and a zero `project` column, so
+                the network computes what it did, and its optimizer moments start again from 0
+                (see `revive_dead_expand_channels`). Logged as `revived_expand_channels`. 0 for
+                never. Every trained epoch of such a network logs `dead_expand_channels`
             holdout_envs: hold out the games of this many self-play environments (the last
                 ones): stored like the others but never trained on, so that each epoch the
                 network is scored on up to `holdout_positions` of their positions and of the
@@ -853,6 +869,15 @@ class Trainer:
             )
         self.average_probe_validator = average_probe_validator
         self.average_probe_every = average_probe_every
+        # dead hidden channels
+        if revive_dead_every < 0:
+            raise ValueError(
+                f"revive_dead_every can't be negative, got {revive_dead_every}"
+            )
+        self.revive_dead_every = revive_dead_every
+        self.has_convnext = bool(convnext_blocks(nn))
+        self.dead_expand_count = eqx.filter_jit(dead_expand_count)
+        self.revive_dead = eqx.filter_jit(revive_dead_expand_channels)
         # memorization
         if not 0 <= holdout_envs < batch_size:
             raise ValueError(
@@ -950,6 +975,7 @@ class Trainer:
             "average_norm_batches": self.average_norm_batches,
             "long_average_epochs": self.long_average_epochs,
             "average_probe_every": self.average_probe_every,
+            "revive_dead_every": self.revive_dead_every,
             "holdout_envs": self.holdout_envs,
             "holdout_positions": self.holdout_positions,
             "evaluator": self.evaluator.__class__.__name__,
@@ -2664,6 +2690,28 @@ class Trainer:
             metrics["long_average_epochs"] = self.long_average_epochs
         return metrics
 
+    def revive_due(self, epoch: int) -> bool:
+        """Whether epoch `epoch`'s training is followed by a revival of the dead hidden channels
+        (see `revive_dead_every`)."""
+        return (
+            bool(self.revive_dead_every)
+            and epoch > 0
+            and epoch % self.revive_dead_every == 0
+        )
+
+    def revive(
+        self, key: jax.Array, train_state: TrainState
+    ) -> tuple[TrainState, jax.Array]:
+        """`train_state` with its ConvNeXt blocks' dead hidden channels revived (see
+        `revive_dead_expand_channels`), and how many were."""
+        params, nn_state, opt_state, revived = self.revive_dead(
+            key, train_state.params, train_state.nn_state, train_state.opt_state
+        )
+        return (
+            replace(train_state, params=params, nn_state=nn_state, opt_state=opt_state),
+            revived,
+        )
+
     def _train_loop(self, state: TrainLoopOutput, num_epochs: int) -> TrainLoopOutput:
         collection_state = state.collection_state
         train_state = self.with_fixed_hyperparams(state.train_state)
@@ -2751,6 +2799,17 @@ class Trainer:
                         train_state,
                         self.train_steps_per_epoch,
                     )
+                    if self.has_convnext:
+                        # counted before any revival: how many died since the last
+                        train_metrics["dead_expand_channels"] = self.dead_expand_count(
+                            train_state.params
+                        )
+                    if self.revive_due(cur_epoch):
+                        train_state, train_metrics["revived_expand_channels"] = (
+                            self.revive(
+                                jax.random.fold_in(key, REVIVE_SALT), train_state
+                            )
+                        )
                     self.log_metrics(train_metrics, cur_epoch)
                     trained = True
                 elif self.train_steps_per_epoch:

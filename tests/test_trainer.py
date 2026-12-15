@@ -36,7 +36,13 @@ from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import BaseExperience, EpisodeReplayBuffer
 from core.monitoring import DECLARED, RunDirMonitor
-from core.networks.azresnet import batch_norm
+from core.networks.azresnet import (
+    PreActConvNeXt,
+    batch_norm,
+    dead_expand_count,
+    norm_maker,
+    square_taps,
+)
 from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.training.endgame_solve import EndgameSolve, Solved
 from core.training.loss_fns import az_default_loss_fn
@@ -3573,3 +3579,112 @@ def test_the_held_out_games_measure_the_outcome_heads_calibration(env, tmp_path)
     q = jax.nn.softmax(outputs["score"][0])
     np.testing.assert_allclose(metrics["heldout_score_ge1_bias"], q[2] - 1.0, rtol=1e-5)
     np.testing.assert_allclose(metrics["heldout_score_cdf_positions"], 8)
+
+
+# dead hidden channels
+
+
+class ConvNeXtMLP(eqx.Module):
+    """A small network of one ConvNeXt block (BatchNorm after expand and project), its input's
+    features the channels of a 1x1 board."""
+
+    block: PreActConvNeXt
+    policy: eqx.nn.Linear
+    value: eqx.nn.Linear
+
+    def __init__(self, in_size: int, num_actions: int, *, key: jax.Array):
+        keys = jax.random.split(key, 3)
+        self.block = PreActConvNeXt(
+            in_size,
+            8,
+            square_taps(1),
+            key=keys[0],
+            make_norm=norm_maker(),
+            stats=(1.0, 1.0),
+            expand_norm=True,
+            project_norm=True,
+        )
+        self.policy = eqx.nn.Linear(in_size, num_actions, key=keys[1])
+        self.value = eqx.nn.Linear(in_size, 1, key=keys[2])
+
+    def __call__(self, x: jax.Array, state: eqx.nn.State):
+        h = x.reshape(-1, 1, 1).astype(jnp.float32)
+        h, state = self.block(h, state, jnp.float32)
+        h = h.reshape(-1)
+        return (self.policy(h), jnp.tanh(self.value(h))), state
+
+
+def convnext_trainer(env, ckpt_dir, **kwargs):
+    return make_trainer(
+        env,
+        ckpt_dir,
+        network=eqx.nn.make_with_state(ConvNeXtMLP)(
+            2, env.num_actions, key=jax.random.PRNGKey(0)
+        ),
+        **kwargs,
+    )
+
+
+def test_dead_hidden_channels_are_counted_each_epoch_and_revived_every_so_many(
+    env, tmp_path, fake_loop
+):
+    monitor = FakeMonitor()
+    trainer = convnext_trainer(env, tmp_path, revive_dead_every=2, monitor=monitor)
+    calls = fake_loop(trainer)
+    fake_train_epoch = trainer.train_epoch
+
+    def train_and_kill(key, buffer_state, train_state, num_steps):
+        # each epoch's training leaves hidden channel 3 dead, and every moment of the
+        # optimizer's at 1
+        train_state, metrics = fake_train_epoch(
+            key, buffer_state, train_state, num_steps
+        )
+        train_state = replace(
+            train_state, opt_state=jax.tree.map(jnp.ones_like, train_state.opt_state)
+        )
+        block = train_state.params.block
+        killed = eqx.tree_at(
+            lambda b: (b.expand.weight, b.project.weight),
+            block,
+            (
+                block.expand.weight.at[3].set(0.0),
+                block.project.weight.at[:, 3].set(0.0),
+            ),
+        )
+        params = eqx.tree_at(lambda p: p.block, train_state.params, killed)
+        return replace(train_state, params=params), metrics
+
+    trainer.train_epoch = train_and_kill  # type: ignore[method-assign]
+
+    trainer.train_loop(seed=0, num_epochs=5)
+
+    assert logged(monitor, "dead_expand_channels") == {e: 1.0 for e in range(5)}
+    # not after epoch 0's training
+    assert logged(monitor, "revived_expand_channels") == {2: 1.0, 4: 1.0}
+    trains = of_kind(calls, "train")
+    for epoch in range(1, 5):
+        block = trains[epoch].train_state.params.block
+        expand_row = np.asarray(block.expand.weight[3])
+        project_col = np.asarray(block.project.weight[:, 3])
+        if epoch == 3:
+            # revived after epoch 2: a fresh row in, nothing out, and its moments from 0
+            assert np.abs(expand_row).max() > 0 and not project_col.any()
+            mu = optax.tree_utils.tree_get(trains[epoch].train_state.opt_state, "mu")
+            assert not np.asarray(mu.block.expand.weight[3]).any()
+            assert np.asarray(mu.block.expand.weight[2]).any()
+        else:
+            assert not expand_row.any() and not project_col.any()
+
+
+def test_revival_with_nothing_dead_changes_neither_training_nor_rng(env, tmp_path):
+    monitor = FakeMonitor()
+    base = convnext_trainer(env, tmp_path / "base").train_loop(seed=3, num_epochs=3)
+    revived = convnext_trainer(
+        env, tmp_path / "revived", revive_dead_every=1, monitor=monitor
+    ).train_loop(seed=3, num_epochs=3)
+
+    assert int(dead_expand_count(revived.train_state.params)) == 0
+    assert logged(monitor, "revived_expand_channels") == {1: 0.0, 2: 0.0}
+    assert leaves_equal(base.train_state, revived.train_state)
+    assert leaves_equal(base.average, revived.average)
+    np.testing.assert_array_equal(base.key, revived.key)
