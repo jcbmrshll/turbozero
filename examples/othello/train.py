@@ -77,10 +77,11 @@ from core.evaluators.alphazero import AlphaZero
 from core.evaluators.evaluation_fns import make_nn_eval_fn
 from core.evaluators.mcts.action_selection import FPU, LOSS_FPU, PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
+from core.evaluators.mcts.policy_targets import PrunedVisitCounts, VisitCounts
 from core.memory.replay_memory import EpisodeReplayBuffer
 from core.monitoring import DEFAULT_URL, Monitor, RunDirMonitor, RunMonitor
 from core.training.endgame_solve import PAST_LABELS, EndgameSolve
-from core.training.exploration import Exploration
+from core.training.exploration import Exploration, MoveTemperature
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import Trainer, Validator
 from core.training.validation import (
@@ -161,6 +162,21 @@ def playout_cap(text: str) -> PlayoutCap:
             f"{text!r}: the probability is in (0, 1], the fast sims positive"
         )
     return cap
+
+
+def move_temperature(text: str) -> MoveTemperature:
+    """Parses --move-temperature, EARLY:LATE:HALFLIFE[:START], e.g. 1.0:0.15:8:8."""
+    try:
+        parts = text.split(":")
+        if len(parts) not in (3, 4):
+            raise ValueError
+        start = int(parts[3]) if len(parts) == 4 else 0
+        return MoveTemperature(float(parts[0]), float(parts[1]), float(parts[2]), start)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: expected EARLY:LATE:HALFLIFE[:START], 0 < LATE <= EARLY, a positive "
+            "HALFLIFE, e.g. 1.0:0.15:8:8"
+        ) from None
 
 
 def load_engine_set(
@@ -283,6 +299,37 @@ def make_parser() -> argparse.ArgumentParser:
         "moves of a game, then plays the most-visited move, as AlphaZero (30) and "
         "OLIVAW (20) did. N counts from the standard start, so it includes an XOT "
         "opening's 8 moves. 0 samples none; one past a game's length, every move",
+    )
+    parser.add_argument(
+        "--move-temperature",
+        type=move_temperature,
+        default=None,
+        metavar="EARLY:LATE:HALFLIFE[:START]",
+        help="instead of --sampling-moves, KataGo's decaying move temperature: sample every "
+        "self-play move from the policy target raised to 1/T, with T decaying from EARLY "
+        "towards LATE, halving its distance every HALFLIFE moves from move START (default 0; "
+        "moves count from the standard start, as --sampling-moves'). E.g. 1.0:0.15:8:8 or "
+        "0.75:0.15:8:8",
+    )
+    parser.add_argument(
+        "--forced-playouts",
+        type=float,
+        default=0.0,
+        metavar="K",
+        help="KataGo forced-playouts coefficient k at the root of full searches (default 0, "
+        "off; KataGo uses 2.0): every already-visited root child gets at least "
+        "floor(sqrt(k * P_noised(c) * sum N)) visits. Pair with --policy-target pruned-visits "
+        "so failed forced tests are stripped from the stored policy target. Inactive on fast "
+        "PCR searches",
+    )
+    parser.add_argument(
+        "--policy-target",
+        choices=["visits", "pruned-visits"],
+        default="visits",
+        help="what the policy head trains towards: raw root visit counts (visits, default) or "
+        "KataGo's pruned visit counts (pruned-visits: subtracts up to n_forced visits from "
+        "non-best moves while PUCT(c) < PUCT(c*) when --forced-playouts > 0, or uncapped "
+        "against the clean prior when --forced-playouts == 0)",
     )
     parser.add_argument(
         "--dirichlet-alpha",
@@ -740,10 +787,21 @@ def use_compile_cache(path: str | None) -> None:
 def evaluator_settings(args: argparse.Namespace, network) -> dict:
     """Self-play's search settings with `network`, but its budget, tree size and playout cap,
     as `AlphaZero(MCTS)` takes them."""
+    selector = PUCTSelector(
+        fpu=args.fpu,
+        root_fpu=args.root_fpu,
+        forced_playouts_k=args.forced_playouts,
+    )
+    policy_target = (
+        PrunedVisitCounts(selector)
+        if args.policy_target == "pruned-visits"
+        else VisitCounts()
+    )
     return {
         "eval_fn": make_nn_eval_fn(network, state_to_nn_input),
         "branching_factor": env.num_actions,
-        "action_selector": PUCTSelector(fpu=args.fpu, root_fpu=args.root_fpu),
+        "action_selector": selector,
+        "policy_target": policy_target,
         "temperature": 1.0,
         "dirichlet_alpha": args.dirichlet_alpha,
         "dirichlet_epsilon": args.dirichlet_epsilon,
@@ -874,6 +932,12 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
         parser.error("--dirichlet-alpha must be positive")
     if not 0 <= args.dirichlet_epsilon <= 1:
         parser.error("--dirichlet-epsilon must be between 0 and 1")
+    if args.forced_playouts < 0:
+        parser.error("--forced-playouts must be non-negative")
+    if args.move_temperature is not None and args.sampling_moves != parser.get_default(
+        "sampling_moves"
+    ):
+        parser.error("--move-temperature replaces --sampling-moves: pass one")
     if args.save_weights_every < 1:
         parser.error("--save-weights-every must be positive")
     if args.headroom_every < 0 or args.headroom_positions < 1:
@@ -974,7 +1038,11 @@ def make_trainer(
         holdout_positions=args.holdout_positions if args.holdout_envs else 0,
         validators=validators,
         validate_every=max(args.validate_every, 1),
-        exploration=Exploration(num_sampling_moves=args.sampling_moves),
+        exploration=(
+            Exploration(temperature=args.move_temperature)
+            if args.move_temperature is not None
+            else Exploration(num_sampling_moves=args.sampling_moves)
+        ),
         endgame_solve=endgame_solve,
         # a score head trains on the games' final margins
         score_targets=getattr(network, "score_bins", None) is not None,
@@ -997,7 +1065,7 @@ def make_trainer(
         extra_config={
             "args": {
                 k: v.get_config()
-                if isinstance(v, PlayoutCap)
+                if isinstance(v, PlayoutCap | MoveTemperature)
                 else str(v)
                 if isinstance(v, FPU)
                 else v

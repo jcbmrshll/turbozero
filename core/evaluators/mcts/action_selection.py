@@ -195,6 +195,24 @@ class FPU:
 LOSS_FPU = FPU(-1.0)
 
 
+def forced_playouts(
+    prior: jax.Array, total_visits: ArrayLike, k: float
+) -> jax.Array:
+    """KataGo's minimum root visits for each already-visited child (Wu 2019,
+    https://arxiv.org/abs/1902.10565, section 3.2): `floor(sqrt(k * P(c) * sum N))`, where `P` is
+    the root's (noised) prior and `total_visits` is the sum of its children's visits.
+
+    Args:
+        prior: (F) the root's prior over actions
+        total_visits: () sum of the root's children's visit counts
+        k: scaling coefficient (KataGo uses 2.0)
+
+    Returns:
+        jax.Array: (F) integer-valued float32 minimum visits per action
+    """
+    return jnp.floor(jnp.sqrt(k * prior * total_visits))
+
+
 class MCTSActionSelector:
     """Base class for action selection in MCTS.
 
@@ -242,6 +260,7 @@ class PUCTSelector(MCTSActionSelector):
         q_transform=bounded_q_values,
         fpu: FPU = LOSS_FPU,
         root_fpu: FPU | None = None,
+        forced_playouts_k: float = 0.0,
     ):
         """Initializes a PUCTSelector.
 
@@ -253,17 +272,28 @@ class PUCTSelector(MCTSActionSelector):
             fpu: first-play urgency, an unvisited child's Q (default -1, a loss)
             root_fpu: (optional) the root's, if not `fpu`: e.g. KataGo's and Leela Zero's
                 self-play take no reduction at the root, whose noise already spreads the search
+            forced_playouts_k: (optional) KataGo forced-playouts coefficient at the root of full
+                searches (default 0, disabled; KataGo uses 2.0). Any already-visited root child
+                with fewer than `floor(sqrt(k * P(c) * sum N))` visits is selected ahead of
+                non-forced children, regardless of Q, so exploratory moves get enough depth to
+                prove themselves; pair with `PrunedVisitCounts` so failed tests are stripped from
+                the policy target. Inactive on fast PCR searches (`tree.fast`).
         """
+        if forced_playouts_k < 0:
+            raise ValueError(
+                f"forced_playouts_k must be non-negative, got {forced_playouts_k}"
+            )
         super().__init__(epsilon=epsilon)
         self.c_init = c_init
         self.c_base = c_base
         self.q_transform = q_transform
         self.fpu = fpu
         self.root_fpu = fpu if root_fpu is None else root_fpu
+        self.forced_playouts_k = float(forced_playouts_k)
 
     def get_config(self) -> dict:
         """Returns the configuration of the PUCT action selector. Used for logging."""
-        return {
+        config = {
             "c_init": self.c_init,
             "c_base": self.c_base,
             "q_transform": self.q_transform.__name__,
@@ -271,6 +301,9 @@ class PUCTSelector(MCTSActionSelector):
             "root_fpu": str(self.root_fpu),
             **super().get_config(),
         }
+        if self.forced_playouts_k > 0:
+            config["forced_playouts_k"] = self.forced_playouts_k
+        return config
 
     def unvisited_q(
         self, node: MCTSNode, is_root: ArrayLike, visited: jax.Array
@@ -310,9 +343,10 @@ class PUCTSelector(MCTSActionSelector):
         q_values = tree.get_child_data("q", index) * discount
         n_values = tree.get_child_data("n", index)
         visited = n_values > 0
+        is_root = index == tree.ROOT_INDEX
         # unvisited children take the first-play urgency
         q_values = jnp.where(
-            visited, q_values, self.unvisited_q(node, index == tree.ROOT_INDEX, visited)
+            visited, q_values, self.unvisited_q(node, is_root, visited)
         )
         # normalize/transform q-values
         q_values = self.q_transform(q_values, n_values, node.q, self.epsilon)
@@ -322,5 +356,10 @@ class PUCTSelector(MCTSActionSelector):
         # PUCT = Q-value + U-value, over the legal actions only: a legal action's prior is
         # positive, however low its logit (see `MCTS.prior`)
         puct_values = jnp.where(node.p > 0, q_values + u_values, -jnp.inf)
+        if self.forced_playouts_k > 0:
+            total_visits = n_values.sum(axis=-1)
+            n_forced = forced_playouts(node.p, total_visits, self.forced_playouts_k)
+            force = is_root & (~tree.fast) & visited & (n_values < n_forced)
+            puct_values = jnp.where(force, puct_values + 1e6, puct_values)
         # select action with highest PUCT value, ties broken at random
         return random_argmax(key, puct_values)

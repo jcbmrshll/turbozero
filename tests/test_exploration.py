@@ -10,7 +10,7 @@ import pytest
 
 from core.common import step_env_and_evaluator
 from core.evaluators.evaluator import EvalOutput
-from core.training.exploration import Exploration
+from core.training.exploration import Exploration, MoveTemperature
 from core.types import StepMetadata
 
 NUM_SAMPLES = 4000
@@ -146,3 +146,30 @@ def test_collect_stores_the_evaluators_policy_not_the_move_played(
     buffer = collect(num_steps=4).buffer_state.buffer
 
     np.testing.assert_array_equal(buffer.policy_weights[0, :4], [[1, 0, 0]] * 4)
+
+
+def test_move_temperature_decays_exponentially_from_start():
+    temp = MoveTemperature(early=1.0, late=0.2, halflife=8.0, start=8)
+
+    assert float(temp.at(jnp.array(0))) == pytest.approx(1.0)
+    assert float(temp.at(jnp.array(8))) == pytest.approx(1.0)
+    assert float(temp.at(jnp.array(16))) == pytest.approx(0.6)
+    assert float(temp.at(jnp.array(24))) == pytest.approx(0.4)
+
+
+def test_exploration_with_move_temperature_sharpens_and_respects_mask():
+    temp = MoveTemperature(early=1.0, late=0.1, halflife=4.0, start=8)
+    exploration = Exploration(temperature=temp)
+    # move 0 is legal with weight 0.7, move 1 legal with 0.3, move 2 illegal with 0.9
+    output = eval_output(1, [0.7, 0.3, 0.9])
+
+    early = choose(exploration, output, step_metadata([1, 1, 0], step=8))
+    late = choose(exploration, output, step_metadata([1, 1, 0], step=40))
+
+    assert (early != 2).all() and (late != 2).all()
+    assert (early == 0).mean() == pytest.approx(0.7, abs=0.03)
+    # at T ~ 0.1, 0.7^10 / (0.7^10 + 0.3^10) > 0.999
+    assert (late == 0).mean() > 0.99
+
+    with pytest.raises(ValueError):
+        Exploration(num_sampling_moves=20, temperature=temp)

@@ -436,3 +436,47 @@ def test_an_underflowed_legal_move_is_still_tried():
     tree, index = node_with_children(prior, 0.0, [6, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
 
     assert int(PUCTSelector(fpu=FPU(1.0))(KEY, tree, index, -1.0)) == 1
+
+
+# KataGo forced playouts
+
+
+def test_forced_playouts_overrides_puct_for_visited_root_children():
+    # total child visits = 100; child 1 has prior 0.16 => n_forced = floor(sqrt(2 * 0.16 * 100)) = 5.
+    # child 2 is unvisited with prior 0.05 => n_forced = 3, U = 1.25 * 0.05 * 10 = 0.625 < Q0+U0 ~ 0.99.
+    # Even though child 1 has terrible Q (-0.9 for root, stored as +0.9 for child) and child 0 has
+    # great Q (+0.8 for root, stored as -0.8 for child), forced playouts picks child 1 while n < 5.
+    prior = [0.79, 0.16, 0.05]
+    tree, index = node_with_children(prior, 0.7, [98, 2, 0], [-0.8, 0.9, 0.0], at_root=True)
+    selector = PUCTSelector(forced_playouts_k=2.0)
+
+    # Child 1 (n=2 < 5) is forced; child 2 (n=0, unvisited) is NOT forced.
+    assert int(selector(KEY, tree, index, -1.0)) == 1
+    assert int(PUCTSelector()(KEY, tree, index, -1.0)) == 0
+
+    # Once child 1 reaches n=5, normal PUCT resumes and picks child 0.
+    tree_done, _ = node_with_children(prior, 0.7, [95, 5, 0], [-0.8, 0.9, 0.0], at_root=True)
+    assert int(selector(KEY, tree_done, index, -1.0)) == 0
+
+
+def test_forced_playouts_inactive_below_root_and_on_fast_searches():
+    prior = [0.79, 0.16, 0.05]
+    selector = PUCTSelector(forced_playouts_k=2.0)
+
+    # Below the root: never forced
+    tree_below, idx_below = node_with_children(
+        prior, 0.7, [98, 2, 0], [-0.8, 0.9, 0.0], at_root=False
+    )
+    assert int(selector(KEY, tree_below, idx_below, -1.0)) == 0
+
+    # Fast PCR search at the root: never forced
+    tree_root, idx_root = node_with_children(
+        prior, 0.7, [98, 2, 0], [-0.8, 0.9, 0.0], at_root=True
+    )
+    tree_fast = replace(tree_root, fast=jnp.array(True))
+    assert int(selector(KEY, tree_fast, idx_root, -1.0)) == 0
+
+
+def test_forced_playouts_config_omitted_when_zero():
+    assert "forced_playouts_k" not in PUCTSelector().get_config()
+    assert PUCTSelector(forced_playouts_k=2.0).get_config()["forced_playouts_k"] == 2.0
