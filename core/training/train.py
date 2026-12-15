@@ -406,6 +406,88 @@ def weight_decay_mask(params: Any) -> Any:
     return jax.tree.map(lambda x: x.ndim >= 2, params)
 
 
+def weight_roles(params: Any) -> Any:
+    """Each of `params`' arrays by its role as weight decay sees it, "normalized",
+    "unnormalized", "norm_scale" or "other": the network's own if it gives them, a method
+    `weight_roles()` (see `core.networks.azresnet.weight_roles`), else every weight
+    `weight_decay_mask` takes "normalized" and the rest "other". `params` may be the network or
+    its parameters, `eqx.filter(network, eqx.is_inexact_array)`."""
+    roles = getattr(params, "weight_roles", None)
+    if callable(roles):
+        return roles()
+    return jax.tree.map(lambda x: "normalized" if x.ndim >= 2 else "other", params)
+
+
+def add_decayed_weights_by_role(
+    weight_decay: Any,
+    head_weight_decay: float | None = None,
+    norm_weight_decay: float = 0.0,
+) -> optax.GradientTransformation:
+    """Adds `rate * w` to each update, the rate by the weights' role (see `weight_roles`):
+    `weight_decay` for normalized ones, `head_weight_decay` (by default `weight_decay`) for
+    unnormalized ones, `norm_weight_decay` for normalizations' scales, none for the rest. With
+    the defaults it is `optax.add_decayed_weights(weight_decay, weight_decay_mask)` to the bit.
+    Stateless (`optax.EmptyState`)."""
+    rates = {
+        "normalized": weight_decay,
+        "unnormalized": weight_decay
+        if head_weight_decay is None
+        else head_weight_decay,
+        "norm_scale": norm_weight_decay,
+    }
+
+    def update(updates: Any, state: Any, params: Any = None) -> tuple[Any, Any]:
+        if params is None:
+            raise ValueError("weight decay needs the params")
+
+        def decay(g: Any, p: Any, role: str) -> Any:
+            rate = rates.get(role)
+            if rate is None or (isinstance(rate, int | float) and rate == 0):
+                return g
+            return g + rate * p
+
+        return jax.tree.map(decay, updates, params, weight_roles(params)), state
+
+    def init(params: Any) -> optax.EmptyState:
+        del params
+        return optax.EmptyState()
+
+    return optax.GradientTransformation(init, update)
+
+
+def adamw_by_role(
+    learning_rate: optax.ScalarOrSchedule,
+    b1: float = 0.9,
+    b2: float = 0.999,
+    eps: float = 1e-8,
+    eps_root: float = 0.0,
+    weight_decay: float = 1e-4,
+    head_weight_decay: float | None = None,
+    norm_weight_decay: float = 0.0,
+) -> optax.GradientTransformation:
+    """AdamW, its decoupled weight decay's rate by the weights' role (see
+    `add_decayed_weights_by_role` and `weight_roles`): `weight_decay` on weights a normalization
+    follows, `head_weight_decay` on those none does (the heads, global pooling), and
+    `norm_weight_decay` on normalizations' scales.
+
+    Scaling `weight_decay` with the learning rate holds normalized weights' norms, near
+    sqrt(lr / wd), but unnormalized weights' settle near 1 / wd: an Othello 9x64 whose
+    `weight_decay` dropped 20x with its learning rate grew its heads 1.5-6x over 2,900
+    epochs. A fixed `head_weight_decay` holds them across the drops.
+
+    With `head_weight_decay` None and `norm_weight_decay` 0 it is `optax.adamw(...,
+    mask=weight_decay_mask)` to the bit, and under `optax.inject_hyperparams` with
+    `head_weight_decay` and `norm_weight_decay` static its state has the same arrays, so a saved
+    state of either loads into the other:
+    `optax.inject_hyperparams(adamw_by_role, static_args=("head_weight_decay",
+    "norm_weight_decay"))(learning_rate=1e-3, weight_decay=0.5, head_weight_decay=0.05)`."""
+    return optax.chain(
+        optax.scale_by_adam(b1=b1, b2=b2, eps=eps, eps_root=eps_root),
+        add_decayed_weights_by_role(weight_decay, head_weight_decay, norm_weight_decay),
+        optax.scale_by_learning_rate(learning_rate),
+    )
+
+
 def sgdw(
     learning_rate: optax.ScalarOrSchedule,
     momentum: float = 0.9,
@@ -442,6 +524,11 @@ def update_size_metrics(params: Any, updates: Any) -> dict:
     relative step, not the learning rate, that says how fast such a layer moves; with AdamW's
     weight decay it settles at about sqrt(2 * learning rate * weight decay * (1 - b1) / (1 + b1))
     per step. Comparable across learning rates and weight decays.
+
+    For a network that gives its weights' roles (see `weight_roles`), also
+    - `head_weight_norm`: the norm of the weights no normalization follows (the heads, global
+      pooling), which grow when weight decay drops with the learning rate (see `adamw_by_role`)
+    - `norm_scale_max`: the largest |scale| of its normalizations, which nothing decays by default
     """
     mask = weight_decay_mask(params)
 
@@ -454,10 +541,22 @@ def update_size_metrics(params: Any, updates: Any) -> dict:
         return jnp.sum(jnp.stack(leaves)) if leaves else jnp.zeros(())
 
     weight_norm = jnp.sqrt(squared_norm(params))
-    return {
+    metrics = {
         "weight_norm": weight_norm,
         "update_ratio": jnp.sqrt(squared_norm(updates)) / weight_norm,
     }
+    leaves, roles = jax.tree.leaves(params), jax.tree.leaves(weight_roles(params))
+    heads = [x for x, r in zip(leaves, roles, strict=True) if r == "unnormalized"]
+    if heads:
+        metrics["head_weight_norm"] = jnp.sqrt(
+            sum(jnp.sum(jnp.square(x.astype(jnp.float32))) for x in heads)
+        )
+    scales = [x for x, r in zip(leaves, roles, strict=True) if r == "norm_scale"]
+    if scales:
+        metrics["norm_scale_max"] = jnp.max(
+            jnp.stack([jnp.max(jnp.abs(x)).astype(jnp.float32) for x in scales])
+        )
+    return metrics
 
 
 def reduce_step_metrics(metrics: dict) -> dict:

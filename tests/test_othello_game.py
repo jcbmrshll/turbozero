@@ -190,6 +190,80 @@ def test_a_saved_state_trains_at_a_new_optimizers_rate_and_decay(sgd):
     assert decay == pytest.approx(1e-4 * 2 * WEIGHT_DECAY, rel=1e-4)
 
 
+# the scan 9x64's architecture, smaller
+SCAN_NET = (
+    "resnet:2x16,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,"
+    "scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true,"
+    "value_head=wdl,score_head=margin"
+)
+
+
+def test_a_scan_nets_heads_and_pooling_are_its_unnormalized_weights():
+    net: Any = make_network(SCAN_NET)[0]
+    roles = {
+        jax.tree_util.keystr(path): role
+        for path, role in jax.tree_util.tree_leaves_with_path(net.weight_roles())
+    }
+
+    assert {p for p, r in roles.items() if r == "unnormalized"} == {
+        *(
+            f".blocks[{i}].{w}.weight"
+            for i in (0, 1)
+            for w in ("pool_linear", "pool_gamma")
+        ),
+        *(
+            f".heads.{w}.weight"
+            for w in (
+                "policy_pool_linear",
+                "policy_square_conv",
+                "pass_linear",
+                "value_hidden",
+                "value_linear",
+                "score_linear",
+            )
+        ),
+    }
+    # the gated scan's filter and gate convolution, normalized after it
+    for i in (0, 1):
+        assert roles[f".blocks[{i}].dw.weight"] == "normalized"
+        assert roles[f".blocks[{i}].dw.gate_conv.weight"] == "normalized"
+        assert roles[f".blocks[{i}].dw.gate_norm.weight"] == "norm_scale"
+
+
+def test_adamw_decays_a_scan_nets_heads_at_head_weight_decay():
+    net, _ = make_network(SCAN_NET)
+    params: Any = eqx.filter(net, eqx.is_inexact_array)
+    zeros = jax.tree.map(jnp.zeros_like, params)
+    roles = jax.tree.leaves(params.weight_roles())
+
+    def decays(optimizer):
+        updates, _ = optimizer.update(zeros, optimizer.init(params), params)
+        return {
+            role: max(
+                float(jnp.max(jnp.abs(u + 1e-3 * rate * p)))
+                for u, p, r in zip(
+                    jax.tree.leaves(updates),
+                    jax.tree.leaves(params),
+                    roles,
+                    strict=True,
+                )
+                if r == role
+            )
+            for role, rate in rates.items()
+        }
+
+    # by default AdamW's one weight decay, on every weight
+    rates = {"normalized": 0.05, "unnormalized": 0.05, "norm_scale": 0.0}
+    assert max(decays(make_optimizer(1e-3, 0.05)).values()) < 1e-9
+    rates = {"normalized": 0.05, "unnormalized": 0.5, "norm_scale": 0.01}
+    optimizer = make_optimizer(
+        1e-3, 0.05, head_weight_decay=0.5, norm_weight_decay=0.01
+    )
+    assert max(decays(optimizer).values()) < 1e-9
+    with pytest.raises(ValueError, match="AdamW"):
+        make_optimizer(1e-3, sgd=True, head_weight_decay=0.5)
+
+
 def test_a_schedule_is_followed():
     # distill.py's cosine
     schedule = optax.cosine_decay_schedule(1e-3, decay_steps=4, alpha=0.1)

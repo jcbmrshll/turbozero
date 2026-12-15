@@ -170,6 +170,8 @@ def learn_parser() -> argparse.ArgumentParser:
     net.add_argument("--optimizer", choices=["adamw", "sgd"], default="adamw")
     net.add_argument("--momentum", type=float, default=0.9)
     net.add_argument("--weight-decay", type=float, default=None)
+    net.add_argument("--head-weight-decay", type=float, default=None)
+    net.add_argument("--norm-weight-decay", type=float, default=0.0)
     net.add_argument("--value-weight", type=float, default=0.5)
     net.add_argument("--score-weight", type=float, default=0.02)
     net.add_argument("--average-epochs", type=float, default=4.0)
@@ -329,6 +331,8 @@ def learn(argv: list[str]) -> None:
             args.weight_decay,
             sgd=args.optimizer == "sgd",
             momentum=args.momentum,
+            head_weight_decay=args.head_weight_decay,
+            norm_weight_decay=args.norm_weight_decay,
         ),
         train_batch_size=args.train_batch,
         train_steps_per_epoch=args.train_steps,

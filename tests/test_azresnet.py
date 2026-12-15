@@ -37,6 +37,7 @@ from core.networks.azresnet import (
 )
 from core.networks.azresnet import batch_norms as train_batch_norms
 from core.networks.utils import BATCH_AXIS, apply_nn, apply_nn_with_outputs
+from core.training.train import weight_decay_mask
 
 INPUT_SHAPE = (3, 3, 2)
 
@@ -1629,6 +1630,164 @@ def test_a_spec_names_the_value_head_but_not_the_score_bins():
     assert (config.value_head, config.draw_value) == ("wdl", 0.25)
     with pytest.raises(ValueError, match="spec"):
         network_config("resnet:2x8,score_bins=1", 10)
+
+
+# every architecture weight roles cover: the blocks of each layout, both heads, the
+# normalizations that make a convolution scale-invariant and those that don't
+ROLE_VARIANTS = [
+    *((name, {}) for name in VARIANTS),
+    *((name, {"layout": "pre"}) for name in VARIANTS),
+    *((name, {}) for name in PRE_VARIANTS),
+    (
+        "normalized convnext",
+        {"heads": "pooled", "head_channels": 3, "value_pool_norm": True},
+    ),
+    (
+        "normalized convnext",
+        {"pool_film": True, "value_head": "wdl", "score_bins": (-1, 1)},
+    ),
+    ("global pooling", {"norm": "fixed"}),
+    ("global pooling", {"norm": "ws"}),
+    ("global pooling", {"norm": "layer", "layout": "pre", "stem_norm": True}),
+    # pooled heads: AlphaZero's normalize 1 and 2 channels, which a per-square norm erases
+    ("normalized convnext", {"norm": "channel", "heads": "pooled", "head_channels": 4}),
+]
+
+
+def roles_by_path(tree) -> dict[str, str]:
+    return {
+        jax.tree_util.keystr(path): role
+        for path, role in jax.tree_util.tree_leaves_with_path(tree)
+    }
+
+
+@pytest.mark.parametrize("name, options", ROLE_VARIANTS)
+def test_weight_roles_split_the_decayed_weights_and_find_every_norm_scale(
+    name, options
+):
+    net, _ = make_variant(name, **options)
+    params = eqx.filter(net, eqx.is_inexact_array)
+    roles = net.weight_roles()
+
+    # the network's and its parameters' are the same, of the parameters' structure
+    assert jax.tree.structure(roles) == jax.tree.structure(params)
+    assert roles_by_path(params.weight_roles()) == roles_by_path(roles)
+    by_path = roles_by_path(roles)
+    decayed = roles_by_path(weight_decay_mask(params))
+    for path, role in by_path.items():
+        assert (role in ("normalized", "unnormalized")) == decayed[path], path
+    norms = jax.tree.leaves(
+        net, is_leaf=lambda x: isinstance(x, eqx.nn.BatchNorm | GroupNorm | FixedScale)
+    )
+    scales = {id(n.weight) for n in norms if isinstance(n, Norm)}
+    for (path, x), role in zip(
+        jax.tree_util.tree_leaves_with_path(params), by_path.values(), strict=True
+    ):
+        assert (role == "norm_scale") == (id(x) in scales), jax.tree_util.keystr(path)
+
+
+@pytest.mark.parametrize("name, options", ROLE_VARIANTS)
+def test_the_normalized_weights_are_those_whose_scale_the_outputs_ignore(name, options):
+    # in training, a normalized weight's scale cancels in the normalization after it; an
+    # unnormalized one's reaches the outputs (the WDL head's logits: a tanh value saturates)
+    net, state = perturbed_variant(name, **{"value_head": "wdl", **options})
+    params, static = eqx.partition(net, eqx.is_inexact_array)
+    x = jnp.asarray(observations(np.random.default_rng(0), batch_size=8))
+
+    @jax.jit
+    def outputs(params):
+        (policy, value, out), _ = apply_nn_with_outputs(
+            eqx.combine(params, static), state, x
+        )
+        return [policy, value, *out.values()]
+
+    base = outputs(params)
+    size = max(float(jnp.max(jnp.abs(y))) for y in base)
+    roles = jax.tree.leaves(net.weight_roles())
+    leaves, treedef = jax.tree.flatten(params)
+    seen = set()
+    for i, role in enumerate(roles):
+        if role not in ("normalized", "unnormalized"):
+            continue
+        seen.add(role)
+        scaled = leaves[:i] + [2.0 * leaves[i]] + leaves[i + 1 :]
+        moved = max(
+            float(jnp.max(jnp.abs(a - b)))
+            for a, b in zip(
+                outputs(jax.tree.unflatten(treedef, scaled)), base, strict=True
+            )
+        )
+        # normalizations' eps leaves a little
+        if role == "normalized":
+            assert moved < 1e-3 * size, (i, moved)
+        else:
+            assert moved > 1e-2 * size, (i, moved)
+    assert "normalized" in seen or options.get("norm") == "fixed"
+    assert "unnormalized" in seen
+
+
+def test_weight_roles_of_a_pooled_convnext_name_the_heads_and_pooling_unnormalized():
+    net, _ = make_variant(
+        "normalized convnext",
+        heads="pooled",
+        head_channels=3,
+        value_pool_norm=True,
+        pool_film=True,
+        value_head="wdl",
+        score_bins=(-1, 1),
+    )
+    by_role: dict[str, set[str]] = {}
+    for path, role in roles_by_path(net.weight_roles()).items():
+        by_role.setdefault(role, set()).add(path)
+
+    assert by_role["unnormalized"] == {
+        ".blocks[1].pool_linear.weight",
+        ".blocks[1].pool_gamma.weight",
+        ".heads.policy_pool_linear.weight",
+        ".heads.policy_square_conv.weight",
+        ".heads.pass_linear.weight",
+        ".heads.value_hidden.weight",
+        ".heads.value_linear.weight",
+        ".heads.score_linear.weight",
+    }
+    assert by_role["normalized"] == {
+        ".stem_conv.weight",
+        *(
+            f".blocks[{i}].{w}.weight"
+            for i in (0, 1)
+            for w in ("dw", "expand", "project")
+        ),
+        ".heads.policy_conv.weight",
+        ".heads.policy_pool_conv.weight",
+        ".heads.value_conv.weight",
+    }
+    assert by_role["norm_scale"] == {
+        ".stem_norm.weight",
+        *(
+            f".blocks[{i}].{n}.weight"
+            for i in (0, 1)
+            for n in ("norm", "expand_norm", "project_norm")
+        ),
+        ".final_norm.weight",
+        *(
+            f".heads.{n}.weight"
+            for n in (
+                "policy_norm",
+                "policy_pool_norm",
+                "value_norm",
+                "value_pool_norm",
+            )
+        ),
+    }
+
+
+def test_weight_roles_follow_the_mixers_output_into_the_blocks_norm():
+    net, _ = make_variant("mixed convnext")
+    by_path = roles_by_path(net.weight_roles())
+
+    assert by_path[".blocks[0].dw.dw.weight"] == "normalized"
+    assert by_path[".blocks[0].dw.norm.weight"] == "norm_scale"
+    assert by_path[".blocks[0].dw.norm.bias"] == "other"
 
 
 # dead hidden channels of ConvNeXt blocks, and their revival

@@ -5,6 +5,7 @@ import functools
 import sys
 from types import SimpleNamespace
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -249,6 +250,33 @@ def test_average_and_save_options_reach_the_trainer(monkeypatch):
     assert kwargs["save_state_at"] == [50, 150]
 
 
+def test_weight_decay_by_role_reaches_the_optimizer(monkeypatch):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--weight-decay",
+            "0.05",
+            "--head-weight-decay",
+            "0.5",
+            "--norm-weight-decay",
+            "0.01",
+        )
+    optimizer = built.value.kwargs["optimizer"]
+    params = eqx.filter(built.value.kwargs["nn"], eqx.is_inexact_array)
+    state = optimizer.init(params)
+    assert float(state.hyperparams["weight_decay"]) == pytest.approx(0.05)
+    # with no gradient, each weight decays at its role's rate, at --lr 1e-3
+    updates, _ = optimizer.update(jax.tree.map(jnp.zeros_like, params), state, params)
+    rates = {"normalized": 0.05, "unnormalized": 0.5, "norm_scale": 0.01, "other": 0.0}
+    for u, p, role in zip(
+        jax.tree.leaves(updates),
+        jax.tree.leaves(params),
+        jax.tree.leaves(params.weight_roles()),
+        strict=True,
+    ):
+        np.testing.assert_allclose(u, -1e-3 * rates[role] * p, rtol=1e-5, atol=1e-12)
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -257,6 +285,8 @@ def test_average_and_save_options_reach_the_trainer(monkeypatch):
         ("--save-raw-every", "0"),
         ("--holdout-envs", "-1"),
         ("--decoupled-decay",),
+        ("--optimizer", "sgd", "--head-weight-decay", "0.5"),
+        ("--optimizer", "sgd", "--norm-weight-decay", "0.05"),
         ("--init-without-buffers",),
         ("--resume",),
     ],
