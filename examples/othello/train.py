@@ -345,6 +345,15 @@ def make_parser() -> argparse.ArgumentParser:
         help="share of each self-play root's prior that is Dirichlet noise (0 for none)",
     )
     parser.add_argument(
+        "--prior-temperature",
+        type=float,
+        default=1.0,
+        metavar="T",
+        help="softmax temperature of the policy prior at every node during self-play MCTS "
+        "(default 1.0, the raw policy; > 1 flattens the prior so PUCT explores plausible "
+        "alternatives deeper in the tree; play uses PLAY_PRIOR_TEMPERATURE=2.0)",
+    )
+    parser.add_argument(
         "--standard-starts",
         type=float,
         default=0.0,
@@ -793,7 +802,7 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
         forced_playouts_k=args.forced_playouts,
     )
     policy_target = (
-        PrunedVisitCounts(selector)
+        PrunedVisitCounts(selector, prior_temperature=args.prior_temperature)
         if args.policy_target == "pruned-visits"
         else VisitCounts()
     )
@@ -803,6 +812,7 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
         "action_selector": selector,
         "policy_target": policy_target,
         "temperature": 1.0,
+        "prior_temperature": args.prior_temperature,
         "dirichlet_alpha": args.dirichlet_alpha,
         "dirichlet_epsilon": args.dirichlet_epsilon,
         "traversal_steps": args.traversal_steps,
@@ -932,6 +942,8 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
         parser.error("--dirichlet-alpha must be positive")
     if not 0 <= args.dirichlet_epsilon <= 1:
         parser.error("--dirichlet-epsilon must be between 0 and 1")
+    if args.prior_temperature <= 0:
+        parser.error("--prior-temperature must be positive")
     if args.forced_playouts < 0:
         parser.error("--forced-playouts must be non-negative")
     if args.move_temperature is not None and args.sampling_moves != parser.get_default(

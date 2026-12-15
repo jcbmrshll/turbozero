@@ -899,6 +899,8 @@ def test_forced_playouts_pruned_visits_and_move_temperature_cli(monkeypatch):
     with pytest.raises(BuiltTrainer) as built:
         run_main(
             monkeypatch,
+            "--prior-temperature",
+            "1.5",
             "--forced-playouts",
             "2.0",
             "--policy-target",
@@ -907,9 +909,11 @@ def test_forced_playouts_pruned_visits_and_move_temperature_cli(monkeypatch):
             "1.0:0.15:8:8",
         )
     ev = built.value.kwargs["evaluator"]
+    assert ev.prior_temperature == 1.5
     assert ev.action_selector.forced_playouts_k == 2.0
     assert isinstance(ev.policy_target, PrunedVisitCounts)
     assert ev.policy_target.selector is ev.action_selector
+    assert ev.policy_target.prior_temperature == 1.5
     assert built.value.kwargs["exploration"].temperature == MoveTemperature(
         1.0, 0.15, 8.0, 8
     )
