@@ -83,6 +83,13 @@ class AZResnetConfig:
             maximum) before its hidden layer, each on its own (with BatchNorm, over the batch):
             they come in at very different scales. In inference an affine map, which folds into
             the hidden layer
+        value_pool_norm_eps: what `value_pool_norm` adds to each feature's variance before
+            dividing by its standard deviation (the other normalizations add 1e-5). A pooled
+            feature has one sample a position, not one a square, and the mean of a sparse map
+            can vary very little across positions: an Othello 9x64's least-varying pooled
+            feature had variance 7e-5, and with 1e-5 an inference scale of 289, which
+            multiplied any error in its estimated mean into every position's value. 1e-3 caps
+            the scale at about 32 times the learned one
         value_hidden_size: width of the value head's hidden layer (AlphaZero's: 256)
         value_head: what the value head's hidden layer predicts. "tanh", AlphaZero's: the
             value, tanh of one output. Or "wdl": the game's result, a softmax over three outputs,
@@ -169,6 +176,7 @@ class AZResnetConfig:
     heads: Literal["alphazero", "pooled"] = "alphazero"
     head_channels: int = 32
     value_pool_norm: bool = False
+    value_pool_norm_eps: float = 1e-5
     value_hidden_size: int = 256
     value_head: Literal["tanh", "wdl"] = "tanh"
     draw_value: float = 0.0
@@ -192,8 +200,11 @@ def conv(
     )
 
 
-def batch_norm(channels: int, momentum: float = 0.99) -> eqx.nn.BatchNorm:
-    """BatchNorm whose running averages of the batch statistics both start at 0.
+def batch_norm(
+    channels: int, momentum: float = 0.99, eps: float = 1e-5
+) -> eqx.nn.BatchNorm:
+    """BatchNorm whose running averages of the batch statistics both start at 0, adding `eps`
+    to the variance it divides by.
 
     Equinox (0.13) starts the running variance at 1, but divides both running averages by
     1 - momentum^steps, as if they started at 0 (the zero-debiasing of Adam's moments): in inference
@@ -201,7 +212,7 @@ def batch_norm(channels: int, momentum: float = 0.99) -> eqx.nn.BatchNorm:
     step, a third too large after 128, and only negligibly so after about 1000.
     """
     bn = eqx.nn.BatchNorm(
-        channels, axis_name=BATCH_AXIS, mode="batch", momentum=momentum
+        channels, axis_name=BATCH_AXIS, mode="batch", momentum=momentum, eps=eps
     )
     zeros = jnp.zeros((channels,))
     return eqx.tree_at(
@@ -407,21 +418,23 @@ def norm_maker(
     groups: int = 8,
     bn_momentum: float = 0.9,
     board: tuple[int, int] = (8, 8),
+    eps: float = 1e-5,
 ) -> NormMaker:
     """Makes the normalizations `AZResnetConfig.norm` names, with its `norm_groups` and
-    `bn_momentum`, for convolutions over a board of `board` (height, width) squares."""
+    `bn_momentum`, for convolutions over a board of `board` (height, width) squares; those that
+    divide by a standard deviation add `eps` to the variance."""
 
     def make(channels: int, stats: Stats, kernel: int) -> Norm:
         if norm == "batch":
-            return batch_norm(channels, bn_momentum)
+            return batch_norm(channels, bn_momentum, eps)
         if norm == "layer":
-            return GroupNorm(channels)
+            return GroupNorm(channels, eps=eps)
         if norm == "group":
-            return GroupNorm(channels, math.gcd(groups, channels))
+            return GroupNorm(channels, math.gcd(groups, channels), eps=eps)
         if norm == "rms":
-            return GroupNorm(channels, center=False)
+            return GroupNorm(channels, center=False, eps=eps)
         if norm == "channel":
-            return GroupNorm(channels, over_board=False)
+            return GroupNorm(channels, over_board=False, eps=eps)
         # zero padding: of a kernel's taps, on average this fraction falls on the board
         coverage = math.prod((n - (kernel - 1) / kernel) / n for n in board)
         moment, variance = (coverage * stat for stat in stats)
@@ -1124,12 +1137,14 @@ class PooledHeads(eqx.Module):
         key: jax.Array,
         make_norm: NormMaker,
         stats: Stats,
-        value_pool_norm: bool = False,
+        value_pool_norm: NormMaker | None = None,
         value_outputs: int = 1,
         score_bins: int = 0,
     ):
-        """See `AZResnetConfig.heads` and `value_pool_norm`; `value_outputs` the value head's
-        outputs (see `AZResnetConfig.value_head`), `score_bins` the score head's (0 for none)."""
+        """See `AZResnetConfig.heads`; `value_pool_norm` makes the normalization of the pooled
+        value features (see `AZResnetConfig.value_pool_norm`), None for none; `value_outputs`
+        the value head's outputs (see `AZResnetConfig.value_head`), `score_bins` the score
+        head's (0 for none)."""
         keys = jax.random.split(key, 8)
         self.policy_conv = conv(channels, head_channels, 1, keys[0])
         self.policy_norm = make_norm(head_channels, stats, 1)
@@ -1145,7 +1160,9 @@ class PooledHeads(eqx.Module):
         self.value_conv = conv(channels, head_channels, 1, keys[5])
         self.value_norm = make_norm(head_channels, stats, 1)
         self.value_pool_norm = (
-            make_norm(2 * head_channels, stats, 1) if value_pool_norm else None
+            None
+            if value_pool_norm is None
+            else value_pool_norm(2 * head_channels, stats, 1)
         )
         self.value_hidden = eqx.nn.Linear(
             2 * head_channels, value_hidden_size, key=keys[6]
@@ -1396,7 +1413,15 @@ class AZResnet(eqx.Module):
                 key=heads_key,
                 make_norm=make_norm,
                 stats=stats[-1],
-                value_pool_norm=config.value_pool_norm,
+                value_pool_norm=norm_maker(
+                    config.norm,
+                    config.norm_groups,
+                    config.bn_momentum,
+                    (height, width),
+                    eps=config.value_pool_norm_eps,
+                )
+                if config.value_pool_norm
+                else None,
                 value_outputs=value_outputs,
                 score_bins=score_bins,
             )
@@ -1483,3 +1508,281 @@ class AZResnet(eqx.Module):
         if train_outputs:
             return (policy, value, outputs), state
         return (policy, value), state
+
+    def weight_roles(self) -> Any:
+        """Each parameter's role, as weight decay sees it (see `weight_roles`)."""
+        return weight_roles(self)
+
+
+# a parameter's role as weight decay sees it (see `weight_roles`)
+NORMALIZED = "normalized"
+UNNORMALIZED = "unnormalized"
+NORM_SCALE = "norm_scale"
+OTHER = "other"
+
+
+def normalizes(norm: Norm | None) -> bool:
+    """Whether `norm` makes the convolution before it scale-invariant, its output the same however
+    its weights are scaled: BatchNorm and `GroupNorm`, and `FixedScale` with `standardize`."""
+    return isinstance(norm, eqx.nn.BatchNorm | GroupNorm) or (
+        isinstance(norm, FixedScale) and norm.standardize
+    )
+
+
+def _normalized_weights(net: AZResnet) -> list[Any]:
+    """The leaves of `net`, or of a tree of its structure, at the weights a normalization follows
+    directly (see `weight_roles`)."""
+    found = []
+
+    def add(weight: Any, norm: Norm | None) -> None:
+        if normalizes(norm):
+            found.append(weight)
+
+    def basic(block: ResidualBlock | PreActBlock) -> None:
+        if isinstance(block, ResidualBlock):
+            add(block.conv1.weight, block.norm1)
+            add(block.conv2.weight, block.norm2)
+        else:
+            # conv2's output joins the residual stream unnormalized
+            add(block.conv1.weight, block.norm2)
+
+    add(net.stem_conv.weight, net.stem_norm)
+    for block in net.blocks:
+        if isinstance(block, ResidualBlock | PreActBlock):
+            basic(block)
+        elif isinstance(block, BottleneckBlock | PreActBottleneck):
+            if isinstance(block, BottleneckBlock):
+                add(block.down_conv.weight, block.down_norm)
+                add(block.up_conv.weight, block.up_norm)
+            for inner in block.inner:
+                basic(inner)
+        else:
+            if isinstance(block.dw, Depthwise):
+                add(block.dw.weight, block.norm)
+            elif normalizes(block.norm):
+                # a mixer's weights all count as its output does, normalized by the block's
+                # norm: `GatedScan`'s filter, and its gate convolution, whose own normalization
+                # the same `make_norm` makes
+                found.extend(jax.tree.leaves(block.dw))
+            add(block.expand.weight, block.expand_norm)
+            add(block.project.weight, block.project_norm)
+    heads = net.heads
+    add(heads.policy_conv.weight, heads.policy_norm)
+    add(heads.value_conv.weight, heads.value_norm)
+    if isinstance(heads, PooledHeads):
+        add(heads.policy_pool_conv.weight, heads.policy_pool_norm)
+    return found
+
+
+def weight_roles(net: AZResnet) -> Any:
+    """Each of `net`'s parameters (its inexact arrays, `eqx.filter(net, eqx.is_inexact_array)`'s
+    structure; `net` may be that already) by its role, for weight decay by role (see
+    `core.training.train.adamw_by_role`):
+    - `NORMALIZED`: weights of 2 or more dimensions a normalization follows directly (see
+      `normalizes`), the convolutions before the trunk's and the heads' norms. Their output doesn't
+      depend on their scale, so AdamW with decay `wd` holds their norm near sqrt(lr / wd)
+    - `UNNORMALIZED`: the other weights of 2 or more dimensions: the heads' linear maps and output
+      convolution, the global pooling's maps, and any convolution no normalization follows (a
+      "pre" layout's unnormalized stem and residual branches' last convolutions). A gradient
+      keeps pushing them outward (e.g. logits growing), so their norm settles near 1 / wd
+    - `NORM_SCALE`: the normalizations' learned per-channel scales
+    - `OTHER`: biases and offsets, and the remaining one-dimensional arrays"""
+    params = eqx.filter(net, eqx.is_inexact_array)
+    roles = jax.tree.map(lambda x: UNNORMALIZED if x.ndim >= 2 else OTHER, params)
+
+    def is_norm(x: Any) -> bool:
+        return isinstance(x, eqx.nn.BatchNorm | GroupNorm | FixedScale)
+
+    def scales(tree: Any) -> list[Any]:
+        norms = jax.tree.leaves(tree, is_leaf=is_norm)
+        return [n.weight for n in norms if is_norm(n) and n.weight is not None]
+
+    def relabel(where: Callable[[Any], list[Any]], old: str, new: str) -> None:
+        nonlocal roles
+        # a mixer's leaves come whole: only those of the role `old` change
+        if where(roles):
+            roles = eqx.tree_at(
+                where, roles, replace_fn=lambda r: new if r == old else r
+            )
+
+    relabel(scales, OTHER, NORM_SCALE)
+    relabel(_normalized_weights, UNNORMALIZED, NORMALIZED)
+    return roles
+
+
+def _is_convnext(x: Any) -> bool:
+    return isinstance(x, PreActConvNeXt)
+
+
+def convnext_blocks(tree: Any) -> list[PreActConvNeXt]:
+    """Every `PreActConvNeXt` block in `tree`, a network or its parameters (e.g. its inexact
+    arrays, as `eqx.filter` leaves them), in the order of its leaves."""
+    return [x for x in jax.tree.leaves(tree, is_leaf=_is_convnext) if _is_convnext(x)]
+
+
+def dead_hidden_channels(block: PreActConvNeXt, threshold: float = 1e-3) -> jax.Array:
+    """Which of `block`'s hidden channels are dead, (hidden,) booleans: its `expand` row's norm or
+    its `project` column's under `threshold`.
+
+    A hidden channel dies when its pre-activation stops firing on every square (with expand_norm,
+    its scale shrank while its offset stayed negative): its ReLU passes no gradient, and weight
+    decay takes both its rows to exactly 0, a fixed point nothing leaves. Note that a `project`
+    without `project_norm` starts at zero (see `zeroed`), so before any training every channel
+    of such a block counts as dead."""
+    expand = block.expand.weight
+    expand_rows = expand.reshape(expand.shape[0], -1)
+    project_cols = jnp.moveaxis(block.project.weight, 1, 0)
+    project_cols = project_cols.reshape(project_cols.shape[0], -1)
+    return (jnp.linalg.norm(expand_rows, axis=1) < threshold) | (
+        jnp.linalg.norm(project_cols, axis=1) < threshold
+    )
+
+
+def dead_expand_mask(tree: Any, threshold: float = 1e-3) -> list[jax.Array]:
+    """`dead_hidden_channels` of each of `tree`'s `PreActConvNeXt` blocks, in order (see
+    `convnext_blocks`)."""
+    return [dead_hidden_channels(b, threshold) for b in convnext_blocks(tree)]
+
+
+def dead_expand_count(tree: Any, threshold: float = 1e-3) -> jax.Array:
+    """The dead hidden channels of all of `tree`'s `PreActConvNeXt` blocks (see
+    `dead_hidden_channels`), an int32 scalar: 0 for a network without any."""
+    total = jnp.zeros((), jnp.int32)
+    for dead in dead_expand_mask(tree, threshold):
+        total = total + dead.sum(dtype=jnp.int32)
+    return total
+
+
+def _hidden_mask(dead: jax.Array, axis: int, ndim: int) -> jax.Array:
+    """`dead`, (hidden,), shaped to broadcast along `axis` of an array of `ndim` dimensions."""
+    shape = [1] * ndim
+    shape[axis] = dead.shape[0]
+    return dead.reshape(shape)
+
+
+def _revive_block(
+    key: jax.Array,
+    block: PreActConvNeXt,
+    dead: jax.Array,
+    nn_state: eqx.nn.State | None,
+) -> tuple[PreActConvNeXt, PreActConvNeXt, eqx.nn.State | None]:
+    """`block` with its `dead` hidden channels revived (see `revive_dead_expand_channels`), a
+    block of booleans shaped as it is, False at each array element revived, and `nn_state` with
+    `expand_norm`'s running statistics of those channels reset."""
+    expand = block.expand.weight
+    # as equinox initializes a convolution: uniform in +-1/sqrt(fan in)
+    bound = 1 / math.sqrt(math.prod(expand.shape[1:]))
+    fresh = jax.random.uniform(
+        key, expand.shape, expand.dtype, minval=-bound, maxval=bound
+    )
+    # (the array, its hidden channels' axis, what a revived channel's slice becomes)
+    slots: list[tuple[Callable[[Any], Any], int, Any]] = [
+        (lambda b: b.expand.weight, 0, fresh),
+        # contributes exactly 0 at first: the network's outputs don't change
+        (lambda b: b.project.weight, 1, 0.0),
+    ]
+    norm = block.expand_norm
+    if norm is not None:
+        # the normalization as initialized: the channel fires on about half the squares
+        if norm.weight is not None:
+            slots.append((lambda b: b.expand_norm.weight, 0, 1.0))
+        if norm.bias is not None:
+            slots.append((lambda b: b.expand_norm.bias, 0, 0.0))
+    if block.pool_linear is not None:
+        slots.append((lambda b: b.pool_linear.weight, 0, 0.0))
+        if block.pool_linear.bias is not None:
+            slots.append((lambda b: b.pool_linear.bias, 0, 0.0))
+    if block.pool_gamma is not None:
+        slots.append((lambda b: b.pool_gamma.weight, 0, 0.0))
+
+    kept = jax.tree.map(lambda x: jnp.ones(jnp.shape(x), bool), block)
+    for get, axis, value in slots:
+        old = get(block)
+        mask = _hidden_mask(dead, axis, old.ndim)
+        block = eqx.tree_at(get, block, jnp.where(mask, value, old))
+        kept = eqx.tree_at(get, kept, get(kept) & ~mask)
+
+    if isinstance(norm, eqx.nn.BatchNorm) and nn_state is not None:
+        assert norm.batch_counter is not None and norm.batch_state_index is not None
+        steps = nn_state.get(norm.batch_counter)
+        mean, var = nn_state.get(norm.batch_state_index)
+        # the running averages are stored scaled by 1 - momentum^steps (see `inference_affine`):
+        # these read back as mean 0 and variance 1
+        debias = jnp.where(steps == 0, 1, 1 - norm.momentum**steps).astype(var.dtype)
+        nn_state = nn_state.set(
+            norm.batch_state_index,
+            (jnp.where(dead, 0, mean), jnp.where(dead, debias, var)),
+        )
+    return block, kept, nn_state
+
+
+def revive_dead_expand_channels(
+    key: jax.Array,
+    params: Any,
+    nn_state: eqx.nn.State | None,
+    opt_state: Any,
+    threshold: float = 1e-3,
+) -> tuple[Any, eqx.nn.State | None, Any, jax.Array]:
+    """Revives the dead hidden channels (see `dead_hidden_channels`) of every `PreActConvNeXt`
+    block in `params` without changing what the network computes (Continual Backprop's
+    reinitialization of dead units, with the outgoing weights at zero).
+
+    Each dead channel's `expand` row is drawn afresh, as equinox initializes it; its `project`
+    column is set to 0, so the channel adds exactly nothing yet, but its activation, no longer 0
+    everywhere, gives that column a gradient from the next step. `expand_norm`, if any, is reset
+    for it to its initial scale 1 and offset 0, a BatchNorm's running statistics to mean 0 and
+    variance 1 (as `inference_affine` reads them back), and the pooling bias's and FiLM scale's
+    weights for it to 0. The ReLU stays exact: a native kernel may rely on its zeros. Exactly
+    unchanged with a normalization of each hidden channel on its own (BatchNorm, or none); a
+    GroupNorm across them (e.g. norm="layer") takes the fresh channel into its statistics.
+
+    In `opt_state`, every subtree shaped as `params` (e.g. Adam's moments, SGD's momentum) has its
+    revived elements set to 0, the rest unchanged.
+
+    Pure, and compatible with `jax.jit`.
+
+    Args:
+        key: rng for the fresh `expand` rows
+        params: the network's parameters, e.g. `eqx.filter(nn, eqx.is_inexact_array)`
+        nn_state: the network's state (e.g. BatchNorm's running statistics), or None
+        opt_state: the optimizer's state for `params`
+        threshold: see `dead_hidden_channels`
+
+    Returns:
+        tuple: params, nn_state and opt_state revived, and the number of channels revived (an
+        int32 scalar)
+    """
+    if nn_state is not None:
+        # a copy: `State.set` invalidates the state it's called on
+        nn_state = jax.tree.map(lambda x: x, nn_state)
+    leaves, treedef = jax.tree.flatten(params, is_leaf=_is_convnext)
+    new_leaves, kept_leaves = [], []
+    revived = jnp.zeros((), jnp.int32)
+    index = 0
+    for leaf in leaves:
+        if _is_convnext(leaf):
+            dead = dead_hidden_channels(leaf, threshold)
+            leaf, kept, nn_state = _revive_block(
+                jax.random.fold_in(key, index), leaf, dead, nn_state
+            )
+            revived = revived + dead.sum(dtype=jnp.int32)
+            index += 1
+        else:
+            kept = jax.tree.map(lambda x: jnp.ones(jnp.shape(x), bool), leaf)
+        new_leaves.append(leaf)
+        kept_leaves.append(kept)
+    kept_tree = jax.tree.unflatten(treedef, kept_leaves)
+    params_def = jax.tree.structure(params)
+
+    def like_params(x: Any) -> bool:
+        return jax.tree.structure(x) == params_def
+
+    def reset(x: Any) -> Any:
+        if not like_params(x):
+            return x
+        return jax.tree.map(
+            lambda m, k: jnp.where(k, m, jnp.zeros_like(m)), x, kept_tree
+        )
+
+    opt_state = jax.tree.map(reset, opt_state, is_leaf=like_params)
+    return jax.tree.unflatten(treedef, new_leaves), nn_state, opt_state, revived

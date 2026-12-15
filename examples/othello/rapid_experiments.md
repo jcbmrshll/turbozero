@@ -7,7 +7,7 @@ RTX 5080. The recipe is the scan4x32 one from the chess-bias investigation, on a
 
 ```
 uv run --extra cuda examples/othello/train.py \
-  --net resnet:2x32,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true \
+  --net resnet:2x32,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,expand=2,scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3 \
   --envs 4096 --holdout-envs 128 --advance-every 33 --traversal-steps 8 --selfplay-cycles 4125 \
   --sims 128 --playout-cap 0.25:32 --tree-factor 4 \
   --sampling-moves 20 --dirichlet-alpha 0.3 --dirichlet-epsilon 0.25 --standard-starts 0 \

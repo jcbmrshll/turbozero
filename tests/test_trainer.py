@@ -16,7 +16,7 @@ import warnings
 import zipfile
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import equinox as eqx
 import jax
@@ -36,7 +36,13 @@ from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import BaseExperience, EpisodeReplayBuffer
 from core.monitoring import DECLARED, RunDirMonitor
-from core.networks.azresnet import batch_norm
+from core.networks.azresnet import (
+    PreActConvNeXt,
+    batch_norm,
+    dead_expand_count,
+    norm_maker,
+    square_taps,
+)
 from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.training.endgame_solve import EndgameSolve, Solved
 from core.training.loss_fns import az_default_loss_fn
@@ -1227,6 +1233,108 @@ def test_a_branch_keeps_the_search_states_only_if_they_fit_its_search(
     assert leaves_equal(start.train_state, trained_state(branch))
 
 
+def pcr_mcts(env, **changes):
+    """A `tiny_mcts` with a playout cap, in trees of 10 nodes; `changes` its settings."""
+    kwargs = {
+        "num_iterations": 3,
+        "max_nodes": 10,
+        "playout_cap": PlayoutCap(0.5, 1),
+        **changes,
+    }
+    return tiny_mcts(env, **kwargs)
+
+
+def saved_mid_fast_search(trainer):
+    """Saves a state of `trainer`'s run after 2 epochs with every environment's move one
+    search cycle in, the first environment's a fast search (see `PlayoutCap`). Returns its
+    host copy and its path."""
+    output = a_saved_run(trainer)
+    state = output.collection_state
+    state = replace(
+        state,
+        search_cycles=jnp.ones_like(state.search_cycles),
+        eval_state=replace(state.eval_state, fast=jnp.array([True, False])),
+    )
+    output = replace(output, collection_state=state)
+    return snapshot(output), trainer.save_state(output)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"playout_cap": None},
+        {"playout_cap": PlayoutCap(0.25, 1)},
+        {"num_iterations": 5},
+        {"dirichlet_epsilon": 0.5},
+    ],
+)
+@pytest.mark.parametrize("start", ["branch", "fork"])
+def test_a_search_with_other_settings_starts_new_search_states(
+    env, tmp_path, capsys, changes, start
+):
+    # trees of the same size, so the saved search states' arrays fit: e.g. a branch from
+    # searches with a playout cap to full ones, whose saved fast flags would stop it storing
+    # the positions of the moves in progress
+    _, path = saved_mid_fast_search(
+        make_trainer(env, tmp_path / "trunk", evaluator=pcr_mcts(env))
+    )
+    trainer = make_trainer(env, tmp_path / start, evaluator=pcr_mcts(env, **changes))
+
+    loaded = (
+        trainer.branch(path)
+        if start == "branch"
+        else trainer.fork(path, jax.random.PRNGKey(0))
+    )
+
+    state = loaded.collection_state
+    assert capacity(state) == 10
+    np.testing.assert_array_equal(state.search_cycles, [0, 0])
+    assert not np.asarray(state.eval_state.fast).any()
+    out = capsys.readouterr().out
+    assert ("new search states" if start == "branch" else "searched again") in out
+    # the rest of the run as it was saved
+    assert int(state.moves[0]) == 11 and int(state.episodes[0]) == 3
+
+
+@pytest.mark.parametrize("start", ["resume", "branch"])
+def test_the_same_search_keeps_its_saved_search_states(env, tmp_path, start, capsys):
+    saved, path = saved_mid_fast_search(
+        make_trainer(env, tmp_path / "trunk", evaluator=pcr_mcts(env))
+    )
+    ckpt_dir = tmp_path / ("trunk" if start == "resume" else "branch")
+    trainer = make_trainer(env, ckpt_dir, evaluator=pcr_mcts(env))
+
+    loaded = trainer.resume(path) if start == "resume" else trainer.branch(path)
+
+    # every array of it, the fast flags too
+    assert leaves_equal(loaded.collection_state, saved.collection_state)
+    np.testing.assert_array_equal(loaded.collection_state.eval_state.fast, [1, 0])
+    if start == "branch":
+        assert "its search's states kept" in capsys.readouterr().out
+
+
+def test_full_searches_store_every_environments_positions_whatever_their_fast_flags(
+    env, tmp_path
+):
+    # self-play without a playout cap, from search states with fast flags left in them (e.g.
+    # loaded from a run with one): every environment's moves are stored
+    trainer = make_trainer(
+        env, tmp_path, evaluator=pcr_mcts(env, playout_cap=None), batch_size=4
+    )
+    state = trainer.init_collection_state(jax.random.PRNGKey(0))
+    state = replace(
+        state,
+        eval_state=replace(state.eval_state, fast=jnp.array([True, False, True, True])),
+    )
+    keys = jax.random.split(jax.random.PRNGKey(1), 4)
+
+    state = trainer.collect_steps(keys, state, None, 2)
+
+    np.testing.assert_array_equal(state.moves, [2] * 4)
+    np.testing.assert_array_equal(state.buffer_state.next_idx, [2] * 4)
+    assert not np.asarray(state.eval_state.fast).any()
+
+
 def test_a_branch_takes_its_trainers_buffer_capacity(env, tmp_path, capsys):
     saved, path = save_a_state(make_trainer(env, tmp_path / "trunk"))
     branch = make_trainer(
@@ -1286,6 +1394,97 @@ def test_a_run_from_a_saved_state_takes_its_own_hyperparameters(
         "learning_rate 0.1 -> 0.05, momentum 0.9 -> 0.5, weight_decay 0.5 -> 0.1"
         in capsys.readouterr().out
     )
+
+
+class RoledNormMLP(NormMLP):
+    """`NormMLP` giving its weights' roles (see `train.weight_roles`): its hidden layer's
+    weights normalized, its heads' not."""
+
+    def weight_roles(self):
+        roles = jax.tree.map(lambda _: "other", eqx.filter(self, eqx.is_inexact_array))
+        return eqx.tree_at(
+            lambda n: (n.hidden.weight, n.norm.weight, n.policy.weight, n.value.weight),
+            roles,
+            ("normalized", "norm_scale", "unnormalized", "unnormalized"),
+        )
+
+
+def adamw(learning_rate, weight_decay):
+    return optax.inject_hyperparams(optax.adamw, static_args=("mask",))(
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        mask=train_module.weight_decay_mask,
+    )
+
+
+def adamw_by_role(learning_rate, weight_decay, head_weight_decay, norm_weight_decay):
+    return optax.inject_hyperparams(
+        train_module.adamw_by_role,
+        static_args=("head_weight_decay", "norm_weight_decay"),
+    )(
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        head_weight_decay=head_weight_decay,
+        norm_weight_decay=norm_weight_decay,
+    )
+
+
+def roled_trainer(env, ckpt_dir, optimizer):
+    return make_trainer(
+        env,
+        ckpt_dir,
+        network=eqx.nn.make_with_state(cast(Any, RoledNormMLP))(
+            2, env.num_actions, key=jax.random.PRNGKey(0)
+        ),
+        optimizer=optimizer,
+    )
+
+
+@pytest.mark.parametrize("start", ["branch", "fork"])
+def test_a_run_from_an_adamw_state_decays_by_role(env, tmp_path, start):
+    # a saved AdamW run (weight decay 0.5, as with one optimizer it was) goes on with weight
+    # decay by role: its Adam moments carried on, each role decayed at its new rate
+    saved: Any
+    saved, path = save_a_state(roled_trainer(env, tmp_path / "saved", adamw(1e-3, 0.5)))
+    trainer = roled_trainer(env, tmp_path / "new", adamw_by_role(0.1, 0.05, 0.5, 0.05))
+
+    loaded = (
+        trainer.branch(path)
+        if start == "branch"
+        else trainer.fork(path, jax.random.PRNGKey(1))
+    ).train_state
+    # as `train_loop` starts it: at this run's hyperparameters
+    loaded = trainer.with_fixed_hyperparams(loaded)
+
+    assert leaves_equal(loaded.params, saved.train_state.params)
+    hyperparams = injected_hyperparams(loaded.opt_state)
+    assert float(hyperparams["learning_rate"]) == pytest.approx(0.1)
+    assert float(hyperparams["weight_decay"]) == pytest.approx(0.05)
+    adam = cast(Any, loaded.opt_state).inner_state[0]
+    saved_adam = saved.train_state.opt_state.inner_state[0]
+    assert leaves_equal((adam.mu, adam.nu), (saved_adam.mu, saved_adam.nu))
+    # against plain AdamW at the new rates from the same state, each role's step differs by
+    # its own decay's difference from weight_decay's
+    zeros = jax.tree.map(jnp.zeros_like, loaded.params)
+    ours, _ = trainer.optimizer.update(zeros, loaded.opt_state, loaded.params)
+    plain_adamw = adamw(0.1, 0.05)
+    their_state = jax.tree.unflatten(
+        jax.tree.structure(plain_adamw.init(loaded.params)),
+        jax.tree.leaves(loaded.opt_state),
+    )
+    theirs, _ = plain_adamw.update(zeros, their_state, loaded.params)
+    rates = {"normalized": 0.05, "unnormalized": 0.5, "norm_scale": 0.05, "other": 0.0}
+    plain = {"normalized": 0.05, "unnormalized": 0.05, "norm_scale": 0.0, "other": 0.0}
+    for ours_x, theirs_x, w, role in zip(
+        jax.tree.leaves(ours),
+        jax.tree.leaves(theirs),
+        jax.tree.leaves(loaded.params),
+        jax.tree.leaves(loaded.params.weight_roles()),
+        strict=True,
+    ):
+        np.testing.assert_allclose(
+            ours_x - theirs_x, -0.1 * (rates[role] - plain[role]) * w, atol=1e-7
+        )
 
 
 # resizing the replay buffer
@@ -2088,6 +2287,105 @@ def test_an_averages_own_statistics_follow_its_weights(env, tmp_path):
     assert not np.allclose(
         play(scaled, trainer.nn_state)[0], play(average, trainer.nn_state)[0]
     )
+
+
+def debiased(bn, state):
+    """`bn`'s running averages in `state` as inference reads them: the mean and variance."""
+    steps = state.get(bn.batch_counter)
+    debias = 1 - bn.momentum**steps
+    mean, var = state.get(bn.batch_state_index)
+    return np.asarray(mean / debias), np.asarray(var / debias)
+
+
+def test_an_averages_statistics_weigh_every_micro_batch_alike(env, tmp_path):
+    # a loss function whose BatchNorm's i-th update is of the i-th of these statistics, whatever
+    # the batch: the average's are those of all the micro-batches' samples together, in any
+    # order, not a running average's weighted toward the last
+    rng = np.random.default_rng(0)
+    means = rng.normal(size=(4, 8)).astype(np.float32) * 3
+    variances = rng.uniform(0.1, 2.0, size=(4, 8)).astype(np.float32)
+    trainer = norm_trainer(env, tmp_path, average_norm_batches=4)
+    buffer_state = written(
+        trainer.init_collection_state(jax.random.PRNGKey(0)).buffer_state, 2
+    )
+    params = trainer.init_train_state().params
+    bn = eqx.combine(params, trainer.nn_static).norm
+
+    def scripted(order):
+        def loss_fn(nn, state, batch):
+            counter = state.get(bn.batch_counter)
+            i = jnp.asarray(order)[counter]
+            mean, var = jnp.asarray(means)[i], jnp.asarray(variances)[i]
+            running_mean, running_var = state.get(bn.batch_state_index)
+            m = bn.momentum
+            state = state.set(bn.batch_counter, counter + 1)
+            state = state.set(
+                bn.batch_state_index,
+                (m * running_mean + (1 - m) * mean, m * running_var + (1 - m) * var),
+            )
+            return jnp.float32(0), ({}, state)
+
+        return loss_fn
+
+    pooled_mean = means.astype(np.float64).mean(0)
+    pooled_var = (variances + np.square(means)).astype(np.float64).mean(0) - np.square(
+        pooled_mean
+    )
+    for order in ([0, 1, 2, 3], [3, 1, 0, 2]):
+        trainer = norm_trainer(env, tmp_path, average_norm_batches=4)
+        trainer.loss_fn = scripted(order)
+        state = trainer.average_norm_state(jax.random.PRNGKey(1), buffer_state, params)
+        mean, var = debiased(bn, state)
+        np.testing.assert_allclose(mean, pooled_mean, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(var, pooled_var, rtol=1e-5)
+
+
+@pytest.mark.parametrize("grad_accum_steps", [1, 2])
+def test_an_averages_statistics_are_those_of_its_training_batches_samples(
+    env, tmp_path, grad_accum_steps
+):
+    # average_norm_batches training batches, of train_batch_size samples in micro-batches of
+    # the size training normalizes: the statistics of all those samples together
+    trainer = norm_trainer(
+        env,
+        tmp_path,
+        average_norm_batches=3,
+        train_batch_size=8,
+        grad_accum_steps=grad_accum_steps,
+    )
+    buffer_state = written(
+        trainer.init_collection_state(jax.random.PRNGKey(0)).buffer_state, 8
+    )
+    buffer_state = replace(
+        buffer_state,
+        buffer=replace(
+            buffer_state.buffer,
+            observation_nn=jax.random.normal(
+                jax.random.PRNGKey(3), buffer_state.buffer.observation_nn.shape
+            ),
+        ),
+    )
+    params = trainer.init_train_state().params
+    seen = []
+    loss_fn = trainer.loss_fn
+
+    def recording(nn, state, batch):
+        jax.debug.callback(lambda x: seen.append(np.asarray(x)), batch.observation_nn)
+        return loss_fn(nn, state, batch)
+
+    trainer.loss_fn = recording
+
+    state = trainer.average_norm_state(jax.random.PRNGKey(1), buffer_state, params)
+
+    assert [len(x) for x in seen] == [8 // grad_accum_steps] * 3 * grad_accum_steps
+    nn = eqx.combine(params, trainer.nn_static)
+    x = np.concatenate(seen)
+    hidden = np.asarray(
+        jax.vmap(lambda o: nn.hidden(o.reshape(-1).astype(jnp.float32)))(x), np.float64
+    )
+    mean, var = debiased(nn.norm, state)
+    np.testing.assert_allclose(mean, hidden.mean(0), rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(var, hidden.var(0), rtol=1e-4, atol=1e-6)
 
 
 def test_an_averages_statistics_come_from_micro_batches_of_enough_positions(
@@ -3372,3 +3670,112 @@ def test_the_held_out_games_measure_the_outcome_heads_calibration(env, tmp_path)
     q = jax.nn.softmax(outputs["score"][0])
     np.testing.assert_allclose(metrics["heldout_score_ge1_bias"], q[2] - 1.0, rtol=1e-5)
     np.testing.assert_allclose(metrics["heldout_score_cdf_positions"], 8)
+
+
+# dead hidden channels
+
+
+class ConvNeXtMLP(eqx.Module):
+    """A small network of one ConvNeXt block (BatchNorm after expand and project), its input's
+    features the channels of a 1x1 board."""
+
+    block: PreActConvNeXt
+    policy: eqx.nn.Linear
+    value: eqx.nn.Linear
+
+    def __init__(self, in_size: int, num_actions: int, *, key: jax.Array):
+        keys = jax.random.split(key, 3)
+        self.block = PreActConvNeXt(
+            in_size,
+            8,
+            square_taps(1),
+            key=keys[0],
+            make_norm=norm_maker(),
+            stats=(1.0, 1.0),
+            expand_norm=True,
+            project_norm=True,
+        )
+        self.policy = eqx.nn.Linear(in_size, num_actions, key=keys[1])
+        self.value = eqx.nn.Linear(in_size, 1, key=keys[2])
+
+    def __call__(self, x: jax.Array, state: eqx.nn.State):
+        h = x.reshape(-1, 1, 1).astype(jnp.float32)
+        h, state = self.block(h, state, jnp.float32)
+        h = h.reshape(-1)
+        return (self.policy(h), jnp.tanh(self.value(h))), state
+
+
+def convnext_trainer(env, ckpt_dir, **kwargs):
+    return make_trainer(
+        env,
+        ckpt_dir,
+        network=eqx.nn.make_with_state(ConvNeXtMLP)(
+            2, env.num_actions, key=jax.random.PRNGKey(0)
+        ),
+        **kwargs,
+    )
+
+
+def test_dead_hidden_channels_are_counted_each_epoch_and_revived_every_so_many(
+    env, tmp_path, fake_loop
+):
+    monitor = FakeMonitor()
+    trainer = convnext_trainer(env, tmp_path, revive_dead_every=2, monitor=monitor)
+    calls = fake_loop(trainer)
+    fake_train_epoch = trainer.train_epoch
+
+    def train_and_kill(key, buffer_state, train_state, num_steps):
+        # each epoch's training leaves hidden channel 3 dead, and every moment of the
+        # optimizer's at 1
+        train_state, metrics = fake_train_epoch(
+            key, buffer_state, train_state, num_steps
+        )
+        train_state = replace(
+            train_state, opt_state=jax.tree.map(jnp.ones_like, train_state.opt_state)
+        )
+        block = train_state.params.block
+        killed = eqx.tree_at(
+            lambda b: (b.expand.weight, b.project.weight),
+            block,
+            (
+                block.expand.weight.at[3].set(0.0),
+                block.project.weight.at[:, 3].set(0.0),
+            ),
+        )
+        params = eqx.tree_at(lambda p: p.block, train_state.params, killed)
+        return replace(train_state, params=params), metrics
+
+    trainer.train_epoch = train_and_kill  # type: ignore[method-assign]
+
+    trainer.train_loop(seed=0, num_epochs=5)
+
+    assert logged(monitor, "dead_expand_channels") == {e: 1.0 for e in range(5)}
+    # not after epoch 0's training
+    assert logged(monitor, "revived_expand_channels") == {2: 1.0, 4: 1.0}
+    trains = of_kind(calls, "train")
+    for epoch in range(1, 5):
+        block = trains[epoch].train_state.params.block
+        expand_row = np.asarray(block.expand.weight[3])
+        project_col = np.asarray(block.project.weight[:, 3])
+        if epoch == 3:
+            # revived after epoch 2: a fresh row in, nothing out, and its moments from 0
+            assert np.abs(expand_row).max() > 0 and not project_col.any()
+            mu = optax.tree_utils.tree_get(trains[epoch].train_state.opt_state, "mu")
+            assert not np.asarray(mu.block.expand.weight[3]).any()
+            assert np.asarray(mu.block.expand.weight[2]).any()
+        else:
+            assert not expand_row.any() and not project_col.any()
+
+
+def test_revival_with_nothing_dead_changes_neither_training_nor_rng(env, tmp_path):
+    monitor = FakeMonitor()
+    base = convnext_trainer(env, tmp_path / "base").train_loop(seed=3, num_epochs=3)
+    revived = convnext_trainer(
+        env, tmp_path / "revived", revive_dead_every=1, monitor=monitor
+    ).train_loop(seed=3, num_epochs=3)
+
+    assert int(dead_expand_count(revived.train_state.params)) == 0
+    assert logged(monitor, "revived_expand_channels") == {1: 0.0, 2: 0.0}
+    assert leaves_equal(base.train_state, revived.train_state)
+    assert leaves_equal(base.average, revived.average)
+    np.testing.assert_array_equal(base.key, revived.key)

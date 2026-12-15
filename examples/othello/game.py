@@ -19,7 +19,7 @@ from core.evaluators.mcts.mcts import MCTS
 from core.memory.replay_memory import BaseExperience
 from core.networks.spec import make_network as build_network
 from core.networks.spec import network_config
-from core.training.train import sgdw, weight_decay_mask
+from core.training.train import adamw_by_role, sgdw, weight_decay_mask
 from core.types import StepMetadata
 
 # vectorized environments pair well with batched AlphaZero; pgx has many more:
@@ -221,11 +221,13 @@ PLAY_PRIOR_TEMPERATURE = 2.0
 # the network every script here defaults to: a ResNet of 6 blocks of 128 channels with
 # KataGo's global pooling (in every block and in the policy and value heads), an explicit
 # disc-count parity bias and a symmetry-orbit bias in the stem, and normalized pooled value
-# features. Pooling beat the AlphaZero paper's plain ResNet, resnet:6x128 before, against
-# Edax and on the engine-labelled set, and parity=true removes the parity-blindness value
-# bias without waiting hundreds of epochs to learn empties % 2 from the board planes;
-# pool_every=1, orbit_bias and value_pool_norm won on the scan 2x32 bench (see README.md)
-DEFAULT_NET = "resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true"
+# features with eps=1e-3 so tiny-variance channels don't amplify batch noise or INT8 error.
+# Pooling beat the AlphaZero paper's plain ResNet, resnet:6x128 before, against Edax and on
+# the engine-labelled set, parity=true removes the parity-blindness value bias without waiting
+# hundreds of epochs to learn empties % 2 from the board planes, pool_every=1, orbit_bias and
+# value_pool_norm won on the scan 2x32 bench, and value_pool_norm_eps=1e-3 beat 1e-5 on the
+# scan 9x64 bench (see README.md)
+DEFAULT_NET = "resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3"
 
 # Othello's lines: from a square, 7 squares each way along its row, its column and its two
 # diagonals, the lines along which a move flips discs. With them as a depthwise filter's taps, every
@@ -326,16 +328,25 @@ def make_optimizer(
     sgd: bool = False,
     momentum: float = 0.9,
     decoupled: bool = False,
+    head_weight_decay: float | None = None,
+    norm_weight_decay: float = 0.0,
 ) -> optax.GradientTransformation:
     """AdamW at learning rate `lr`, or with `sgd` SGD with `momentum` (see
     `core.training.train.sgdw`: its weight decay L2 or, with `decoupled`, AdamW's kind), with
     `weight_decay` on the network's weights, not its biases or BatchNorm scales and offsets (see
     `weight_decay_mask`). `lr` may be a schedule (distill.py's cosine); training's is constant.
 
+    AdamW's decay may differ by the weights' role (see `core.training.train.adamw_by_role`):
+    `head_weight_decay` on the weights no normalization follows (the heads, global pooling),
+    by default `weight_decay`, and `norm_weight_decay` on the normalizations' scales. Its state
+    is plain AdamW's whatever they are, so a saved state of either loads into the other.
+
     Its hyperparameters are injected, so the trainer records them, and a run branched or forked
     from a saved state trains at this optimizer's learning rate and weight decay rather than the
     state's (see `core.training.train.with_hyperparams`)."""
     if sgd:
+        if head_weight_decay is not None or norm_weight_decay:
+            raise ValueError("weight decay by role is AdamW's")
         return optax.inject_hyperparams(sgdw, static_args=("mask", "decoupled"))(
             learning_rate=lr,
             momentum=momentum,
@@ -343,10 +354,13 @@ def make_optimizer(
             decoupled=decoupled,
             mask=weight_decay_mask,
         )
-    return optax.inject_hyperparams(optax.adamw, static_args=("mask",))(
+    return optax.inject_hyperparams(
+        adamw_by_role, static_args=("head_weight_decay", "norm_weight_decay")
+    )(
         learning_rate=lr,
         weight_decay=weight_decay,
-        mask=weight_decay_mask,
+        head_weight_decay=head_weight_decay,
+        norm_weight_decay=norm_weight_decay,
     )
 
 

@@ -77,6 +77,7 @@
               "grad_norm_spike",
               "loss_spike",
               "nonfinite_steps",
+              "dead_expand_channels",
               "episode_draw",
               "buffer_distinct_fraction"
             ],

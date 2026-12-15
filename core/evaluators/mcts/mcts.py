@@ -284,7 +284,10 @@ class MCTS(Evaluator):
 
     def trains_on(self, state: MCTSTree) -> jax.Array:
         """Whether the search in `state` makes a training position: unless it's a fast one
-        (see `PlayoutCap`)."""
+        (see `PlayoutCap`). Without a `playout_cap`, every search does, whatever `state.fast`
+        holds (e.g. a search state saved by a run with one)."""
+        if self.playout_cap is None:
+            return jnp.ones_like(state.fast)
         return ~state.fast
 
     def start_search(
@@ -293,7 +296,8 @@ class MCTS(Evaluator):
         """Draws the root's noise (see `root_noise`) for the search for a move with key `key`, as
         `evaluate` does first: a search a cycle at a time draws it once, rather than in every
         cycle (under vmap, the root's update is computed in every cycle, see `search_cycle`).
-        With a `playout_cap`, also draws whether the search is a fast one.
+        With a `playout_cap`, also draws whether the search is a fast one; without one, every
+        search is a full one.
 
         Args: see `Evaluator.start_search`.
 
@@ -307,7 +311,7 @@ class MCTS(Evaluator):
         noise = self.root_noise(noise_key, state.root_noise.shape)
         state = replace(state, root_noise=jnp.where(active, noise, state.root_noise))
         if self.playout_cap is None:
-            return state
+            return replace(state, fast=jnp.zeros_like(state.fast))
         fast = ~jax.random.bernoulli(cap_key, self.playout_cap.full_probability)
         return replace(state, fast=jnp.where(active, fast, state.fast))
 

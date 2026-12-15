@@ -1,9 +1,10 @@
-from typing import Literal
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
 
 from core.networks.azresnet import (
@@ -24,14 +25,19 @@ from core.networks.azresnet import (
     conv,
     conv_norm,
     conv_norms,
+    convnext_blocks,
+    dead_expand_count,
+    dead_expand_mask,
     inference_affine,
     norm_act,
     norm_maker,
     residual_stats,
+    revive_dead_expand_channels,
     square_taps,
 )
 from core.networks.azresnet import batch_norms as train_batch_norms
 from core.networks.utils import BATCH_AXIS, apply_nn, apply_nn_with_outputs
+from core.training.train import weight_decay_mask
 
 INPUT_SHAPE = (3, 3, 2)
 
@@ -1402,7 +1408,7 @@ def test_the_value_pool_norm_normalizes_the_pooled_features_by_their_running_ave
         key=jax.random.PRNGKey(0),
         make_norm=norm_maker(),
         stats=(1.0, 1.0),
-        value_pool_norm=True,
+        value_pool_norm=norm_maker(),
     )
     for name in ("value_norm", "value_pool_norm"):
         bn = with_affine(getattr(heads, name), rng)
@@ -1449,6 +1455,51 @@ def test_the_combined_options_leave_the_other_parameters_as_drawn_without_them()
         )
     for a, b in zip(jax.tree.leaves(net), jax.tree.leaves(without), strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+def test_the_value_pool_norm_eps_bounds_its_scale_and_no_other_normalizations():
+    from core.networks.spec import network_config
+
+    spec = "resnet:2x8,heads=pooled,value_pool_norm=true,value_pool_norm_eps=1e-3"
+    config = network_config(spec, 65)
+    assert isinstance(config, AZResnetConfig) and config.value_pool_norm_eps == 1e-3
+    assert (
+        AZResnetConfig(
+            policy_head_out_size=65, num_blocks=1, num_channels=8
+        ).value_pool_norm_eps
+        == 1e-5
+    )
+
+    default, _ = make_board_net()
+    net, state = make_board_net(value_pool_norm_eps=1e-3)
+    norms = lambda n: [
+        x
+        for x in jax.tree.leaves(n, is_leaf=lambda x: isinstance(x, eqx.nn.BatchNorm))
+        if isinstance(x, eqx.nn.BatchNorm)
+    ]
+    assert isinstance(net.heads, PooledHeads)
+    pool_norm = net.heads.value_pool_norm
+    assert isinstance(pool_norm, eqx.nn.BatchNorm)
+    assert [bn.eps for bn in norms(default)] == [1e-5] * len(norms(default))
+    assert sorted(bn.eps for bn in norms(net)) == [1e-5] * (len(norms(net)) - 1) + [
+        1e-3
+    ]
+    # the same parameters, from the same keys
+    for a, b in zip(jax.tree.leaves(net), jax.tree.leaves(default), strict=True):
+        np.testing.assert_array_equal(a, b)
+
+    # a feature that hardly varies: its scale is at most the weight over sqrt(eps)
+    channels = pool_norm.input_size
+    variances = np.full(channels, 1.0)
+    variances[:3] = [7e-5, 1e-6, 0.0]
+    rng = np.random.default_rng(0)
+    pool_norm = with_affine(pool_norm, rng)
+    state = with_statistics(pool_norm, state, rng.normal(size=channels), variances)
+    scale, _ = inference_affine(pool_norm, state)
+    assert pool_norm.weight is not None
+    bound = np.abs(np.asarray(pool_norm.weight)) / np.sqrt(1e-3)
+    assert np.all(np.abs(np.asarray(scale)) <= bound * (1 + 1e-5))
+    np.testing.assert_allclose(scale[2], pool_norm.weight[2] / np.sqrt(1e-3), rtol=1e-5)
 
 
 def test_the_value_pool_norm_belongs_to_the_pooled_heads():
@@ -1579,3 +1630,384 @@ def test_a_spec_names_the_value_head_but_not_the_score_bins():
     assert (config.value_head, config.draw_value) == ("wdl", 0.25)
     with pytest.raises(ValueError, match="spec"):
         network_config("resnet:2x8,score_bins=1", 10)
+
+
+# every architecture weight roles cover: the blocks of each layout, both heads, the
+# normalizations that make a convolution scale-invariant and those that don't
+ROLE_VARIANTS = [
+    *((name, {}) for name in VARIANTS),
+    *((name, {"layout": "pre"}) for name in VARIANTS),
+    *((name, {}) for name in PRE_VARIANTS),
+    (
+        "normalized convnext",
+        {"heads": "pooled", "head_channels": 3, "value_pool_norm": True},
+    ),
+    (
+        "normalized convnext",
+        {"pool_film": True, "value_head": "wdl", "score_bins": (-1, 1)},
+    ),
+    ("global pooling", {"norm": "fixed"}),
+    ("global pooling", {"norm": "ws"}),
+    ("global pooling", {"norm": "layer", "layout": "pre", "stem_norm": True}),
+    # pooled heads: AlphaZero's normalize 1 and 2 channels, which a per-square norm erases
+    ("normalized convnext", {"norm": "channel", "heads": "pooled", "head_channels": 4}),
+]
+
+
+def roles_by_path(tree) -> dict[str, str]:
+    return {
+        jax.tree_util.keystr(path): role
+        for path, role in jax.tree_util.tree_leaves_with_path(tree)
+    }
+
+
+@pytest.mark.parametrize("name, options", ROLE_VARIANTS)
+def test_weight_roles_split_the_decayed_weights_and_find_every_norm_scale(
+    name, options
+):
+    net, _ = make_variant(name, **options)
+    params = eqx.filter(net, eqx.is_inexact_array)
+    roles = net.weight_roles()
+
+    # the network's and its parameters' are the same, of the parameters' structure
+    assert jax.tree.structure(roles) == jax.tree.structure(params)
+    assert roles_by_path(params.weight_roles()) == roles_by_path(roles)
+    by_path = roles_by_path(roles)
+    decayed = roles_by_path(weight_decay_mask(params))
+    for path, role in by_path.items():
+        assert (role in ("normalized", "unnormalized")) == decayed[path], path
+    norms = jax.tree.leaves(
+        net, is_leaf=lambda x: isinstance(x, eqx.nn.BatchNorm | GroupNorm | FixedScale)
+    )
+    scales = {id(n.weight) for n in norms if isinstance(n, Norm)}
+    for (path, x), role in zip(
+        jax.tree_util.tree_leaves_with_path(params), by_path.values(), strict=True
+    ):
+        assert (role == "norm_scale") == (id(x) in scales), jax.tree_util.keystr(path)
+
+
+@pytest.mark.parametrize("name, options", ROLE_VARIANTS)
+def test_the_normalized_weights_are_those_whose_scale_the_outputs_ignore(name, options):
+    # in training, a normalized weight's scale cancels in the normalization after it; an
+    # unnormalized one's reaches the outputs (the WDL head's logits: a tanh value saturates)
+    net, state = perturbed_variant(name, **{"value_head": "wdl", **options})
+    params, static = eqx.partition(net, eqx.is_inexact_array)
+    x = jnp.asarray(observations(np.random.default_rng(0), batch_size=8))
+
+    @jax.jit
+    def outputs(params):
+        (policy, value, out), _ = apply_nn_with_outputs(
+            eqx.combine(params, static), state, x
+        )
+        return [policy, value, *out.values()]
+
+    base = outputs(params)
+    size = max(float(jnp.max(jnp.abs(y))) for y in base)
+    roles = jax.tree.leaves(net.weight_roles())
+    leaves, treedef = jax.tree.flatten(params)
+    seen = set()
+    for i, role in enumerate(roles):
+        if role not in ("normalized", "unnormalized"):
+            continue
+        seen.add(role)
+        scaled = leaves[:i] + [2.0 * leaves[i]] + leaves[i + 1 :]
+        moved = max(
+            float(jnp.max(jnp.abs(a - b)))
+            for a, b in zip(
+                outputs(jax.tree.unflatten(treedef, scaled)), base, strict=True
+            )
+        )
+        # normalizations' eps leaves a little
+        if role == "normalized":
+            assert moved < 1e-3 * size, (i, moved)
+        else:
+            assert moved > 1e-2 * size, (i, moved)
+    assert "normalized" in seen or options.get("norm") == "fixed"
+    assert "unnormalized" in seen
+
+
+def test_weight_roles_of_a_pooled_convnext_name_the_heads_and_pooling_unnormalized():
+    net, _ = make_variant(
+        "normalized convnext",
+        heads="pooled",
+        head_channels=3,
+        value_pool_norm=True,
+        pool_film=True,
+        value_head="wdl",
+        score_bins=(-1, 1),
+    )
+    by_role: dict[str, set[str]] = {}
+    for path, role in roles_by_path(net.weight_roles()).items():
+        by_role.setdefault(role, set()).add(path)
+
+    assert by_role["unnormalized"] == {
+        ".blocks[1].pool_linear.weight",
+        ".blocks[1].pool_gamma.weight",
+        ".heads.policy_pool_linear.weight",
+        ".heads.policy_square_conv.weight",
+        ".heads.pass_linear.weight",
+        ".heads.value_hidden.weight",
+        ".heads.value_linear.weight",
+        ".heads.score_linear.weight",
+    }
+    assert by_role["normalized"] == {
+        ".stem_conv.weight",
+        *(
+            f".blocks[{i}].{w}.weight"
+            for i in (0, 1)
+            for w in ("dw", "expand", "project")
+        ),
+        ".heads.policy_conv.weight",
+        ".heads.policy_pool_conv.weight",
+        ".heads.value_conv.weight",
+    }
+    assert by_role["norm_scale"] == {
+        ".stem_norm.weight",
+        *(
+            f".blocks[{i}].{n}.weight"
+            for i in (0, 1)
+            for n in ("norm", "expand_norm", "project_norm")
+        ),
+        ".final_norm.weight",
+        *(
+            f".heads.{n}.weight"
+            for n in (
+                "policy_norm",
+                "policy_pool_norm",
+                "value_norm",
+                "value_pool_norm",
+            )
+        ),
+    }
+
+
+def test_weight_roles_follow_the_mixers_output_into_the_blocks_norm():
+    net, _ = make_variant("mixed convnext")
+    by_path = roles_by_path(net.weight_roles())
+
+    assert by_path[".blocks[0].dw.dw.weight"] == "normalized"
+    assert by_path[".blocks[0].dw.norm.weight"] == "norm_scale"
+    assert by_path[".blocks[0].dw.norm.bias"] == "other"
+
+
+# dead hidden channels of ConvNeXt blocks, and their revival
+
+REVIVAL_NETS = {
+    # BatchNorm after expand and project, a pooling bias without an offset, FiLM
+    "normalized": {},
+    # neither: the pooling bias has an offset of its own
+    "unnormalized": {"stem_norm": False, "expand_norm": False, "project_norm": False},
+}
+
+
+def revival_net(name) -> tuple[Any, Any]:
+    """A ConvNeXt net (`make_board_net`) as training leaves it: its blocks' outputs no longer zero
+    (random `project`s, `project_norm` scales of 1), and its BatchNorms' running statistics those
+    of a training batch."""
+    net, state = make_board_net(**REVIVAL_NETS[name])
+    keys = iter(jax.random.split(jax.random.PRNGKey(7), 2 * len(net.blocks)))
+    for i, block in enumerate(convnext_blocks(net)):
+        project = 0.3 * jax.random.normal(next(keys), block.project.weight.shape)
+        net = eqx.tree_at(lambda n, i=i: n.blocks[i].project.weight, net, project)
+        if block.project_norm is not None:
+            net = eqx.tree_at(
+                lambda n, i=i: n.blocks[i].project_norm.weight,
+                net,
+                jnp.ones(block.project.weight.shape[0]),
+            )
+    _, state = apply_nn(net, state, board_observations(4))
+    return net, state
+
+
+def board_observations(batch_size, seed=0) -> jax.Array:
+    return jnp.asarray(np.random.default_rng(seed).random((batch_size, 8, 8, 2)) < 0.5)
+
+
+def kill(net, state, dead):
+    """`net` and `state` with the hidden channels `dead`, (block, channel) pairs, as training left
+    the scan net's: no weights in or out, an `expand_norm` scale shrunk under a negative offset
+    (or a negative pooling offset without one), and BatchNorm's running variance at 0."""
+
+    def set_at(net, i, where, index, value):
+        old = where(net.blocks[i])
+        return eqx.tree_at(lambda n: where(n.blocks[i]), net, old.at[index].set(value))
+
+    for i, c in dead:
+        block = net.blocks[i]
+        net = set_at(net, i, lambda b: b.expand.weight, c, 0.0)
+        net = set_at(net, i, lambda b: b.project.weight, (slice(None), c), 0.0)
+        net = set_at(net, i, lambda b: b.pool_linear.weight, c, 0.0)
+        if block.pool_linear.bias is not None:
+            net = set_at(net, i, lambda b: b.pool_linear.bias, c, -0.5)
+        if block.pool_gamma is not None:
+            net = set_at(net, i, lambda b: b.pool_gamma.weight, c, 0.0)
+        norm = block.expand_norm
+        if norm is not None:
+            net = set_at(net, i, lambda b: b.expand_norm.weight, c, 0.18)
+            net = set_at(net, i, lambda b: b.expand_norm.bias, c, -0.73)
+            mean, var = state.get(norm.batch_state_index)
+            state = state.set(
+                norm.batch_state_index, (mean.at[c].set(0.5), var.at[c].set(0.0))
+            )
+    return net, state
+
+
+def revived_elements(params, dead):
+    """A tree of `params`' structure, True at the elements reviving the channels `dead` sets."""
+    revived = jax.tree.map(lambda x: np.zeros(x.shape, bool), params)
+    for i, c in dead:
+        block = revived.blocks[i]
+        block.expand.weight[c] = True
+        block.project.weight[:, c] = True
+        for module in (block.expand_norm, block.pool_linear, block.pool_gamma):
+            for field in ("weight", "bias"):
+                if module is not None and getattr(module, field) is not None:
+                    getattr(module, field)[c] = True
+    return revived
+
+
+def assert_only_revived_changed(old, new, revived):
+    for a, b, r in zip(
+        jax.tree.leaves(old),
+        jax.tree.leaves(new),
+        jax.tree.leaves(revived),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(np.asarray(a)[~r], np.asarray(b)[~r])
+
+
+def test_dead_channels_are_those_without_weights_in_or_out():
+    net, _ = revival_net("normalized")
+    assert int(dead_expand_count(net)) == 0
+    expand = net.blocks[0].expand.weight
+    net = eqx.tree_at(
+        lambda n: n.blocks[0].expand.weight, net, expand.at[3].multiply(1e-4)
+    )
+    project = net.blocks[1].project.weight
+    net = eqx.tree_at(
+        lambda n: n.blocks[1].project.weight, net, project.at[:, 5].set(0.0)
+    )
+
+    assert [np.flatnonzero(m).tolist() for m in dead_expand_mask(net)] == [[3], [5]]
+    assert int(dead_expand_count(net)) == 2
+    # the parameters alone, as training holds them
+    assert int(dead_expand_count(eqx.filter(net, eqx.is_inexact_array))) == 2
+    # a network without ConvNeXt blocks has none
+    assert int(dead_expand_count(make_net()[0])) == 0
+    # a project without project_norm starts at zero: until training moves it, all are dead
+    fresh, _ = make_board_net(project_norm=False)
+    assert int(dead_expand_count(fresh)) == sum(
+        b.expand.weight.shape[0] for b in convnext_blocks(fresh)
+    )
+
+
+OPTIMIZERS = {
+    "adamw": (optax.adamw(1e-3, weight_decay=0.5), ("mu", "nu")),
+    "sgd": (optax.sgd(1e-2, momentum=0.9), ("trace",)),
+    "injected": (
+        optax.inject_hyperparams(optax.adamw)(learning_rate=1e-3),
+        ("mu", "nu"),
+    ),
+}
+
+
+@pytest.mark.parametrize("optimizer", OPTIMIZERS)
+@pytest.mark.parametrize("name", REVIVAL_NETS)
+def test_revival_leaves_the_networks_outputs_as_they_were(name, optimizer):
+    dead = [(0, 3), (0, 11), (1, 5)]
+    net, state = kill(*revival_net(name), dead)
+    params, static = eqx.partition(net, eqx.is_inexact_array)
+    opt, moments = OPTIMIZERS[optimizer]
+    opt_state = opt.init(params)
+    for k in range(2):
+        grads = jax.tree.map(
+            lambda p, k=k: jax.random.normal(jax.random.PRNGKey(k), p.shape), params
+        )
+        _, opt_state = opt.update(grads, opt_state, params)
+    old_params, old_state, old_opt = (
+        jax.tree.map(np.array, t) for t in (params, state, opt_state)
+    )
+
+    new_params, new_state, new_opt, revived = eqx.filter_jit(
+        revive_dead_expand_channels
+    )(jax.random.PRNGKey(1), params, state, opt_state)
+
+    assert int(revived) == len(dead)
+    # still counted dead, by their zero project columns, until a training step moves them
+    assert int(dead_expand_count(new_params)) == len(dead)
+    # the network computes what it did, in training and in inference
+    x = board_observations(8, seed=1)
+    revived_net = eqx.combine(new_params, static)
+    for mode in (lambda n: n, eqx.nn.inference_mode):
+        before, _ = apply_nn(mode(net), state, x)
+        after, _ = apply_nn(mode(revived_net), new_state, x)
+        for a, b in zip(before, after, strict=True):
+            np.testing.assert_allclose(a, b, rtol=0, atol=1e-6)
+    # each revived channel as initialized, but for project's zero column
+    for i, c in dead:
+        block = new_params.blocks[i]
+        row = np.asarray(block.expand.weight[c])
+        bound = 1 / np.sqrt(row.size)
+        assert np.linalg.norm(row) > 1e-2 and np.abs(row).max() <= bound
+        assert not np.asarray(block.project.weight[:, c]).any()
+        if block.expand_norm is not None:
+            assert block.expand_norm.weight[c] == 1 and block.expand_norm.bias[c] == 0
+            assert new_state is not None
+            scale, offset = inference_affine(block.expand_norm, new_state)
+            np.testing.assert_allclose(scale[c], 1 / np.sqrt(1 + 1e-5), rtol=1e-6)
+            assert offset[c] == 0
+        else:
+            assert block.pool_linear.bias[c] == 0
+    # nothing else changed: the parameters, and network state but the revived running
+    # statistics, the mean's and the variance's of each
+    revived_mask = revived_elements(old_params, dead)
+    assert_only_revived_changed(old_params, new_params, revived_mask)
+    changed = sum(
+        int((np.asarray(a) != np.asarray(b)).sum())
+        for a, b in zip(
+            jax.tree.leaves(old_state), jax.tree.leaves(new_state), strict=True
+        )
+    )
+    assert changed == (2 * len(dead) if name == "normalized" else 0)
+    # the optimizer's moments of the revived elements start again from 0, the others don't move
+    for moment in moments:
+        old_moment = optax.tree_utils.tree_get(old_opt, moment)
+        new_moment = optax.tree_utils.tree_get(new_opt, moment)
+        assert_only_revived_changed(old_moment, new_moment, revived_mask)
+        for m, r in zip(
+            jax.tree.leaves(new_moment), jax.tree.leaves(revived_mask), strict=True
+        ):
+            assert not np.asarray(m)[r].any()
+
+
+def test_a_revived_channel_gets_a_gradient_and_leaves_zero():
+    net, state = kill(*revival_net("normalized"), [(0, 3)])
+    params, static = eqx.partition(net, eqx.is_inexact_array)
+    params: Any
+    x = board_observations(8, seed=2)
+    weights = jax.random.normal(jax.random.PRNGKey(3), (8, 65))
+
+    @eqx.filter_jit
+    def grads(params, state):
+        def loss(params):
+            (policy, value), _ = apply_nn(eqx.combine(params, static), state, x)
+            return jnp.sum(policy * weights) + jnp.sum(value)
+
+        return jax.grad(loss)(params)
+
+    # dead, the channel's weights in and out get no gradient: weight decay is all that moves them
+    trapped = grads(params, state).blocks[0]
+    assert not np.asarray(trapped.expand.weight[3]).any()
+    assert not np.asarray(trapped.project.weight[:, 3]).any()
+
+    opt = optax.adam(1e-2)
+    opt_state = opt.init(params)
+    params, state, opt_state, _ = revive_dead_expand_channels(
+        jax.random.PRNGKey(1), params, state, opt_state
+    )
+    g = grads(params, state)
+    assert np.abs(np.asarray(g.blocks[0].project.weight[:, 3])).max() > 1e-6
+    updates, _ = opt.update(g, opt_state, params)
+    params = optax.apply_updates(params, updates)
+    assert np.linalg.norm(np.asarray(params.blocks[0].project.weight[:, 3])) > 1e-3
+    assert int(dead_expand_count(params)) == 0
