@@ -576,3 +576,66 @@ def test_a_window_applies_to_every_environment_of_a_batch():
 def test_a_window_is_at_most_the_capacity(window):
     with pytest.raises(ValueError, match="sampling window"):
         EpisodeReplayBuffer(capacity=6, window=window)
+
+
+def three_environments():
+    """3 environments of capacity 4, each entry's observation `10 * env + its write order`:
+    env 0 wrapped round (5 writes, all finished), env 1 with 3 finished then 1 in progress,
+    env 2 with 2 finished and one set aside for a solve (unpopulated)."""
+    buffer = EpisodeReplayBuffer(capacity=4)
+    finished = jnp.array([1.0, -1.0])
+    env0 = buffer.assign_rewards(
+        add(buffer, init_single(buffer), [1, 2, 3, 4, 5]), finished
+    )
+    env1 = add(
+        buffer,
+        buffer.assign_rewards(add(buffer, init_single(buffer), [11, 12, 13]), finished),
+        [14],
+    )
+    env2 = buffer.assign_rewards(add(buffer, init_single(buffer), [21, 22]), finished)
+    env2, _ = buffer.set_aside(add(buffer, env2, [23]))
+    return jax.tree.map(
+        lambda *xs: np.stack([np.asarray(x) for x in xs]), env0, env1, env2
+    )
+
+
+def test_merged_takes_every_environments_finished_entries_by_age():
+    state = three_environments()
+
+    merged = EpisodeReplayBuffer(capacity=16).merged(state)
+
+    count = int(merged.populated.sum())
+    assert merged.populated.shape == (1, 16) and merged.populated[0, :count].all()
+    # oldest first; ages count each environment's places back from its next one, so the
+    # in-progress 14 and the set-aside 23 hold places, and are left out
+    assert merged.buffer.observation_nn[0, :count].tolist() == [
+        2,
+        11,
+        3,
+        12,
+        21,
+        4,
+        13,
+        22,
+        5,
+    ]
+    assert int(merged.next_idx[0]) == count == 9
+    assert merged.has_reward.all()
+    # dtypes kept, the rewards with their entries
+    assert merged.buffer.policy_mask.dtype == np.bool_
+    np.testing.assert_array_equal(
+        merged.buffer.reward[0, :count], [[1.0, -1.0]] * count
+    )
+
+
+def test_merged_keeps_the_newest_that_fit_and_goes_on_as_a_buffer():
+    small = EpisodeReplayBuffer(capacity=4)
+    merged = small.merged(three_environments())
+
+    assert merged.buffer.observation_nn[0].tolist() == [4, 13, 22, 5]
+    assert int(merged.next_idx[0]) == 0
+    # the next entry overwrites the oldest
+    state = small.assign_rewards(
+        add(small, unbatched(merged), [99]), jnp.array([1.0, -1.0])
+    )
+    assert sampleable(small, state) == [5, 13, 22, 99]

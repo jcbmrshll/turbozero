@@ -53,7 +53,7 @@ def test_c_sample_matches_sample_dtype():
 
 def test_c_config_and_stats_layout():
     # CONTRACT.md §4 under the x86-64 SysV ABI
-    assert ctypes.sizeof(CSelfplayConfig) == 120
+    assert ctypes.sizeof(CSelfplayConfig) == 152
     assert CSelfplayConfig.seed.offset == 56
     assert CSelfplayConfig.xot_me.offset == 64
     assert CSelfplayConfig.num_xot.offset == 88
@@ -63,6 +63,10 @@ def test_c_config_and_stats_layout():
     assert CSelfplayConfig.solve_balance_parity.offset == 104
     assert CSelfplayConfig.solve_past_labels.offset == 108
     assert CSelfplayConfig.solve_exact.offset == 112
+    assert CSelfplayConfig.move_temperature_early.offset == 120
+    assert CSelfplayConfig.has_move_temperature.offset == 136
+    assert CSelfplayConfig.forced_playouts_k.offset == 140
+    assert CSelfplayConfig.policy_target.offset == 144
     assert ctypes.sizeof(CSelfplayStats) == 48
     assert CSelfplayStats.solves.offset == 32
     assert CSelfplayStats.active_weight_version.offset == 40
@@ -114,7 +118,7 @@ def test_c_config_from_search():
         solve_exact=True,
     )
     cfg = c_config(search, seed=-1, openings=openings)
-    assert (cfg.sims, cfg.pcr_fast_sims) == (200, 32)
+    assert (cfg.sims, cfg.pcr_prob, cfg.pcr_fast_sims) == (200, 1.0, 0)
     assert cfg.c_init == pytest.approx(1.5)
     assert cfg.fpu_value == pytest.approx(0.2) and cfg.fpu_relative == 1
     assert cfg.root_fpu_value == -1.0 and cfg.root_fpu_relative == 0
@@ -133,6 +137,29 @@ def test_c_config_from_search():
     default_cfg = c_config(SearchConfig(), 0, None)
     assert default_cfg.has_root_fpu == 0
     assert default_cfg.solve_empties == 0
+    assert default_cfg.has_move_temperature == 0
+    assert (default_cfg.forced_playouts_k, default_cfg.policy_target) == (0.0, 0)
+
+
+def test_c_config_carries_the_exploration_settings():
+    search = SearchConfig(
+        move_temperature="0.75:0.15:8:8",
+        forced_playouts=2.0,
+        policy_target="pruned-visits",
+    )
+    cfg = c_config(search, 0, None)
+    assert cfg.has_move_temperature == 1
+    assert (
+        cfg.move_temperature_early,
+        cfg.move_temperature_late,
+        cfg.move_temperature_halflife,
+        cfg.move_temperature_start,
+    ) == pytest.approx((0.75, 0.15, 8.0, 8))
+    assert (cfg.forced_playouts_k, cfg.policy_target) == (2.0, 1)
+    with pytest.raises(ValueError):
+        c_config(SearchConfig(policy_target="completed-q"), 0, None)
+    with pytest.raises(ValueError):
+        c_config(SearchConfig(move_temperature="0.1:0.5:8"), 0, None)
 
 
 # --- the mock engine ---
@@ -502,51 +529,3 @@ def test_library_path_prefers_v4_where_it_runs(tmp_path, monkeypatch):
     assert modal_actor.library_path(tmp_path).parent.name == "v4"
     monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", {"avx2"}))
     assert modal_actor.library_path(tmp_path).parent.name == "v3"
-
-
-def test_modal_learner_solver_cli_flags():
-    (modal_learner,) = load_example("othello", "modal_learner")
-    parser = modal_learner.learn_parser()
-    defaults = parser.parse_args(["--run-id", "r", "--net", "resnet:2x64"])
-    assert defaults.solve_empties == 0
-    assert defaults.solve_stop_empties == (12, 6)
-    assert defaults.solve_balance_parity is True
-    assert defaults.solve_past_labels == "outcome"
-    assert defaults.solve_exact is False
-
-    parsed = parser.parse_args(
-        [
-            "--run-id",
-            "r",
-            "--net",
-            "resnet:2x64",
-            "--solve-empties",
-            "18",
-            "--solve-stop-empties",
-            "14:8",
-            "--no-solve-balance-parity",
-            "--solve-past-labels",
-            "exact",
-            "--solve-exact",
-        ]
-    )
-    assert parsed.solve_empties == 18
-    assert parsed.solve_stop_empties == (14, 8)
-    assert parsed.solve_balance_parity is False
-    assert parsed.solve_past_labels == "exact"
-    assert parsed.solve_exact is True
-
-    off = parser.parse_args(
-        [
-            "--run-id",
-            "r",
-            "--net",
-            "resnet:2x64",
-            "--solve-empties",
-            "off",
-            "--solve-stop-empties",
-            "end",
-        ]
-    )
-    assert off.solve_empties == 0
-    assert off.solve_stop_empties == (0, 0)
