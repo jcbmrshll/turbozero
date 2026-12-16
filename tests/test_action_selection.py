@@ -447,7 +447,9 @@ def test_forced_playouts_overrides_puct_for_visited_root_children():
     # Even though child 1 has terrible Q (-0.9 for root, stored as +0.9 for child) and child 0 has
     # great Q (+0.8 for root, stored as -0.8 for child), forced playouts picks child 1 while n < 5.
     prior = [0.79, 0.16, 0.05]
-    tree, index = node_with_children(prior, 0.7, [98, 2, 0], [-0.8, 0.9, 0.0], at_root=True)
+    tree, index = node_with_children(
+        prior, 0.7, [98, 2, 0], [-0.8, 0.9, 0.0], at_root=True
+    )
     selector = PUCTSelector(forced_playouts_k=2.0)
 
     # Child 1 (n=2 < 5) is forced; child 2 (n=0, unvisited) is NOT forced.
@@ -455,7 +457,9 @@ def test_forced_playouts_overrides_puct_for_visited_root_children():
     assert int(PUCTSelector()(KEY, tree, index, -1.0)) == 0
 
     # Once child 1 reaches n=5, normal PUCT resumes and picks child 0.
-    tree_done, _ = node_with_children(prior, 0.7, [95, 5, 0], [-0.8, 0.9, 0.0], at_root=True)
+    tree_done, _ = node_with_children(
+        prior, 0.7, [95, 5, 0], [-0.8, 0.9, 0.0], at_root=True
+    )
     assert int(selector(KEY, tree_done, index, -1.0)) == 0
 
 
@@ -477,6 +481,6 @@ def test_forced_playouts_inactive_below_root_and_on_fast_searches():
     assert int(selector(KEY, tree_fast, idx_root, -1.0)) == 0
 
 
-def test_forced_playouts_config_omitted_when_zero():
-    assert "forced_playouts_k" not in PUCTSelector().get_config()
+def test_forced_playouts_config_recorded():
+    assert PUCTSelector().get_config()["forced_playouts_k"] == 0.0
     assert PUCTSelector(forced_playouts_k=2.0).get_config()["forced_playouts_k"] == 2.0

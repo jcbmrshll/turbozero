@@ -195,9 +195,7 @@ class FPU:
 LOSS_FPU = FPU(-1.0)
 
 
-def forced_playouts(
-    prior: jax.Array, total_visits: ArrayLike, k: float
-) -> jax.Array:
+def forced_playouts(prior: jax.Array, total_visits: ArrayLike, k: float) -> jax.Array:
     """KataGo's minimum root visits for each already-visited child (Wu 2019,
     https://arxiv.org/abs/1902.10565, section 3.2): `floor(sqrt(k * P(c) * sum N))`, where `P` is
     the root's (noised) prior and `total_visits` is the sum of its children's visits.
@@ -293,17 +291,15 @@ class PUCTSelector(MCTSActionSelector):
 
     def get_config(self) -> dict:
         """Returns the configuration of the PUCT action selector. Used for logging."""
-        config = {
+        return {
             "c_init": self.c_init,
             "c_base": self.c_base,
             "q_transform": self.q_transform.__name__,
             "fpu": str(self.fpu),
             "root_fpu": str(self.root_fpu),
+            "forced_playouts_k": self.forced_playouts_k,
             **super().get_config(),
         }
-        if self.forced_playouts_k > 0:
-            config["forced_playouts_k"] = self.forced_playouts_k
-        return config
 
     def unvisited_q(
         self, node: MCTSNode, is_root: ArrayLike, visited: jax.Array
