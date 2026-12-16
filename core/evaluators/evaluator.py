@@ -18,11 +18,16 @@ class EvalOutput:
         eval_state: The updated internal state of the Evaluator.
         action: The action to take.
         policy_weights: The policy weights assigned to each action.
+        action_values: (optional) the evaluator's value of each action, from the perspective of
+            the player choosing it, for the actions it has a value for (0 for the rest). None
+            for evaluators without per-action values. MCTS gives its visited root children's
+            mean values.
     """
 
     eval_state: Any
     action: jax.Array
     policy_weights: jax.Array
+    action_values: jax.Array | None = None
 
 
 class Evaluator:

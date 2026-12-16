@@ -244,7 +244,10 @@ class MCTS(Evaluator):
         # (also get normalized policy weights for training purposes)
         action, policy_weights = self.sample_root_action(sample_key, eval_state)
         return MCTSOutput(
-            eval_state=eval_state, action=action, policy_weights=policy_weights
+            eval_state=eval_state,
+            action=action,
+            policy_weights=policy_weights,
+            action_values=self.root_action_values(eval_state),
         )
 
     def search_cycles(self) -> int:
@@ -402,8 +405,18 @@ class MCTS(Evaluator):
         _, _, sample_key = jax.random.split(key, 3)
         action, policy_weights = self.sample_root_action(sample_key, state)
         return MCTSOutput(
-            eval_state=state, action=action, policy_weights=policy_weights
+            eval_state=state,
+            action=action,
+            policy_weights=policy_weights,
+            action_values=self.root_action_values(state),
         )
+
+    def root_action_values(self, tree: MCTSTree) -> jax.Array:
+        """The root children's mean values, from the root player's perspective; 0 for
+        unvisited children."""
+        n = tree.get_child_data("n", tree.ROOT_INDEX)
+        q = tree.get_child_data("q", tree.ROOT_INDEX) * self.discount
+        return jnp.where(n > 0, q, 0.0)
 
     def get_value(self, state: MCTSTree) -> jax.Array:
         """Returns value estimate of the environment state stored in the root node of the tree.

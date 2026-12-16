@@ -312,6 +312,16 @@ def make_parser() -> argparse.ArgumentParser:
         "0.75:0.15:8:8",
     )
     parser.add_argument(
+        "--value-gap-temperature",
+        type=float,
+        default=None,
+        metavar="TAU",
+        help="instead of --sampling-moves, sample every self-play move in proportion to its "
+        "policy target times exp(-gap / TAU), where gap is how far the move's search value "
+        "falls below the most-visited move's, in expected score (0 to 1). E.g. 0.03: a move "
+        "0.03 worse keeps about a third of its share",
+    )
+    parser.add_argument(
         "--forced-playouts",
         type=float,
         default=0.0,
@@ -950,6 +960,15 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
         "sampling_moves"
     ):
         parser.error("--move-temperature replaces --sampling-moves: pass one")
+    if args.value_gap_temperature is not None and (
+        args.move_temperature is not None
+        or args.sampling_moves != parser.get_default("sampling_moves")
+    ):
+        parser.error(
+            "--value-gap-temperature replaces --sampling-moves and --move-temperature: pass one"
+        )
+    if args.value_gap_temperature is not None and args.value_gap_temperature <= 0:
+        parser.error("--value-gap-temperature must be positive")
     if args.save_weights_every < 1:
         parser.error("--save-weights-every must be positive")
     if args.headroom_every < 0 or args.headroom_positions < 1:
@@ -1053,6 +1072,8 @@ def make_trainer(
         exploration=(
             Exploration(temperature=args.move_temperature)
             if args.move_temperature is not None
+            else Exploration(value_gap_temperature=args.value_gap_temperature)
+            if args.value_gap_temperature is not None
             else Exploration(num_sampling_moves=args.sampling_moves)
         ),
         endgame_solve=endgame_solve,
