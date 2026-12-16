@@ -1305,6 +1305,9 @@ def read_status(
 # scan9x64-r1472-2048x512-e3600-3750's heartbeats: 283k evals/s at 16 threads on 16 cores,
 # 558k at 32)
 EVALS_PER_CORE_S = {1: 17_700.0, 2: 34_900.0}
+# AMD Milan (Zen 3, no AVX-512), most of Modal's hosts on some days, against Genoa: donnager's
+# v3 build at 32 threads on 16 cores made 262k evals/s on the same net (selfplay_bench)
+MILAN_SPEED = 262 / 558
 # evaluations a searched move costs: (this) x the nominal iterations + (that), fitted to two
 # runs' heartbeats (2048 sims at 0.25:512: 3,122 evals a sample; 128 at 0.25:32: 232), for the
 # tree a move reuses and each search's fixed cost
@@ -1329,6 +1332,7 @@ class Sizing:
     positions_per_epoch: float
     train_seconds: float
     actors: int  # for the learner never to wait
+    actors_milan: int  # the same, if every actor lands on Milan
     dollars_per_hour: float
     dollars_per_epoch: float
     epochs_per_hour: float
@@ -1355,6 +1359,9 @@ def size_run(
     per_actor = per_core * spec.worker_cpus / cost
     positions = train_steps * train_batch / passes_per_position
     actors = max(1, math.ceil(positions / train_seconds / per_actor))
+    actors_milan = max(
+        1, math.ceil(positions / train_seconds / per_actor / MILAN_SPEED)
+    )
     per_hour = 3600 * (
         spec.learner_dollars_per_s() + actors * spec.worker_dollars_per_s()
     )
@@ -1365,6 +1372,7 @@ def size_run(
         positions,
         train_seconds,
         actors,
+        actors_milan,
         per_hour,
         per_hour / epochs,
         epochs,
@@ -1379,7 +1387,8 @@ def format_sizing(sizing: Sizing, workers: int) -> str:
         f"{s.evals_per_sample:,.0f} evals a sample; an actor makes "
         f"{s.samples_per_s_per_actor:.0f} samples/s; an epoch takes "
         f"{s.positions_per_epoch:,.0f} positions. {s.actors} actors keep the learner busy "
-        f"({s.train_seconds:g} s an epoch): ${s.dollars_per_hour:.2f}/h, "
+        f"({s.train_seconds:g} s an epoch; {s.actors_milan} if they land on AMD Milan): "
+        f"${s.dollars_per_hour:.2f}/h, "
         f"${s.dollars_per_epoch:.3f}/epoch, {s.epochs_per_hour:.0f} epochs/h. With {workers}: "
         f"{epoch_at:.1f} s an epoch, {3600 / epoch_at:.0f} epochs/h"
     )
