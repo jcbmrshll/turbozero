@@ -66,6 +66,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import warnings
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -423,7 +424,9 @@ def _read_range(volume: Any, path: str, start: int) -> bytes:
     from modal._utils.http_utils import ClientSessionRegistry
     from modal_proto import api_pb2
 
-    impl: Any = synchronizer._translate_in(volume)
+    # a handle from `Volume.from_name` has no client until something looks it up
+    impl: Any = synchronizer._translate_in(volume.hydrate())
+    warnings.filterwarnings("ignore", message=".*Client.stub", category=Warning)
 
     async def read() -> bytes:
         response = await impl.client.stub.VolumeGetFile2(
