@@ -1,20 +1,13 @@
 """The distributed Othello learner (core.distributed.learner) on a Modal GPU, or locally.
 
 CPU actors write self-play shards to one Modal Volume (v2), and this learner trains on them and
-publishes quantized weights for them to another (see core/distributed/CONTRACT.md):
+publishes quantized weights for them to another (see core/distributed/CONTRACT.md).
+`modal_dist.py up` runs it on Modal (`container_main`, a container built from a turbozero commit
+on GitHub with `uv sync --frozen --extra cuda`) and looks after the run. Modal restarts a
+preempted container, and the learner resumes from its newest saved state on the weights volume.
 
-    uv run examples/othello/modal_learner.py launch --commit 7b52872 --gpu L40S --hours 12 -- \\
-        --run-id scan9x64-al-01 --net resnet:9x64,... --epochs 300 --passes-per-position 8
-
-`launch` starts a Modal app that keeps going without this machine: one GPU container with both
-volumes mounted, built from the commit (on GitHub) with `uv sync --frozen --extra cuda`. In it a
-seaglass server keeps the run's metrics on the weights volume (`<run_id>/seaglass/`), and the
-learner runs as `learn`. Modal restarts a preempted container, and the learner resumes from its
-newest saved state on the weights volume.
-
-`launch --branch-from STATE` continues a train.py run: it puts the run's saved state (a local
-`state-<EPOCH>.npz`) on the weights volume at `<run_id>/parent/`, unless it's there already, and
-the learner starts from its network, optimizer, weight averages, epoch and replay buffer (see
+`--branch-from STATE` continues a train.py run from its saved state: the learner starts from its
+network, optimizer, weight averages, epoch and replay buffer (see
 `core.distributed.learner.Learner.branch`). The run's recorded arguments are the learner's
 defaults (--net, --lr, --sims...; its --envs x --buffer is --buffer-positions), and flags given
 override them (see `parent_defaults`). Once the learner has saved a state of its own, it resumes
@@ -24,10 +17,11 @@ The learner takes train.py's flags but self-play on the GPU's and the search hea
 (tests/test_modal_learner.py lists those, and fails on a flag added to one parser and not the
 other), with train.py's defaults, and logs train.py's metrics: training's, the network's
 validation (--engine-set, --noise-probe-every; forward passes only, no searches), and those of
-what it takes in (--data-positions, moves, episodes, solve_positions, buffer_distinct_*). Its self-play flags (`train.add_selfplay_args`: --sims, --playout-cap,
---sampling-moves, --prior-temperature, --solve-empties...) are published to the actors as the
-`SearchConfig` they mean (`search_config`): a train.py run's self-play flags give the same
-self-play on the native actors. --log-dir DIR logs the run as train.py's does, as files.
+what it takes in (--data-positions, moves, episodes, solve_positions, buffer_distinct_*). Its
+self-play flags (`train.add_selfplay_args`: --sims, --playout-cap, --sampling-moves,
+--prior-temperature, --solve-empties...) are published to the actors as the `SearchConfig` they
+mean (`search_config`): a train.py run's self-play flags give the same self-play on the native
+actors. --log-dir DIR logs the run as train.py's does, as files.
 
 `learn` runs the learner itself. Without --weights-volume it works on local directories
 (--weights-root, --shards-root), e.g. against a local actor:
@@ -46,11 +40,9 @@ from __future__ import annotations
 import argparse
 import importlib
 import os
+import shutil
 import subprocess
 import sys
-import time
-import urllib.error
-import urllib.request
 from functools import partial
 from pathlib import Path
 
@@ -59,7 +51,6 @@ WEIGHTS_VOLUME = "tz-al-weights"
 SHARDS_VOLUME = "tz-al-shards"
 WEIGHTS_MOUNT = "/vol/weights"
 SHARDS_MOUNT = "/vol/shards"
-SEAGLASS_PORT = 8008
 # each container attempt's limit, as modal_jobs'
 MAX_ATTEMPT_HOURS = 24
 # where a train.py state to branch from goes in the run's directory on the weights volume
@@ -523,152 +514,23 @@ def learn(argv: list[str]) -> None:
 
 
 def container_main(argv: list[str]) -> None:
-    """The GPU container's entry point (in the image's own Python, which has only modal and
-    uv): a seaglass server on the weights volume, and `learn` in the repo's environment. Only
-    the standard library and subprocesses here: this function is shipped by value."""
-    run_id = argv[argv.index("--run-id") + 1]
-    root = f"{WEIGHTS_MOUNT}/{run_id}/seaglass"
-    os.makedirs(root, exist_ok=True)
-    python = "/src/.venv/bin/python"
-    server = subprocess.Popen(
-        [
-            python,
-            "-m",
-            "seaglass",
-            "serve",
-            "--dir",
-            root,
-            "--port",
-            str(SEAGLASS_PORT),
-        ],
+    """The learner's container's entry point (in the image's own Python, which has only modal
+    and uv): `learn` in the repo's environment, with JAX on the CPU in a container without a
+    GPU. Only the standard library and subprocesses here: this function is shipped by
+    value."""
+    env = dict(os.environ)
+    if shutil.which("nvidia-smi") is None:
+        env["JAX_PLATFORMS"] = "cpu"
+    subprocess.run(
+        ["/src/.venv/bin/python", "examples/othello/modal_learner.py", "learn", *argv],
         cwd="/src",
+        env=env,
+        check=True,
     )
-    url = f"http://127.0.0.1:{SEAGLASS_PORT}"
-    for _ in range(100):
-        try:
-            urllib.request.urlopen(f"{url}/api/runs", timeout=2).close()
-            break
-        except (urllib.error.URLError, OSError):
-            time.sleep(0.2)
-    try:
-        subprocess.run(
-            [
-                python,
-                "examples/othello/modal_learner.py",
-                "learn",
-                *argv,
-                "--monitor",
-                url,
-            ],
-            cwd="/src",
-            env={**os.environ, "SEAGLASS_URL": url},
-            check=True,
-        )
-    finally:
-        server.terminate()
-        server.wait()
-
-
-def launch(argv: list[str]) -> None:
-    parser = argparse.ArgumentParser(
-        prog="modal_learner.py launch",
-        description="Start the learner on a Modal GPU; the arguments after -- go to learn.",
-    )
-    parser.add_argument("--commit", required=True, help="a commit on GitHub")
-    parser.add_argument("--gpu", default="L40S")
-    parser.add_argument("--hours", type=float, default=12.0)
-    parser.add_argument("--cpu", type=float, default=8.0)
-    parser.add_argument("--memory-gb", type=int, default=64)
-    parser.add_argument("--weights-volume", default=WEIGHTS_VOLUME)
-    parser.add_argument("--shards-volume", default=SHARDS_VOLUME)
-    parser.add_argument(
-        "--branch-from",
-        default=None,
-        metavar="STATE",
-        help="a local train.py state-<EPOCH>.npz to continue: put on the weights volume (see "
-        "this module)",
-    )
-    if "--" not in argv:
-        parser.error("pass the learner's arguments after --")
-    split = argv.index("--")
-    args, learner_argv = parser.parse_args(argv[:split]), argv[split + 1 :]
-    # checks the learner's arguments here rather than in the container
-    learn_args = parse_learn_args(learner_argv)
-    if learn_args.branch_from is not None:
-        parser.error("--branch-from goes before --, with the state's local path")
-    run_id = learn_args.run_id
-    if args.branch_from is not None:
-        learner_argv += ["--branch-from", branch_mount_path(run_id, args.branch_from)]
-    learner_argv += [
-        "--weights-volume",
-        args.weights_volume,
-        "--shards-volume",
-        args.shards_volume,
-        "--weights-root",
-        WEIGHTS_MOUNT,
-        "--shards-root",
-        SHARDS_MOUNT,
-    ]
-    import modal
-
-    image = (
-        modal.Image.debian_slim(python_version="3.12")
-        .apt_install("git", "g++")
-        .pip_install("uv")
-        .run_commands(
-            f"git clone {REPO_URL} /src",
-            f"git -C /src checkout {args.commit}",
-            "cd /src && uv sync --frozen --extra cuda",
-        )
-        .add_local_file(Path(__file__).resolve(), "/root/modal_learner.py")
-    )
-    weights = modal.Volume.from_name(
-        args.weights_volume, create_if_missing=True, version=2
-    )
-    shards = modal.Volume.from_name(
-        args.shards_volume, create_if_missing=True, version=2
-    )
-    if args.branch_from is not None:
-        put_branch_state(weights, run_id, args.branch_from)
-    app = modal.App(f"tz-learner-{run_id}")
-    function = app.function(
-        image=image,
-        gpu=args.gpu,
-        cpu=args.cpu,
-        memory=args.memory_gb * 1024,
-        volumes={WEIGHTS_MOUNT: weights, SHARDS_MOUNT: shards},
-        timeout=int(min(args.hours, MAX_ATTEMPT_HOURS) * 3600),
-        # a preempted or crashed learner starts again from its newest saved state
-        retries=modal.Retries(max_retries=3, initial_delay=30.0),
-        scaledown_window=2,
-        serialized=True,
-    )(container_main)
-    with app.run(detach=True):
-        call = function.spawn(learner_argv)
-    print(f"app {app.app_id}, call {call.object_id}, run {run_id}", flush=True)
-
-
-def put_branch_state(volume, run_id: str, local_path: str | Path) -> None:
-    """Puts a local train.py state on the weights volume for the learner to branch from (see
-    `branch_relpath`), unless a file of its size is there already."""
-    from modal.exception import NotFoundError
-
-    local = Path(local_path)
-    remote = f"{run_id}/{branch_relpath(local)}"
-    try:
-        there = {e.path.lstrip("/"): e.size for e in volume.listdir(remote)}
-    except (NotFoundError, FileNotFoundError):
-        there = {}
-    if there.get(remote) == local.stat().st_size:
-        print(f"{remote} is on the weights volume already", flush=True)
-        return
-    print(f"putting {local} on the weights volume at {remote}", flush=True)
-    with volume.batch_upload(force=True) as batch:
-        batch.put_file(str(local), remote)
 
 
 def main() -> None:
-    commands = {"learn": learn, "launch": launch}
+    commands = {"learn": learn}
     if len(sys.argv) < 2 or sys.argv[1] not in commands:
         sys.exit(f"usage: {sys.argv[0]} {{{','.join(commands)}}} ...")
     commands[sys.argv[1]](sys.argv[2:])
