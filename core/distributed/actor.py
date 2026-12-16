@@ -117,6 +117,14 @@ class CSelfplayConfig(ctypes.Structure):
         ("solve_past_labels", ctypes.c_int32),
         ("solve_exact", ctypes.c_int32),
         ("_pad_solve", ctypes.c_int32),
+        ("move_temperature_early", ctypes.c_float),
+        ("move_temperature_late", ctypes.c_float),
+        ("move_temperature_halflife", ctypes.c_float),
+        ("move_temperature_start", ctypes.c_int32),
+        ("has_move_temperature", ctypes.c_int32),
+        ("forced_playouts_k", ctypes.c_float),
+        ("policy_target", ctypes.c_int32),
+        ("_pad_targets", ctypes.c_int32),
     ]
 
 
@@ -168,6 +176,25 @@ def parse_fpu(text: str) -> tuple[float, bool]:
     return -float(rest), True
 
 
+# `SearchConfig.policy_target` as `SelfplayConfig.policy_target`
+POLICY_TARGETS = {"visits": 0, "pruned-visits": 1}
+
+
+def parse_move_temperature(text: str) -> tuple[float, float, float, int]:
+    """`SearchConfig.move_temperature`, "EARLY:LATE:HALFLIFE[:START]", as its numbers (see
+    `core.training.exploration.MoveTemperature`)."""
+    parts = text.split(":")
+    if len(parts) not in (3, 4):
+        raise ValueError(f"move_temperature {text!r}: EARLY:LATE:HALFLIFE[:START]")
+    early, late, halflife = map(float, parts[:3])
+    start = int(parts[3]) if len(parts) == 4 else 0
+    if not (0 < late <= early and halflife > 0 and start >= 0):
+        raise ValueError(
+            f"move_temperature {text!r}: 0 < LATE <= EARLY, a positive HALFLIFE, START >= 0"
+        )
+    return early, late, halflife, start
+
+
 def c_config(
     search: SearchConfig, seed: int, openings: Openings | None
 ) -> CSelfplayConfig:
@@ -179,6 +206,16 @@ def c_config(
         raise ValueError(
             f"solve_past_labels must be 'outcome' or 'exact', got {search.solve_past_labels!r}"
         )
+    if search.policy_target not in POLICY_TARGETS:
+        raise ValueError(
+            f"policy_target must be one of {', '.join(POLICY_TARGETS)}, got "
+            f"{search.policy_target!r}"
+        )
+    temperature = (
+        parse_move_temperature(search.move_temperature)
+        if search.move_temperature is not None
+        else (0.0, 0.0, 0.0, 0)
+    )
     cfg = CSelfplayConfig(
         sims=search.sims,
         pcr_prob=search.pcr_prob,
@@ -201,6 +238,13 @@ def c_config(
         solve_balance_parity=int(search.solve_balance_parity),
         solve_past_labels=1 if search.solve_past_labels == "exact" else 0,
         solve_exact=int(search.solve_exact),
+        move_temperature_early=temperature[0],
+        move_temperature_late=temperature[1],
+        move_temperature_halflife=temperature[2],
+        move_temperature_start=temperature[3],
+        has_move_temperature=int(search.move_temperature is not None),
+        forced_playouts_k=search.forced_playouts,
+        policy_target=POLICY_TARGETS[search.policy_target],
     )
     if openings is not None and len(openings.me):
         cfg.xot_me = openings.me.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
@@ -232,6 +276,8 @@ def _bind(lib: ctypes.CDLL) -> None:
     lib.sp_drain_samples.restype = ctypes.c_int32
     lib.sp_stats.argtypes = [handle, ctypes.POINTER(CSelfplayStats)]
     lib.sp_stats.restype = None
+    lib.sp_config_size.argtypes = []
+    lib.sp_config_size.restype = ctypes.c_uint32
 
 
 class CtypesSelfplayEngine:
@@ -250,7 +296,18 @@ class CtypesSelfplayEngine:
         seed: int = 0,
     ):
         self._lib = ctypes.CDLL(str(lib_path))
+        # a library built from another version of the ABI would read the config wrong
+        if not hasattr(self._lib, "sp_config_size"):
+            raise RuntimeError(
+                f"{lib_path} has no sp_config_size: build donnager at a matching commit"
+            )
         _bind(self._lib)
+        size = self._lib.sp_config_size()
+        if size != ctypes.sizeof(CSelfplayConfig):
+            raise RuntimeError(
+                f"{lib_path}'s SelfplayConfig is {size} bytes, this actor's "
+                f"{ctypes.sizeof(CSelfplayConfig)}: build donnager at a matching commit"
+            )
         if xot_openings is not None:
             xot_openings = Openings(
                 np.ascontiguousarray(xot_openings.me, dtype=np.uint64),

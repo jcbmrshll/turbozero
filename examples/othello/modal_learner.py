@@ -12,6 +12,18 @@ seaglass server keeps the run's metrics on the weights volume (`<run_id>/seaglas
 learner runs as `learn`. Modal restarts a preempted container, and the learner resumes from its
 newest saved state on the weights volume.
 
+`launch --branch-from STATE` continues a train.py run: it puts the run's saved state (a local
+`state-<EPOCH>.npz`) on the weights volume at `<run_id>/parent/`, unless it's there already, and
+the learner starts from its network, optimizer, weight averages, epoch and replay buffer (see
+`core.distributed.learner.Learner.branch`). Pass the run's network and optimizer settings (--net,
+--optimizer, --weight-decay, --average-epochs, --long-average-epochs...) for its arrays to fit.
+Once the learner has saved a state of its own, it resumes from that instead.
+
+The learner's self-play flags are train.py's own (`train.add_selfplay_args`: --sims,
+--playout-cap, --sampling-moves, --prior-temperature, --solve-empties...), with its defaults,
+published to the actors as the `SearchConfig` they mean (`search_config`): a train.py run's
+self-play flags give the same self-play on the native actors.
+
 `learn` runs the learner itself. Without --weights-volume it works on local directories
 (--weights-root, --shards-root), e.g. against a local actor:
 
@@ -45,6 +57,18 @@ SHARDS_MOUNT = "/vol/shards"
 SEAGLASS_PORT = 8008
 # each container attempt's limit, as modal_jobs'
 MAX_ATTEMPT_HOURS = 24
+# where a train.py state to branch from goes in the run's directory on the weights volume
+PARENT_DIR = "parent"
+
+
+def branch_relpath(local_path: str | Path) -> str:
+    """Where `launch --branch-from` puts a state, in the run's directory on the weights volume."""
+    return f"{PARENT_DIR}/{Path(local_path).name}"
+
+
+def branch_mount_path(run_id: str, local_path: str | Path) -> str:
+    """That state's path in the learner's container."""
+    return f"{WEIGHTS_MOUNT}/{run_id}/{branch_relpath(local_path)}"
 
 
 # the learner
@@ -111,42 +135,23 @@ def random_positions(n: int, seed: int = 0, max_plies: int = 48):
     return np.asarray(jax.vmap(state_to_nn_input)(states))
 
 
-def _parse_solve_empties(text: str) -> int:
-    """--solve-empties: empty squares in [0, 32], or 'off' (0)."""
-    if text == "off":
-        return 0
-    try:
-        n = int(text)
-    except ValueError:
-        n = -1
-    if not 0 <= n <= 32:
-        raise argparse.ArgumentTypeError(
-            f"empty squares in [0, 32] or 'off', got {text!r}"
-        )
-    return n
-
-
-def _parse_stop_empties(text: str) -> tuple[int, int]:
-    """--solve-stop-empties: HIGH:LOW with 60 > HIGH >= LOW >= 0, N (N:N), or 'end' (0:0)."""
-    try:
-        high, sep, low = ("0" if text == "end" else text).partition(":")
-        depths = (int(high), int(low if sep else high))
-    except ValueError:
-        depths = (-1, -1)
-    if not 0 <= depths[1] <= depths[0] < 60:
-        raise argparse.ArgumentTypeError(
-            f"HIGH:LOW empty squares with 60 > HIGH >= LOW >= 0, N, or end, got {text!r}"
-        )
-    return depths
-
-
 def learn_parser() -> argparse.ArgumentParser:
+    from train import add_selfplay_args
+
     parser = argparse.ArgumentParser(
         prog="modal_learner.py learn", description="Run the distributed learner."
     )
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--epochs", type=int, default=300)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--branch-from",
+        default=None,
+        metavar="PATH",
+        help="a train.py saved state (state-<EPOCH>.npz, or a directory to take the newest "
+        "from) to continue, unless the run has a learner state of its own to resume: its "
+        "network, optimizer, weight averages, epoch and replay buffer (see Learner.branch)",
+    )
     where = parser.add_argument_group("volumes")
     where.add_argument(
         "--weights-volume",
@@ -176,6 +181,13 @@ def learn_parser() -> argparse.ArgumentParser:
     net.add_argument("--score-weight", type=float, default=0.02)
     net.add_argument("--average-epochs", type=float, default=4.0)
     net.add_argument("--average-norm-batches", type=int, default=32)
+    net.add_argument(
+        "--long-average-epochs",
+        type=float,
+        default=None,
+        help="horizon of the shadow longer weight average (train.py's default: 4x "
+        "--average-epochs); a branch carries the state's only with it",
+    )
     ratio = parser.add_argument_group("ratio and schedule")
     ratio.add_argument("--passes-per-position", type=float, default=8.0)
     ratio.add_argument(
@@ -195,51 +207,8 @@ def learn_parser() -> argparse.ArgumentParser:
     ratio.add_argument("--save-state-every", type=int, default=10)
     ratio.add_argument("--idle-timeout-s", type=float, default=1800.0)
     ratio.add_argument("--exporter", default="jax")
-    search = parser.add_argument_group("self-play search (published in control.json)")
-    search.add_argument("--sims", type=int, default=128)
-    search.add_argument("--pcr-prob", type=float, default=0.25)
-    search.add_argument("--pcr-fast-sims", type=int, default=32)
-    search.add_argument("--dirichlet-alpha", type=float, default=0.3)
-    search.add_argument("--dirichlet-epsilon", type=float, default=0.25)
-    search.add_argument("--sampling-moves", type=int, default=20)
-    search.add_argument("--c-init", type=float, default=1.25)
-    search.add_argument("--fpu", default="-1")
-    search.add_argument("--root-fpu", default=None)
-    search.add_argument("--standard-starts", type=float, default=0.0)
-    search.add_argument("--prior-temperature", type=float, default=1.0)
-    search.add_argument(
-        "--solve-empties",
-        type=_parse_solve_empties,
-        default=0,
-        metavar="N",
-        help="actor-side exact endgame solving: solve at <= N empty squares (0 or 'off' disables, "
-        "max 32; default off)",
-    )
-    search.add_argument(
-        "--solve-stop-empties",
-        type=_parse_stop_empties,
-        default=(12, 6),
-        metavar="HIGH:LOW",
-        help="with --solve-empties, stop depth drawn uniformly from LOW+1..HIGH (default 12:6; "
-        "'end' plays to terminal)",
-    )
-    search.add_argument(
-        "--solve-balance-parity",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="with --solve-empties, defer solve point by 1 move with probability 0.5 (default on)",
-    )
-    search.add_argument(
-        "--solve-past-labels",
-        choices=("exact", "outcome"),
-        default="outcome",
-        help="with --solve-empties, how positions from N empties on are labelled (default outcome)",
-    )
-    search.add_argument(
-        "--solve-exact",
-        action="store_true",
-        help="with --solve-empties, solve exact final margin (score_head targets); without, WDL only",
-    )
+    # self-play's settings, published to actors in control.json: train.py's own flags
+    add_selfplay_args(parser)
     logs = parser.add_argument_group("validation and logging")
     logs.add_argument("--engine-set", default=None)
     logs.add_argument("--validate-every", type=int, default=1)
@@ -247,6 +216,58 @@ def learn_parser() -> argparse.ArgumentParser:
     logs.add_argument("--notes", default=None)
     logs.add_argument("--compile-cache", default=None)
     return parser
+
+
+# donnager's exact solver's limit (its `MAX_EMPTIES`)
+NATIVE_MAX_SOLVE_EMPTIES = 32
+
+
+def parse_learn_args(argv: list[str]) -> argparse.Namespace:
+    """`learn`'s arguments, checked: the self-play ones as train.py checks them, and that the
+    native actors can play them."""
+    from train import check_selfplay_args
+
+    parser = learn_parser()
+    args = parser.parse_args(argv)
+    check_selfplay_args(parser, args)
+    if args.value_gap_temperature is not None:
+        parser.error("--value-gap-temperature: native actors don't implement it")
+    if args.solve_empties is not None and args.solve_empties > NATIVE_MAX_SOLVE_EMPTIES:
+        parser.error(
+            f"--solve-empties: actors solve at {NATIVE_MAX_SOLVE_EMPTIES} empty squares at most"
+        )
+    return args
+
+
+def search_config(args: argparse.Namespace):
+    """train.py's self-play arguments (`add_selfplay_args`) as the `SearchConfig` actors play."""
+    from core.distributed.contract import SearchConfig
+
+    cap, temperature = args.playout_cap, args.move_temperature
+    return SearchConfig(
+        sims=args.sims,
+        pcr_prob=1.0 if cap is None else cap.full_probability,
+        pcr_fast_sims=0 if cap is None else cap.fast_iterations,
+        dirichlet_alpha=args.dirichlet_alpha,
+        dirichlet_epsilon=args.dirichlet_epsilon,
+        sampling_moves=20 if args.sampling_moves is None else args.sampling_moves,
+        move_temperature=None
+        if temperature is None
+        else f"{temperature.early}:{temperature.late}:{temperature.halflife}:"
+        f"{temperature.start}",
+        forced_playouts=args.forced_playouts,
+        policy_target=args.policy_target,
+        prior_temperature=args.prior_temperature,
+        fpu=str(args.fpu),
+        root_fpu=None if args.root_fpu is None else str(args.root_fpu),
+        standard_starts=args.standard_starts,
+        solve_empties=0 if args.solve_empties is None else args.solve_empties,
+        solve_stop_high=args.solve_stop_empties[0],
+        solve_stop_low=args.solve_stop_empties[1],
+        solve_balance_parity=args.solve_balance_parity,
+        solve_past_labels=args.solve_past_labels,
+        solve_exact=args.solve_exact,
+    )
 
 
 def make_transport(args: argparse.Namespace):
@@ -267,7 +288,7 @@ def make_transport(args: argparse.Namespace):
 
 def learn(argv: list[str]) -> None:
     parser = learn_parser()
-    args = parser.parse_args(argv)
+    args = parse_learn_args(argv)
     from engine_set import DEFAULT_PATH as DEFAULT_ENGINE_SET
     from game import (
         PLAY_PRIOR_TEMPERATURE,
@@ -280,7 +301,6 @@ def learn(argv: list[str]) -> None:
     )
     from train import load_engine_set, use_compile_cache
 
-    from core.distributed.contract import SearchConfig
     from core.distributed.learner import Learner, LearnerSettings, learner_trainer
     from core.monitoring import Monitor
     from core.training.loss_fns import az_default_loss_fn
@@ -346,6 +366,7 @@ def learn(argv: list[str]) -> None:
         grad_accum_steps=args.grad_accum,
         average_epochs=args.average_epochs,
         average_norm_batches=args.average_norm_batches,
+        long_average_epochs=args.long_average_epochs,
         score_thresholds=SCORE_THRESHOLDS,
         extra_config={"args": vars(args)},
     )
@@ -366,25 +387,7 @@ def learn(argv: list[str]) -> None:
         idle_timeout_s=args.idle_timeout_s,
         seed=args.seed,
     )
-    search = SearchConfig(
-        sims=args.sims,
-        pcr_prob=args.pcr_prob,
-        pcr_fast_sims=args.pcr_fast_sims,
-        dirichlet_alpha=args.dirichlet_alpha,
-        dirichlet_epsilon=args.dirichlet_epsilon,
-        sampling_moves=args.sampling_moves,
-        c_init=args.c_init,
-        prior_temperature=args.prior_temperature,
-        fpu=args.fpu,
-        root_fpu=args.root_fpu,
-        standard_starts=args.standard_starts,
-        solve_empties=args.solve_empties,
-        solve_stop_high=args.solve_stop_empties[0],
-        solve_stop_low=args.solve_stop_empties[1],
-        solve_balance_parity=args.solve_balance_parity,
-        solve_past_labels=args.solve_past_labels,
-        solve_exact=args.solve_exact,
-    )
+    search = search_config(args)
     Learner(
         trainer,
         transport,
@@ -392,6 +395,7 @@ def learn(argv: list[str]) -> None:
         settings,
         search=search,
         initial_calibration=random_positions(args.calibration_positions, args.seed),
+        branch_from=args.branch_from,
     ).run()
 
 
@@ -457,12 +461,24 @@ def launch(argv: list[str]) -> None:
     parser.add_argument("--memory-gb", type=int, default=64)
     parser.add_argument("--weights-volume", default=WEIGHTS_VOLUME)
     parser.add_argument("--shards-volume", default=SHARDS_VOLUME)
+    parser.add_argument(
+        "--branch-from",
+        default=None,
+        metavar="STATE",
+        help="a local train.py state-<EPOCH>.npz to continue: put on the weights volume (see "
+        "this module)",
+    )
     if "--" not in argv:
         parser.error("pass the learner's arguments after --")
     split = argv.index("--")
     args, learner_argv = parser.parse_args(argv[:split]), argv[split + 1 :]
     # checks the learner's arguments here rather than in the container
-    run_id = learn_parser().parse_args(learner_argv).run_id
+    learn_args = parse_learn_args(learner_argv)
+    if learn_args.branch_from is not None:
+        parser.error("--branch-from goes before --, with the state's local path")
+    run_id = learn_args.run_id
+    if args.branch_from is not None:
+        learner_argv += ["--branch-from", branch_mount_path(run_id, args.branch_from)]
     learner_argv += [
         "--weights-volume",
         args.weights_volume,
@@ -492,6 +508,8 @@ def launch(argv: list[str]) -> None:
     shards = modal.Volume.from_name(
         args.shards_volume, create_if_missing=True, version=2
     )
+    if args.branch_from is not None:
+        put_branch_state(weights, run_id, args.branch_from)
     app = modal.App(f"tz-learner-{run_id}")
     function = app.function(
         image=image,
@@ -508,6 +526,25 @@ def launch(argv: list[str]) -> None:
     with app.run(detach=True):
         call = function.spawn(learner_argv)
     print(f"app {app.app_id}, call {call.object_id}, run {run_id}", flush=True)
+
+
+def put_branch_state(volume, run_id: str, local_path: str | Path) -> None:
+    """Puts a local train.py state on the weights volume for the learner to branch from (see
+    `branch_relpath`), unless a file of its size is there already."""
+    from modal.exception import NotFoundError
+
+    local = Path(local_path)
+    remote = f"{run_id}/{branch_relpath(local)}"
+    try:
+        there = {e.path.lstrip("/"): e.size for e in volume.listdir(remote)}
+    except (NotFoundError, FileNotFoundError):
+        there = {}
+    if there.get(remote) == local.stat().st_size:
+        print(f"{remote} is on the weights volume already", flush=True)
+        return
+    print(f"putting {local} on the weights volume at {remote}", flush=True)
+    with volume.batch_upload(force=True) as batch:
+        batch.put_file(str(local), remote)
 
 
 def main() -> None:

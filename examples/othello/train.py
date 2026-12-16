@@ -201,53 +201,14 @@ def load_engine_set(
     return EngineSet.load(DEFAULT_ENGINE_SET)
 
 
-def make_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="AlphaZero on Othello.")
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--epochs", type=int, default=200)
-    parser.add_argument(
-        "--net",
-        default=DEFAULT_NET,
-        help="the network: KIND:DEPTHxWIDTH[,FIELD=VALUE...], e.g. resnet:10x128 for "
-        "AlphaZero's ResNet with 10 blocks of 128 channels, resnet:10x128,pool_every=3,"
-        "heads=pooled with KataGo's global pooling, or transformer:8x256 (see "
-        "core.networks.spec.network_config)",
-    )
-    # self-play
-    parser.add_argument(
-        "--envs",
-        type=int,
-        default=1024,
-        help="self-play environments: games played at once, each with --buffer positions of "
-        "replay memory (tune_selfplay.py picks the fastest that fits). A saved state forks "
-        "into another count only with --init-without-buffers",
-    )
+def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
+    """Adds the self-play settings to `parser`: the search, the moves played, the starts and the
+    exact endgame labels. modal_learner.py's distributed learner takes the same ones and
+    publishes them to its actors (see `modal_learner.search_config`), so one run's flags mean
+    the same self-play on either (other than the GPU-only --tree-factor, --advance-every...).
+    Checked by `check_selfplay_args`."""
     parser.add_argument(
         "--sims", type=int, default=128, help="MCTS iterations per self-play move"
-    )
-    parser.add_argument(
-        "--tree-factor",
-        type=float,
-        default=4.0,
-        help="self-play search tree capacity, in nodes per MCTS iteration (the tree is "
-        "kept between moves, so it needs room for the reused subtree too; at 2, reused "
-        "trees fill and searches get clipped)",
-    )
-    parser.add_argument(
-        "--traversal-steps",
-        type=int,
-        default=TRAVERSAL_STEPS,
-        help="steps down the tree a self-play search's traversal takes between checks for "
-        "having reached its leaf: the same search whatever the number, but on GPU each check "
-        "waits on the host, and more steps a check compute more past the leaf",
-    )
-    parser.add_argument(
-        "--advance-every",
-        type=int,
-        default=None,
-        help="self-play cycles between plays of the moves whose searches are done (a search "
-        "done in between goes on until then): by default a whole search's, or 5 with "
-        "--playout-cap (tune_selfplay.py picks the fastest)",
     )
     parser.add_argument(
         "--playout-cap",
@@ -258,18 +219,6 @@ def make_parser() -> argparse.ArgumentParser:
         "iterations with probability P, and otherwise with FAST, without the root's noise; "
         "only the --sims searches' positions are stored for training, e.g. 0.25:43. Size "
         "--buffer by the share stored, and see --selfplay-cycles and --advance-every",
-    )
-    parser.add_argument(
-        "--selfplay-cycles",
-        type=int,
-        default=None,
-        metavar="CYCLES",
-        help="self-play's compute per epoch, in search cycles per environment (a cycle is a "
-        f"network evaluation of the root or of an iteration's leaf): by default "
-        f"{COLLECTION_STEPS} moves' searches, {COLLECTION_STEPS} x (--sims + 1), rounded down "
-        "to a multiple of --advance-every. Holds self-play's compute fixed across settings, "
-        "e.g. with --playout-cap, whose moves take fewer on average. A multiple of "
-        "--advance-every, so that every epoch's searches stay in step",
     )
     parser.add_argument(
         "--fpu",
@@ -373,12 +322,6 @@ def make_parser() -> argparse.ArgumentParser:
         help="fraction of self-play games from the standard start; the rest start from "
         "XOT openings",
     )
-    parser.add_argument(
-        "--inference-dtype",
-        default="bfloat16",
-        help="dtype the network computes in during self-play (bfloat16 is about twice as "
-        "fast as float32, and plays as well)",
-    )
     # exact endgame labels
     parser.add_argument(
         "--solve-empties",
@@ -429,6 +372,73 @@ def make_parser() -> argparse.ArgumentParser:
         help="with --solve-empties, solve for the exact final margin, not just the result: "
         "a score head's targets (score_head=margin in --net) for solved positions, unknown "
         "otherwise. Several times slower at 20 empties",
+    )
+
+
+def make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="AlphaZero on Othello.")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--epochs", type=int, default=200)
+    parser.add_argument(
+        "--net",
+        default=DEFAULT_NET,
+        help="the network: KIND:DEPTHxWIDTH[,FIELD=VALUE...], e.g. resnet:10x128 for "
+        "AlphaZero's ResNet with 10 blocks of 128 channels, resnet:10x128,pool_every=3,"
+        "heads=pooled with KataGo's global pooling, or transformer:8x256 (see "
+        "core.networks.spec.network_config)",
+    )
+    # self-play
+    parser.add_argument(
+        "--envs",
+        type=int,
+        default=1024,
+        help="self-play environments: games played at once, each with --buffer positions of "
+        "replay memory (tune_selfplay.py picks the fastest that fits). A saved state forks "
+        "into another count only with --init-without-buffers",
+    )
+    # what self-play plays: the settings distributed actors take too (see add_selfplay_args)
+    add_selfplay_args(parser)
+    parser.add_argument(
+        "--tree-factor",
+        type=float,
+        default=4.0,
+        help="self-play search tree capacity, in nodes per MCTS iteration (the tree is "
+        "kept between moves, so it needs room for the reused subtree too; at 2, reused "
+        "trees fill and searches get clipped)",
+    )
+    parser.add_argument(
+        "--traversal-steps",
+        type=int,
+        default=TRAVERSAL_STEPS,
+        help="steps down the tree a self-play search's traversal takes between checks for "
+        "having reached its leaf: the same search whatever the number, but on GPU each check "
+        "waits on the host, and more steps a check compute more past the leaf",
+    )
+    parser.add_argument(
+        "--advance-every",
+        type=int,
+        default=None,
+        help="self-play cycles between plays of the moves whose searches are done (a search "
+        "done in between goes on until then): by default a whole search's, or 5 with "
+        "--playout-cap (tune_selfplay.py picks the fastest)",
+    )
+    parser.add_argument(
+        "--selfplay-cycles",
+        type=int,
+        default=None,
+        metavar="CYCLES",
+        help="self-play's compute per epoch, in search cycles per environment (a cycle is a "
+        f"network evaluation of the root or of an iteration's leaf): by default "
+        f"{COLLECTION_STEPS} moves' searches, {COLLECTION_STEPS} x (--sims + 1), rounded down "
+        "to a multiple of --advance-every. Holds self-play's compute fixed across settings, "
+        "e.g. with --playout-cap, whose moves take fewer on average. A multiple of "
+        "--advance-every, so that every epoch's searches stay in step",
+    )
+    parser.add_argument(
+        "--inference-dtype",
+        default="bfloat16",
+        help="dtype the network computes in during self-play (bfloat16 is about twice as "
+        "fast as float32, and plays as well)",
     )
     parser.add_argument(
         "--solver",
@@ -897,8 +907,33 @@ def make_evaluator(args: argparse.Namespace, network) -> MCTS:
     )
 
 
+def check_selfplay_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """Checks `add_selfplay_args`' arguments."""
+    if args.playout_cap is not None and args.playout_cap.fast_iterations >= args.sims:
+        parser.error("--playout-cap's fast sims must be fewer than --sims")
+    if args.dirichlet_alpha <= 0:
+        parser.error("--dirichlet-alpha must be positive")
+    if not 0 <= args.dirichlet_epsilon <= 1:
+        parser.error("--dirichlet-epsilon must be between 0 and 1")
+    if args.prior_temperature <= 0:
+        parser.error("--prior-temperature must be positive")
+    if args.forced_playouts < 0:
+        parser.error("--forced-playouts must be non-negative")
+    if args.move_temperature is not None and (
+        args.sampling_moves is not None or args.value_gap_temperature is not None
+    ):
+        parser.error(
+            "--move-temperature replaces --sampling-moves and --value-gap-temperature: pass one"
+        )
+    if args.value_gap_temperature is not None and args.value_gap_temperature <= 0:
+        parser.error("--value-gap-temperature must be positive")
+
+
 def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Checks train.py's arguments, filling in those whose defaults depend on others."""
+    check_selfplay_args(parser, args)
     if args.resume and args.ckpt_dir is None:
         parser.error("--resume needs the run's --ckpt-dir")
     if args.optimizer != "sgd" and args.decoupled_decay:
@@ -934,8 +969,6 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
     if args.advance_every is None and args.playout_cap is not None:
         # searches of varying lengths: see Trainer's advance_every
         args.advance_every = 5
-    if args.playout_cap is not None and args.playout_cap.fast_iterations >= args.sims:
-        parser.error("--playout-cap's fast sims must be fewer than --sims")
     # whole chunks of cycles between advances: a remainder would end each epoch with a shorter
     # chunk, its searches played late, by the next epoch's first advance (see `Trainer`'s
     # collection_cycles_per_epoch)
@@ -951,22 +984,6 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
         )
     if args.buffer_window is not None and not 0 < args.buffer_window <= args.buffer:
         parser.error("--buffer-window is 1 to --buffer positions")
-    if args.dirichlet_alpha <= 0:
-        parser.error("--dirichlet-alpha must be positive")
-    if not 0 <= args.dirichlet_epsilon <= 1:
-        parser.error("--dirichlet-epsilon must be between 0 and 1")
-    if args.prior_temperature <= 0:
-        parser.error("--prior-temperature must be positive")
-    if args.forced_playouts < 0:
-        parser.error("--forced-playouts must be non-negative")
-    if args.move_temperature is not None and (
-        args.sampling_moves is not None or args.value_gap_temperature is not None
-    ):
-        parser.error(
-            "--move-temperature replaces --sampling-moves and --value-gap-temperature: pass one"
-        )
-    if args.value_gap_temperature is not None and args.value_gap_temperature <= 0:
-        parser.error("--value-gap-temperature must be positive")
     if args.save_weights_every < 1:
         parser.error("--save-weights-every must be positive")
     if args.headroom_every < 0 or args.headroom_positions < 1:

@@ -2,6 +2,7 @@
 and the run's volumes as local directories, on a clock the tests move."""
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -10,12 +11,18 @@ from example_modules import load_example
 
 from core.distributed.contract import Control, WorkerStatus
 
-modal_dist, modal_hosts, modal_spec = load_example(
-    "othello", "modal_dist", "modal_hosts", "modal_spec"
+modal_dist, modal_hosts, modal_spec, train = load_example(
+    "othello", "modal_dist", "modal_hosts", "modal_spec", "train"
 )
 CallResult = modal_dist.CallResult
 WRONG = f"{modal_hosts.WRONG_CPU}AuthenticAMD-25-1 in ta-123"
 RUN = "al-test"
+
+
+@pytest.fixture(autouse=True)
+def importable_train(monkeypatch):
+    # modal_learner imports train.py when it checks the learner's arguments
+    monkeypatch.setitem(sys.modules, "train", train)
 
 
 class Clock:
@@ -651,3 +658,44 @@ def test_cli_up_launches_and_frees_the_run_id_if_launch_fails(tmp_path, monkeypa
     assert scene.backend.spawned == ["w0001", "w0002"]
     with pytest.raises(SystemExit):
         modal_dist.main(argv + learner, cli)
+
+
+def test_a_branched_run_puts_its_state_on_the_weights_volume_once(tmp_path):
+    state_file = tmp_path / "state-3530.npz"
+    state_file.write_bytes(b"a saved state")
+    scene = Scene(
+        tmp_path, branch_from=str(state_file), learner_args=["--net", "resnet:2x32"]
+    )
+    learned: list[list[str]] = []
+    scene.backend.launch_learner = lambda spec: (
+        learned.append(modal_dist.learner_argv(spec)) or ("ap-learner", "fc-learner")
+    )
+
+    scene.orch.launch()
+
+    assert scene.volumes.read_weights_file("parent/state-3530.npz") == b"a saved state"
+    argv = learned[0]
+    assert argv[argv.index("--branch-from") + 1] == (
+        f"/vol/weights/{RUN}/parent/state-3530.npz"
+    )
+    modal_dist.modal_learner.learn_parser().parse_args(argv)
+
+    # launched again (e.g. after a failed launch), the file there isn't put again
+    def refuse(relpath, path):
+        raise AssertionError(f"{relpath} put again")
+
+    scene.volumes.upload_weights_file = refuse
+    scene.orch.launch()
+    assert any("already" in line for line in scene.lines)
+
+
+def test_branch_from_goes_before_the_learners_arguments(tmp_path):
+    args = modal_dist.parser().parse_args(
+        ["up", "--run-id", RUN, "--donnager-commit", "abc", "--branch-from", "nope.npz"]
+    )
+    args.commit = "abc123"
+    with pytest.raises(SystemExit, match="no such state"):
+        modal_dist.spec_from_args(args, [])
+    args.branch_from = None
+    with pytest.raises(SystemExit, match="before --"):
+        modal_dist.spec_from_args(args, ["--branch-from", "x.npz"])
