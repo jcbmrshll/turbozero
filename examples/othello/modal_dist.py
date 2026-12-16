@@ -642,8 +642,10 @@ class ModalBackend:
                 CACHE_MOUNT: volume(spec.cache_volume),
             },
             timeout=int(min(spec.hours, MAX_CALL_HOURS) * 3600),
-            # a preempted or crashed learner starts again from its newest saved state
-            retries=modal.Retries(max_retries=3, initial_delay=30.0),
+            # Modal starts a preempted learner again on its own, and it resumes from its
+            # newest saved state; a crash would only crash again (run arm-1475 failed 4 times
+            # on a network with no native export)
+            retries=0,
             scaledown_window=2,
             serialized=True,
         )(modal_learner.container_main)
