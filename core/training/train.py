@@ -1572,7 +1572,7 @@ class Trainer:
     def data_metrics(
         self,
         key: jax.Array,
-        before: CollectionStats,
+        next_idx_before: jax.Array,
         buffer_state: ReplayBufferState,
         params: Any,
     ) -> dict[str, jax.Array]:
@@ -1594,14 +1594,14 @@ class Trainer:
 
         Args:
             key: rng
-            before: the collection state's counters before the epoch's self-play
+            next_idx_before: the replay buffer's `next_idx` before the epoch's self-play
             buffer_state: the replay buffer after the epoch's self-play and solves
             params: the network's (parameters, network state) self-play played with
         """
         if not self.data_positions:
             return {}
         capacity = buffer_capacity(buffer_state)
-        written = (buffer_state.next_idx - before.next_idx) % capacity
+        written = (buffer_state.next_idx - next_idx_before) % capacity
         if not bool(written.any()):
             return {}
         return {
@@ -2836,6 +2836,83 @@ class Trainer:
             revived,
         )
 
+    def tend_dead_channels(
+        self, key: jax.Array, epoch: int, train_state: TrainState
+    ) -> tuple[TrainState, dict[str, jax.Array]]:
+        """After `epoch`'s training, for a network of ConvNeXt blocks: counts their dead hidden
+        channels (`dead_expand_channels`, how many died since the last revival), and when due
+        (see `revive_due`) revives them (`revived_expand_channels`) with `key` salted. Returns
+        `train_state`, revived or not, and those metrics (none for another network)."""
+        metrics: dict[str, jax.Array] = {}
+        if self.has_convnext:
+            metrics["dead_expand_channels"] = self.dead_expand_count(train_state.params)
+        if self.revive_due(epoch):
+            train_state, metrics["revived_expand_channels"] = self.revive(
+                jax.random.fold_in(key, REVIVE_SALT), train_state
+            )
+        return train_state, metrics
+
+    def validate(
+        self,
+        epoch: int,
+        key: jax.Array,
+        buffer_state: ReplayBufferState,
+        params: Any,
+        train_state: TrainState,
+        average: Any,
+        long_average: Any | None,
+        activity: str,
+    ) -> dict[str, Any]:
+        """`epoch`'s validation of the average, `params` (its weights with their network state):
+        the metrics of the validators due (each `validate_every` epochs, or its own `every`),
+        and every `average_probe_every` epochs the probe of the raw weights (`train_state`'s)
+        and the longer average against it (see `_average_probe_metrics`). Empty if none is
+        due; otherwise the monitor's activity is `activity` meanwhile.
+
+        The longer average gets its own network state from `key` on `buffer_state`, as
+        `params` did, only once its weights differ from the average's: until its share first
+        does (with average_warmup 10, horizons 4 and 16: the first 31 epochs) the probe would
+        score only their network states' noise."""
+        probe_due = (
+            self.average_probe_validator is not None
+            and self.average_probe_every > 0
+            and epoch % self.average_probe_every == 0
+        )
+        due = [
+            validator
+            for validator in self.validators
+            if epoch % getattr(validator, "every", self.validate_every) == 0
+        ]
+        if not (due or probe_due):
+            return {}
+        self.set_activity(activity)
+        validation: dict[str, Any] = {}
+        avg_probe_out: dict[str, jax.Array] | None = None
+        for validator in due:
+            out = validator(params)
+            if validator is self.average_probe_validator:
+                avg_probe_out = out
+            validation.update(out)
+        if probe_due:
+            long_params = None
+            if long_average is not None and not _same_weights(long_average, average):
+                long_params = self.average_params(
+                    key,
+                    buffer_state,
+                    long_average,
+                    train_state.nn_state,
+                    LONG_AVERAGE_NORM_SALT,
+                )
+            validation.update(
+                self._average_probe_metrics(
+                    (train_state.params, train_state.nn_state),
+                    params,
+                    long_params,
+                    avg_probe_out,
+                )
+            )
+        return validation
+
     def _train_loop(self, state: TrainLoopOutput, num_epochs: int) -> TrainLoopOutput:
         collection_state = state.collection_state
         train_state = self.with_fixed_hyperparams(state.train_state)
@@ -2905,7 +2982,10 @@ class Trainer:
                         **self.collection_metrics(before, collection_state),
                         **solve_metrics,
                         **self.data_metrics(
-                            data_key, before, collection_state.buffer_state, params
+                            data_key,
+                            before.next_idx,
+                            collection_state.buffer_state,
+                            params,
                         ),
                     },
                     cur_epoch,
@@ -2923,18 +3003,10 @@ class Trainer:
                         train_state,
                         self.train_steps_per_epoch,
                     )
-                    if self.has_convnext:
-                        # counted before any revival: how many died since the last
-                        train_metrics["dead_expand_channels"] = self.dead_expand_count(
-                            train_state.params
-                        )
-                    if self.revive_due(cur_epoch):
-                        train_state, train_metrics["revived_expand_channels"] = (
-                            self.revive(
-                                jax.random.fold_in(key, REVIVE_SALT), train_state
-                            )
-                        )
-                    self.log_metrics(train_metrics, cur_epoch)
+                    train_state, dead = self.tend_dead_channels(
+                        key, cur_epoch, train_state
+                    )
+                    self.log_metrics({**train_metrics, **dead}, cur_epoch)
                     trained = True
                 elif self.train_steps_per_epoch:
                     print(
@@ -2956,27 +3028,6 @@ class Trainer:
                     key, collection_state.buffer_state, average, train_state.nn_state
                 )
                 raw_params = (train_state.params, train_state.nn_state)
-                probe_due = (
-                    self.average_probe_validator is not None
-                    and self.average_probe_every > 0
-                    and cur_epoch % self.average_probe_every == 0
-                )
-                long_params = None
-                # until the long average's share first differs from the average's (with
-                # average_warmup 10, horizons 4 and 16: its first 31 epochs) its weights are the
-                # average's, and the probe would only score their network states' noise
-                if (
-                    probe_due
-                    and long_average is not None
-                    and not _same_weights(long_average, average)
-                ):
-                    long_params = self.average_params(
-                        key,
-                        collection_state.buffer_state,
-                        long_average,
-                        train_state.nn_state,
-                        LONG_AVERAGE_NORM_SALT,
-                    )
                 # 6. memorization
                 if holdout_key is not None:
                     holdout = self.holdout_metrics(
@@ -2985,26 +3036,17 @@ class Trainer:
                     if holdout:
                         self.log_metrics(holdout, cur_epoch)
                 # 7. validation, of the average (and optimizer noise-floor probe)
-                due = [
-                    validator
-                    for validator in self.validators
-                    if cur_epoch % getattr(validator, "every", self.validate_every) == 0
-                ]
-                if due or probe_due:
-                    self.set_activity(f"epoch {cur_epoch}/{num_epochs}: validation")
-                    validation: dict[str, Any] = {}
-                    avg_probe_out: dict[str, jax.Array] | None = None
-                    for validator in due:
-                        out = validator(params)
-                        if validator is self.average_probe_validator:
-                            avg_probe_out = out
-                        validation.update(out)
-                    if probe_due:
-                        validation.update(
-                            self._average_probe_metrics(
-                                raw_params, params, long_params, avg_probe_out
-                            )
-                        )
+                validation = self.validate(
+                    cur_epoch,
+                    key,
+                    collection_state.buffer_state,
+                    params,
+                    train_state,
+                    average,
+                    long_average,
+                    f"epoch {cur_epoch}/{num_epochs}: validation",
+                )
+                if validation:
                     self.log_metrics(validation, cur_epoch)
                 # 8. saves
                 if (

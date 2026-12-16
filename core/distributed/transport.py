@@ -14,10 +14,17 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from core.distributed.contract import Control, WorkerStatus, weights_relpath
+from core.distributed.contract import (
+    Control,
+    ControlUnreadable,
+    WorkerStatus,
+    weights_relpath,
+)
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -50,7 +57,10 @@ class Transport(Protocol):
     def get_weights(self, relpath: str) -> bytes | None: ...
     def weights_local_path(self, relpath: str) -> Path: ...
     def put_control(self, control: Control) -> None: ...
-    def get_control(self) -> Control | None: ...
+    def get_control(self) -> Control | None:
+        """`control.json`, or None if there is none yet. Raises `ControlUnreadable` if it's
+        there but can't be read: the caller skips what depends on it for that pass."""
+        ...
 
     # --- Shards & worker heartbeats (shards_vol) ---
     def reload_shards(self) -> None: ...
@@ -76,6 +86,9 @@ class LocalDirTransport:
 
     Uses two separate subdirectories (`weights_root` and `shards_root`) to mirror the two-volume
     Modal layout exactly.
+
+    `get_control` reads `control.json` up to `control_reads` times, `control_retry_s` apart
+    (slept with `sleep`), before it gives up on one it can't parse.
     """
 
     def __init__(
@@ -83,8 +96,14 @@ class LocalDirTransport:
         run_id: str,
         weights_root: str | Path,
         shards_root: str | Path | None = None,
+        control_reads: int = 3,
+        control_retry_s: float = 1.0,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         self.run_id = run_id
+        self.control_reads = control_reads
+        self.control_retry_s = control_retry_s
+        self.sleep = sleep
         self.weights_dir = Path(weights_root) / run_id
         self.shards_dir = (
             Path(shards_root) / run_id
@@ -126,11 +145,28 @@ class LocalDirTransport:
         _atomic_write(self.weights_dir / "control.json", control.to_bytes())
 
     def get_control(self) -> Control | None:
+        """`control.json`, None if it doesn't exist. One that's empty, holds NULs or doesn't
+        parse is read again (on Modal, a file can show at its size before its bytes arrive),
+        and still so after `control_reads` reads, raises `ControlUnreadable`."""
         path = self.weights_dir / "control.json"
-        try:
-            return Control.from_bytes(path.read_bytes())
-        except FileNotFoundError:
-            return None
+        problem = ""
+        for read in range(self.control_reads):
+            if read:
+                self.sleep(self.control_retry_s)
+            try:
+                raw = path.read_bytes()
+            except FileNotFoundError:
+                return None
+            if not raw:
+                problem = "empty"
+            elif b"\0" in raw:
+                problem = f"NULs in its {len(raw)} bytes"
+            else:
+                try:
+                    return Control.from_bytes(raw)
+                except (ValueError, KeyError, TypeError) as e:
+                    problem = repr(e)
+        raise ControlUnreadable(f"{path} after {self.control_reads} reads: {problem}")
 
     def put_shard(
         self,
@@ -220,8 +256,10 @@ class ModalVolumeTransport(LocalDirTransport):
         shards_mount: str | Path,
         weights_vol: Any,
         shards_vol: Any,
+        **kwargs: Any,
     ):
-        super().__init__(run_id, weights_mount, shards_mount)
+        """`kwargs` go to `LocalDirTransport` (e.g. `control_reads`)."""
+        super().__init__(run_id, weights_mount, shards_mount, **kwargs)
         self._weights_vol = weights_vol
         self._shards_vol = shards_vol
 

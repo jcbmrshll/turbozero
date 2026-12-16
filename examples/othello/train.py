@@ -38,8 +38,10 @@ settings with --branch-from (e.g. a lower --lr), or to fork new runs from with -
 import argparse
 import tempfile
 import warnings
+from collections.abc import Callable, Collection
 from functools import partial
 from pathlib import Path
+from typing import Any, cast
 
 import jax
 import numpy as np
@@ -362,6 +364,75 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_validation_args(parser: argparse.ArgumentParser) -> None:
+    """Adds the settings of what's scored each epoch besides training's own metrics: the
+    engine-labelled set, the average probe, the search headroom probe and the self-play data's
+    metrics. modal_learner.py's distributed learner takes the same ones. Checked by
+    `check_training_args`."""
+    parser.add_argument(
+        "--noise-probe-every",
+        type=int,
+        default=5,
+        metavar="N",
+        help="epochs between scoring raw weights and --long-average-epochs against the weight "
+        "average on the engine-labelled set: logs raw_gain_over_avg_* (SGD jitter) and "
+        "long_gain_over_avg_* (residual noise vs lag). 0 for never",
+    )
+    parser.add_argument(
+        "--engine-set",
+        default=None,
+        metavar="PATH",
+        help="the engine-labelled set to validate the average on (see engine_set.py; default "
+        f"{DEFAULT_ENGINE_SET}, skipped with a warning if it doesn't exist)",
+    )
+    parser.add_argument(
+        "--validate-every",
+        type=int,
+        default=1,
+        help="epochs between scoring the average on the engine-labelled set (0 for never). "
+        "A forward pass over its positions: a fraction of a second",
+    )
+    parser.add_argument(
+        "--headroom-every",
+        type=int,
+        default=10,
+        metavar="N",
+        help="every N epochs, search --headroom-positions of the engine-labelled set with "
+        "self-play's search at each of --headroom-multiples of --sims (fresh trees, root "
+        "noise, no playout cap) and score the targets against the engine: search_x<multiple>_*, "
+        "the KL divergences search_kl_*, and search_sims, --sims itself (see "
+        "SearchTargetValidator). 0 for never",
+    )
+    parser.add_argument(
+        "--headroom-positions",
+        type=int,
+        default=4096,
+        metavar="N",
+        help="the engine-labelled positions --headroom-every searches, evenly spaced through "
+        "the set",
+    )
+    parser.add_argument(
+        "--headroom-multiples",
+        type=float,
+        nargs="+",
+        default=[1, 2],
+        metavar="M",
+        help="the budgets --headroom-every compares, as multiples of --sims (rounded), the "
+        "first the one the others are compared with. Metrics are named by multiple "
+        "(search_x2_top1, search_x0p5_top1 for 0.5), so their series carry on when --sims "
+        "changes",
+    )
+    parser.add_argument(
+        "--data-positions",
+        type=int,
+        default=4096,
+        metavar="N",
+        help="every epoch, score N of the positions self-play stored, and N of the last two "
+        "epochs' with outcomes, for what its data is like: data_* by phase and side to move "
+        "(see Trainer.data_metrics). 0 for none",
+    )
+
+
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="AlphaZero on Othello.")
     parser.add_argument("--seed", type=int, default=0)
@@ -597,15 +668,6 @@ def make_parser() -> argparse.ArgumentParser:
         "the optimizer noise-floor probe (default: 4x --average-epochs, e.g. 16 at avg4; 0 for "
         "none)",
     )
-    parser.add_argument(
-        "--noise-probe-every",
-        type=int,
-        default=5,
-        metavar="N",
-        help="epochs between scoring raw weights and --long-average-epochs against the weight "
-        "average on the engine-labelled set: logs raw_gain_over_avg_* (SGD jitter) and "
-        "long_gain_over_avg_* (residual noise vs lag). 0 for never",
-    )
     # memorization and validation
     parser.add_argument(
         "--holdout-envs",
@@ -627,59 +689,7 @@ def make_parser() -> argparse.ArgumentParser:
         "replacement (all of a side's when it has fewer), rounded up to whole micro-batches: "
         "32768 adds about 5%% to training at the defaults",
     )
-    parser.add_argument(
-        "--engine-set",
-        default=None,
-        metavar="PATH",
-        help="the engine-labelled set to validate the average on (see engine_set.py; default "
-        f"{DEFAULT_ENGINE_SET}, skipped with a warning if it doesn't exist)",
-    )
-    parser.add_argument(
-        "--validate-every",
-        type=int,
-        default=1,
-        help="epochs between scoring the average on the engine-labelled set (0 for never). "
-        "A forward pass over its positions: a fraction of a second",
-    )
-    parser.add_argument(
-        "--headroom-every",
-        type=int,
-        default=10,
-        metavar="N",
-        help="every N epochs, search --headroom-positions of the engine-labelled set with "
-        "self-play's search at each of --headroom-multiples of --sims (fresh trees, root "
-        "noise, no playout cap) and score the targets against the engine: search_x<multiple>_*, "
-        "the KL divergences search_kl_*, and search_sims, --sims itself (see "
-        "SearchTargetValidator). 0 for never",
-    )
-    parser.add_argument(
-        "--headroom-positions",
-        type=int,
-        default=4096,
-        metavar="N",
-        help="the engine-labelled positions --headroom-every searches, evenly spaced through "
-        "the set",
-    )
-    parser.add_argument(
-        "--headroom-multiples",
-        type=float,
-        nargs="+",
-        default=[1, 2],
-        metavar="M",
-        help="the budgets --headroom-every compares, as multiples of --sims (rounded), the "
-        "first the one the others are compared with. Metrics are named by multiple "
-        "(search_x2_top1, search_x0p5_top1 for 0.5), so their series carry on when --sims "
-        "changes",
-    )
-    parser.add_argument(
-        "--data-positions",
-        type=int,
-        default=4096,
-        metavar="N",
-        help="every epoch, score N of the positions self-play stored, and N of the last two "
-        "epochs' with outcomes, for what its data is like: data_* by phase and side to move "
-        "(see Trainer.data_metrics). 0 for none",
-    )
+    add_validation_args(parser)
     # saves
     parser.add_argument(
         "--ckpt-dir",
@@ -914,11 +924,11 @@ def check_selfplay_args(
         parser.error("--move-temperature replaces --sampling-moves: pass one")
 
 
-def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    """Checks train.py's arguments, filling in those whose defaults depend on others."""
-    check_selfplay_args(parser, args)
-    if args.resume and args.ckpt_dir is None:
-        parser.error("--resume needs the run's --ckpt-dir")
+def check_training_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """Checks the training, average, validation and save arguments train.py shares with
+    modal_learner.py's distributed learner, filling in those whose defaults depend on others."""
     if args.optimizer != "sgd" and args.decoupled_decay:
         parser.error("--decoupled-decay goes with --optimizer sgd")
     if args.optimizer == "sgd" and (
@@ -941,6 +951,26 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
         args.long_average_epochs = None
     elif args.long_average_epochs < 1:
         parser.error("--long-average-epochs must be 0 or at least 1")
+    if args.save_weights_every < 1:
+        parser.error("--save-weights-every must be positive")
+    if args.headroom_every < 0 or args.headroom_positions < 1:
+        parser.error("--headroom-every is at least 0, --headroom-positions positive")
+    if min(args.headroom_multiples) <= 0:
+        parser.error("--headroom-multiples must be positive")
+    if args.data_positions < 0:
+        parser.error("--data-positions can't be negative")
+    if args.save_raw_every is not None and args.save_raw_every < 1:
+        parser.error("--save-raw-every must be positive")
+    if args.value_weight <= 0:
+        parser.error("--value-weight must be positive")
+
+
+def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Checks train.py's arguments, filling in those whose defaults depend on others."""
+    check_selfplay_args(parser, args)
+    check_training_args(parser, args)
+    if args.resume and args.ckpt_dir is None:
+        parser.error("--resume needs the run's --ckpt-dir")
     micro = args.train_batch // args.grad_accum
     if args.holdout_envs < 0 or args.holdout_positions <= 0:
         parser.error("--holdout-envs is at least 0, --holdout-positions positive")
@@ -967,18 +997,41 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
         )
     if args.buffer_window is not None and not 0 < args.buffer_window <= args.buffer:
         parser.error("--buffer-window is 1 to --buffer positions")
-    if args.save_weights_every < 1:
-        parser.error("--save-weights-every must be positive")
-    if args.headroom_every < 0 or args.headroom_positions < 1:
-        parser.error("--headroom-every is at least 0, --headroom-positions positive")
-    if min(args.headroom_multiples) <= 0:
-        parser.error("--headroom-multiples must be positive")
-    if args.data_positions < 0:
-        parser.error("--data-positions can't be negative")
-    if args.save_raw_every is not None and args.save_raw_every < 1:
-        parser.error("--save-raw-every must be positive")
-    if args.value_weight <= 0:
-        parser.error("--value-weight must be positive")
+
+
+def record_args(args: argparse.Namespace, skip: Collection[str] = ()) -> dict:
+    """`args` but `skip` as a run's config records them, as JSON: a playout cap or move
+    temperature as its config, an FPU as its text. `recorded_defaults` reads them back."""
+    return {
+        k: v.get_config()
+        if isinstance(v, PlayoutCap | MoveTemperature)
+        else str(v)
+        if isinstance(v, FPU)
+        else v
+        for k, v in vars(args).items()
+        if k not in skip
+    }
+
+
+def recorded_defaults(parser: argparse.ArgumentParser, recorded: dict) -> dict:
+    """The arguments `record_args` recorded that `parser` takes, as `parser` would parse them:
+    e.g. a run's to be another's defaults (`parser.set_defaults`)."""
+    kinds = {"playout_cap": PlayoutCap, "move_temperature": MoveTemperature}
+    actions = {a.dest: a for a in parser._actions}
+    defaults = {}
+    for name, value in recorded.items():
+        action = actions.get(name)
+        if action is None:
+            continue
+        if isinstance(value, dict):
+            value = kinds[name](**value)
+        elif isinstance(value, list) and action.nargs is None:
+            # a tuple-typed argument, e.g. --solve-stop-empties
+            value = tuple(value)
+        elif isinstance(value, str) and action.type not in (None, str):
+            value = cast(Callable[[str], Any], action.type)(value)
+        defaults[name] = value
+    return defaults
 
 
 def make_trainer(
@@ -1092,23 +1145,17 @@ def make_trainer(
         # every argument but how the run starts (a fork or branch records its parent) and
         # where compiled programs are kept
         extra_config={
-            "args": {
-                k: v.get_config()
-                if isinstance(v, PlayoutCap | MoveTemperature)
-                else str(v)
-                if isinstance(v, FPU)
-                else v
-                for k, v in vars(args).items()
-                if k
-                not in (
+            "args": record_args(
+                args,
+                skip=(
                     "resume",
                     "init_from",
                     "init_without_buffers",
                     "branch_from",
                     "notes",
                     "compile_cache",
-                )
-            }
+                ),
+            )
         },
     )
 

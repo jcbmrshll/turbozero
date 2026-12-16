@@ -12,9 +12,11 @@ replay buffer is the run's whole window of positions (see `learner_trainer`). Ar
   trains an epoch of steps, moves the weight average, validates it, and publishes it on its
   schedule through `export_weights_fn`
 - every `save_state_every` epochs it saves its whole state to `weights_vol/<run>/checkpoints/`,
-  and only then deletes the shards that state covers: a learner that dies loses the training
-  since its last state, and the next one (`Learner.run` resumes by itself) reads the shards
-  spliced after it again.
+  writing it in the background while training goes on, and only once it's written deletes the
+  shards that state covers: a learner that dies loses the training since its last state, and
+  the next one (`Learner.run` resumes by itself) reads the shards spliced after it again.
+- every file it writes under `checkpoints/` (weights, states) is listed, once in place, with
+  its size and sha256 in `checkpoints/manifest.jsonl`, for copiers to take only whole files.
 
 A run starts new, or continues a synchronous run (`Trainer`'s saved state, e.g. train.py's) with
 its network, optimizer, weight averages, epoch and replay buffer (see `Learner.branch`).
@@ -22,28 +24,35 @@ its network, optimizer, weight averages, epoch and replay buffer (see `Learner.b
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import signal
+import struct
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import zstandard
 
 from core.distributed.contract import (
     SAMPLE_DTYPE,
+    SHARD_MAGIC,
     Control,
+    ControlUnreadable,
     SearchConfig,
+    ShardMeta,
     UnpackedSamples,
     decode_shard,
     unpack_samples,
@@ -58,19 +67,18 @@ from core.memory.replay_memory import (
     ReplayBufferState,
     buffer_capacity,
 )
+from core.monitoring.run_monitor import RunMonitor
 from core.training.train import (
     SavedState,
     Trainer,
     Validator,
     _describe,
     _to_device,
+    _to_host,
     latest_state_path,
     write_state_arrays,
 )
 from core.types import LossFn, StepMetadata, TrainState
-
-if TYPE_CHECKING:
-    from seaglass import Monitor
 
 # the network (the weight average's, in inference mode), its state, and (n, 8, 8, 2) observations
 # to calibrate activation ranges on -> the bytes of a `-native.npz`
@@ -79,6 +87,11 @@ ExportWeightsFn = Callable[[Any, Any, np.ndarray], bytes]
 # the learner's saved states, recorded in their metadata
 LEARNER_STATE_FORMAT = 1
 _STATE_FILE = re.compile(r"state-(\d+)\.npz")
+# every file the learner writes under checkpoints/, a JSON line each: its path in the run's
+# directory, size and sha256, appended once it's in place
+MANIFEST = "manifest.jsonl"
+# folded into the learner's key for its data metrics
+_DATA_SALT = 0x64617461
 
 
 def experiences_of(unpacked: UnpackedSamples, score: bool) -> BaseExperience:
@@ -178,31 +191,65 @@ class ReplaySplicer:
 
 @dataclass(frozen=True)
 class StagedShard:
-    """A shard read and decoded, waiting in host RAM to be spliced."""
+    """A shard read and decoded, waiting in host RAM to be spliced: its samples, and the games
+    and moves its header counts."""
 
     relpath: str
     worker_id: str
     created_at: float
     samples: UnpackedSamples
+    games: int = 0
+    moves: int = 0
 
     @property
     def positions(self) -> int:
         return len(self.samples.reward)
 
 
+# what decoding a torn or foreign shard raises
+_SHARD_ERRORS = (ValueError, KeyError, TypeError, struct.error, zstandard.ZstdError)
+
+
+def _header_positions(data: bytes) -> int:
+    """The samples a shard's header says it holds, 0 if the header can't be read."""
+    if len(data) < 8 or data[:4] != SHARD_MAGIC:
+        return 0
+    try:
+        (length,) = struct.unpack("<I", data[4:8])
+        return int(ShardMeta.from_dict(json.loads(data[8 : 8 + length])).num_samples)
+    except _SHARD_ERRORS:
+        return 0
+
+
 class ShardIngestor:
     """Reads new shards from `shards_vol` into an in-memory FIFO.
 
     Each poll reloads the volume (holding no file open: every transport read closes its file
-    before returning), reads the shards it hasn't seen, decodes and unpacks them, and queues
-    them oldest first. A shard that can't be read or decoded costs its positions, not the run:
-    it's set aside for `take_bad` to hand back for deletion."""
+    before returning), reads the shards it hasn't taken in, decodes and unpacks them, and queues
+    them oldest first.
 
-    def __init__(self, transport: Transport, lock: threading.Lock):
+    A shard that can't be read or decoded is read again at later polls: on Modal a shard can
+    show at its full size, zeros where its bytes haven't arrived, to any container but its
+    writer's. Only one still unreadable `bad_after_s` after it was first listed is given up on:
+    set aside for `take_bad` to hand back for deletion, and counted in `dropped_shards` and
+    `dropped_positions` (those its header gives, when it can be read)."""
+
+    def __init__(
+        self,
+        transport: Transport,
+        lock: threading.Lock,
+        bad_after_s: float = 120.0,
+        clock: Callable[[], float] = time.monotonic,
+    ):
         self.transport = transport
         # held around every use of shards_vol: reload with nothing being deleted
         self.lock = lock
+        self.bad_after_s = bad_after_s
+        self.clock = clock
+        # shards taken in or given up on
         self.seen: set[str] = set()
+        # shards that failed to read, by when they were first listed
+        self.failing: dict[str, float] = {}
         self._queue: deque[StagedShard] = deque()
         self._queue_lock = threading.Lock()
         self._bad: list[str] = []
@@ -210,28 +257,58 @@ class ShardIngestor:
         # positions read since the start, and when the last shard arrived
         self.positions_read = 0
         self.last_arrival = time.monotonic()
+        # shards given up on since the start, and the positions their headers gave
+        self.dropped_shards = 0
+        self.dropped_positions = 0
+
+    def _read(self, relpath: str) -> StagedShard | tuple[str, int]:
+        """The shard decoded, or why it can't be and the positions its header gives (0 if
+        none)."""
+        data = self.transport.get_shard(relpath)
+        if data is None:
+            return "not there", 0
+        try:
+            meta, samples = decode_shard(data)
+            unpacked = unpack_samples(samples)
+        except _SHARD_ERRORS as e:
+            return f"{len(data)} bytes: {e!r}", _header_positions(data)
+        return StagedShard(
+            relpath,
+            meta.worker_id,
+            meta.created_at,
+            unpacked,
+            games=meta.num_games,
+            moves=meta.num_moves,
+        )
 
     def poll(self) -> int:
-        """Reads every new shard; returns how many positions arrived."""
+        """Reads every new shard, and again those that failed; returns how many positions
+        arrived."""
         with self.lock:
             self.transport.reload_shards()
+            now = self.clock()
             new = [s for s in self.transport.list_shards() if s not in self.seen]
             staged: list[StagedShard] = []
             for relpath in new:
-                self.seen.add(relpath)
-                data = self.transport.get_shard(relpath)
-                if data is None:
-                    continue
-                try:
-                    meta, samples = decode_shard(data)
-                    unpacked = unpack_samples(samples)
-                except (ValueError, KeyError, TypeError) as e:
-                    print(f"can't read shard {relpath}: {e}", flush=True)
-                    self._bad.append(relpath)
-                    continue
-                staged.append(
-                    StagedShard(relpath, meta.worker_id, meta.created_at, unpacked)
-                )
+                first = self.failing.setdefault(relpath, now)
+                read = self._read(relpath)
+                if isinstance(read, StagedShard):
+                    self.seen.add(relpath)
+                    del self.failing[relpath]
+                    staged.append(read)
+                elif now - first >= self.bad_after_s:
+                    problem, positions = read
+                    print(
+                        f"dropping shard {relpath}, unreadable for {now - first:.0f} s: "
+                        f"{problem}",
+                        flush=True,
+                    )
+                    self.seen.add(relpath)
+                    del self.failing[relpath]
+                    with self._queue_lock:
+                        self._bad.append(relpath)
+                    self.dropped_shards += 1
+                    self.dropped_positions += positions
         staged.sort(key=lambda s: s.created_at)
         arrived = sum(s.positions for s in staged)
         with self._queue_lock:
@@ -264,6 +341,7 @@ class ShardIngestor:
         return taken
 
     def take_bad(self) -> list[str]:
+        """The shards given up on since the last call, to delete."""
         with self._queue_lock:
             bad, self._bad = self._bad, []
         return bad
@@ -287,16 +365,19 @@ class LearnerSettings:
         publish_interval_s: (optional) or whenever this many seconds have passed since the last
             publish, whichever comes first
         calibration_positions: buffer positions the exporter calibrates on
-        validate_every: epochs between validations (or a validator's own `every`)
         save_weights_every: save the average's weights to `checkpoints/avg<H>/<epoch>.eqx`
             every this many epochs (None: never)
         save_raw_every: save the raw weights to `checkpoints/raw/<epoch>.eqx` (None: never)
         save_state_every: save the whole state every this many epochs, then prune the shards
             it covers
-        states_kept: saved states kept (older are deleted)
+        save_state_at: also save it once these many epochs are done, kept whatever
+            `states_kept`
+        states_kept: states saved by `save_state_every` kept (older are deleted)
         weights_kept: published `-native.npz` versions kept, for actors partway through
             loading one
         idle_timeout_s: (optional) stop after this long without a new shard
+        bad_shard_after_s: give up on a shard still unreadable this long after it was first
+            listed (see `ShardIngestor`)
         splice_chunk: rows `ReplaySplicer` writes at a time
         seed: rng seed of a new run
     """
@@ -310,13 +391,14 @@ class LearnerSettings:
     publish_every_epochs: int = 1
     publish_interval_s: float | None = None
     calibration_positions: int = 4096
-    validate_every: int = 1
     save_weights_every: int | None = 1
     save_raw_every: int | None = None
     save_state_every: int = 10
+    save_state_at: frozenset[int] = frozenset()
     states_kept: int = 2
     weights_kept: int = 4
     idle_timeout_s: float | None = 1800.0
+    bad_shard_after_s: float = 120.0
     splice_chunk: int = 8192
     seed: int = 0
 
@@ -347,13 +429,16 @@ def learner_trainer(
     data_transform_fns: Sequence[DataTransformFn] = (),
     validators: Sequence[Validator] = (),
     ckpt_dir: str = "/tmp/turbozero_checkpoints",
-    monitor: Monitor | None = None,
+    monitor: RunMonitor | None = None,
     **kwargs: Any,
 ) -> Trainer:
     """A `Trainer` for a `Learner`: one environment whose replay buffer holds the run's
     `buffer_positions` (e.g. a synchronous run's buffer x envs), with no self-play. `kwargs` go
     to `Trainer` (e.g. `grad_accum_steps`, `average_epochs`, `average_norm_batches`,
-    `long_average_epochs`, `score_thresholds`)."""
+    `long_average_epochs`, `score_thresholds`, `validate_every`), and those of its metrics the
+    learner logs as train.py does: `average_probe_validator` and `average_probe_every`,
+    `revive_dead_every`, `episode_metrics_fn` (of each game taken in, from its outcome), and
+    `data_positions` with `position_groups`."""
     return Trainer(
         batch_size=1,
         train_batch_size=train_batch_size,
@@ -387,6 +472,12 @@ class _EpochData:
     lag_max: int = 0
     workers: set[str] = field(default_factory=set)
     wait_seconds: float = 0.0
+    # games and moves the shards' headers count
+    games: int = 0
+    moves: int = 0
+    # sums of `episode_metrics_fn`'s metrics over the games with samples, and how many
+    episode_sums: dict[str, float] = field(default_factory=dict)
+    episode_games: int = 0
 
 
 class Learner:
@@ -450,7 +541,12 @@ class Learner:
         self._weights_lock = threading.Lock()
         self._shards_lock = threading.Lock()
         self._pause_lock = threading.Lock()
-        self.ingestor = ShardIngestor(transport, self._shards_lock)
+        self.ingestor = ShardIngestor(
+            transport, self._shards_lock, settings.bad_shard_after_s
+        )
+        # state saves write on this thread, one at a time (see `save_state`)
+        self._saver = ThreadPoolExecutor(1, thread_name_prefix="state-save")
+        self._saving: Future[str] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.stop_reason: str | None = None
@@ -518,6 +614,8 @@ class Learner:
                 "publish_every_epochs": s.publish_every_epochs,
                 "publish_interval_s": s.publish_interval_s,
                 "save_state_every": s.save_state_every,
+                "save_state_at": sorted(s.save_state_at),
+                "bad_shard_after_s": s.bad_shard_after_s,
                 "search": self.search.to_dict(),
             },
             **self.trainer.extra_config,
@@ -588,16 +686,20 @@ class Learner:
         print(f"published weights v{version} ({len(data)} bytes)", flush=True)
         return seconds
 
-    def _prune_weights(self) -> None:
+    def published_versions(self) -> list[int]:
+        """The weights versions on `weights_vol`, ascending."""
         directory = self.transport.weights_local_path("weights")
         if not directory.is_dir():
-            return
-        versions = sorted(
+            return []
+        return sorted(
             int(m.group(1))
             for f in os.listdir(directory)
             if (m := re.fullmatch(r"v(\d+)-native\.npz", f))
         )
-        for version in versions[: -self.settings.weights_kept]:
+
+    def _prune_weights(self) -> None:
+        directory = self.transport.weights_local_path("weights")
+        for version in self.published_versions()[: -self.settings.weights_kept]:
             (directory / f"v{version:06d}-native.npz").unlink(missing_ok=True)
 
     def publish_due(self) -> bool:
@@ -655,7 +757,56 @@ class Learner:
         data.lag_sum += float(lag.sum())
         data.lag_max = max(data.lag_max, int(lag.max()))
         data.workers.update(s.worker_id for s in shards)
+        data.games += sum(s.games for s in shards)
+        data.moves += sum(s.moves for s in shards)
+        episode_metrics_fn = self.trainer.episode_metrics_fn
+        if episode_metrics_fn is not None:
+            # each game's outcome, from its first sample (a shard holds its games whole)
+            rewards = np.concatenate(
+                [
+                    s.samples.reward[np.unique(s.samples.game_id, return_index=True)[1]]
+                    for s in shards
+                ]
+            )
+            for name, values in jax.vmap(episode_metrics_fn)(
+                jnp.asarray(rewards)
+            ).items():
+                total = float(jnp.sum(values))
+                data.episode_sums[name] = data.episode_sums.get(name, 0.0) + total
+            data.episode_games += len(rewards)
         self.uncovered.extend(s.relpath for s in shards)
+
+    def intake_metrics(
+        self, data: _EpochData, next_idx_before: jax.Array
+    ) -> dict[str, Any]:
+        """What an epoch took in, under the names train.py logs an epoch's self-play by (see
+        `Trainer.collection_metrics` and `Trainer.data_metrics`): `moves` and `episodes` (as
+        the shards' headers count them), `episode_<name>` (of `episode_metrics_fn`, by each
+        game's outcome), `buffer_samples` and `buffer_distinct_*`, and `data_*` on the
+        positions the epoch spliced (`next_idx_before` is the buffer's before them). The data
+        metrics score them with the newest average the learner has, not the older ones the
+        actors played them with (`weights_lag` versions behind, on average)."""
+        trainer = self.trainer
+        distinct, total = trainer.count_distinct_observations(self.buffer_state)
+        metrics: dict[str, Any] = {
+            "moves": data.moves,
+            "episodes": data.games,
+            "buffer_samples": total,
+            "buffer_distinct_positions": distinct,
+            "buffer_distinct_fraction": distinct / jnp.maximum(total, 1),
+        }
+        if data.episode_games:
+            for name, value in data.episode_sums.items():
+                metrics[f"episode_{name}"] = value / data.episode_games
+        metrics.update(
+            trainer.data_metrics(
+                jax.random.fold_in(self.key, _DATA_SALT),
+                next_idx_before,
+                self.buffer_state,
+                self.params,
+            )
+        )
+        return metrics
 
     def fill(self, steps: int, data: _EpochData) -> bool:
         """Always drains all arrived shards into the replay buffer, waiting until `steps` steps
@@ -688,9 +839,45 @@ class Learner:
 
     # saving and resuming
 
+    def record(self, path: str, size: int, sha256: str) -> None:
+        """Appends `path`'s line to `checkpoints/manifest.jsonl` (see `MANIFEST`), with
+        `_weights_lock` held: its path relative to the run's directory on `weights_vol`, its
+        size and its sha256, as a whole line, flushed. A copier takes only files listed, so it
+        never copies one the volume shows before its bytes have arrived."""
+        line = {
+            "path": os.path.relpath(path, self.transport.weights_local_path("")),
+            "size": size,
+            "sha256": sha256,
+        }
+        with open(os.path.join(self.ckpt_dir, MANIFEST), "a") as f:
+            f.write(json.dumps(line) + "\n")
+            f.flush()
+
+    def save_weights(
+        self, params: Any, epoch: int, directory: str | None = None
+    ) -> str:
+        """`Trainer.save_weights` (the average's by default), recorded in the manifest and
+        committed."""
+        with self._weights_lock:
+            path = self.trainer.save_weights(params, epoch, directory)
+            self.record(path, *_digest(path))
+            self.transport.commit_weights()
+        return path
+
+    def save_state_due(self) -> bool:
+        """Whether a state is saved now, with `epoch` epochs done (see `LearnerSettings`)."""
+        return (
+            self.epoch % self.settings.save_state_every == 0
+            or self.epoch in self.settings.save_state_at
+        )
+
     def save_state(self) -> str:
-        """Saves the learner's whole state to `checkpoints/state-<epochs>.npz`, keeping the
-        newest `states_kept`, then deletes the shards it covers from `shards_vol`."""
+        """Starts saving the learner's whole state to `checkpoints/state-<epochs>.npz`, once the
+        last save is done, and returns its path. Only copying its arrays to host memory holds
+        up training; the write goes on in the background (see `_write_state`), and
+        `wait_for_save` waits for it. The shards it covers, and those given up on, are deleted
+        once it's written."""
+        self.wait_for_save()
         parts = {
             "train_state": self.train_state,
             "average": self.average,
@@ -714,26 +901,47 @@ class Learner:
         }
         arrays = {
             "meta": np.array(json.dumps(meta, default=str)),
-            "key": self.key,
+            "key": _host_copy(self.key),
             **{
-                f"{part}.{i}": x
+                f"{part}.{i}": _host_copy(x)
                 for part, tree in parts.items()
                 for i, x in enumerate(jax.tree.leaves(tree))
             },
         }
         os.makedirs(self.ckpt_dir, exist_ok=True)
         path = os.path.join(self.ckpt_dir, f"state-{self.epoch}.npz")
+        prune = self.uncovered + self.ingestor.take_bad()
+        self.uncovered = []
+        self._saving = self._saver.submit(self._write_state, path, arrays, prune)
+        return path
+
+    def _write_state(
+        self, path: str, arrays: dict[str, np.ndarray], prune: list[str]
+    ) -> str:
+        """`save_state`'s background half: writes the arrays aside and hashes them, then with
+        `_weights_lock` held renames them into place, records them in the manifest, deletes
+        the states `states_kept` lets go and commits; then deletes the shards in `prune`."""
+        write_state_arrays(path + ".tmp", arrays)
+        size, sha256 = _digest(path + ".tmp")
         with self._weights_lock:
-            write_state_arrays(path + ".tmp", arrays)
             os.replace(path + ".tmp", path)
-            for epoch in saved_state_epochs(self.ckpt_dir)[
-                : -self.settings.states_kept
-            ]:
+            self.record(path, size, sha256)
+            periodic = [
+                epoch
+                for epoch in saved_state_epochs(self.ckpt_dir)
+                if epoch not in self.settings.save_state_at
+            ]
+            for epoch in periodic[: -self.settings.states_kept]:
                 os.remove(os.path.join(self.ckpt_dir, f"state-{epoch}.npz"))
             self.transport.commit_weights()
-        self.prune_shards(self.uncovered + self.ingestor.take_bad())
-        self.uncovered = []
+        self.prune_shards(prune)
         return path
+
+    def wait_for_save(self) -> str | None:
+        """Waits for the state being saved, if one is; returns its path. Raises what the save
+        raised."""
+        saving, self._saving = self._saving, None
+        return saving.result() if saving is not None else None
 
     def prune_shards(self, relpaths: list[str]) -> int:
         if not relpaths:
@@ -868,8 +1076,8 @@ class Learner:
     def start(self) -> None:
         """The newest saved state's in `ckpt_dir`, or with none, `branch_from`'s (see
         `branch`), or a new run's. A resumed learner deletes the shards its state covers (in
-        case it died before it did), and publishes from the version after both the state's and
-        `control.json`'s."""
+        case it died before it did), and publishes from the version after the state's,
+        `control.json`'s and the newest weights file's."""
         epochs = saved_state_epochs(self.ckpt_dir)
         if epochs:
             path = os.path.join(self.ckpt_dir, f"state-{epochs[-1]}.npz")
@@ -899,11 +1107,19 @@ class Learner:
         self.buffered = int(
             jnp.sum(self.buffer_state.populated & self.buffer_state.has_reward)
         )
-        # no reload: the learner is weights_vol's only writer, so its mount is already current
-        # (and the run's seaglass server may hold files open on it)
-        control = self.transport.get_control()
+        # no reload: the learner is weights_vol's only writer, so its mount is already current.
+        # A learner restarted in another container may find control.json's bytes not yet
+        # arrived: the weights files on the volume give the versions published too
+        try:
+            control = self.transport.get_control()
+        except ControlUnreadable as e:
+            print(
+                f"control.json unreadable, going by the weights files: {e}", flush=True
+            )
+            control = None
         if control is not None and control.run_id == self.transport.run_id:
             self.version = max(self.version, control.version)
+        self.version = max([self.version, *self.published_versions()])
         self.last_publish_epoch = self.epoch
         self.params = self.trainer.average_params(
             self.key, self.buffer_state, self.average, self.train_state.nn_state
@@ -917,8 +1133,9 @@ class Learner:
         self._stop.set()
 
     def train_epoch(self) -> dict[str, Any]:
-        """One epoch: `train_steps_per_epoch` steps, the average moved and given its own
-        network state, validation if due. Returns the epoch's metrics."""
+        """One epoch: `train_steps_per_epoch` steps, dead channels counted and revived if due,
+        the average moved and given its own network state, validation and the average probe if
+        due (see `Trainer.validate`). Returns the epoch's metrics."""
         trainer = self.trainer
         steps = trainer.train_steps_per_epoch
         trainer.set_activity(f"epoch {self.epoch}: training")
@@ -937,21 +1154,28 @@ class Learner:
         }
         metrics["train_steps_per_s"] = steps / (time.perf_counter() - started)
         self.ratio.trained(steps)
+        self.train_state, dead = trainer.tend_dead_channels(
+            self.key, self.epoch, self.train_state
+        )
+        metrics.update(dead)
         self.average, self.long_average, self.averaged = trainer.move_averages(
             self.average, self.long_average, self.averaged, self.train_state.params
         )
         self.params = trainer.average_params(
             self.key, self.buffer_state, self.average, self.train_state.nn_state
         )
-        due = [
-            v
-            for v in trainer.validators
-            if self.epoch % getattr(v, "every", self.settings.validate_every) == 0
-        ]
-        if due:
-            trainer.set_activity(f"epoch {self.epoch}: validation")
-            for validator in due:
-                metrics.update(validator(self.params))
+        metrics.update(
+            trainer.validate(
+                self.epoch,
+                self.key,
+                self.buffer_state,
+                self.params,
+                self.train_state,
+                self.average,
+                self.long_average,
+                f"epoch {self.epoch}: validation",
+            )
+        )
         return metrics
 
     def run(self) -> None:
@@ -997,12 +1221,15 @@ class Learner:
             )
             self._thread.start()
             last_read, last_time = self.ingestor.positions_read, time.monotonic()
+            dropped = (self.ingestor.dropped_shards, self.ingestor.dropped_positions)
             while self.epoch < self.settings.num_epochs and not self._stop.is_set():
                 started = time.perf_counter()
                 data = _EpochData()
+                next_idx_before = jnp.copy(self.buffer_state.next_idx)
                 if not self.fill(trainer.train_steps_per_epoch, data):
                     break
-                metrics = self.train_epoch()
+                intake = self.intake_metrics(data, next_idx_before)
+                metrics = {**intake, **self.train_epoch()}
                 epoch = self.epoch
                 self.epoch += 1
                 if self.publish_due():
@@ -1012,18 +1239,22 @@ class Learner:
                     self.settings.save_weights_every is not None
                     and epoch % self.settings.save_weights_every == 0
                 ):
-                    trainer.save_weights(self.params, epoch)
+                    self.save_weights(self.params, epoch)
                 if (
                     self.settings.save_raw_every is not None
                     and epoch % self.settings.save_raw_every == 0
                 ):
                     raw = (self.train_state.params, self.train_state.nn_state)
-                    trainer.save_weights(raw, epoch, trainer.raw_dir)
-                if self.epoch % self.settings.save_state_every == 0:
+                    self.save_weights(raw, epoch, trainer.raw_dir)
+                if self.save_state_due():
                     trainer.set_activity(f"epoch {epoch}: saving the state")
                     self.save_state()
                 now = time.monotonic()
                 read = self.ingestor.positions_read
+                dropped_now = (
+                    self.ingestor.dropped_shards,
+                    self.ingestor.dropped_positions,
+                )
                 epoch_metrics: dict[str, Any] = {
                     "passes_per_position_run": self.ratio.passes_per_position_run,
                     "positions_taken": data.positions,
@@ -1036,6 +1267,8 @@ class Learner:
                     "paused": int(self.ratio.paused),
                     "actors_seen": len(data.workers),
                     "learner_wait_seconds": data.wait_seconds,
+                    "dropped_shards": dropped_now[0] - dropped[0],
+                    "dropped_positions": dropped_now[1] - dropped[1],
                     "epoch_seconds": time.perf_counter() - started,
                 }
                 if data.positions > 0:
@@ -1043,7 +1276,7 @@ class Learner:
                         trainer.train_steps_per_epoch * trainer.train_batch_size
                     ) / data.positions
                 metrics.update(epoch_metrics)
-                last_read, last_time = read, now
+                last_read, last_time, dropped = read, now, dropped_now
                 trainer.log_metrics(metrics, epoch)
             if self.epoch >= self.settings.num_epochs:
                 self.stop_reason = self.stop_reason or "done"
@@ -1052,16 +1285,40 @@ class Learner:
             self._stop.set()
             if self._thread is not None:
                 self._thread.join()
-            if status != "crashed":
-                if self.uncovered or self.epoch not in saved_state_epochs(
-                    self.ckpt_dir
-                ):
+            try:
+                if status == "crashed":
+                    # a state being written is whole: let it land
+                    try:
+                        self.wait_for_save()
+                    except OSError as e:
+                        print(f"the state being saved failed too: {e!r}", flush=True)
+                else:
                     trainer.set_activity("saving the final state")
-                    self.save_state()
-                self._write_control(stop=True)
-                print(f"learner stopped: {self.stop_reason}", flush=True)
-            if monitor is not None:
-                monitor.finish(status)
+                    self.wait_for_save()
+                    if self.uncovered or self.epoch not in saved_state_epochs(
+                        self.ckpt_dir
+                    ):
+                        self.save_state()
+                        self.wait_for_save()
+                    self._write_control(stop=True)
+                    print(f"learner stopped: {self.stop_reason}", flush=True)
+            finally:
+                if monitor is not None:
+                    monitor.finish(status)
+
+
+def _host_copy(x: Any) -> np.ndarray:
+    """`x` as a numpy array of its own: it outlives `x`, even once `x` is donated."""
+    return np.array(_to_host(x), copy=True)
+
+
+def _digest(path: str) -> tuple[int, str]:
+    """`path`'s size and sha256."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1 << 20):
+            digest.update(block)
+    return os.path.getsize(path), digest.hexdigest()
 
 
 def saved_state_epochs(ckpt_dir: str | Path) -> list[int]:

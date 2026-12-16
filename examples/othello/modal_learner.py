@@ -15,14 +15,19 @@ newest saved state on the weights volume.
 `launch --branch-from STATE` continues a train.py run: it puts the run's saved state (a local
 `state-<EPOCH>.npz`) on the weights volume at `<run_id>/parent/`, unless it's there already, and
 the learner starts from its network, optimizer, weight averages, epoch and replay buffer (see
-`core.distributed.learner.Learner.branch`). Pass the run's network and optimizer settings (--net,
---optimizer, --weight-decay, --average-epochs, --long-average-epochs...) for its arrays to fit.
-Once the learner has saved a state of its own, it resumes from that instead.
+`core.distributed.learner.Learner.branch`). The run's recorded arguments are the learner's
+defaults (--net, --lr, --sims...; its --envs x --buffer is --buffer-positions), and flags given
+override them (see `parent_defaults`). Once the learner has saved a state of its own, it resumes
+from that instead.
 
-The learner's self-play flags are train.py's own (`train.add_selfplay_args`: --sims,
---playout-cap, --sampling-moves, --prior-temperature, --solve-empties...), with its defaults,
-published to the actors as the `SearchConfig` they mean (`search_config`): a train.py run's
-self-play flags give the same self-play on the native actors.
+The learner takes train.py's flags but self-play on the GPU's (tests/test_modal_learner.py lists
+those, and fails on a flag added to one parser and not the other), with train.py's defaults,
+and logs train.py's metrics: training's, validation's (--engine-set, --noise-probe-every,
+--headroom-every), and those of what it takes in (--data-positions, moves, episodes,
+buffer_distinct_*). Its self-play flags (`train.add_selfplay_args`: --sims, --playout-cap,
+--sampling-moves, --prior-temperature, --solve-empties...) are published to the actors as the
+`SearchConfig` they mean (`search_config`): a train.py run's self-play flags give the same
+self-play on the native actors. --log-dir DIR logs the run as train.py's does, as files.
 
 `learn` runs the learner itself. Without --weights-volume it works on local directories
 (--weights-root, --shards-root), e.g. against a local actor:
@@ -136,13 +141,17 @@ def random_positions(n: int, seed: int = 0, max_plies: int = 48):
 
 
 def learn_parser() -> argparse.ArgumentParser:
-    from train import add_selfplay_args
+    """`learn`'s parser: train.py's flags (its own self-play, training, validation and logging
+    ones, with its defaults) but those of self-play on the GPU, and the learner's own."""
+    from train import DEFAULT_NET, add_selfplay_args, add_validation_args, epoch_list
+
+    from core.monitoring import DEFAULT_URL
 
     parser = argparse.ArgumentParser(
         prog="modal_learner.py learn", description="Run the distributed learner."
     )
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--epochs", type=int, default=300)
+    parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--branch-from",
@@ -150,7 +159,8 @@ def learn_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="a train.py saved state (state-<EPOCH>.npz, or a directory to take the newest "
         "from) to continue, unless the run has a learner state of its own to resume: its "
-        "network, optimizer, weight averages, epoch and replay buffer (see Learner.branch)",
+        "network, optimizer, weight averages, epoch and replay buffer (see Learner.branch). "
+        "Its run's arguments are this one's defaults (see parent_defaults)",
     )
     where = parser.add_argument_group("volumes")
     where.add_argument(
@@ -162,10 +172,22 @@ def learn_parser() -> argparse.ArgumentParser:
     where.add_argument("--shards-volume", default=None)
     where.add_argument("--weights-root", default=WEIGHTS_MOUNT)
     where.add_argument("--shards-root", default=SHARDS_MOUNT)
-    net = parser.add_argument_group("network and training")
-    net.add_argument("--net", required=True)
-    net.add_argument("--buffer-positions", type=int, default=1125 * 1024)
-    net.add_argument("--buffer-window", type=int, default=None)
+    net = parser.add_argument_group("network and training (train.py's)")
+    net.add_argument("--net", default=DEFAULT_NET)
+    net.add_argument(
+        "--buffer-positions",
+        type=int,
+        default=1125 * 1024,
+        help="the replay buffer's positions, a train.py run's --envs x --buffer (a branch's "
+        "default: its parent's)",
+    )
+    net.add_argument(
+        "--buffer-window",
+        type=int,
+        default=None,
+        help="train on only the newest N of --buffer-positions (a branch's default: its "
+        "parent's --buffer-window x --envs)",
+    )
     net.add_argument("--train-batch", type=int, default=4096)
     net.add_argument("--train-steps", type=int, default=256)
     net.add_argument("--grad-accum", type=int, default=1)
@@ -177,6 +199,8 @@ def learn_parser() -> argparse.ArgumentParser:
     net.add_argument("--weight-decay", type=float, default=None)
     net.add_argument("--head-weight-decay", type=float, default=None)
     net.add_argument("--norm-weight-decay", type=float, default=0.0)
+    net.add_argument("--decoupled-decay", action="store_true")
+    net.add_argument("--revive-dead-every", type=int, default=5, metavar="N")
     net.add_argument("--value-weight", type=float, default=0.5)
     net.add_argument("--score-weight", type=float, default=0.02)
     net.add_argument("--average-epochs", type=float, default=4.0)
@@ -185,8 +209,9 @@ def learn_parser() -> argparse.ArgumentParser:
         "--long-average-epochs",
         type=float,
         default=None,
-        help="horizon of the shadow longer weight average (train.py's default: 4x "
-        "--average-epochs); a branch carries the state's only with it",
+        help="horizon of the shadow longer weight average (default: 4x --average-epochs "
+        "with --noise-probe-every, as train.py; 0 for none); a branch carries the state's "
+        "only with it",
     )
     ratio = parser.add_argument_group("ratio and schedule")
     ratio.add_argument("--passes-per-position", type=float, default=8.0)
@@ -198,42 +223,127 @@ def learn_parser() -> argparse.ArgumentParser:
     )
     ratio.add_argument("--min-buffer-positions", type=int, default=None)
     ratio.add_argument("--ingest-poll-seconds", type=float, default=3.0)
+    ratio.add_argument(
+        "--bad-shard-after-s",
+        type=float,
+        default=120.0,
+        metavar="S",
+        help="give up on (and delete) a shard still unreadable S seconds after it was first "
+        "listed; logged as dropped_shards",
+    )
     ratio.add_argument("--publish-early-epochs", type=int, default=20)
     ratio.add_argument("--publish-every-epochs", type=int, default=1)
     ratio.add_argument("--publish-interval-s", type=float, default=None)
     ratio.add_argument("--calibration-positions", type=int, default=4096)
-    ratio.add_argument("--save-weights-every", type=int, default=1)
-    ratio.add_argument("--save-raw-every", type=int, default=None)
-    ratio.add_argument("--save-state-every", type=int, default=10)
     ratio.add_argument("--idle-timeout-s", type=float, default=1800.0)
     ratio.add_argument("--exporter", default="jax")
+    saves = parser.add_argument_group("saves (train.py's)")
+    saves.add_argument("--save-weights-every", type=int, default=1)
+    saves.add_argument("--save-raw-every", type=int, default=None)
+    saves.add_argument(
+        "--save-state-every",
+        type=int,
+        default=10,
+        metavar="N",
+        help="save the whole state every N epochs, the newest 2 kept, then delete the shards "
+        "it covers: what a restarted learner resumes from (train.py's default is none)",
+    )
+    saves.add_argument(
+        "--save-state-at",
+        type=epoch_list,
+        default=[],
+        metavar="EPOCHS",
+        help="also save it once these many epochs are done, kept, e.g. 150 or 50,150",
+    )
     # self-play's settings, published to actors in control.json: train.py's own flags
     add_selfplay_args(parser)
-    logs = parser.add_argument_group("validation and logging")
-    logs.add_argument("--engine-set", default=None)
-    logs.add_argument("--validate-every", type=int, default=1)
-    logs.add_argument("--monitor", nargs="?", const="", default=None, metavar="URL")
+    add_validation_args(parser)
+    logs = parser.add_argument_group("logging (train.py's)")
+    logs.add_argument("--name", default=None, help="the run's name (default --run-id)")
     logs.add_argument("--notes", default=None)
+    where_logs = logs.add_mutually_exclusive_group()
+    where_logs.add_argument(
+        "--monitor", nargs="?", const=DEFAULT_URL, default=None, metavar="URL"
+    )
+    where_logs.add_argument(
+        "--log-dir",
+        default=None,
+        metavar="DIR",
+        help="log the run as files in DIR: metrics.jsonl, status and config.json (see "
+        "core/monitoring/run_dir.py); a resumed learner appends to them",
+    )
     logs.add_argument("--compile-cache", default=None)
     return parser
 
 
 # donnager's exact solver's limit (its `MAX_EMPTIES`)
 NATIVE_MAX_SOLVE_EMPTIES = 32
+# a parent's arguments a branch doesn't take: its length, where it logged and kept its files,
+# and its saves at its own epochs. A learner always saves states (see --save-state-every)
+NOT_INHERITED = (
+    "epochs",
+    "engine_set",
+    "log_dir",
+    "monitor",
+    "name",
+    "notes",
+    "compile_cache",
+    "branch_from",
+    "save_state_at",
+    "save_state_every",
+)
 
 
-def parse_learn_args(argv: list[str]) -> argparse.Namespace:
-    """`learn`'s arguments, checked: the self-play ones as train.py checks them, and that the
-    native actors can play them."""
-    from train import check_selfplay_args
+def parent_defaults(parser: argparse.ArgumentParser, state: str) -> dict:
+    """A train.py state's run's arguments as `learn`'s defaults (see `NOT_INHERITED`), with
+    its replay buffer, --envs x --buffer, as --buffer-positions (and --buffer-window
+    likewise)."""
+    from train import recorded_defaults
+
+    from core.training.train import latest_state_path, read_state_meta
+
+    recorded = read_state_meta(latest_state_path(state))["config"].get("args")
+    if recorded is None:
+        parser.error(f"--branch-from {state}: its state records no train.py arguments")
+    recorded = {k: v for k, v in recorded.items() if k not in NOT_INHERITED}
+    if recorded.get("long_average_epochs") is None:
+        # recorded once resolved: none, which 0 asks for
+        recorded["long_average_epochs"] = 0.0
+    defaults = recorded_defaults(parser, recorded)
+    envs = recorded["envs"]
+    defaults["buffer_positions"] = envs * recorded["buffer"]
+    if recorded.get("buffer_window") is not None:
+        defaults["buffer_window"] = envs * recorded["buffer_window"]
+    return defaults
+
+
+def parse_learn_args(
+    argv: list[str], branch_state: str | None = None
+) -> argparse.Namespace:
+    """`learn`'s arguments, checked: those train.py shares as train.py checks them, and that the
+    native actors can play the self-play ones. With --branch-from, the parent run's arguments
+    are the defaults (see `parent_defaults`), read from `branch_state` if given (e.g. the
+    state's local path, where argv names its path in the learner's container)."""
+    from train import check_selfplay_args, check_training_args
 
     parser = learn_parser()
     args = parser.parse_args(argv)
+    state = branch_state if branch_state is not None else args.branch_from
+    if state is not None:
+        parser.set_defaults(**parent_defaults(parser, state))
+        args = parser.parse_args(argv)
     check_selfplay_args(parser, args)
+    check_training_args(parser, args)
     if args.solve_empties is not None and args.solve_empties > NATIVE_MAX_SOLVE_EMPTIES:
         parser.error(
             f"--solve-empties: actors solve at {NATIVE_MAX_SOLVE_EMPTIES} empty squares at most"
         )
+    if args.buffer_window is not None and not (
+        0 < args.buffer_window <= args.buffer_positions
+    ):
+        parser.error("--buffer-window is 1 to --buffer-positions positions")
+    if args.save_state_every < 1:
+        parser.error("--save-state-every must be positive")
     return args
 
 
@@ -285,57 +395,86 @@ def make_transport(args: argparse.Namespace):
 
 
 def learn(argv: list[str]) -> None:
-    parser = learn_parser()
     args = parse_learn_args(argv)
     from engine_set import DEFAULT_PATH as DEFAULT_ENGINE_SET
     from game import (
         PLAY_PRIOR_TEMPERATURE,
         SCORE_THRESHOLDS,
-        SGD_WEIGHT_DECAY,
         SYMMETRY_TRANSFORM_FNS,
-        WEIGHT_DECAY,
+        TRAVERSAL_STEPS,
+        episode_metrics,
         make_network,
         make_optimizer,
+        make_position_groups,
     )
-    from train import load_engine_set, use_compile_cache
+    from train import (
+        evaluator_settings,
+        headroom_validator,
+        load_engine_set,
+        make_parser,
+        record_args,
+        use_compile_cache,
+    )
 
     from core.distributed.learner import Learner, LearnerSettings, learner_trainer
-    from core.monitoring import Monitor
+    from core.monitoring import Monitor, RunDirMonitor
     from core.training.loss_fns import az_default_loss_fn
+    from core.training.train import Validator
     from core.training.validation import ScoredPositionsValidator
 
     use_compile_cache(args.compile_cache)
-    if args.weight_decay is None:
-        args.weight_decay = (
-            SGD_WEIGHT_DECAY if args.optimizer == "sgd" else WEIGHT_DECAY
-        )
     transport = make_transport(args)
     network, network_state = make_network(
         args.net, seed=args.seed, train_dtype=args.train_dtype, remat=args.remat
     )
-    engine_set = load_engine_set(parser, args)
-    validators = (
-        [
-            ScoredPositionsValidator(
-                engine_set.scored_positions(),
-                make_network(args.net, inference_dtype="float32")[0],
-                name="engine",
-                config={
-                    "path": str(args.engine_set or DEFAULT_ENGINE_SET),
-                    **engine_set.describe(),
-                },
-                prior_temperature=PLAY_PRIOR_TEMPERATURE,
-                score_thresholds=SCORE_THRESHOLDS,
-            )
-        ]
-        if engine_set is not None
-        else []
-    )
-    monitor = None
-    if args.monitor is not None:
-        monitor = Monitor(
-            args.monitor or None, project="othello", name=args.run_id, notes=args.notes
+    engine_set = load_engine_set(learn_parser(), args)
+    validators: list[Validator] = []
+    engine_validator = None
+    if engine_set is not None:
+        engine_validator = ScoredPositionsValidator(
+            engine_set.scored_positions(),
+            make_network(args.net, inference_dtype="float32")[0],
+            name="engine",
+            config={
+                "path": str(args.engine_set or DEFAULT_ENGINE_SET),
+                **engine_set.describe(),
+            },
+            prior_temperature=PLAY_PRIOR_TEMPERATURE,
+            score_thresholds=SCORE_THRESHOLDS,
         )
+        validators.append(engine_validator)
+        if args.headroom_every:
+            # self-play's search as train.py's would run it, on the network as it plays there
+            train_defaults = make_parser()
+            selfplay_network = make_network(
+                args.net,
+                inference_dtype=train_defaults.get_default("inference_dtype"),
+                train_dtype=args.train_dtype,
+                remat=args.remat,
+            )[0]
+            search_args = argparse.Namespace(
+                **vars(args), traversal_steps=TRAVERSAL_STEPS
+            )
+            validators.append(
+                headroom_validator(
+                    engine_set,
+                    selfplay_network,
+                    evaluator_settings(search_args, selfplay_network),
+                    args,
+                )
+            )
+    monitor = (
+        RunDirMonitor(args.log_dir)
+        if args.log_dir
+        else Monitor(
+            args.monitor,
+            project="othello",
+            name=args.name or args.run_id,
+            notes=args.notes,
+        )
+        if args.monitor
+        else None
+    )
     trainer = learner_trainer(
         network,
         network_state,
@@ -349,6 +488,7 @@ def learn(argv: list[str]) -> None:
             args.weight_decay,
             sgd=args.optimizer == "sgd",
             momentum=args.momentum,
+            decoupled=args.decoupled_decay,
             head_weight_decay=args.head_weight_decay,
             norm_weight_decay=args.norm_weight_decay,
         ),
@@ -365,8 +505,15 @@ def learn(argv: list[str]) -> None:
         average_epochs=args.average_epochs,
         average_norm_batches=args.average_norm_batches,
         long_average_epochs=args.long_average_epochs,
+        average_probe_validator=engine_validator,
+        average_probe_every=args.noise_probe_every,
+        revive_dead_every=args.revive_dead_every,
+        validate_every=max(args.validate_every, 1),
         score_thresholds=SCORE_THRESHOLDS,
-        extra_config={"args": vars(args)},
+        episode_metrics_fn=episode_metrics,
+        data_positions=args.data_positions,
+        position_groups=make_position_groups(),
+        extra_config={"args": record_args(args)},
     )
     settings = LearnerSettings(
         num_epochs=args.epochs,
@@ -378,11 +525,12 @@ def learn(argv: list[str]) -> None:
         publish_every_epochs=args.publish_every_epochs,
         publish_interval_s=args.publish_interval_s,
         calibration_positions=args.calibration_positions,
-        validate_every=max(args.validate_every, 1),
         save_weights_every=args.save_weights_every,
         save_raw_every=args.save_raw_every,
         save_state_every=args.save_state_every,
+        save_state_at=frozenset(args.save_state_at),
         idle_timeout_s=args.idle_timeout_s,
+        bad_shard_after_s=args.bad_shard_after_s,
         seed=args.seed,
     )
     search = search_config(args)

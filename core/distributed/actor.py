@@ -36,6 +36,7 @@ from core.distributed.contract import (
     SAMPLE_BYTES,
     SAMPLE_DTYPE,
     Control,
+    ControlUnreadable,
     SearchConfig,
     ShardMeta,
     WorkerStatus,
@@ -647,12 +648,13 @@ class ActorWorker:
             self._wake.wait(seconds)
 
     def _poll(self) -> Control | None:
-        """`control.json` as the weights volume has it now (no handle stays open)."""
+        """`control.json` as the weights volume has it now (no handle stays open); None if
+        there's none yet or it can't be read this pass."""
         self.transport.reload_weights()
         try:
             return self.transport.get_control()
-        except (ValueError, KeyError) as error:
-            # a control file from a newer schema, or half-written outside the atomic replace
+        except ControlUnreadable as error:
+            # its bytes not all arrived yet (or a newer schema): skip this pass
             self._log(f"unreadable control.json: {error}")
             return None
 
