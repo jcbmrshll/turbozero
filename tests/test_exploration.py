@@ -196,13 +196,11 @@ def test_value_gap_temperature_weighs_moves_by_how_far_their_value_falls_below_t
     )
 
 
-def test_value_gap_temperature_needs_action_values_and_no_other_sampling_rule():
+def test_value_gap_temperature_needs_action_values_and_no_move_temperature():
     exploration = Exploration(value_gap_temperature=0.03)
 
     with pytest.raises(ValueError):
         choose(exploration, eval_output(0, [0.5, 0.5]), step_metadata([1, 1]))
-    with pytest.raises(ValueError):
-        Exploration(num_sampling_moves=20, value_gap_temperature=0.03)
     with pytest.raises(ValueError):
         Exploration(temperature=MoveTemperature(), value_gap_temperature=0.03)
     with pytest.raises(ValueError):
@@ -232,3 +230,19 @@ def test_value_gap_temperature_plays_a_move_the_search_visited(ttt, make_search)
     )
 
     assert output.policy_weights[output.action] > 0
+
+
+@pytest.mark.parametrize("step, sampled", [(23, True), (24, False)])
+def test_value_gap_temperature_with_num_sampling_moves_turns_greedy_after_them(
+    step, sampled
+):
+    exploration = Exploration(value_gap_temperature=0.05, num_sampling_moves=24)
+    # two equally valued moves: sampled about 60 / 40 by their weights, or always the first
+    output = eval_output(1, [0.6, 0.4], action_values=[0.1, 0.1])
+
+    actions = choose(exploration, output, step_metadata([1, 1], step=step))
+
+    if sampled:
+        assert (actions == 0).mean() == pytest.approx(0.6, abs=0.03)
+    else:
+        assert (actions == 0).all()

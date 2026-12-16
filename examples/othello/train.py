@@ -293,12 +293,14 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sampling-moves",
         type=int,
-        default=20,
+        default=None,
         metavar="N",
         help="self-play samples moves in proportion to visit counts for the first N "
-        "moves of a game, then plays the most-visited move, as AlphaZero (30) and "
-        "OLIVAW (20) did. N counts from the standard start, so it includes an XOT "
-        "opening's 8 moves. 0 samples none; one past a game's length, every move",
+        "moves of a game (default 20), then plays the most-visited move, as AlphaZero (30) "
+        "and OLIVAW (20) did. N counts from the standard start, so it includes an XOT "
+        "opening's 8 moves. 0 samples none; one past a game's length, every move. With "
+        "--value-gap-temperature, the moves that rule samples before playing greedily "
+        "(default: every move)",
     )
     parser.add_argument(
         "--move-temperature",
@@ -316,10 +318,11 @@ def make_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         metavar="TAU",
-        help="instead of --sampling-moves, sample every self-play move in proportion to its "
-        "policy target times exp(-gap / TAU), where gap is how far the move's search value "
-        "falls below the most-visited move's, in expected score (0 to 1). E.g. 0.03: a move "
-        "0.03 worse keeps about a third of its share",
+        help="sample self-play moves in proportion to their policy target times "
+        "exp(-gap / TAU) instead of the visits alone, where gap is how far the move's search "
+        "value falls below the most-visited move's, in expected score (0 to 1). E.g. 0.03: a "
+        "move 0.03 worse keeps about a third of its share. Every move, or the first N with "
+        "--sampling-moves N",
     )
     parser.add_argument(
         "--forced-playouts",
@@ -956,16 +959,11 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
         parser.error("--prior-temperature must be positive")
     if args.forced_playouts < 0:
         parser.error("--forced-playouts must be non-negative")
-    if args.move_temperature is not None and args.sampling_moves != parser.get_default(
-        "sampling_moves"
-    ):
-        parser.error("--move-temperature replaces --sampling-moves: pass one")
-    if args.value_gap_temperature is not None and (
-        args.move_temperature is not None
-        or args.sampling_moves != parser.get_default("sampling_moves")
+    if args.move_temperature is not None and (
+        args.sampling_moves is not None or args.value_gap_temperature is not None
     ):
         parser.error(
-            "--value-gap-temperature replaces --sampling-moves and --move-temperature: pass one"
+            "--move-temperature replaces --sampling-moves and --value-gap-temperature: pass one"
         )
     if args.value_gap_temperature is not None and args.value_gap_temperature <= 0:
         parser.error("--value-gap-temperature must be positive")
@@ -1072,9 +1070,16 @@ def make_trainer(
         exploration=(
             Exploration(temperature=args.move_temperature)
             if args.move_temperature is not None
-            else Exploration(value_gap_temperature=args.value_gap_temperature)
+            else Exploration(
+                value_gap_temperature=args.value_gap_temperature,
+                num_sampling_moves=args.sampling_moves,
+            )
             if args.value_gap_temperature is not None
-            else Exploration(num_sampling_moves=args.sampling_moves)
+            else Exploration(
+                num_sampling_moves=20
+                if args.sampling_moves is None
+                else args.sampling_moves
+            )
         ),
         endgame_solve=endgame_solve,
         # a score head trains on the games' final margins

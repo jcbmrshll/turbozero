@@ -86,16 +86,19 @@ class Exploration:
             schedule, sharpening through the game without ever turning greedy. The policy weights
             are the evaluator's target (for MCTS by default the root's visits, or pruned visits
             when policy target pruning is enabled), whatever move it chose itself.
-        value_gap_temperature: instead of either, sample every move in proportion to its policy
-            weight times `exp(-gap / value_gap_temperature)`, where `gap` is how far its value
+        value_gap_temperature: sample in proportion to each move's policy weight times
+            `exp(-gap / value_gap_temperature)`, rather than the weight alone, where `gap` is how far its value
             falls below the value of the move with the highest weight, in expected score (half
             the difference of values running from -1, a loss, to 1, a win). A move the search
             rates nearly as good as its favourite keeps about its share of the weight, and one
-            it rates clearly worse is almost never played, at any point in the game; one rated
+            it rates clearly worse is almost never played; one rated
             better than the favourite gets more than its share. Moves with no weight (for MCTS,
             the unvisited ones) are never played. Needs an evaluator whose output carries
             `action_values`, such as MCTS. Leela Chess Zero's `--temp-value-cutoff` is the hard
-            version: sample by visits among the moves within a fixed gap.
+            version: sample by visits among the moves within a fixed gap. With
+            `num_sampling_moves`, it samples only the first `num_sampling_moves` moves and plays
+            the highest-weight move after, so that later sampled moves don't add noise to the
+            results earlier positions are labelled with; without, it samples every move.
 
     All are applied with traced arithmetic, so a schedule or adaptive controller can later
     pass them in as traced values. Changing the attributes of a `Trainer`'s instance between
@@ -108,10 +111,12 @@ class Exploration:
     value_gap_temperature: float | None = None
 
     def __post_init__(self):
-        rules = (self.num_sampling_moves, self.temperature, self.value_gap_temperature)
-        if sum(rule is not None for rule in rules) > 1:
+        if self.temperature is not None and (
+            self.num_sampling_moves is not None
+            or self.value_gap_temperature is not None
+        ):
             raise ValueError(
-                "pass at most one of num_sampling_moves, temperature and value_gap_temperature"
+                "temperature replaces num_sampling_moves and value_gap_temperature: pass one"
             )
         if self.value_gap_temperature is not None and self.value_gap_temperature <= 0:
             raise ValueError("value_gap_temperature must be positive")

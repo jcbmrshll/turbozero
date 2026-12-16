@@ -937,7 +937,23 @@ def test_value_gap_temperature_cli(monkeypatch):
     assert exploration.value_gap_temperature == 0.03
     assert exploration.num_sampling_moves is None
 
-    # replaces --sampling-moves and --move-temperature
-    for other in (["--sampling-moves", "12"], ["--move-temperature", "1.0:0.15:8:8"]):
-        with pytest.raises(SystemExit):
-            run_main(monkeypatch, "--value-gap-temperature", "0.03", *other)
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch, "--value-gap-temperature", "0.2", "--sampling-moves", "24"
+        )
+    exploration = built.value.kwargs["exploration"]
+    assert exploration.value_gap_temperature == 0.2
+    assert exploration.num_sampling_moves == 24
+
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch)
+    assert built.value.kwargs["exploration"].num_sampling_moves == 20
+
+    with pytest.raises(SystemExit):
+        run_main(
+            monkeypatch,
+            "--value-gap-temperature",
+            "0.03",
+            "--move-temperature",
+            "1.0:0.15:8:8",
+        )
