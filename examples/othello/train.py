@@ -365,8 +365,8 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
 
 
 def add_validation_args(parser: argparse.ArgumentParser) -> None:
-    """Adds the settings of what's scored each epoch besides training's own metrics: the
-    engine-labelled set, the average probe, the search headroom probe and the self-play data's
+    """Adds the settings of what's scored each epoch besides training's own metrics, all forward
+    passes of the network: the engine-labelled set, the average probe and the self-play data's
     metrics. modal_learner.py's distributed learner takes the same ones. Checked by
     `check_training_args`."""
     parser.add_argument(
@@ -391,36 +391,6 @@ def add_validation_args(parser: argparse.ArgumentParser) -> None:
         default=1,
         help="epochs between scoring the average on the engine-labelled set (0 for never). "
         "A forward pass over its positions: a fraction of a second",
-    )
-    parser.add_argument(
-        "--headroom-every",
-        type=int,
-        default=10,
-        metavar="N",
-        help="every N epochs, search --headroom-positions of the engine-labelled set with "
-        "self-play's search at each of --headroom-multiples of --sims (fresh trees, root "
-        "noise, no playout cap) and score the targets against the engine: search_x<multiple>_*, "
-        "the KL divergences search_kl_*, and search_sims, --sims itself (see "
-        "SearchTargetValidator). 0 for never",
-    )
-    parser.add_argument(
-        "--headroom-positions",
-        type=int,
-        default=4096,
-        metavar="N",
-        help="the engine-labelled positions --headroom-every searches, evenly spaced through "
-        "the set",
-    )
-    parser.add_argument(
-        "--headroom-multiples",
-        type=float,
-        nargs="+",
-        default=[1, 2],
-        metavar="M",
-        help="the budgets --headroom-every compares, as multiples of --sims (rounded), the "
-        "first the one the others are compared with. Metrics are named by multiple "
-        "(search_x2_top1, search_x0p5_top1 for 0.5), so their series carry on when --sims "
-        "changes",
     )
     parser.add_argument(
         "--data-positions",
@@ -690,6 +660,37 @@ def make_parser() -> argparse.ArgumentParser:
         "32768 adds about 5%% to training at the defaults",
     )
     add_validation_args(parser)
+    # the search headroom probe, which the distributed learner leaves out
+    parser.add_argument(
+        "--headroom-every",
+        type=int,
+        default=10,
+        metavar="N",
+        help="every N epochs, search --headroom-positions of the engine-labelled set with "
+        "self-play's search at each of --headroom-multiples of --sims (fresh trees, root "
+        "noise, no playout cap) and score the targets against the engine: search_x<multiple>_*, "
+        "the KL divergences search_kl_*, and search_sims, --sims itself (see "
+        "SearchTargetValidator). 0 for never",
+    )
+    parser.add_argument(
+        "--headroom-positions",
+        type=int,
+        default=4096,
+        metavar="N",
+        help="the engine-labelled positions --headroom-every searches, evenly spaced through "
+        "the set",
+    )
+    parser.add_argument(
+        "--headroom-multiples",
+        type=float,
+        nargs="+",
+        default=[1, 2],
+        metavar="M",
+        help="the budgets --headroom-every compares, as multiples of --sims (rounded), the "
+        "first the one the others are compared with. Metrics are named by multiple "
+        "(search_x2_top1, search_x0p5_top1 for 0.5), so their series carry on when --sims "
+        "changes",
+    )
     # saves
     parser.add_argument(
         "--ckpt-dir",
@@ -953,10 +954,6 @@ def check_training_args(
         parser.error("--long-average-epochs must be 0 or at least 1")
     if args.save_weights_every < 1:
         parser.error("--save-weights-every must be positive")
-    if args.headroom_every < 0 or args.headroom_positions < 1:
-        parser.error("--headroom-every is at least 0, --headroom-positions positive")
-    if min(args.headroom_multiples) <= 0:
-        parser.error("--headroom-multiples must be positive")
     if args.data_positions < 0:
         parser.error("--data-positions can't be negative")
     if args.save_raw_every is not None and args.save_raw_every < 1:
@@ -997,6 +994,10 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
         )
     if args.buffer_window is not None and not 0 < args.buffer_window <= args.buffer:
         parser.error("--buffer-window is 1 to --buffer positions")
+    if args.headroom_every < 0 or args.headroom_positions < 1:
+        parser.error("--headroom-every is at least 0, --headroom-positions positive")
+    if min(args.headroom_multiples) <= 0:
+        parser.error("--headroom-multiples must be positive")
 
 
 def record_args(args: argparse.Namespace, skip: Collection[str] = ()) -> dict:

@@ -110,7 +110,7 @@ static_assert(sizeof(SelfplaySample) == 304);
 - **Shard wire framing (`.tzs.zst`)**:
   1. 4-byte magic: `b"TZS1"`
   2. 4-byte unsigned little-endian `header_len`
-  3. `header_len` bytes of UTF-8 JSON (`ShardMeta`: `schema`, `worker_id`, `seq`, `cpu_model`, `num_samples`, `num_games`, `num_moves`, `num_evals`, `elapsed_s`, `created_at`)
+  3. `header_len` bytes of UTF-8 JSON (`ShardMeta`: `schema`, `worker_id`, `seq`, `cpu_model`, `num_samples`, `num_games`, `num_moves`, `num_evals`, `num_solves`, `elapsed_s`, `created_at`)
   4. Zstd-compressed contiguous array of `num_samples` `SelfplaySample` structs (`num_samples * 304` uncompressed bytes)
 
 ---

@@ -20,11 +20,11 @@ defaults (--net, --lr, --sims...; its --envs x --buffer is --buffer-positions), 
 override them (see `parent_defaults`). Once the learner has saved a state of its own, it resumes
 from that instead.
 
-The learner takes train.py's flags but self-play on the GPU's (tests/test_modal_learner.py lists
-those, and fails on a flag added to one parser and not the other), with train.py's defaults,
-and logs train.py's metrics: training's, validation's (--engine-set, --noise-probe-every,
---headroom-every), and those of what it takes in (--data-positions, moves, episodes,
-buffer_distinct_*). Its self-play flags (`train.add_selfplay_args`: --sims, --playout-cap,
+The learner takes train.py's flags but self-play on the GPU's and the search headroom probe's
+(tests/test_modal_learner.py lists those, and fails on a flag added to one parser and not the
+other), with train.py's defaults, and logs train.py's metrics: training's, the network's
+validation (--engine-set, --noise-probe-every; forward passes only, no searches), and those of
+what it takes in (--data-positions, moves, episodes, solve_positions, buffer_distinct_*). Its self-play flags (`train.add_selfplay_args`: --sims, --playout-cap,
 --sampling-moves, --prior-temperature, --solve-empties...) are published to the actors as the
 `SearchConfig` they mean (`search_config`): a train.py run's self-play flags give the same
 self-play on the native actors. --log-dir DIR logs the run as train.py's does, as files.
@@ -401,20 +401,12 @@ def learn(argv: list[str]) -> None:
         PLAY_PRIOR_TEMPERATURE,
         SCORE_THRESHOLDS,
         SYMMETRY_TRANSFORM_FNS,
-        TRAVERSAL_STEPS,
         episode_metrics,
         make_network,
         make_optimizer,
         make_position_groups,
     )
-    from train import (
-        evaluator_settings,
-        headroom_validator,
-        load_engine_set,
-        make_parser,
-        record_args,
-        use_compile_cache,
-    )
+    from train import load_engine_set, record_args, use_compile_cache
 
     from core.distributed.learner import Learner, LearnerSettings, learner_trainer
     from core.monitoring import Monitor, RunDirMonitor
@@ -428,6 +420,8 @@ def learn(argv: list[str]) -> None:
         args.net, seed=args.seed, train_dtype=args.train_dtype, remat=args.remat
     )
     engine_set = load_engine_set(learn_parser(), args)
+    # the network's own outputs only: searches (train.py's headroom probe) would hold up
+    # training while every actor plays on
     validators: list[Validator] = []
     engine_validator = None
     if engine_set is not None:
@@ -443,26 +437,6 @@ def learn(argv: list[str]) -> None:
             score_thresholds=SCORE_THRESHOLDS,
         )
         validators.append(engine_validator)
-        if args.headroom_every:
-            # self-play's search as train.py's would run it, on the network as it plays there
-            train_defaults = make_parser()
-            selfplay_network = make_network(
-                args.net,
-                inference_dtype=train_defaults.get_default("inference_dtype"),
-                train_dtype=args.train_dtype,
-                remat=args.remat,
-            )[0]
-            search_args = argparse.Namespace(
-                **vars(args), traversal_steps=TRAVERSAL_STEPS
-            )
-            validators.append(
-                headroom_validator(
-                    engine_set,
-                    selfplay_network,
-                    evaluator_settings(search_args, selfplay_network),
-                    args,
-                )
-            )
     monitor = (
         RunDirMonitor(args.log_dir)
         if args.log_dir

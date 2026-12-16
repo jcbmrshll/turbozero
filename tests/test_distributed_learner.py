@@ -86,7 +86,9 @@ def make_samples(
     return s
 
 
-def shard_bytes(worker: str, seq: int, samples: np.ndarray) -> bytes:
+def shard_bytes(
+    worker: str, seq: int, samples: np.ndarray, num_solves: int = 0
+) -> bytes:
     meta = ShardMeta(
         worker_id=worker,
         seq=seq,
@@ -95,6 +97,7 @@ def shard_bytes(worker: str, seq: int, samples: np.ndarray) -> bytes:
         num_moves=len(samples),
         num_evals=0,
         elapsed_s=0.1,
+        num_solves=num_solves,
         created_at=float(seq),
     )
     return encode_shard(meta, samples)
@@ -673,6 +676,35 @@ def test_a_state_saves_in_the_background_loads_back_equal_and_resumes(
         jax.tree.leaves(snapshot), jax.tree.leaves(loaded), strict=True
     ):
         np.testing.assert_array_equal(saved, np.asarray(back))
+
+
+def test_intake_counts_the_shards_games_moves_and_solves(tmp_path):
+    transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
+    learner, _ = make_learner(
+        transport,
+        1,
+        FakeMonitor(),
+        FakeValidator(),
+        episode_metrics_fn=game.episode_metrics,
+    )
+    learner.start()
+    rng = np.random.default_rng(7)
+    # 60 samples: games 0 and 1 (30 each), and 45: games 0 and 1 (30 and 15)
+    for seq, (n, solves) in enumerate([(60, 5), (45, 7)], 1):
+        transport.put_shard(
+            "w", seq, shard_bytes("w", seq, make_samples(rng, n, 1), solves)
+        )
+    learner.ingestor.poll()
+    data = _EpochData()
+    before = jnp.copy(learner.buffer_state.next_idx)
+    learner.fill(2, data)
+    metrics = learner.intake_metrics(data, before)
+    assert (metrics["moves"], metrics["episodes"]) == (105, 2)
+    assert data.episode_games == 4 and 0 <= metrics["episode_draw"] <= 1
+    # solves are counted only when actors solve
+    assert "solve_positions" not in metrics
+    learner.search = replace(learner.search, solve_empties=18)
+    assert learner.intake_metrics(data, before)["solve_positions"] == 12
 
 
 def test_lag_counts_versions_behind_the_published_one(tmp_path):

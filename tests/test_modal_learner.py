@@ -18,9 +18,9 @@ train, modal_learner, game, engine_set = load_example(
     "othello", "train", "modal_learner", "game", "engine_set"
 )
 
-# train.py's flags the learner doesn't take: self-play on the GPU, and how a train.py run
-# starts and where it saves
-GPU_ONLY = {
+# train.py's flags the learner doesn't take: self-play on the GPU, how a train.py run starts
+# and where it saves, and the search headroom probe
+NOT_TAKEN = {
     "envs": "actors play the games; the learner's buffer is --buffer-positions",
     "buffer": "positions per environment; the learner has one buffer, --buffer-positions",
     "tree_factor": "the GPU search tree's size; donnager sizes its own",
@@ -36,6 +36,10 @@ GPU_ONLY = {
     "resume": "a learner resumes its newest state by itself",
     "holdout_envs": "actors' games can't be held out of training yet",
     "holdout_positions": "goes with --holdout-envs",
+    "headroom_every": "searches on the learner's GPU hold up training while every actor "
+    "plays on; the learner validates with forward passes only",
+    "headroom_positions": "goes with --headroom-every",
+    "headroom_multiples": "goes with --headroom-every",
 }
 # train.py's flags the learner takes with another default
 OTHER_DEFAULT = {
@@ -59,9 +63,9 @@ def actions(parser):
 
 def test_the_learner_takes_train_pys_flags_with_its_defaults_or_says_why_not():
     theirs, ours = actions(train.make_parser()), actions(modal_learner.learn_parser())
-    assert set(GPU_ONLY) | set(OTHER_DEFAULT) <= set(theirs)
+    assert set(NOT_TAKEN) | set(OTHER_DEFAULT) <= set(theirs)
     for dest, action in theirs.items():
-        if dest in GPU_ONLY:
+        if dest in NOT_TAKEN:
             assert dest not in ours, f"{dest} is the learner's now: off the list"
             continue
         assert dest in ours, f"train.py's {action.option_strings} isn't the learner's"
@@ -118,7 +122,6 @@ def test_a_branch_takes_its_parents_arguments_as_defaults(tmp_path):
         "move_temperature",
         "solve_stop_empties",
         "solve_empties",
-        "headroom_every",
         "average_epochs",
         "data_positions",
         "optimizer",
@@ -197,7 +200,6 @@ def test_learn_logs_train_pys_metrics_to_a_log_dir_and_appends_on_resume(
         *("--save-state-every", "2", "--calibration-positions", "64"),
         *("--average-norm-batches", "2", "--compile-cache", "off", "--sims", "4"),
         *("--solve-empties", "off", "--engine-set", str(tmp_path / "set.npz")),
-        *("--headroom-every", "2", "--headroom-positions", "8"),
         *("--noise-probe-every", "1", "--data-positions", "16"),
         *("--revive-dead-every", "1", "--long-average-epochs", "8"),
     ]
@@ -239,12 +241,11 @@ def test_learn_logs_train_pys_metrics_to_a_log_dir_and_appends_on_resume(
             "passes_per_position_run",
         ):
             assert name in metrics, (step, name)
-    for step in (0, 2):
-        assert "search_x1_top1" in by_step[step] and "search_sims" in by_step[step]
-    assert "search_x1_top1" not in by_step[1]
+    # forward passes only: no searches
+    assert not any(k.startswith("search_") for m in by_step.values() for k in m)
     assert (log_dir / "status").read_text() == "finished"
     config = json.loads((log_dir / "config.json").read_text())
-    assert config["args"]["headroom_every"] == 2 and "distributed" in config
+    assert config["args"]["noise_probe_every"] == 1 and "distributed" in config
 
     # resumed: its rows follow the first learner's in the same file
     learn(4, 1)

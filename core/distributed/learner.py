@@ -191,8 +191,8 @@ class ReplaySplicer:
 
 @dataclass(frozen=True)
 class StagedShard:
-    """A shard read and decoded, waiting in host RAM to be spliced: its samples, and the games
-    and moves its header counts."""
+    """A shard read and decoded, waiting in host RAM to be spliced: its samples, and the games,
+    moves and exact solves its header counts."""
 
     relpath: str
     worker_id: str
@@ -200,6 +200,7 @@ class StagedShard:
     samples: UnpackedSamples
     games: int = 0
     moves: int = 0
+    solves: int = 0
 
     @property
     def positions(self) -> int:
@@ -279,6 +280,7 @@ class ShardIngestor:
             unpacked,
             games=meta.num_games,
             moves=meta.num_moves,
+            solves=meta.num_solves,
         )
 
     def poll(self) -> int:
@@ -472,9 +474,10 @@ class _EpochData:
     lag_max: int = 0
     workers: set[str] = field(default_factory=set)
     wait_seconds: float = 0.0
-    # games and moves the shards' headers count
+    # games, moves and exact solves the shards' headers count
     games: int = 0
     moves: int = 0
+    solves: int = 0
     # sums of `episode_metrics_fn`'s metrics over the games with samples, and how many
     episode_sums: dict[str, float] = field(default_factory=dict)
     episode_games: int = 0
@@ -759,6 +762,7 @@ class Learner:
         data.workers.update(s.worker_id for s in shards)
         data.games += sum(s.games for s in shards)
         data.moves += sum(s.moves for s in shards)
+        data.solves += sum(s.solves for s in shards)
         episode_metrics_fn = self.trainer.episode_metrics_fn
         if episode_metrics_fn is not None:
             # each game's outcome, from its first sample (a shard holds its games whole)
@@ -781,7 +785,9 @@ class Learner:
     ) -> dict[str, Any]:
         """What an epoch took in, under the names train.py logs an epoch's self-play by (see
         `Trainer.collection_metrics` and `Trainer.data_metrics`): `moves` and `episodes` (as
-        the shards' headers count them), `episode_<name>` (of `episode_metrics_fn`, by each
+        the shards' headers count them), with actors solving endgames `solve_positions` (the
+        positions they solved; which games were solved, for `solve_games` and `solve_draw`,
+        shards don't say), `episode_<name>` (of `episode_metrics_fn`, by each
         game's outcome), `buffer_samples` and `buffer_distinct_*`, and `data_*` on the
         positions the epoch spliced (`next_idx_before` is the buffer's before them). The data
         metrics score them with the newest average the learner has, not the older ones the
@@ -795,6 +801,8 @@ class Learner:
             "buffer_distinct_positions": distinct,
             "buffer_distinct_fraction": distinct / jnp.maximum(total, 1),
         }
+        if self.search.solve_empties:
+            metrics["solve_positions"] = data.solves
         if data.episode_games:
             for name, value in data.episode_sums.items():
                 metrics[f"episode_{name}"] = value / data.episode_games

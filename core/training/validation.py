@@ -572,7 +572,6 @@ class SearchTargetValidator:
             )
         )
         static = eqx.filter(nn, eqx.is_inexact_array, inverse=True)
-        self._structure = jax.tree.structure(eqx.filter(nn, eqx.is_inexact_array))
 
         @jax.jit
         def prior_logits(params: Any, observations: jax.Array) -> jax.Array:
@@ -638,14 +637,7 @@ class SearchTargetValidator:
         return target, jnp.concatenate(values).astype(jnp.float32)
 
     def __call__(self, params: Any) -> dict[str, jax.Array]:
-        """The searches' metrics with `params`, the network's (parameters, network state). The
-        parameters may be of the network with other settings (e.g. its training's dtype), as
-        `ScoredPositionsValidator`'s may."""
-        nn_params, nn_state = params
-        params = (
-            jax.tree.unflatten(self._structure, jax.tree.leaves(nn_params)),
-            nn_state,
-        )
+        """The searches' metrics with `params`, the network's (parameters, network state)."""
         out = {k: jnp.asarray(v) for k, v in self.constants.items()}
         targets, columns, weights = {}, {}, {}
         for k in self.evaluators:

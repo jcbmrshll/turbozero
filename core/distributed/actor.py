@@ -758,6 +758,7 @@ class ActorWorker:
                 num_games=len(np.unique(samples["game_id"])),
                 num_moves=stats.moves - last.moves,
                 num_evals=stats.evals - last.evals,
+                num_solves=stats.solves - last.solves,
                 elapsed_s=elapsed,
                 cpu_model=self.settings.cpu_model or "",
             )
