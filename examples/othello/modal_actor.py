@@ -2,35 +2,33 @@
 its cores, fed weights from the run's weights volume and writing games to its shards volume (see
 `core/distributed/CONTRACT.md` and `core.distributed.actor.ActorWorker`).
 
-The image is small: Ubuntu, g++ and make for donnager's library (built at the given commit for
-x86-64-v4 and v3), NumPy and zstandard; no JAX, no CUDA. A container on a CPU that doesn't meet
-`cpu_req` (`hardware.fits`) returns `modal_hosts.WRONG_CPU` and its model before touching a
-volume, so the caller can spawn another in its place, as `ModalHosts.reroll` does.
+The image is small: Ubuntu, a pinned Rust toolchain, and donnager's library built for x86-64-v4
+(AVX-512 with VNNI) and v3 (AVX2), with NumPy and zstandard; no JAX, no CUDA. A container on a
+CPU that doesn't meet `cpu_req` (`hardware.fits`) returns `{"wrong_cpu": <its model>, ...}`
+before touching a volume, so the caller can spawn another in its place.
 
 The orchestrator (`modal_dist.py`) deploys this app and spawns `actor` (with
-`.with_options(cpu=..., memory=...)` for other sizes). When this module is imported, donnager's
-source comes from the local checkout `TZ_DONNAGER_DIR` if set, else from GitHub at
-`TZ_DONNAGER_COMMIT`. By hand:
-
-    TZ_DONNAGER_DIR=~/repos/donnager uv run modal run examples/othello/modal_actor.py --run-id <run>
+`.with_options(cpu=..., memory=...)` for other sizes). donnager's source is a commit of a local
+checkout as `git archive` gives it (`modal_dist.donnager_source`), so a commit builds the same
+image every time, uncommitted edits and build outputs stay out, and the private repository needs
+no login. The image takes it from the directory `TZ_DONNAGER_SOURCE` names when this module is
+imported.
 """
 
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 import modal
 import numpy as np
-from modal_hosts import WRONG_CPU
 
 APP_NAME = "tz-selfplay-actor"
-DONNAGER_REPO = "https://github.com/jcbmrshll/donnager"
-DONNAGER_COMMIT = os.environ.get("TZ_DONNAGER_COMMIT", "main")
-# a local donnager checkout to build instead of the commit from GitHub
-DONNAGER_LOCAL = os.environ.get("TZ_DONNAGER_DIR") or None
 DONNAGER_DIR = "/opt/donnager"
-# what `make LEVEL=<level> selfplay` builds, best first: v4 where the CPU has AVX-512
+# the Rust donnager is built and tested with
+RUST_TOOLCHAIN = "1.96.1"
+# what `make LEVEL=<level> selfplay` builds, best first: v4 needs AVX-512 with VNNI
 LEVELS = ("v4", "v3")
 LIBRARY = "libdonnager_selfplay.so"
 
@@ -50,33 +48,25 @@ XOT_PATH = HERE / "xot-openings.txt"
 IN_IMAGE = Path("/root")
 
 
-def image(
-    donnager_commit: str = DONNAGER_COMMIT, donnager_dir: str | None = DONNAGER_LOCAL
-) -> modal.Image:
-    """Ubuntu 24.04 with donnager's self-play library built at `donnager_commit`, or from the
-    local checkout `donnager_dir` as it is (unpushed changes too, no GitHub login: the repo is
-    private), and the pure Python the actor needs: `core.distributed`, `core.evals.hardware`,
-    this module and `modal_hosts` (for `WRONG_CPU`), and the XOT openings (as text: `xot.py`
-    needs JAX)."""
+def image(source: str | Path, targets: tuple[str, ...] = ("selfplay",)) -> modal.Image:
+    """Ubuntu 24.04 with Rust `RUST_TOOLCHAIN` and donnager's `targets` (its self-play library;
+    `selfplay-bench` too for a benchmark) built from `source` (see `modal_dist.donnager_source`; read when
+    the image is built) at each of `LEVELS`, and the pure Python the actor needs:
+    `core.distributed`, `core.evals.hardware`, this module, and the XOT openings (as text:
+    `xot.py` needs JAX)."""
     repo = HERE.parents[1]
-    builds = " && ".join(f"make LEVEL={level} selfplay" for level in LEVELS)
+    builds = " && ".join(f"make LEVEL={level} {' '.join(targets)}" for level in LEVELS)
     img = (
         modal.Image.from_registry("ubuntu:24.04", add_python="3.12")
-        .apt_install("curl", "g++", "git", "make")
-        .pip_install("numpy", "zstandard")
-    )
-    if donnager_dir:
-        img = img.add_local_dir(
-            Path(donnager_dir).expanduser(),
-            DONNAGER_DIR,
-            copy=True,
-            ignore=["build", ".git"],
-        ).run_commands(f"cd {DONNAGER_DIR} && {builds}")
-    else:
-        img = img.run_commands(
-            f"git clone {DONNAGER_REPO} {DONNAGER_DIR}"
-            f" && cd {DONNAGER_DIR} && git checkout {donnager_commit} && {builds}"
+        .apt_install("curl", "g++", "make")
+        .run_commands(
+            "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal "
+            f"--default-toolchain {RUST_TOOLCHAIN}"
         )
+        .pip_install("numpy", "zstandard")
+        .add_local_dir(source, DONNAGER_DIR, copy=True)
+        .run_commands(f"cd {DONNAGER_DIR} && {builds}")
+    )
     for module in (
         "core/__init__",
         "core/evals/__init__",
@@ -88,22 +78,34 @@ def image(
     ):
         img = img.add_local_file(repo / f"{module}.py", str(IN_IMAGE / f"{module}.py"))
     # (this module itself Modal adds, as the function's)
-    for name in ("modal_hosts.py", XOT_PATH.name):
-        img = img.add_local_file(HERE / name, str(IN_IMAGE / name))
-    return img
+    return img.add_local_file(XOT_PATH, str(IN_IMAGE / XOT_PATH.name))
+
+
+def build_level(flags: set[str]) -> tuple[str, ...]:
+    """The library builds a CPU with these `/proc/cpuinfo` flags runs, best first: v4 is
+    compiled for AVX-512 with VNNI, and dies on an AVX-512 CPU without it."""
+    from core.evals.hardware import AVX512_VNNI_FLAGS
+
+    return LEVELS if AVX512_VNNI_FLAGS <= flags else LEVELS[1:]
 
 
 def library_path(root: str | Path = DONNAGER_DIR) -> Path:
-    """The best build of donnager's self-play library this CPU runs: v4 (AVX-512) if it can."""
+    """The best build of donnager's self-play library this CPU runs."""
     from core.evals.hardware import _cpuinfo
 
-    flags = _cpuinfo()[1]
-    v4 = {"avx512f", "avx512bw", "avx512vl", "avx512dq", "avx512cd"} <= flags
-    for level in LEVELS if v4 else LEVELS[1:]:
+    for level in build_level(_cpuinfo()[1]):
         path = Path(root) / "build" / level / LIBRARY
         if path.exists():
             return path
     raise FileNotFoundError(f"no {LIBRARY} for this CPU under {root}/build")
+
+
+def container_started() -> float:
+    """When this container's process started, in seconds since the epoch: Modal bills a
+    container from about then, image loading included."""
+    ticks = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    return time.time() - uptime + ticks / os.sysconf("SC_CLK_TCK")
 
 
 # --- XOT openings as bitboards (NumPy and Python ints: the image has no JAX) ---
@@ -187,7 +189,9 @@ shards_vol = modal.Volume.from_name(SHARDS_VOLUME, create_if_missing=True, versi
 
 
 @app.function(
-    image=image() if modal.is_local() else None,
+    image=image(os.environ.get("TZ_DONNAGER_SOURCE", "TZ_DONNAGER_SOURCE unset"))
+    if modal.is_local()
+    else None,
     cpu=float(CPUS),
     memory=MEMORY_GIB * 1024,
     volumes={WEIGHTS_MOUNT: weights_vol, SHARDS_MOUNT: shards_vol},
@@ -207,14 +211,23 @@ def actor(
     flush_seconds: float = 12.0,
     seed: int | None = None,
 ) -> Any:
-    """Plays self-play games for `run_id` until its control says stop (or `max_seconds`); returns
-    what it did (`ActorResult`'s fields), or `WRONG_CPU` and this CPU's model on a CPU that
-    doesn't meet `cpu_req`, before anything else."""
+    """Plays self-play games for `run_id` until its control says stop (or `max_seconds`);
+    returns what it did (`ActorResult`'s fields, with when its container started and
+    ended, which a poll may see minutes later), or `{"wrong_cpu": <this CPU's model>, ...}`
+    on a CPU that doesn't meet `cpu_req`, before anything else. Its shards and heartbeat go
+    under `worker_id` suffixed with Modal's task id, so a container Modal restarts on the same
+    call (after a preemption) never writes over its predecessor's shards."""
     from core.evals.hardware import cpu_id, fits
 
-    task = os.environ.get("MODAL_TASK_ID", "")
+    task = os.environ.get("MODAL_TASK_ID") or uuid.uuid4().hex[:12]
+    started = container_started()
     if cpu_req and not fits(cpu_req):
-        return f"{WRONG_CPU}{cpu_id()} in {task or 'a container'}"
+        return {
+            "wrong_cpu": cpu_id(),
+            "task": task,
+            "container_started": started,
+            "ended": time.time(),
+        }
     from dataclasses import asdict
 
     from core.distributed.actor import ActorSettings, ActorWorker, CtypesSelfplayEngine
@@ -223,7 +236,7 @@ def actor(
 
     lib = library_path()
     openings = xot_openings()
-    worker_id = worker_id or task or uuid.uuid4().hex[:12]
+    worker_id = f"{worker_id}-{task}" if worker_id else task
     seed = seed if seed is not None else uuid.uuid4().int & ((1 << 63) - 1)
     transport = ModalVolumeTransport(
         run_id, WEIGHTS_MOUNT, SHARDS_MOUNT, weights_vol, shards_vol
@@ -234,27 +247,25 @@ def actor(
 
     settings = ActorSettings(
         worker_id=worker_id,
-        threads=threads or CPUS,
+        threads=threads or 2 * CPUS,
         poll_seconds=poll_seconds,
         flush_seconds=flush_seconds,
         max_seconds=max_seconds,
         tmp_dir="/tmp/tz-actor",
+        container_started=started,
     )
     print(f"{worker_id}: {lib.parent.name} build on {cpu_id()}", flush=True)
     result = ActorWorker(transport, make_engine, settings).run()
-    return {"worker_id": worker_id, "library": lib.parent.name, **asdict(result)}
+    return {
+        "worker_id": worker_id,
+        "library": lib.parent.name,
+        "container_started": started,
+        "ended": time.time(),
+        **asdict(result),
+    }
 
 
 @app.local_entrypoint()
-def main(
-    run_id: str,
-    cpu_req: str = "avx512-vnni",
-    max_seconds: float = 0.0,
-    rerolls: int = 20,
-) -> None:
-    """Runs one actor for `run_id`, on another container each time one lands on the wrong CPU."""
-    for _ in range(rerolls + 1):
-        said = actor.remote(run_id, cpu_req or None, max_seconds=max_seconds or None)
-        print(said, flush=True)
-        if not (isinstance(said, str) and said.startswith(WRONG_CPU)):
-            return
+def main(run_id: str, cpu_req: str = "avx512-vnni", max_seconds: float = 0.0) -> None:
+    """Runs one actor for `run_id` (once: on the wrong CPU it says so and ends)."""
+    print(actor.remote(run_id, cpu_req or None, max_seconds=max_seconds or None))

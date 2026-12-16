@@ -514,8 +514,22 @@ def test_actor_leaves_at_once_on_the_wrong_cpu(monkeypatch):
         raise AssertionError("went past the CPU check")
 
     monkeypatch.setattr(modal_actor, "library_path", touched)
+    monkeypatch.setattr(modal_actor, "container_started", lambda: 123.0)
     said = modal_actor.actor.local("run")
-    assert said == f"{modal_actor.WRONG_CPU}AuthenticAMD-25-1 in ta-1"
+    assert said.pop("ended") >= 123.0
+    assert said == {
+        "wrong_cpu": "AuthenticAMD-25-1",
+        "task": "ta-1",
+        "container_started": 123.0,
+    }
+
+
+def test_container_started_is_before_now():
+    import time
+
+    started = modal_actor.container_started()
+    # this test's process started before the test did, and not long before
+    assert time.time() - 3600 < started < time.time()
 
 
 def test_library_path_prefers_v4_where_it_runs(tmp_path, monkeypatch):
@@ -524,8 +538,12 @@ def test_library_path_prefers_v4_where_it_runs(tmp_path, monkeypatch):
     for level in ("v4", "v3"):
         (tmp_path / "build" / level).mkdir(parents=True)
         (tmp_path / "build" / level / modal_actor.LIBRARY).write_bytes(b"")
-    v4 = {"avx512f", "avx512bw", "avx512vl", "avx512dq", "avx512cd", "avx2"}
-    monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", v4))
+    avx512 = {"avx512f", "avx512bw", "avx512vl", "avx512dq", "avx512cd", "avx2"}
+    vnni = avx512 | {"avx512_vnni"}
+    monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", vnni))
     assert modal_actor.library_path(tmp_path).parent.name == "v4"
+    # v4 is compiled with VNNI: AVX-512 without it (Skylake-X) takes v3
+    monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", avx512))
+    assert modal_actor.library_path(tmp_path).parent.name == "v3"
     monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", {"avx2"}))
     assert modal_actor.library_path(tmp_path).parent.name == "v3"
