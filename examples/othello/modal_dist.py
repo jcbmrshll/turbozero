@@ -1312,9 +1312,9 @@ EVALS_PER_CORE_S = {1: 17_700.0, 2: 34_900.0}
 # AMD Milan (Zen 3, no AVX-512) against Genoa: donnager's v3 build at 32 threads on 16 cores
 # made 262k evals/s on the same net (selfplay_bench)
 MILAN_SPEED = 262 / 558
-# actor-sized containers that landed on a host with AVX-512 VNNI, the rest Milan: 4 of 130 in
-# December 2026's probes (30 each pinned to the us, eu and ap regions, 40 unpinned)
-VNNI_HIT_RATE = 4 / 130
+# actor-sized containers that landed on a host with AVX-512 VNNI, the rest Milan: 4 of 160 in
+# December 2026's probes (30 each pinned to the us, eu and ap regions, 30 and 40 unpinned)
+VNNI_HIT_RATE = 4 / 160
 # evaluations a searched move costs: (this) x the nominal iterations + (that), fitted to two
 # runs' heartbeats (2048 sims at 0.25:512: 3,122 evals a sample; 128 at 0.25:32: 232), for the
 # tree a move reuses and each search's fixed cost

@@ -626,8 +626,8 @@ def test_size_run_reproduces_the_live_runs_numbers():
     # 32 threads on 16 cores of Genoa: 558k evaluations a second, 179 samples
     assert sizing.actors_vnni == pytest.approx(74_898 / 5 / 179, abs=2)
     assert sizing.actors_milan == pytest.approx(74_898 / 5 / (179 * 262 / 558), abs=3)
-    # 10 tries at 4 in 130 land about a quarter of the slots on VNNI hosts
-    assert sizing.vnni_share == pytest.approx(1 - (126 / 130) ** 10)
+    # 10 tries at 4 in 160 land about a fifth of the slots on VNNI hosts
+    assert sizing.vnni_share == pytest.approx(1 - (156 / 160) ** 10)
     share = sizing.vnni_share
     assert sizing.samples_per_s_per_actor == pytest.approx(
         179 * (share + (1 - share) * 262 / 558), rel=0.03
@@ -644,7 +644,7 @@ def test_size_run_reproduces_the_live_runs_numbers():
         7.0,
         5.0,
     )
-    assert half.vnni_share == pytest.approx(4 / 130)
+    assert half.vnni_share == pytest.approx(4 / 160)
     assert half.actors_vnni == pytest.approx(74_898 / 5 / 91, abs=2)
     line = modal_dist.format_sizing(sizing, 37)
     assert f"{sizing.actors} actors keep the learner busy" in line
