@@ -422,6 +422,26 @@ def test_worker_stops_before_weights(tmp_path):
     assert h.engines == [] and h.transport.list_shards() == []
 
 
+def test_worker_waits_out_a_control_json_whose_bytes_havent_arrived(tmp_path):
+    h = Harness(tmp_path)
+    h.transport.control_retry_s = 0.0
+    publish(h.transport, 1, npz_bytes())
+    control = h.transport.weights_dir / "control.json"
+    real = control.read_bytes()
+    control.write_bytes(bytes(len(real)))
+    h.start()
+    wait_until(
+        lambda: any("unreadable control.json" in line for line in h.lines),
+        what="an unreadable control.json",
+    )
+    assert h.thread.is_alive() and h.engines == []
+    control.write_bytes(real)
+    wait_until(lambda: h.transport.list_shards(), what="a shard")
+    h.worker.request_stop("test")
+    h.join()
+    assert h.result is not None and h.result.versions_loaded == [1]
+
+
 def test_worker_waits_out_a_corrupted_first_version(tmp_path):
     h = Harness(tmp_path)
     publish(h.transport, 1, b"garbage")

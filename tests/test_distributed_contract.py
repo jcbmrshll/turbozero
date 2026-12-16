@@ -215,3 +215,21 @@ def test_modal_volume_transport_calls_commit_and_reload(tmp_path: Path):
 def test_decode_shard_rejects_bad_magic():
     with pytest.raises(ValueError, match="magic"):
         decode_shard(b"NOPE0000")
+
+
+def test_a_shard_header_without_solves_counts_none():
+    meta = ShardMeta(
+        worker_id="w",
+        seq=1,
+        num_samples=0,
+        num_games=0,
+        num_moves=0,
+        num_evals=0,
+        elapsed_s=0.0,
+        num_solves=9,
+    )
+    assert (
+        decode_shard(encode_shard(meta, np.zeros(0, SAMPLE_DTYPE)))[0].num_solves == 9
+    )
+    older = {k: v for k, v in meta.to_dict().items() if k != "num_solves"}
+    assert ShardMeta.from_dict(older).num_solves == 0

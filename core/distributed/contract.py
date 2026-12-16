@@ -191,6 +191,8 @@ class ShardMeta:
     num_evals: int
     elapsed_s: float
     cpu_model: str = ""
+    # positions the engine solved exactly while playing the shard's games
+    num_solves: int = 0
     created_at: float = field(default_factory=time.time)
     schema: int = SHARD_SCHEMA
 
