@@ -186,8 +186,8 @@ def test_mock_engine_plays_valid_games_while_running(tmp_path):
     good.write_bytes(npz_bytes())
     bad = tmp_path / "bad.npz"
     bad.write_bytes(b"not an npz")
-    assert engine.load_weights(good, 1)
-    assert not engine.load_weights(bad, 2)
+    assert engine.load_weights(good, 1) is None
+    assert engine.load_weights(bad, 2) is not None
     assert engine.stats().active_weight_version == 1
 
     engine.start(4)
@@ -212,7 +212,7 @@ def test_mock_engine_plays_valid_games_while_running(tmp_path):
     assert len(engine.drain_samples(1000)) == 0
     engine.resume()
     clock.now += 0.5
-    assert engine.load_weights(good, 2)
+    assert engine.load_weights(good, 2) is None
     clock.now += 0.5
     later = engine.drain_samples(1000)
     assert len(later) == 10 * 6

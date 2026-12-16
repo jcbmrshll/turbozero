@@ -66,12 +66,22 @@ class Openings(NamedTuple):
     ply: np.ndarray  # (N,) uint8
 
 
+# why donnager's sp_load_weights refused a file, by its code (c_api.h)
+LOAD_ERRORS = {
+    1: "no handle or path",
+    2: "unreadable",
+    3: "not a well-formed .npz",
+    4: "a network of another architecture (donnager runs width 64, heads 32, pre-activation)",
+}
+
+
 class SelfplayEngine(Protocol):
     """A self-play engine: plays games on its own threads with the weights last loaded, and
     queues each finished game's samples (`SAMPLE_DTYPE`) until drained."""
 
-    def load_weights(self, npz_path: str | Path, version: int) -> bool:
-        """Loads a `-native.npz` net as `version`; False (the previous net kept) if it can't."""
+    def load_weights(self, npz_path: str | Path, version: int) -> str | None:
+        """Loads a `-native.npz` net as `version`; None if it did, else why not (the previous
+        net kept)."""
         ...
 
     def start(self, threads: int) -> None: ...
@@ -327,9 +337,11 @@ class CtypesSelfplayEngine:
             raise RuntimeError("engine is closed")
         return self._handle
 
-    def load_weights(self, npz_path: str | Path, version: int) -> bool:
+    def load_weights(self, npz_path: str | Path, version: int) -> str | None:
         code = self._lib.sp_load_weights(self._h(), os.fsencode(str(npz_path)), version)
-        return code == 0
+        if code == 0:
+            return None
+        return LOAD_ERRORS.get(code, f"error {code}")
 
     def start(self, threads: int) -> None:
         code = self._lib.sp_start(self._h(), threads)
@@ -418,7 +430,7 @@ class MockSelfplayEngine:
         # every call, for tests: ("load", version, ok), ("start", threads), ("pause",), ...
         self.calls: list[tuple] = []
 
-    def load_weights(self, npz_path: str | Path, version: int) -> bool:
+    def load_weights(self, npz_path: str | Path, version: int) -> str | None:
         try:
             loaded = np.load(io.BytesIO(Path(npz_path).read_bytes()))
             if not isinstance(loaded, np.lib.npyio.NpzFile):
@@ -426,12 +438,12 @@ class MockSelfplayEngine:
             loaded.close()
         except Exception as error:  # noqa: BLE001 - any unreadable file is refused
             self.calls.append(("load", version, False, str(error)))
-            return False
+            return str(error)
         with self._lock:
             self._produce()
             self._version = version
         self.calls.append(("load", version, True))
-        return True
+        return None
 
     def _active(self) -> bool:
         return self._running and not self._paused and not self._stopped
@@ -676,12 +688,14 @@ class ActorWorker:
         local = Path(name)
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        if not self._engine.load_weights(local, control.version):
+        refused = self._engine.load_weights(local, control.version)
+        if refused is not None:
             local.unlink(missing_ok=True)
             self.result.failed_loads += 1
             self._log(
                 f"v{control.version}: engine refused {control.weights_path} "
-                f"({len(data)} bytes); keeping v{self.weight_version}, retrying next poll"
+                f"({len(data)} bytes): {refused}; keeping v{self.weight_version}, retrying "
+                "next poll"
             )
             return False
         if self._weights_file is not None:
