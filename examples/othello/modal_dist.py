@@ -1808,7 +1808,8 @@ class Cli:
         spec.epoch_positions = (
             learn.train_steps * learn.train_batch / learn.passes_per_position
         )
-        if args.workers is None and args.train_seconds is None:
+        workers: int | None = args.workers
+        if workers is None and args.train_seconds is None:
             raise SystemExit(
                 "give --workers, or --train-seconds to size the actors from"
             )
@@ -1824,12 +1825,13 @@ class Cli:
                 learn.passes_per_position,
                 args.train_seconds,
             )
-            if args.workers is None:
-                args.workers = sizing.actors
-            self.out(format_sizing(sizing, args.workers))
+            if workers is None:
+                workers = sizing.actors
+            self.out(format_sizing(sizing, workers))
         if args.plan:
             return True
-        state = RunState(spec, args.workers, self.clock())
+        assert workers is not None
+        state = RunState(spec, workers, self.clock())
         orch = self.orchestrator(state)
         if orch.volumes.get_control() is not None:
             self.err(
