@@ -625,6 +625,7 @@ def test_size_run_reproduces_the_live_runs_numbers():
     # 32 threads on 16 cores: 558k evaluations a second, 179 samples
     assert sizing.samples_per_s_per_actor == pytest.approx(179, rel=0.03)
     assert sizing.actors == pytest.approx(84, abs=3)
+    assert sizing.actors_milan == pytest.approx(84 / (262 / 558), abs=3)
     # one thread a core: 283k, as the run's 16-thread actors did
     half = modal_dist.size_run(
         modal_dist.RunSpec(RUN, worker_threads=16), 2048, 0.25, 512, 128, 4096, 7.0, 5.0
