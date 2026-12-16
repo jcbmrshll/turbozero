@@ -563,6 +563,7 @@ class ActorSettings:
         max_seconds: the worker drains, flushes and leaves after this long (None, never)
         tmp_dir: where local copies of the weights go (never the weights volume)
         cpu_model, isa: reported in heartbeats; this host's (`core.evals.hardware`) if None
+        container_started: when the worker's container started, reported in heartbeats
         rate_window_s: the heartbeat's rates are over the last this many seconds
         handle_signals: SIGTERM and SIGINT stop the worker as `control.stop` does (from the
             main thread only)
@@ -581,6 +582,7 @@ class ActorSettings:
     tmp_dir: str | Path | None = None
     cpu_model: str | None = None
     isa: list[str] | None = None
+    container_started: float | None = None
     rate_window_s: float = 60.0
     handle_signals: bool = True
     log: Callable[[str], None] = field(default=lambda line: print(line, flush=True))
@@ -732,6 +734,7 @@ class ActorWorker:
             total_games=stats.games,
             total_samples=stats.samples,
             paused=self.paused,
+            container_started=self.settings.container_started,
         )
 
     def _flush(self) -> None:

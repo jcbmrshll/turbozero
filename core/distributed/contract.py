@@ -98,6 +98,13 @@ class SearchConfig:
         return cls(**{k: data[k] for k in cls.__dataclass_fields__ if k in data})
 
 
+class ControlUnreadable(Exception):
+    """`control.json` is there but can't be read: empty, holding NULs or not JSON. Modal's
+    volumes can show a file at its final size before its bytes have arrived, to any reader but
+    the container that wrote it, so a reader waits for the next pass rather than taking the run
+    to have no control (which would reset its version)."""
+
+
 @dataclass(frozen=True)
 class Control:
     """Learner-published run state (`control.json` on `weights_vol`)."""
@@ -157,6 +164,8 @@ class WorkerStatus:
     total_samples: int
     paused: bool = False
     ts: float = field(default_factory=time.time)
+    # when the worker's container started (seconds since the epoch), for what it has cost
+    container_started: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
