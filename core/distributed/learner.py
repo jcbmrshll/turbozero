@@ -15,6 +15,9 @@ replay buffer is the run's whole window of positions (see `learner_trainer`). Ar
   and only then deletes the shards that state covers: a learner that dies loses the training
   since its last state, and the next one (`Learner.run` resumes by itself) reads the shards
   spliced after it again.
+
+A run starts new, or continues a synchronous run (`Trainer`'s saved state, e.g. train.py's) with
+its network, optimizer, weight averages, epoch and replay buffer (see `Learner.branch`).
 """
 
 from __future__ import annotations
@@ -61,6 +64,7 @@ from core.training.train import (
     Validator,
     _describe,
     _to_device,
+    latest_state_path,
     write_state_arrays,
 )
 from core.types import LossFn, StepMetadata, TrainState
@@ -397,6 +401,7 @@ class Learner:
         settings: LearnerSettings,
         search: SearchConfig | None = None,
         initial_calibration: np.ndarray | None = None,
+        branch_from: str | None = None,
     ):
         """
         Args:
@@ -409,6 +414,9 @@ class Learner:
             search: self-play's settings, published to actors in `control.json`
             initial_calibration: (optional) observations to calibrate the first export on,
                 before the buffer has any (else it gets none)
+            branch_from: (optional) a `Trainer`'s saved state (e.g. train.py's
+                `state-<epoch>.npz`, or a directory to take the newest from) to continue, when
+                `ckpt_dir` has no state of the learner's own yet (see `branch`)
         """
         if trainer.batch_size != 1:
             raise ValueError(
@@ -420,6 +428,7 @@ class Learner:
         self.settings = settings
         self.search = search or SearchConfig()
         self.initial_calibration = initial_calibration
+        self.branch_from = branch_from
         self.capacity = trainer.memory_buffer.capacity
         self.min_buffer_positions = (
             settings.min_buffer_positions
@@ -463,6 +472,8 @@ class Learner:
         self.key: jax.Array
         self.epoch = 0
         self.buffer_state: ReplayBufferState
+        # finished positions in the buffer (at most its capacity)
+        self.buffered = 0
         self.version = 0
         self.weights_path: str | None = None
         self.params: tuple[Any, Any]
@@ -493,8 +504,10 @@ class Learner:
 
     def get_config(self) -> dict:
         s = self.settings
+        parent = self.trainer.parent
         return {
             **self.trainer.get_config(),
+            **({"parent": parent} if parent is not None else {}),
             "distributed": {
                 "run_id": self.transport.run_id,
                 "buffer_positions": self.capacity,
@@ -536,7 +549,7 @@ class Learner:
     def calibration_observations(self) -> np.ndarray:
         """(n, 8, 8, 2) observations for the exporter: sampled from the buffer, or before it has
         any, `initial_calibration` (or none)."""
-        if self.ratio.positions_ingested == 0:
+        if self.buffered == 0:
             if self.initial_calibration is not None:
                 return np.asarray(self.initial_calibration)
             shape = self.buffer_state.buffer.observation_nn.shape[2:]
@@ -636,6 +649,7 @@ class Learner:
         self.buffer_state = self.splicer.add_batch(self.buffer_state, unpacked)
         positions = len(unpacked.reward)
         self.ratio.ingested(positions)
+        self.buffered = min(self.buffered + positions, self.capacity)
         lag = self.version - unpacked.weight_version.astype(np.int64)
         data.positions += positions
         data.lag_sum += float(lag.sum())
@@ -653,7 +667,7 @@ class Learner:
                 self.splice(self.ingestor.take_all(), data)
                 needed = max(
                     self.ratio.positions_needed(steps),
-                    self.min_buffer_positions - self.ratio.positions_ingested,
+                    self.min_buffer_positions - self.buffered,
                 )
                 if needed <= 0:
                     return True
@@ -776,6 +790,7 @@ class Learner:
         self.averaged = meta["averaged"]
         self.version = meta["version"]
         self.ratio.restore(meta["ratio"])
+        self.trainer.parent = meta["config"].get("parent")
         return meta
 
     def init_buffer(self) -> ReplayBufferState:
@@ -783,23 +798,80 @@ class Learner:
             1, experience_template(self.trainer.score_targets)
         )
 
-    def start(self) -> None:
-        """A new run's state, or the newest saved state's in `ckpt_dir`. A resumed learner deletes
-        the shards its state covers (in case it died before it did), and publishes from the
-        version after both the state's and `control.json`'s."""
-        epochs = saved_state_epochs(self.ckpt_dir)
-        if not epochs:
-            key = jax.random.PRNGKey(self.settings.seed)
-            self.train_state = self.trainer.init_train_state()
-            self.average = jax.tree.map(jnp.copy, self.train_state.params)
-            self.long_average = (
-                jax.tree.map(jnp.copy, self.train_state.params)
-                if self.trainer.long_average_epochs is not None
-                else None
+    def branch(self, path: str) -> dict:
+        """Continues a `Trainer`'s saved state (e.g. train.py's `state-<epoch>.npz`, or the
+        newest in a directory) with this learner's settings; returns its metadata.
+
+        Carried over: the network and its normalization state, the optimizer state (with this
+        trainer's injected hyperparameters, e.g. its learning rate: see
+        `Trainer.with_fixed_hyperparams`), the weight average and the shadow longer one (if
+        this trainer keeps one), the epochs averaged, and the epoch, so the run's metrics go on
+        at it and `num_epochs` counts the epochs before the branch too. The replay buffer's
+        finished positions, every environment's, held out or not, go into the learner's one
+        buffer by age, its newest `capacity` kept (see `EpisodeReplayBuffer.merged`).
+
+        Not carried: games in progress and games waiting for exact solves, with their search
+        states (actors start new games), and the run's rng. The ratio's counts start at zero:
+        the first epoch waits for an epoch's new positions, as a synchronous epoch plays its
+        own before it trains. The state is recorded as the run's parent in its config."""
+        path = latest_state_path(path)
+        trainer = self.trainer
+        with SavedState(path) as saved:
+            meta = trainer._read_state(path, saved)
+            train_state, self.average, self.long_average, self.averaged = (
+                trainer._load_networks(path, saved, meta)
             )
-            self.key = key
-            self.buffer_state = self.init_buffer()
-        else:
+            buffer = saved.replay_buffer(meta)
+        self.train_state = trainer.with_fixed_hyperparams(train_state)
+        self.buffer_state = self._branched_buffer(path, buffer)
+        self.epoch = meta["epoch"]
+        self.key = jax.random.PRNGKey(self.settings.seed)
+        trainer.parent = {
+            "path": os.path.abspath(path),
+            "epoch": meta["epoch"],
+            "branch": True,
+            "monitor_run": meta["monitor_run"],
+            "parent": meta["parent"],
+        }
+        print(
+            f"branching from {path}: {self.epoch} epochs done, "
+            f"{int(jnp.sum(self.buffer_state.populated))} positions in the replay buffer",
+            flush=True,
+        )
+        return meta
+
+    def _branched_buffer(
+        self, path: str, saved: ReplayBufferState
+    ) -> ReplayBufferState:
+        """A saved state's replay buffer (see `branch`) as this learner's, on the device: the
+        fields the learner stores, cast to its dtypes (a score the saved run kept and this one
+        doesn't is dropped)."""
+        merged = EpisodeReplayBuffer(self.capacity).merged(saved)
+        template = jax.eval_shape(self.init_buffer)
+        fields: dict[str, Any] = {}
+        for name in BaseExperience.__dataclass_fields__:
+            want = getattr(template.buffer, name)
+            have = getattr(merged.buffer, name)
+            if want is None:
+                fields[name] = None
+            elif have is None or have.shape != want.shape:
+                shape = "nothing" if have is None else have.shape[2:]
+                raise ValueError(
+                    f"{path}'s replay buffer {name} is {shape}, this learner's "
+                    f"{want.shape[2:]}"
+                )
+            else:
+                fields[name] = have.astype(want.dtype)
+        branched = replace(merged, buffer=BaseExperience(**fields))
+        return jax.tree.map(_to_device, branched)
+
+    def start(self) -> None:
+        """The newest saved state's in `ckpt_dir`, or with none, `branch_from`'s (see
+        `branch`), or a new run's. A resumed learner deletes the shards its state covers (in
+        case it died before it did), and publishes from the version after both the state's and
+        `control.json`'s."""
+        epochs = saved_state_epochs(self.ckpt_dir)
+        if epochs:
             path = os.path.join(self.ckpt_dir, f"state-{epochs[-1]}.npz")
             meta = self.load_state(path)
             self.prune_shards(meta["covered"])
@@ -811,6 +883,22 @@ class Learner:
                 f"{self.ratio.positions_ingested} positions taken",
                 flush=True,
             )
+        elif self.branch_from is not None:
+            self.branch(self.branch_from)
+        else:
+            key = jax.random.PRNGKey(self.settings.seed)
+            self.train_state = self.trainer.init_train_state()
+            self.average = jax.tree.map(jnp.copy, self.train_state.params)
+            self.long_average = (
+                jax.tree.map(jnp.copy, self.train_state.params)
+                if self.trainer.long_average_epochs is not None
+                else None
+            )
+            self.key = key
+            self.buffer_state = self.init_buffer()
+        self.buffered = int(
+            jnp.sum(self.buffer_state.populated & self.buffer_state.has_reward)
+        )
         # no reload: the learner is weights_vol's only writer, so its mount is already current
         # (and the run's seaglass server may hold files open on it)
         control = self.transport.get_control()
@@ -869,7 +957,8 @@ class Learner:
     def run(self) -> None:
         """Trains until `num_epochs` epochs are done in all, or it's stopped (`request_stop`,
         SIGTERM/SIGINT in the main thread, or `idle_timeout_s`), then saves its state and tells
-        actors to stop. Resumes from the newest saved state in `ckpt_dir` if there is one."""
+        actors to stop. Resumes from the newest saved state in `ckpt_dir` if there is one, else
+        branches from `branch_from` if given (see `start`)."""
         handlers = {}
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGTERM, signal.SIGINT):
@@ -942,9 +1031,7 @@ class Learner:
                     "weights_lag_max": data.lag_max,
                     "ingest_pos_per_s": (read - last_read) / max(now - last_time, 1e-3),
                     "backlog_positions": self.ingestor.staged_positions,
-                    "buffer_positions": min(
-                        self.ratio.positions_ingested, self.capacity
-                    ),
+                    "buffer_positions": self.buffered,
                     "active_version": self.version,
                     "paused": int(self.ratio.paused),
                     "actors_seen": len(data.workers),

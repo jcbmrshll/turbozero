@@ -3,6 +3,7 @@ and whole runs on a tiny Othello net against a fake actor writing shards to loca
 
 import json
 import threading
+from dataclasses import replace
 from functools import partial
 from typing import Any, cast
 
@@ -33,9 +34,14 @@ from core.distributed.ratio import RatioController
 from core.distributed.transport import LocalDirTransport
 from core.memory.replay_memory import EpisodeReplayBuffer
 from core.training.loss_fns import az_default_loss_fn
-from core.training.train import SavedState
+from core.training.train import (
+    SavedState,
+    TrainLoopOutput,
+    injected_hyperparams,
+    with_hyperparams,
+)
 
-game = load_example("othello", "game")[0]
+game, train = load_example("othello", "game", "train")
 
 TINY_NET = (
     "resnet:2x16,pool_every=1,heads=pooled,pool_channels=8,layout=pre,block=convnext,"
@@ -310,16 +316,25 @@ class FakeActor(threading.Thread):
             self.transport.put_shard(self.worker, self.seq, data)
 
 
-def make_learner(transport, num_epochs, monitor, validator, **settings):
+def make_learner(
+    transport,
+    num_epochs,
+    monitor,
+    validator,
+    lr=1e-3,
+    buffer_positions=256,
+    branch_from=None,
+    **trainer_kwargs,
+):
     network, network_state = game.make_network(TINY_NET)
     trainer = learner_trainer(
         network,
         network_state,
         partial(az_default_loss_fn),
-        game.make_optimizer(1e-3),
+        game.make_optimizer(lr),
         train_batch_size=32,
         train_steps_per_epoch=2,
-        buffer_positions=256,
+        buffer_positions=buffer_positions,
         score_targets=True,
         data_transform_fns=game.SYMMETRY_TRANSFORM_FNS,
         validators=[validator],
@@ -328,6 +343,7 @@ def make_learner(transport, num_epochs, monitor, validator, **settings):
         average_epochs=2.0,
         average_warmup=1.0,
         average_norm_batches=2,
+        **trainer_kwargs,
     )
     exports: list[int] = []
 
@@ -352,6 +368,7 @@ def make_learner(transport, num_epochs, monitor, validator, **settings):
             idle_timeout_s=120.0,
             splice_chunk=64,
         ),
+        branch_from=branch_from,
     )
     return learner, exports
 
@@ -505,3 +522,187 @@ def test_backlog_pauses_actors_through_control(tmp_path):
     learner._update_pause()
     control = transport.get_control()
     assert control is not None and not control.paused
+
+
+# branching from a synchronous run's state
+
+
+def perturbed(tree, rng):
+    """`tree` with noise on its float arrays, so that nothing in it is its initial value."""
+
+    def noise(x):
+        x = np.asarray(x)
+        if not np.issubdtype(x.dtype, np.floating):
+            return jnp.asarray(x)
+        return jnp.asarray(x + rng.normal(size=x.shape).astype(x.dtype))
+
+    return jax.tree.map(noise, tree)
+
+
+def save_train_py_state(directory, epoch=37, averaged=5):
+    """A state train.py saved: a tiny net's run with 3 environments of 8 positions (one held
+    out), its weights, optimizer, both averages and buffer all random, at `epoch`. Returns its
+    path and what it holds."""
+    parser = train.make_parser()
+    args = parser.parse_args(
+        [
+            *("--net", TINY_NET, "--envs", "3", "--buffer", "8", "--sims", "4"),
+            *("--solve-empties", "off", "--holdout-envs", "1", "--lr", "3e-4"),
+            *("--ckpt-dir", str(directory)),
+        ]
+    )
+    train.check_args(parser, args)
+    network, network_state = game.make_network(args.net)
+    trainer = train.make_trainer(
+        args, network, network_state, train.make_evaluator(args, network), []
+    )
+    rng = np.random.default_rng(0)
+    collection = trainer.init_collection_state(jax.random.PRNGKey(1))
+    buffer = collection.buffer_state
+    shape = buffer.populated.shape
+    populated = rng.random(shape) < 0.8
+    fields = {
+        name: jnp.asarray(rng.random(x.shape) < 0.5)
+        if x.dtype == jnp.bool_
+        else jnp.asarray(rng.integers(0, 2, x.shape), x.dtype)
+        if jnp.issubdtype(x.dtype, jnp.integer)
+        else jnp.asarray(rng.normal(size=x.shape), x.dtype)
+        for name, x in vars(buffer.buffer).items()
+    }
+    buffer = EpisodeReplayBuffer(8).init(3, experience_template(True))
+    buffer = replace(
+        buffer,
+        buffer=type(buffer.buffer)(**fields),
+        populated=jnp.asarray(populated),
+        # a fifth of the positions are of games in progress
+        has_reward=jnp.asarray(~(populated & (rng.random(shape) < 0.2))),
+        next_idx=jnp.asarray(rng.integers(0, 8, 3), jnp.int32),
+    )
+    train_state = trainer.init_train_state()
+    train_state = replace(
+        train_state,
+        params=perturbed(train_state.params, rng),
+        nn_state=perturbed(train_state.nn_state, rng),
+        # the moments, not the hyperparameters
+        opt_state=with_hyperparams(
+            perturbed(train_state.opt_state, rng),
+            injected_hyperparams(train_state.opt_state),
+        ),
+    )
+    state = TrainLoopOutput(
+        collection_state=replace(collection, buffer_state=buffer),
+        train_state=train_state,
+        average=perturbed(train_state.params, rng),
+        long_average=perturbed(train_state.params, rng),
+        key=jax.random.PRNGKey(2),
+        averaged=averaged,
+        cur_epoch=epoch,
+    )
+    return trainer.save_state(state), state
+
+
+def test_a_learner_branched_from_a_train_py_state_holds_what_the_state_does(tmp_path):
+    path, saved = save_train_py_state(tmp_path / "sync")
+    transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
+    learner, _ = make_learner(
+        transport,
+        40,
+        FakeMonitor(),
+        FakeValidator(),
+        lr=1e-4,
+        buffer_positions=32,
+        branch_from=str(tmp_path / "sync"),
+        long_average_epochs=8.0,
+    )
+
+    learner.start()
+
+    def same(a, b):
+        return all(
+            np.array_equal(np.asarray(x), np.asarray(y))
+            for x, y in zip(jax.tree.leaves(a), jax.tree.leaves(b), strict=True)
+        )
+
+    assert learner.epoch == 37 and learner.averaged == 5
+    assert same(learner.train_state.params, saved.train_state.params)
+    assert same(learner.train_state.nn_state, saved.train_state.nn_state)
+    assert same(learner.average, saved.average)
+    assert same(learner.long_average, saved.long_average)
+    # the optimizer's state, its learning rate the learner's (train.py's was 3e-4)
+    opt_state = learner.train_state.opt_state
+    assert float(injected_hyperparams(opt_state)["learning_rate"]) == pytest.approx(
+        1e-4
+    )
+    assert same(
+        with_hyperparams(opt_state, {"learning_rate": 3e-4}),
+        saved.train_state.opt_state,
+    )
+    # every finished position of every environment, the held out one's too, and nothing else
+    # (32 places for at most 24): by age, as `EpisodeReplayBuffer.merged` orders them
+    buffer = saved.collection_state.buffer_state
+    finished = np.asarray(buffer.populated & buffer.has_reward)
+    expected = EpisodeReplayBuffer(32).merged(jax.tree.map(np.asarray, buffer))
+    assert same(learner.buffer_state, expected)
+    count = int(finished.sum())
+    assert learner.buffered == count
+    np.testing.assert_array_equal(
+        np.sort(np.asarray(learner.buffer_state.buffer.search_value[0, :count])),
+        np.sort(np.asarray(buffer.buffer.search_value)[finished]),
+    )
+    parent = learner.get_config()["parent"]
+    assert parent["path"] == path and parent["epoch"] == 37 and parent["branch"]
+
+
+def test_a_branched_learner_trains_on_and_resumes_its_own_state(tmp_path):
+    _, saved = save_train_py_state(tmp_path / "sync")
+    transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
+    monitor = FakeMonitor()
+    learner, exports = make_learner(
+        transport,
+        39,
+        monitor,
+        FakeValidator(),
+        buffer_positions=64,
+        branch_from=str(tmp_path / "sync"),
+    )
+    actor = FakeActor(transport)
+    actor.start()
+    try:
+        learner.run()
+    finally:
+        actor.done.set()
+        actor.join()
+    # its metrics go on at the state's epoch; its first weights are calibrated on the buffer
+    assert sorted(monitor.metrics()) == [37, 38]
+    assert exports[0] == 64
+    assert monitor.configs[0]["parent"]["epoch"] == 37
+    # 2 epochs' 16 new positions each, at least, besides the branched ones
+    assert learner.ratio.train_steps == 4 and learner.ratio.positions_ingested >= 32
+    ckpt = transport.weights_local_path("checkpoints")
+    assert saved_state_epochs(ckpt) == [38, 39]
+
+    # a learner started again with the same arguments resumes its own state, not the branch
+    resumed_monitor = FakeMonitor()
+    resumed, _ = make_learner(
+        transport,
+        40,
+        resumed_monitor,
+        FakeValidator(),
+        buffer_positions=64,
+        branch_from=str(tmp_path / "sync"),
+    )
+    actor = FakeActor(transport, seed=1)
+    actor.seq = 10_000
+    actor.start()
+    try:
+        resumed.run()
+    finally:
+        actor.done.set()
+        actor.join()
+    assert sorted(resumed_monitor.metrics()) == [39]
+    assert resumed.ratio.train_steps == 6
+    assert resumed_monitor.configs[0]["parent"]["epoch"] == 37
+    assert not np.array_equal(
+        np.asarray(jax.tree.leaves(resumed.train_state.params)[0]),
+        np.asarray(jax.tree.leaves(saved.train_state.params)[0]),
+    )

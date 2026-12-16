@@ -2,7 +2,7 @@
 
 This document defines the exact cross-repo boundary between:
 - **`turbozero`** (Python/JAX GPU learner, fast GPU `-native.npz` exporter, Modal actor Python wrapper, local orchestrator)
-- **`donnager`** (C++20 shared core `src/core/` + lock-free 1t/game `libdonnager_selfplay.so`)
+- **`donnager`** (Rust; self-play in `src/selfplay/`, built as the C library `libdonnager_selfplay.so`, a game per thread)
 
 Both repos test independently against mocked local directories using `LocalDirTransport`, and run on Modal over two **Modal Volumes v2** (`weights_vol` + `shards_vol`, zero egress).
 
@@ -53,11 +53,14 @@ Both repos test independently against mocked local directories using `LocalDirTr
   "updated_at": 1797025800.0,
   "search": {
     "sims": 128,
-    "pcr_prob": 0.25,
-    "pcr_fast_sims": 32,
+    "pcr_prob": 1.0,
+    "pcr_fast_sims": 0,
     "dirichlet_alpha": 0.3,
     "dirichlet_epsilon": 0.25,
     "sampling_moves": 20,
+    "move_temperature": null,
+    "forced_playouts": 0.0,
+    "policy_target": "visits",
     "c_init": 1.25,
     "fpu": "-1",
     "root_fpu": null,
@@ -72,6 +75,7 @@ Both repos test independently against mocked local directories using `LocalDirTr
   }
 }
 ```
+- `search` is a synchronous run's self-play (examples/othello/train.py's `add_selfplay_args`, which `modal_learner.py learn` takes as is; `modal_learner.search_config` maps them): `pcr_prob`/`pcr_fast_sims` are `--playout-cap P:FAST` (1.0/0 without), `move_temperature` is `--move-temperature` as `"EARLY:LATE:HALFLIFE:START"` or null, `policy_target` is `"visits"` or `"pruned-visits"`, `solve_empties` 0 is off.
 - `version == 0` and `weights_path == null` means learner is initializing; actors wait until `version >= 1`.
 - `paused == true` tells actors to call `sp_pause()` until `paused == false` (used by ratio control when shard backlog exceeds the cap).
 - `stop == true` tells actors to drain remaining finished games, commit final shard, and exit cleanly.
@@ -144,7 +148,15 @@ typedef struct {
     int32_t  solve_past_labels;    // 0 = outcome, 1 = exact
     int32_t  solve_exact;          // 0 = WDL only (-128 margin), non-zero = exact margin
     int32_t  _pad_solve;
-} SelfplayConfig;
+    float    move_temperature_early;    // with has_move_temperature: T at ply <= start
+    float    move_temperature_late;     // T decays towards it
+    float    move_temperature_halflife; // plies over which T's distance from late halves
+    int32_t  move_temperature_start;    // ply T starts decaying from
+    int32_t  has_move_temperature;      // non-zero: every move sampled from target^(1/T), replacing sampling_moves
+    float    forced_playouts_k;         // KataGo forced playouts at full-search roots; 0 disables
+    int32_t  policy_target;             // 0 = visits, 1 = pruned visits (KataGo policy target pruning)
+    int32_t  _pad_targets;
+} SelfplayConfig;  // 152 bytes; a new setting appends fields here
 
 typedef struct {
     uint64_t evals;
@@ -156,6 +168,8 @@ typedef struct {
     uint32_t _pad;
 } SelfplayStats;
 
+// sizeof(SelfplayConfig): the actor refuses a library whose config differs from its own
+uint32_t sp_config_size(void);
 void*    sp_new(const SelfplayConfig* cfg);
 void     sp_free(void* handle);
 // Returns 0 on success, non-zero error code on invalid/corrupted file (never aborts).

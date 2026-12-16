@@ -18,6 +18,10 @@ only `watch` (or any of `scale`, `status`... which do one pass of it) replaces a
 CPU that doesn't meet --cpu-req (`modal_hosts.WRONG_CPU`) at once, up to --rerolls times a slot;
 one that dies (preempted, crashed) while the learner lives, up to --restarts times a slot.
 
+`up --branch-from STATE` continues a train.py run on the learner from its saved state (a local
+`state-<EPOCH>.npz`), which goes on the weights volume first (see modal_learner.py). Give the
+actors that run's self-play settings and the learner its network's and optimizer's (after --).
+
 A run stops on `stop`, at --max-dollars or --hours (spend estimated from `modal_spec`'s prices
 and each call's time since it was spawned), or when its learner ends. Stopping writes
 `control.stop` for the actors to flush their last games and leave; actors still there after
@@ -100,6 +104,8 @@ class RunSpec:
     donnager_dir: str | None = None
     donnager_commit: str | None = None
     learner_args: list[str] = field(default_factory=list)
+    # a local train.py state the learner continues (see modal_learner's --branch-from)
+    branch_from: str | None = None
     weights_volume: str = WEIGHTS_VOLUME
     shards_volume: str = SHARDS_VOLUME
 
@@ -248,6 +254,7 @@ class RunVolumes(Protocol):
     def weights_files(self, prefix: str = "") -> dict[str, int]: ...
     def read_weights_file(self, relpath: str, start: int = 0) -> bytes | None: ...
     def download_weights_file(self, relpath: str, path: str | Path) -> bool: ...
+    def upload_weights_file(self, relpath: str, path: str | Path) -> None: ...
 
 
 class LocalVolumes(LocalDirTransport):
@@ -273,6 +280,11 @@ class LocalVolumes(LocalDirTransport):
             return False
         _write_aside(Path(path), lambda f: f.write(source.read_bytes()))
         return True
+
+    def upload_weights_file(self, relpath: str, path: str | Path) -> None:
+        dest = self.weights_dir / relpath
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _write_aside(dest, lambda f: f.write(Path(path).read_bytes()))
 
 
 def _write_aside(path: Path, write: Callable[[io.BufferedWriter], Any]) -> None:
@@ -378,6 +390,10 @@ class ModalVolumes:
         except (NotFoundError, FileNotFoundError):
             return False
         return True
+
+    def upload_weights_file(self, relpath: str, path: str | Path) -> None:
+        with self.weights.batch_upload(force=True) as batch:
+            batch.put_file(str(path), f"{self.run_id}/{relpath}")
 
 
 # --- Modal, behind an interface ---
@@ -554,6 +570,14 @@ def learner_argv(spec: RunSpec) -> list[str]:
         modal_learner.WEIGHTS_MOUNT,
         "--shards-root",
         modal_learner.SHARDS_MOUNT,
+        *(
+            [
+                "--branch-from",
+                modal_learner.branch_mount_path(spec.run_id, spec.branch_from),
+            ]
+            if spec.branch_from is not None
+            else []
+        ),
     ]
 
 
@@ -748,9 +772,12 @@ class Orchestrator:
     # starting
 
     def launch(self) -> None:
-        """Deploys the actors' app, starts the learner, then the workers. A learner that won't
-        start takes the actors' app down with it."""
+        """Puts the state the learner branches from on the weights volume (if it isn't there
+        already), deploys the actors' app, starts the learner, then the workers. A learner that
+        won't start takes the actors' app down with it."""
         s, spec = self.state, self.spec
+        if spec.branch_from is not None:
+            self.put_branch_state(spec.branch_from)
         s.actors_app_id = self.backend.deploy_actors(spec)
         self.log(f"actors' app {s.actors_app_id}")
         try:
@@ -764,6 +791,16 @@ class Orchestrator:
         s.learner_call = call_id
         self.log(f"learner: app {s.learner_app_id}, call {call_id}, {spec.gpu}")
         self.reconcile()
+
+    def put_branch_state(self, local_path: str) -> None:
+        relpath = modal_learner.branch_relpath(local_path)
+        size = Path(local_path).stat().st_size
+        there = self.volumes.weights_files(modal_learner.PARENT_DIR)
+        if there.get(relpath) == size:
+            self.log(f"{relpath} is on the weights volume already")
+            return
+        self.log(f"putting {local_path} ({size / 2**20:.0f} MiB) at {relpath}")
+        self.volumes.upload_weights_file(relpath, local_path)
 
     def _spawn(self, slot: Slot) -> bool:
         s = self.state
@@ -1073,6 +1110,13 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
         raise SystemExit(f"--gpu is one of {', '.join(GPU_PER_SECOND)}")
     if "--run-id" in learner_args:
         raise SystemExit("--run-id goes before --, not after")
+    if "--branch-from" in learner_args:
+        raise SystemExit("--branch-from goes before --, with the state's local path")
+    branch_from = None
+    if args.branch_from is not None:
+        if not Path(args.branch_from).is_file():
+            raise SystemExit(f"--branch-from {args.branch_from}: no such state file")
+        branch_from = str(Path(args.branch_from).expanduser().resolve())
     donnager_dir = args.donnager_dir
     if donnager_dir is None and args.donnager_commit is None:
         donnager_dir = default_donnager_dir()
@@ -1103,6 +1147,7 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
         donnager_dir=donnager_dir,
         donnager_commit=args.donnager_commit if donnager_dir is None else None,
         learner_args=learner_args,
+        branch_from=branch_from,
         weights_volume=args.weights_volume,
         shards_volume=args.shards_volume,
     )
@@ -1152,7 +1197,7 @@ class Cli:
             raise SystemExit(f"run {args.run_id} exists: pick another --run-id")
         args.commit = resolve_commit(args.commit)
         spec = spec_from_args(args, learner_args)
-        modal_learner.learn_parser().parse_args(learner_argv(spec))
+        modal_learner.parse_learn_args(learner_argv(spec))
         state = RunState(spec, args.workers, self.clock())
         orch = self.orchestrator(state)
         if orch.volumes.get_control() is not None:
@@ -1291,6 +1336,13 @@ def parser() -> argparse.ArgumentParser:
     source.add_argument("--donnager-commit", default=None, help="from GitHub instead")
     up.add_argument("--weights-volume", default=WEIGHTS_VOLUME)
     up.add_argument("--shards-volume", default=SHARDS_VOLUME)
+    up.add_argument(
+        "--branch-from",
+        default=None,
+        metavar="STATE",
+        help="a local train.py state-<EPOCH>.npz for the learner to continue: put on the "
+        "weights volume, then the learner starts from it (see modal_learner.py)",
+    )
     up.add_argument("--watch", action="store_true")
 
     watch = commands.add_parser(

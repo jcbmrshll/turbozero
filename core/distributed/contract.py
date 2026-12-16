@@ -56,14 +56,27 @@ def weights_relpath(version: int) -> str:
 
 @dataclass(frozen=True)
 class SearchConfig:
-    """Self-play MCTS settings published in `control.json` for actors."""
+    """Self-play settings published in `control.json` for actors: a synchronous run's (see
+    examples/othello/train.py's `add_selfplay_args`), each a field of donnager's
+    `SelfplayConfig` too (see `core.distributed.actor.c_config`). A new setting is a field here
+    and there, and its native implementation."""
 
     sims: int = 128
-    pcr_prob: float = 0.25
-    pcr_fast_sims: int = 32
+    # playout cap randomization: a move's chance of a full search (1: every move), and a fast
+    # search's iterations; only full searches' positions are stored, their roots noised
+    pcr_prob: float = 1.0
+    pcr_fast_sims: int = 0
     dirichlet_alpha: float = 0.3
     dirichlet_epsilon: float = 0.25
     sampling_moves: int = 20
+    # KataGo's decaying move temperature instead of sampling_moves, "EARLY:LATE:HALFLIFE:START"
+    # (see `core.training.exploration.MoveTemperature`); None for none
+    move_temperature: str | None = None
+    # KataGo's forced playouts' k at full searches' roots (0: none)
+    forced_playouts: float = 0.0
+    # the stored policy target: "visits", or "pruned-visits" (KataGo's policy target pruning,
+    # see `core.evaluators.mcts.policy_targets.PrunedVisitCounts`)
+    policy_target: str = "visits"
     c_init: float = 1.25
     prior_temperature: float = 1.0
     fpu: str = "-1"

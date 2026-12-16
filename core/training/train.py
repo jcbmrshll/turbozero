@@ -319,6 +319,31 @@ class SavedState:
     def __exit__(self, *exc: object) -> None:
         self.zip.close()
 
+    def replay_buffer(self, meta: dict) -> ReplayBufferState:
+        """The replay buffer of a `Trainer`'s saved state (`meta` its metadata), every
+        environment's, in numpy arrays: read without the collection state's other parts, so
+        without the trainer that saved it."""
+        prefix = ".buffer_state."
+        index = {
+            leaf_path[len(prefix) :]: i
+            for i, (leaf_path, _, _) in enumerate(meta["leaves"]["collection_state"])
+            if leaf_path.startswith(prefix)
+        }
+
+        def read(name: str) -> np.ndarray:
+            return self[f"collection_state.{index[name]}"]
+
+        fields: dict[str, Any] = {
+            name: read(f"buffer.{name}")
+            for name in BaseExperience.__dataclass_fields__
+            if f"buffer.{name}" in index
+        }
+        parts: dict[str, Any] = {
+            name: read(name)
+            for name in ("next_idx", "episode_start_idx", "populated", "has_reward")
+        }
+        return ReplayBufferState(buffer=BaseExperience(**fields), **parts)
+
 
 # folded into the run's key for the average's own network state (see
 # `Trainer.average_norm_state`), so that the run's rng is the same with it as without

@@ -309,6 +309,50 @@ class EpisodeReplayBuffer:
         )
         return resized, [copy(x) for x in entry_data]
 
+    def merged(self, state: ReplayBufferState) -> ReplayBufferState:
+        """Copies the finished entries of every environment of a replay buffer state, held in
+        numpy arrays, into one environment of this buffer's capacity, on the host: e.g. a
+        synchronous run's per-environment buffers into a distributed learner's single one.
+
+        Entries go in by age, oldest first, so the next one written overwrites the oldest:
+        the k-th newest of every environment before the (k-1)-th newest of any (environments
+        that store a position a move are about in step, so that's about the order they were
+        played in). With more entries than fit, the newest are kept. Entries of episodes in
+        progress, or set aside without a reward (see `set_aside`), are left out.
+
+        Args:
+            state: replay buffer state, with a batch dimension in front of the capacity dimension
+
+        Returns:
+            ReplayBufferState: one environment's state, batch dimension 1
+        """
+        finished = np.asarray(state.populated) & np.asarray(state.has_reward)
+        old_capacity = finished.shape[1]
+        next_idx = np.asarray(state.next_idx)
+        # the entry just before `next_idx` is the newest, age 0
+        age = (next_idx[:, None] - 1 - np.arange(old_capacity)) % old_capacity
+        envs, places = np.nonzero(finished)
+        # oldest first, environments in order within an age
+        order = np.lexsort((envs, -age[envs, places]))[-self.capacity :]
+        envs, places = envs[order], places[order]
+        count = len(order)
+
+        def copy(x, empty=0):
+            x = np.asarray(x)
+            out = np.full((1, self.capacity, *x.shape[2:]), empty, x.dtype)
+            out[0, :count] = x[envs, places]
+            return out
+
+        next_place = np.full((1,), count % self.capacity, next_idx.dtype)
+        return replace(
+            state,
+            next_idx=next_place,
+            episode_start_idx=next_place.copy(),
+            buffer=jax.tree.map(copy, state.buffer),
+            populated=(np.arange(self.capacity) < count)[None],
+            has_reward=np.ones((1, self.capacity), bool),
+        )
+
     def sample_mask(self, state: ReplayBufferState) -> jax.Array:
         """Marks the buffer entries that can be sampled: populated, from a finished episode, and
         with a `window`, among the environment's newest `window` entries (an episode in
