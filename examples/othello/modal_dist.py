@@ -3,7 +3,7 @@
 Volumes v2 (see core/distributed/CONTRACT.md).
 
     uv run examples/othello/modal_dist.py up --run-id scan9x64-al-01 --gpu L40S --hours 12 \\
-        --workers 32 --max-dollars 60 --autoscale --max-workers 96 \\
+        --train-seconds 5 --max-dollars 60 --autoscale --max-workers 160 \\
         --branch-from ~/.cache/turbozero/othello/.../state-3600.npz \\
         --watch --log-dir runs/scan9x64-al-01 -- --epochs 3750 --passes-per-position 7
     uv run examples/othello/modal_dist.py up --plan --train-seconds 5 ... -- ...
@@ -17,8 +17,9 @@ Volumes v2 (see core/distributed/CONTRACT.md).
 engine-labelled set it validates on), deploys the actors' app (`tz-al-actors-<run>`, donnager's
 self-play library built from a commit of a local checkout), starts the learner
 (`tz-al-learner-<run>`, from a turbozero commit on GitHub), and keeps what it started in
-`~/.local/state/turbozero-dist/<run>.json`. Before launching it prints how many actors keep the
-learner busy (`size_run`); `--plan` prints that and stops. The learner takes its parent's
+`~/.local/state/turbozero-dist/<run>.json`. Given `--train-seconds` (the learner's training time
+an epoch) it starts as many actors as keep the learner busy (`size_run`), unless `--workers`
+says otherwise; `--plan` prints that sizing and stops. The learner takes its parent's
 train.py arguments as defaults (see modal_learner.py), so the flags after -- are only what
 changes.
 
@@ -27,7 +28,8 @@ each pass it replaces actors that left, spawning the first once the learner has 
 weights. A slot whose actor lands on a CPU that doesn't meet --cpu-req (`hardware.fits`)
 tries again, up to --rerolls times in a row, and then takes whatever CPU it gets: on some days
 almost no Modal host has AVX-512 VNNI, and a slower actor beats an empty slot. With
---autoscale it moves the number of actors to keep the learner from waiting (`autoscale`). With
+--autoscale it resizes the fleet from what it measures, the learner's training time and the
+samples an actor makes (`autoscale`). With
 `--log-dir DIR` it copies the learner's run files (core/monitoring/run_dir.py's format) into
 DIR as they're written, each metrics row with the fleet's numbers added (`fleet_metrics`), and
 with `--sync-dest DIR` it brings the run's checkpoints there, each checked against the
@@ -55,7 +57,6 @@ import fcntl
 import hashlib
 import importlib
 import io
-import itertools
 import json
 import math
 import os
@@ -158,6 +159,8 @@ class RunSpec:
     max_dollars: float | None = None
     # --autoscale's ceiling on the actors
     max_workers: int | None = None
+    # new positions the learner takes an epoch (train steps x batch / passes per position)
+    epoch_positions: float | None = None
     autoscale: bool = False
     # containers on the wrong CPU a slot starts in a row before it takes any CPU
     rerolls: int = 10
@@ -905,6 +908,7 @@ def fleet_metrics(status: RunStatus) -> dict[str, float]:
     rows."""
     out = {
         "fleet_actors": float(status.reporting),
+        "fleet_paused_actors": float(status.paused_workers),
         "fleet_evals_per_s": status.evals_per_s,
         "fleet_samples_per_s": status.samples_per_s,
         "fleet_games_per_s": status.games_per_s,
@@ -1301,13 +1305,16 @@ def read_status(
 # --- sizing ---
 
 # an actor's self-play evaluations a second per core (Modal's cpu: a physical core), by threads
-# a core, measured on the 9x64 scan net at 2048 sims (AMD Genoa, run
-# scan9x64-r1472-2048x512-e3600-3750's heartbeats: 283k evals/s at 16 threads on 16 cores,
-# 558k at 32)
+# a core, on a host with AVX-512 VNNI, measured on the 9x64 scan net at 2048 sims (AMD Genoa,
+# run scan9x64-r1472-2048x512-e3600-3750's heartbeats: 283k evals/s at 16 threads on 16
+# cores, 558k at 32)
 EVALS_PER_CORE_S = {1: 17_700.0, 2: 34_900.0}
-# AMD Milan (Zen 3, no AVX-512), most of Modal's hosts on some days, against Genoa: donnager's
-# v3 build at 32 threads on 16 cores made 262k evals/s on the same net (selfplay_bench)
+# AMD Milan (Zen 3, no AVX-512) against Genoa: donnager's v3 build at 32 threads on 16 cores
+# made 262k evals/s on the same net (selfplay_bench)
 MILAN_SPEED = 262 / 558
+# actor-sized containers that landed on a host with AVX-512 VNNI, the rest Milan: 4 of 130 in
+# December 2026's probes (30 each pinned to the us, eu and ap regions, 40 unpinned)
+VNNI_HIT_RATE = 4 / 130
 # evaluations a searched move costs: (this) x the nominal iterations + (that), fitted to two
 # runs' heartbeats (2048 sims at 0.25:512: 3,122 evals a sample; 128 at 0.25:32: 232), for the
 # tree a move reuses and each search's fixed cost
@@ -1323,16 +1330,26 @@ def evals_per_sample(sims: int, full_probability: float, fast: int) -> float:
     return (EVALS_PER_ITERATION * nominal + EVALS_PER_SEARCH) / full_probability
 
 
+def vnni_share(spec: RunSpec, hit_rate: float = VNNI_HIT_RATE) -> float:
+    """The actors expected on a VNNI host: a slot tries --rerolls containers for one, then
+    takes any CPU."""
+    if not spec.cpu_req:
+        return hit_rate
+    return 1 - (1 - hit_rate) ** spec.rerolls
+
+
 @dataclass(frozen=True)
 class Sizing:
     """How many actors keep a learner busy, and what that costs (see `size_run`)."""
 
     evals_per_sample: float
-    samples_per_s_per_actor: float
+    samples_per_s_per_actor: float  # at the expected mix of hosts
+    vnni_share: float
     positions_per_epoch: float
     train_seconds: float
-    actors: int  # for the learner never to wait
-    actors_milan: int  # the same, if every actor lands on Milan
+    actors: int  # for the learner never to wait, at the expected mix
+    actors_vnni: int  # the same, every actor on a VNNI host
+    actors_milan: int  # every actor on Milan
     dollars_per_hour: float
     dollars_per_epoch: float
     epochs_per_hour: float
@@ -1350,29 +1367,37 @@ def size_run(
     evals_per_core_s: float | None = None,
 ) -> Sizing:
     """The actors whose samples keep up with a learner that trains `train_seconds` an epoch on
-    `train_steps x train_batch` samples, each read `passes_per_position` times on average."""
+    `train_steps x train_batch` samples, each read `passes_per_position` times on average.
+    The work is evaluations a sample (`evals_per_sample`); the rate, an actor's cores at the
+    measured evaluations a core, mixed between VNNI hosts and Milan as `vnni_share` expects."""
     per_core = (
         evals_per_core_s
         or EVALS_PER_CORE_S[2 if spec.threads() >= 2 * spec.worker_cpus else 1]
     )
     cost = evals_per_sample(sims, full_probability, fast)
-    per_actor = per_core * spec.worker_cpus / cost
+    vnni = per_core * spec.worker_cpus / cost
+    share = vnni_share(spec)
+    per_actor = vnni * (share + (1 - share) * MILAN_SPEED)
     positions = train_steps * train_batch / passes_per_position
-    actors = max(1, math.ceil(positions / train_seconds / per_actor))
-    actors_milan = max(
-        1, math.ceil(positions / train_seconds / per_actor / MILAN_SPEED)
-    )
+    need = positions / train_seconds
+
+    def actors(rate: float) -> int:
+        return max(1, math.ceil(need / rate))
+
+    count = actors(per_actor)
     per_hour = 3600 * (
-        spec.learner_dollars_per_s() + actors * spec.worker_dollars_per_s()
+        spec.learner_dollars_per_s() + count * spec.worker_dollars_per_s()
     )
     epochs = 3600 / train_seconds
     return Sizing(
         cost,
         per_actor,
+        share,
         positions,
         train_seconds,
-        actors,
-        actors_milan,
+        count,
+        actors(vnni),
+        actors(vnni * MILAN_SPEED),
         per_hour,
         per_hour / epochs,
         epochs,
@@ -1384,13 +1409,14 @@ def format_sizing(sizing: Sizing, workers: int) -> str:
     starved = workers * s.samples_per_s_per_actor
     epoch_at = max(s.train_seconds, s.positions_per_epoch / max(starved, 1e-9))
     return (
-        f"{s.evals_per_sample:,.0f} evals a sample; an actor makes "
-        f"{s.samples_per_s_per_actor:.0f} samples/s; an epoch takes "
-        f"{s.positions_per_epoch:,.0f} positions. {s.actors} actors keep the learner busy "
-        f"({s.train_seconds:g} s an epoch; {s.actors_milan} if they land on AMD Milan): "
-        f"${s.dollars_per_hour:.2f}/h, "
-        f"${s.dollars_per_epoch:.3f}/epoch, {s.epochs_per_hour:.0f} epochs/h. With {workers}: "
-        f"{epoch_at:.1f} s an epoch, {3600 / epoch_at:.0f} epochs/h"
+        f"{s.evals_per_sample:,.0f} evals a sample; an epoch takes "
+        f"{s.positions_per_epoch:,.0f} positions; an actor makes "
+        f"{s.samples_per_s_per_actor:.0f} samples/s with {s.vnni_share:.0%} on VNNI hosts. "
+        f"{s.actors} actors keep the learner busy ({s.train_seconds:g} s an epoch; "
+        f"{s.actors_vnni} all on VNNI hosts, {s.actors_milan} all on AMD Milan): "
+        f"${s.dollars_per_hour:.2f}/h, ${s.dollars_per_epoch:.3f}/epoch, "
+        f"{s.epochs_per_hour:.0f} epochs/h. With {workers}: {epoch_at:.1f} s an epoch, "
+        f"{3600 / epoch_at:.0f} epochs/h"
     )
 
 
@@ -1399,13 +1425,13 @@ def format_sizing(sizing: Sizing, workers: int) -> str:
 
 @dataclass(frozen=True)
 class AutoscaleSettings:
-    """`autoscale`'s thresholds."""
+    """`autoscale`'s settings."""
 
-    wait_s: float = 1.0  # a learner waiting more than this an epoch wants more actors
-    epochs: int = 3  # epochs averaged
+    epochs: int = 3  # the learner's last epochs it measures
     cooldown_s: float = 180.0  # between changes
     most_factor: float = 2.0  # the most one change multiplies the actors by
-    down_factor: float = 0.85
+    margin: float = 1.05  # actors over the measured need
+    slack: float = 0.1  # a target this much over the margin's is left alone
 
 
 def budget_workers(state: RunState, now: float) -> int | None:
@@ -1435,17 +1461,27 @@ def landing_seconds(state: RunState, now: float) -> float:
     return per_miss * len(misses) / max(landed, 1)
 
 
+MEASURED = (
+    "learner_wait_seconds",
+    "epoch_seconds",
+    "fleet_actors",
+    "fleet_samples_per_s",
+)
+
+
 def autoscale(
     state: RunState,
     rows: list[dict[str, Any]],
     now: float,
     settings: AutoscaleSettings | None = None,
 ) -> tuple[int, str] | None:
-    """A new target for the actors, and why, from the learner's last epochs (`rows`, its
-    metrics), or None to leave it. A learner that waits wants the actors that would have kept
-    it busy (as many as now, times the epoch's time over its time without the wait); one that
-    never waits while its backlog grows has more than it can use. Never past --max-workers or
-    the budget, and no more while the last ones are still landing."""
+    """A new target for the actors, and why, or None to leave it: `size_run`'s model with
+    measured numbers. From the learner's last epochs (`rows`, its metrics with the fleet's),
+    the seconds it trains an epoch (its epoch less its wait for samples), and the samples/s
+    an unpaused actor makes, whatever hosts it landed on; the target is the actors whose
+    samples are the epoch's new positions in that time. Never past --max-workers or the
+    budget, nor more than `most_factor` times the target at once, and no more while the
+    last ones are still landing."""
     settings = settings or AutoscaleSettings()
     spec = state.spec
     target = state.target_workers
@@ -1457,33 +1493,39 @@ def autoscale(
     if target > cap:
         return cap, f"limit {cap}"
     since = now - (state.last_scaled or state.created)
-    recent = [r for r in rows if "learner_wait_seconds" in r][-settings.epochs :]
+    recent = [
+        r
+        for r in rows
+        if all(k in r for k in MEASURED)
+        and r["fleet_actors"] > r.get("fleet_paused_actors", 0)
+    ][-settings.epochs :]
     if since < settings.cooldown_s or len(recent) < settings.epochs:
         return None
-    wait = sum(r["learner_wait_seconds"] for r in recent) / len(recent)
-    epoch = sum(r["epoch_seconds"] for r in recent) / len(recent)
-    landed = sum(rec.landed for rec in state.live_actors())
-    if wait > settings.wait_s:
-        if landed < target and since < landing_seconds(state, now):
-            return None
-        busy = max(epoch - wait, 1e-3)
-        want = math.ceil(max(landed, 1) * epoch / busy)
-        want = min(want, math.ceil(max(target, 1) * settings.most_factor), cap)
-        if want > target:
-            return want, f"learner waits {wait:.1f} s of {epoch:.1f} s an epoch"
+    n = len(recent)
+    train_s = sum(
+        max(r["epoch_seconds"] - r["learner_wait_seconds"], 1e-3) for r in recent
+    )
+    train_s /= n
+    making = sum(r["fleet_actors"] - r.get("fleet_paused_actors", 0) for r in recent)
+    per_actor = sum(r["fleet_samples_per_s"] for r in recent) / making
+    positions = spec.epoch_positions or (
+        sum(r.get("positions_taken", 0) for r in recent) / n
+    )
+    if per_actor <= 0 or positions <= 0:
         return None
-    # the backlog at an epoch's end holds what arrived while it trained, so only one that grows
-    # epoch over epoch, by more than a tenth of an epoch's positions each time, is surplus
-    backlog = [r.get("backlog_positions", 0) for r in recent]
-    step = 0.1 * recent[-1].get("positions_taken", 0)
-    growing = all(b - a > step for a, b in itertools.pairwise(backlog))
-    if wait < settings.wait_s / 2 and growing and target > 1:
-        want = max(1, math.floor(target * settings.down_factor))
-        return (
-            want,
-            f"learner never waits, backlog {backlog[0]:.0f} -> {backlog[-1]:.0f}",
-        )
-    return None
+    need = positions / train_s / per_actor
+    want = math.ceil(settings.margin * need)
+    want = max(1, min(want, cap, math.ceil(max(target, 1) * settings.most_factor)))
+    # up as soon as the target falls short of the need; down only past the slack
+    if want == target or need <= target <= want * (1 + settings.slack):
+        return None
+    landed = sum(rec.landed for rec in state.live_actors())
+    if want > target and landed < target and since < landing_seconds(state, now):
+        return None
+    return want, (
+        f"the learner trains {train_s:.1f} s an epoch on {positions:,.0f} positions; "
+        f"an actor makes {per_actor:.0f} samples/s"
+    )
 
 
 # --- following the learner's run files ---
@@ -1763,6 +1805,13 @@ class Cli:
         learn = modal_learner.parse_learn_args(
             learner_argv(spec), branch_state=spec.branch_from
         )
+        spec.epoch_positions = (
+            learn.train_steps * learn.train_batch / learn.passes_per_position
+        )
+        if args.workers is None and args.train_seconds is None:
+            raise SystemExit(
+                "give --workers, or --train-seconds to size the actors from"
+            )
         if args.train_seconds is not None:
             cap = learn.playout_cap
             sizing = size_run(
@@ -1775,6 +1824,8 @@ class Cli:
                 learn.passes_per_position,
                 args.train_seconds,
             )
+            if args.workers is None:
+                args.workers = sizing.actors
             self.out(format_sizing(sizing, args.workers))
         if args.plan:
             return True
@@ -1959,7 +2010,12 @@ def parser() -> argparse.ArgumentParser:
     up.add_argument("--hours", type=float, default=12.0, help="the run's limit")
     up.add_argument("--learner-cpu", type=float, default=8.0, help="physical cores")
     up.add_argument("--learner-mem", type=int, default=64, help="GiB")
-    up.add_argument("--workers", type=int, default=8, help="actors to start with")
+    up.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="actors to start with (default: the sizing's, from --train-seconds)",
+    )
     up.add_argument("--worker-cpus", type=float, default=16.0, help="physical cores")
     up.add_argument("--worker-mem", type=int, default=8, help="GiB")
     up.add_argument(
@@ -1972,7 +2028,8 @@ def parser() -> argparse.ArgumentParser:
     up.add_argument(
         "--autoscale",
         action="store_true",
-        help="move the actors' number to keep the learner from waiting (see autoscale)",
+        help="resize the fleet from the learner's training time and the samples an actor "
+        "makes (see autoscale)",
     )
     up.add_argument("--max-workers", type=int, default=None, help="autoscaling's most")
     up.add_argument("--rerolls", type=int, default=RunSpec.rerolls)
@@ -2009,7 +2066,8 @@ def parser() -> argparse.ArgumentParser:
         "--train-seconds",
         type=float,
         default=None,
-        help="the learner's training time an epoch, to size the actors from",
+        help="the learner's training seconds an epoch (epoch_seconds less "
+        "learner_wait_seconds), to size the actors from",
     )
     up.add_argument(
         "--plan", action="store_true", help="print the sizing and launch nothing"

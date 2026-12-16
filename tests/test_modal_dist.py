@@ -4,6 +4,7 @@ and the run's volumes as local directories, on a clock the tests move."""
 import hashlib
 import itertools
 import json
+import math
 import os
 import signal
 import subprocess
@@ -617,73 +618,65 @@ def test_evals_per_sample_fits_the_measured_runs():
 
 
 def test_size_run_reproduces_the_live_runs_numbers():
-    spec = modal_dist.RunSpec(RUN, worker_cpus=16, worker_mem=8)
+    spec = modal_dist.RunSpec(RUN, worker_cpus=16, worker_mem=8, rerolls=10)
     sizing = modal_dist.size_run(
         spec, 2048, 0.25, 512, 128, 4096, 7.0, train_seconds=5.0
     )
     assert sizing.positions_per_epoch == pytest.approx(74_898, rel=1e-3)
-    # 32 threads on 16 cores: 558k evaluations a second, 179 samples
-    assert sizing.samples_per_s_per_actor == pytest.approx(179, rel=0.03)
-    assert sizing.actors == pytest.approx(84, abs=3)
-    assert sizing.actors_milan == pytest.approx(84 / (262 / 558), abs=3)
+    # 32 threads on 16 cores of Genoa: 558k evaluations a second, 179 samples
+    assert sizing.actors_vnni == pytest.approx(74_898 / 5 / 179, abs=2)
+    assert sizing.actors_milan == pytest.approx(74_898 / 5 / (179 * 262 / 558), abs=3)
+    # 10 tries at 4 in 130 land about a quarter of the slots on VNNI hosts
+    assert sizing.vnni_share == pytest.approx(1 - (126 / 130) ** 10)
+    share = sizing.vnni_share
+    assert sizing.samples_per_s_per_actor == pytest.approx(
+        179 * (share + (1 - share) * 262 / 558), rel=0.03
+    )
+    assert sizing.actors_vnni < sizing.actors < sizing.actors_milan
     # one thread a core: 283k, as the run's 16-thread actors did
     half = modal_dist.size_run(
-        modal_dist.RunSpec(RUN, worker_threads=16), 2048, 0.25, 512, 128, 4096, 7.0, 5.0
+        modal_dist.RunSpec(RUN, worker_threads=16, cpu_req=None),
+        2048,
+        0.25,
+        512,
+        128,
+        4096,
+        7.0,
+        5.0,
     )
-    assert half.samples_per_s_per_actor == pytest.approx(91, rel=0.03)
+    assert half.vnni_share == pytest.approx(4 / 130)
+    assert half.actors_vnni == pytest.approx(74_898 / 5 / 91, abs=2)
     line = modal_dist.format_sizing(sizing, 37)
-    assert "84 actors" in line or f"{sizing.actors} actors" in line
+    assert f"{sizing.actors} actors keep the learner busy" in line
 
 
-class FakeLearner:
-    """A learner that trains `train_s` an epoch on `positions`, fed by actors of `rate`
-    samples/s: its wait, epoch and backlog as the learner logs them."""
+class FakeFleet:
+    """A learner that trains `train_s` an epoch on `positions` new ones, fed by actors of
+    `rate` samples/s: an epoch's metrics as the learner logs them, with the fleet's."""
 
     def __init__(
         self, train_s: float = 5.0, positions: float = 75_000, rate: float = 179
     ):
         self.train_s, self.positions, self.rate = train_s, positions, rate
-        self.backlog = 0.0
 
-    def epoch(self, actors: int) -> dict:
+    def epoch(self, actors: int, paused: int = 0) -> dict:
         intake = actors * self.rate
         wait = max(0.0, self.positions / intake - self.train_s) if intake else 60.0
-        epoch = self.train_s + wait
-        self.backlog = max(0.0, self.backlog + intake * epoch - self.positions)
         return {
             "learner_wait_seconds": wait,
-            "epoch_seconds": epoch,
-            "backlog_positions": self.backlog + intake * self.train_s,
+            "epoch_seconds": self.train_s + wait,
             "positions_taken": self.positions,
+            "fleet_actors": float(actors + paused),
+            "fleet_paused_actors": float(paused),
+            "fleet_samples_per_s": intake,
         }
-
-
-def run_autoscale(
-    state: Any, learner: FakeLearner, minutes: int, clock: Clock
-) -> list[int]:
-    targets, rows = [], []
-    for _ in range(minutes * 6):
-        clock.advance(10)
-        for rec in state.live_actors():
-            rec.landed = True
-        rows.append(learner.epoch(sum(r.landed for r in state.live_actors())))
-        change = modal_dist.autoscale(state, rows[-10:], clock())
-        if change is not None:
-            state.target_workers, state.last_scaled = change[0], clock()
-            live = state.live_actors()
-            for rec in live[change[0] :]:
-                rec.ended = clock()
-            for i in range(len(live), change[0]):
-                state.calls[f"c{len(state.calls)}"] = modal_dist.CallRecord(
-                    f"c{len(state.calls)}", "actor", clock(), 0.0002, worker_id=f"w{i}"
-                )
-        targets.append(state.target_workers)
-    return targets
 
 
 def autoscaled_state(clock: Clock, workers: int, **spec: Any) -> Any:
     state = modal_dist.RunState(
-        modal_dist.RunSpec(RUN, autoscale=True, **spec), workers, clock()
+        modal_dist.RunSpec(RUN, autoscale=True, epoch_positions=75_000, **spec),
+        workers,
+        clock(),
     )
     state.calls["l"] = modal_dist.CallRecord("l", "learner", clock(), 0.0007)
     state.learner_call = "l"
@@ -694,31 +687,98 @@ def autoscaled_state(clock: Clock, workers: int, **spec: Any) -> Any:
     return state
 
 
-def test_autoscale_grows_a_starved_learner_to_busy_and_holds(tmp_path):
+def run_autoscale(
+    state: Any, fleet: FakeFleet, minutes: int, clock: Clock
+) -> list[int]:
+    """Epochs every 10 s; actors land at once."""
+    targets, rows = [], []
+    for _ in range(minutes * 6):
+        clock.advance(10)
+        for rec in state.live_actors():
+            rec.landed = True
+        rows.append(fleet.epoch(sum(r.landed for r in state.live_actors())))
+        change = modal_dist.autoscale(state, rows[-10:], clock())
+        if change is not None:
+            state.target_workers, state.last_scaled = change[0], clock()
+            live = state.live_actors()
+            for rec in live[change[0] :]:
+                rec.ended = clock()
+            for i in range(len(live), change[0]):
+                key = f"c{len(state.calls)}"
+                state.calls[key] = modal_dist.CallRecord(
+                    key, "actor", clock(), 0.0002, worker_id=f"w{i}"
+                )
+        targets.append(state.target_workers)
+    return targets
+
+
+def test_autoscale_sizes_the_fleet_from_what_it_measures():
     clock = Clock()
-    state = autoscaled_state(clock, 24)
-    targets = run_autoscale(state, FakeLearner(), 30, clock)
-    # 75k positions in 5 s at 179 samples/s an actor: 84 actors
-    assert 84 <= targets[-1] <= 100
-    # no oscillation once there: the last 10 minutes never change
-    assert len(set(targets[-60:])) == 1
-    # each step at most doubles
+    state = autoscaled_state(clock, 60)
+    targets = run_autoscale(state, FakeFleet(), 30, clock)
+    # 75k positions in 5 s at 179 samples/s an actor: 84, and 5% over
+    assert targets[-1] == math.ceil(1.05 * 75_000 / 5 / 179)
+    # in one step, then held
+    assert len(set(targets)) == 2
+    # Milan's actors make less, so more of them
+    clock = Clock()
+    state = autoscaled_state(clock, 60)
+    targets = run_autoscale(state, FakeFleet(rate=179 * 262 / 558), 30, clock)
+    assert targets[-1] == math.ceil(1.05 * 75_000 / 5 / (179 * 262 / 558))
+
+
+def test_autoscale_shrinks_a_fleet_the_learner_cant_use():
+    clock = Clock()
+    state = autoscaled_state(clock, 200)
+    targets = run_autoscale(state, FakeFleet(), 10, clock)
+    assert targets[-1] == math.ceil(1.05 * 75_000 / 5 / 179)
+
+
+def test_autoscale_counts_only_actors_that_are_playing():
+    clock = Clock()
+    state = autoscaled_state(clock, 150)
+    clock.advance(300)
+    # 30 paused (the learner's backlog was full) make nothing: the others' rate is the measure
+    rows = [FakeFleet().epoch(60, paused=30) for _ in range(3)]
+    change = modal_dist.autoscale(state, rows, clock())
+    assert change is not None and change[0] == math.ceil(1.05 * 75_000 / 5 / 179)
+
+
+def test_autoscale_holds_a_target_between_the_need_and_the_slack():
+    """84 actors keep the learner busy, and the margin makes 88: anything from 84 to 96 is
+    left alone, so the target doesn't move with the rates' noise."""
+    clock = Clock()
+    for workers, moves in ((83, True), (84, False), (96, False), (97, True)):
+        state = autoscaled_state(clock, workers)
+        clock.advance(300)
+        rows = [FakeFleet().epoch(workers) for _ in range(3)]
+        change = modal_dist.autoscale(state, rows, clock())
+        assert (change is not None) == moves, workers
+        if moves:
+            assert change is not None and change[0] == 88
+
+
+def test_autoscale_steps_at_most_doubling():
+    clock = Clock()
+    state = autoscaled_state(clock, 10)
+    targets = run_autoscale(state, FakeFleet(), 30, clock)
     assert all(b <= 2 * a for a, b in itertools.pairwise(targets))
+    assert targets[-1] == math.ceil(1.05 * 75_000 / 5 / 179)
 
 
-def test_autoscale_keeps_to_max_workers_and_the_budget(tmp_path):
+def test_autoscale_keeps_to_max_workers_and_the_budget():
     clock = Clock()
     state = autoscaled_state(clock, 24, max_workers=40)
-    assert max(run_autoscale(state, FakeLearner(), 20, clock)) == 40
+    assert max(run_autoscale(state, FakeFleet(), 20, clock)) == 40
     clock = Clock()
     state = autoscaled_state(clock, 24, max_dollars=30.0, hours=1.0)
-    targets = run_autoscale(state, FakeLearner(), 20, clock)
+    targets = run_autoscale(state, FakeFleet(), 20, clock)
     per_s = state.spec.worker_dollars_per_s()
     assert max(targets) * per_s * 3600 < 30.0
     assert state.dollars_spent(clock()) < 30.0
 
 
-def test_autoscale_waits_for_actors_still_landing(tmp_path):
+def test_autoscale_waits_for_actors_still_landing():
     clock = Clock()
     state = autoscaled_state(clock, 24)
     # half the fleet is still rerolling, at 10 misses of 30 s for each that lands
@@ -729,25 +789,10 @@ def test_autoscale_waits_for_actors_still_landing(tmp_path):
             f"m{i}", "actor", clock() - 30, 0.0002, ended=clock(), outcome="wrong_cpu"
         )
     clock.advance(200)
-    rows = [FakeLearner().epoch(12) for _ in range(3)]
+    rows = [FakeFleet().epoch(12) for _ in range(3)]
     assert modal_dist.autoscale(state, rows, clock()) is None
     clock.advance(400)  # past the time they take to land: they should have
     assert modal_dist.autoscale(state, rows, clock()) is not None
-
-
-def test_autoscale_shrinks_when_the_backlog_grows_and_the_learner_never_waits(tmp_path):
-    clock = Clock()
-    state = autoscaled_state(clock, 200)
-    for rec in state.live_actors():
-        rec.landed = True
-    learner = FakeLearner()
-    clock.advance(300)
-    rows = [learner.epoch(200) for _ in range(3)]
-    change = modal_dist.autoscale(state, rows, clock())
-    assert change is not None and change[0] == 170
-    # a backlog that is only the epoch's own arrivals, steady, is no reason
-    steady = [{**rows[0], "backlog_positions": 40_000} for _ in range(3)]
-    assert modal_dist.autoscale(state, steady, clock()) is None
 
 
 # --- the CLI, with the fake Modal ---
