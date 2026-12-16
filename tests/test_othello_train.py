@@ -890,3 +890,41 @@ def test_default_net_and_revive_dead_defaults(monkeypatch):
     with pytest.raises(BuiltTrainer) as built:
         run_main(monkeypatch, "--revive-dead-every", "10")
     assert built.value.kwargs["revive_dead_every"] == 10
+
+
+def test_forced_playouts_pruned_visits_and_move_temperature_cli(monkeypatch):
+    from core.evaluators.mcts.policy_targets import PrunedVisitCounts
+    from core.training.exploration import MoveTemperature
+
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--prior-temperature",
+            "1.5",
+            "--forced-playouts",
+            "2.0",
+            "--policy-target",
+            "pruned-visits",
+            "--move-temperature",
+            "1.0:0.15:8:8",
+        )
+    ev = built.value.kwargs["evaluator"]
+    assert ev.prior_temperature == 1.5
+    assert ev.action_selector.forced_playouts_k == 2.0
+    assert isinstance(ev.policy_target, PrunedVisitCounts)
+    assert ev.policy_target.selector is ev.action_selector
+    assert ev.policy_target.prior_temperature == 1.5
+    assert built.value.kwargs["exploration"].temperature == MoveTemperature(
+        1.0, 0.15, 8.0, 8
+    )
+    assert built.value.kwargs["exploration"].num_sampling_moves is None
+
+    # mutually exclusive with explicit --sampling-moves
+    with pytest.raises(SystemExit):
+        run_main(
+            monkeypatch,
+            "--move-temperature",
+            "1.0:0.15:8:8",
+            "--sampling-moves",
+            "12",
+        )

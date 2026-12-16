@@ -2,6 +2,7 @@ import jax
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 
+from core.evaluators.mcts.action_selection import PUCTSelector, forced_playouts
 from core.evaluators.mcts.state import MCTSTree
 
 
@@ -81,6 +82,80 @@ class VisitCounts(PolicyTarget):
         total = n.sum(axis=-1)
         return jnp.where(
             total > 0, n / jnp.maximum(total, 1), jax.nn.softmax(tree.root_logits)
+        )
+
+
+class PrunedVisitCounts(PolicyTarget):
+    """KataGo's policy target pruning (Wu 2019, https://arxiv.org/abs/1902.10565, section 3.2).
+
+    The most-visited child c* keeps its visits. From each other child c, visits are subtracted as
+    long as doing so keeps `PUCT(c) < PUCT(c*)` under `selector`'s PUCT rule at the end of the
+    search; any child reduced to at most 1 visit is dropped to 0.
+
+    - When `selector.forced_playouts_k > 0` (KataGo's paired forced playouts + pruning), pruning
+      evaluates PUCT with the root's own (noised) prior and caps the subtraction for each child at
+      its forced playouts `floor(sqrt(k * P(c) * sum N))` (0 on fast PCR searches, which force no
+      playouts). Only the forced-playout subsidy is stripped; organic exploration and discovered
+      strong moves keep their visits.
+    - When `selector.forced_playouts_k == 0`, pruning uses the noise-free prior (from
+      `tree.root_logits`) with no cap, stripping visits that root noise alone induced.
+    """
+
+    def __init__(self, selector: PUCTSelector, prior_temperature: float = 1.0):
+        self.selector = selector
+        self.prior_temperature = prior_temperature
+
+    def get_config(self) -> dict:
+        return {
+            "selector": self.selector.get_config(),
+            "prior_temperature": self.prior_temperature,
+            **super().get_config(),
+        }
+
+    def __call__(self, tree: MCTSTree, discount: float) -> jax.Array:
+        root = tree.data_at(tree.ROOT_INDEX)
+        n = tree.get_child_data("n", tree.ROOT_INDEX).astype(jnp.float32)
+        total = n.sum(axis=-1)
+        visited = n > 0
+        # children's values from the root player's perspective, transformed as PUCTSelector sees them
+        q = tree.get_child_data("q", tree.ROOT_INDEX) * discount
+        q = jnp.where(visited, q, self.selector.unvisited_q(root, True, visited))
+        q = self.selector.q_transform(q, n, root.q, self.selector.epsilon)
+
+        k = self.selector.forced_playouts_k
+        if k > 0:
+            prior = root.p
+            n_forced = jnp.where(tree.fast, 0.0, forced_playouts(prior, total, k))
+        else:
+            logits = tree.root_logits
+            legal = logits > jnp.finfo(logits.dtype).min
+            prior = jax.nn.softmax(
+                jnp.where(
+                    legal,
+                    logits / self.prior_temperature,
+                    jnp.finfo(logits.dtype).min,
+                )
+            )
+            n_forced = n
+
+        c = self.selector.c_init + jnp.log(
+            (root.n + self.selector.c_base + 1) / self.selector.c_base
+        )
+        exploration = c * prior * jnp.sqrt(root.n)
+        best = jnp.argmax(n, axis=-1)
+        best_puct = q[best] + exploration[best] / (n[best] + 1)
+        gap = best_puct - q
+        # fewest integer visits v such that q + exploration / (v + 1) < best_puct
+        fewest = jnp.floor(exploration / jnp.where(gap > 0, gap, 1.0))
+        min_kept = jnp.maximum(0.0, n - n_forced)
+        kept = jnp.where(gap > 0, jnp.clip(fewest, min_kept, n), n)
+        kept = jnp.where((kept <= 1) & (kept < n), 0.0, kept)
+        kept = jnp.where(jnp.arange(n.shape[-1]) == best, n, kept)
+        kept_total = kept.sum(axis=-1)
+        return jnp.where(
+            total > 0,
+            kept / jnp.maximum(kept_total, 1.0),
+            jax.nn.softmax(tree.root_logits),
         )
 
 

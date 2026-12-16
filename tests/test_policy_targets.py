@@ -8,8 +8,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.policy_targets import (
     CompletedQ,
+    PrunedVisitCounts,
     VisitCounts,
     completed_q_values,
     mixed_value,
@@ -137,3 +139,71 @@ def test_without_visits_the_visit_counts_target_is_the_networks_policy_over_lega
     np.testing.assert_allclose(
         target[np.array([0, 2])], jax.nn.softmax(jnp.array([0.0, 1.0])), rtol=1e-6
     )
+
+
+def root_tree_with_prior(prior, logits, visits, q, discount=-1.0, fast=False):
+    tree = root_tree(logits, 0.0, visits, q, discount)
+    root = replace(tree.data_at(0), p=jnp.asarray(prior, dtype=jnp.float32))
+    return replace(tree.set_root(root), fast=jnp.array(fast))
+
+
+def test_pruned_visit_counts_strips_bad_forced_moves_and_keeps_strong_ones():
+    # total = 512; prior = [0.71, 0.20, 0.04, 0.05]
+    # n_forced (k=2): [26, 14, 6, 7]
+    # Move 0 (best): n=355, q=0.6
+    # Move 1 (good close alternative): n=140, q=0.59 -> high Q, keeps almost all visits
+    # Move 2 (bad move with n=7, n_forced=6): q=-0.8 -> fewest=1, min_kept=1 -> dropped to 0!
+    # Move 3 (bad move with n=10, n_forced=7): q=-0.95 -> fewest=1, capped at min_kept=3 -> keeps 3!
+    prior = [0.71, 0.20, 0.04, 0.05]
+    visits = [355, 140, 7, 10]
+    q = [0.6, 0.59, -0.8, -0.95]
+    tree = root_tree_with_prior(prior, np.log(prior), visits, q)
+    selector = PUCTSelector(forced_playouts_k=2.0)
+
+    target = np.asarray(PrunedVisitCounts(selector)(tree, -1.0))
+
+    assert target.sum() == pytest.approx(1.0, rel=1e-6)
+    # bad forced move 2 (reduced to 1 visit) is dropped to 0
+    assert target[2] == 0.0
+    # move 3 had 10 visits and cap n_forced=7, so exactly 3 visits survive (cap respected)
+    assert target[3] == pytest.approx(3.0 / (355 + 140 + 3), abs=0.01)
+    # move 1 is close in Q to best move 0, so it keeps a large share
+    assert target[1] > 0.25
+
+
+def test_pruned_visit_counts_does_not_prune_fast_pcr_searches():
+    prior = [0.60, 0.20, 0.15, 0.05]
+    visits = [90, 20, 12, 6]
+    q = [0.6, 0.55, -0.8, -0.8]
+    tree = root_tree_with_prior(prior, np.log(prior), visits, q, fast=True)
+    selector = PUCTSelector(forced_playouts_k=2.0)
+
+    target = PrunedVisitCounts(selector)(tree, -1.0)
+    np.testing.assert_allclose(target, np.array(visits) / sum(visits), rtol=1e-6)
+
+
+def test_pruned_visit_counts_zero_visits_falls_back_to_legal_softmax():
+    logits = [0.0, MIN, 1.0, MIN]
+    prior = [0.3, 0.0, 0.7, 0.0]
+    tree = root_tree_with_prior(prior, logits, [0, 0, 0, 0], [0.0] * 4)
+    selector = PUCTSelector(forced_playouts_k=2.0)
+
+    target = PrunedVisitCounts(selector)(tree, -1.0)
+
+    np.testing.assert_array_equal(target[np.array([1, 3])], 0.0)
+    np.testing.assert_allclose(
+        target[np.array([0, 2])], jax.nn.softmax(jnp.array([0.0, 1.0])), rtol=1e-6
+    )
+
+
+def test_pruned_visit_counts_uncapped_without_forced_playouts():
+    # clean prior puts almost all mass on move 0; noise gave move 1 visits despite bad Q
+    logits = [3.0, -3.0, MIN]
+    prior = [0.6, 0.4, 0.0]
+    tree = root_tree_with_prior(prior, logits, [100, 20, 0], [0.5, -0.5, 0.0])
+    selector = PUCTSelector(forced_playouts_k=0.0)
+
+    target = np.asarray(PrunedVisitCounts(selector)(tree, -1.0))
+    assert target[0] == pytest.approx(1.0, rel=1e-6)
+    assert target[1] == 0.0
+    assert target[2] == 0.0
