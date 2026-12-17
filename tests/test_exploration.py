@@ -16,11 +16,14 @@ from core.types import StepMetadata
 NUM_SAMPLES = 4000
 
 
-def eval_output(action, policy_weights):
+def eval_output(action, policy_weights, action_values=None):
     return EvalOutput(
         eval_state=jnp.zeros(()),
         action=jnp.array(action),
         policy_weights=jnp.asarray(policy_weights, dtype=jnp.float32),
+        action_values=None
+        if action_values is None
+        else jnp.asarray(action_values, dtype=jnp.float32),
     )
 
 
@@ -173,3 +176,73 @@ def test_exploration_with_move_temperature_sharpens_and_respects_mask():
 
     with pytest.raises(ValueError):
         Exploration(num_sampling_moves=20, temperature=temp)
+
+
+def test_value_gap_temperature_weighs_moves_by_how_far_their_value_falls_below_the_favourite():
+    exploration = Exploration(value_gap_temperature=0.03)
+    # the favourite (most weight) is move 0. Move 1 is 0.03 worse in expected score (0.06 in
+    # value), move 2 0.01 better; move 3 is unvisited and move 4 illegal
+    output = eval_output(
+        0, [0.5, 0.3, 0.2, 0.0, 0.9], action_values=[0.2, 0.14, 0.22, 0.9, 0.9]
+    )
+
+    actions = choose(exploration, output, step_metadata([1, 1, 1, 1, 0], step=50))
+
+    expected = np.array([0.5, 0.3 * np.exp(-1), 0.2 * np.exp(1 / 3), 0.0, 0.0])
+    np.testing.assert_allclose(
+        np.bincount(actions, minlength=5) / len(actions),
+        expected / expected.sum(),
+        atol=0.03,
+    )
+
+
+def test_value_gap_temperature_needs_action_values_and_no_move_temperature():
+    exploration = Exploration(value_gap_temperature=0.03)
+
+    with pytest.raises(ValueError):
+        choose(exploration, eval_output(0, [0.5, 0.5]), step_metadata([1, 1]))
+    with pytest.raises(ValueError):
+        Exploration(temperature=MoveTemperature(), value_gap_temperature=0.03)
+    with pytest.raises(ValueError):
+        Exploration(value_gap_temperature=0.0)
+
+
+def test_value_gap_temperature_plays_a_move_the_search_visited(ttt, make_search):
+    search = make_search()
+    step = jax.jit(
+        partial(
+            step_env_and_evaluator,
+            params=None,
+            evaluator=search.evaluator,
+            env_step_fn=ttt.step_fn,
+            env_init_fn=ttt.init_fn,
+            max_steps=9,
+            choose_action=Exploration(value_gap_temperature=0.03).choose_action,
+        )
+    )
+    env_state, meta = ttt.init_fn(jax.random.PRNGKey(0))
+
+    output, *_ = step(
+        jax.random.PRNGKey(1),
+        env_state=env_state,
+        env_state_metadata=meta,
+        eval_state=search.init(),
+    )
+
+    assert output.policy_weights[output.action] > 0
+
+
+@pytest.mark.parametrize("step, sampled", [(23, True), (24, False)])
+def test_value_gap_temperature_with_num_sampling_moves_turns_greedy_after_them(
+    step, sampled
+):
+    exploration = Exploration(value_gap_temperature=0.05, num_sampling_moves=24)
+    # two equally valued moves: sampled about 60 / 40 by their weights, or always the first
+    output = eval_output(1, [0.6, 0.4], action_values=[0.1, 0.1])
+
+    actions = choose(exploration, output, step_metadata([1, 1], step=step))
+
+    if sampled:
+        assert (actions == 0).mean() == pytest.approx(0.6, abs=0.03)
+    else:
+        assert (actions == 0).all()

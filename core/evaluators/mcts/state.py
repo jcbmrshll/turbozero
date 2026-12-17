@@ -157,10 +157,13 @@ class MCTSOutput(EvalOutput):
     Attributes:
         eval_state: The updated internal state of the Evaluator.
         policy_weights: The policy weights assigned to each action.
+        action_values: The root children's mean values, from the root player's perspective (0
+            for unvisited children).
     """
 
     eval_state: MCTSTree
     policy_weights: jax.Array
+    action_values: jax.Array | None = None
 
 
 @jax.tree_util.register_dataclass
