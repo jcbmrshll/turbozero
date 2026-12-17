@@ -1618,6 +1618,22 @@ def recent_rows(log_dir: Path, n: int) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()[-n:] if line]
 
 
+# a learner that logs no epoch for this long, and for this many of its typical epochs, is
+# flagged on the run's status line (its own status can lag: the volume shows it at a commit)
+STALL_S = 300.0
+STALL_EPOCHS = 5.0
+
+
+def stall_note(rows: list[dict[str, Any]], quiet_s: float) -> str | None:
+    """What the run's status line says of a learner quiet for `quiet_s` since its last new
+    metrics row, given its recent `rows`, or None if that's not long for it."""
+    epochs = sorted(r["epoch_seconds"] for r in rows if "epoch_seconds" in r)
+    typical = epochs[len(epochs) // 2] if epochs else 0.0
+    if quiet_s < max(STALL_S, STALL_EPOCHS * typical):
+        return None
+    return f"no new epoch for {quiet_s / 60:.0f} min"
+
+
 def fleet_line(status: RunStatus) -> str:
     """The fleet, in the few words a run's status line has room for."""
     parts = [f"{status.reporting}/{status.target_workers} actors"]
@@ -1910,6 +1926,7 @@ class Cli:
     ) -> bool:
         last_sync = -float("inf")
         files: RunFiles | None = None
+        last_epoch = self.clock()
         while True:
             try:
                 with self.run(run_id) as orch:
@@ -1918,10 +1935,20 @@ class Cli:
                     state = orch.state
                     if log_dir is not None:
                         files = files or RunFiles(orch.volumes, log_dir)
-                        files.copy(fleet_metrics(status), state.spec)
+                        if files.copy(fleet_metrics(status), state.spec):
+                            last_epoch = self.clock()
                         line = files.learner_status or "starting"
                         if state.finished is not None and state.stop_reason:
                             line = f"{line} ({state.stop_reason})"
+                        stalled = (
+                            stall_note(
+                                recent_rows(log_dir, 10), self.clock() - last_epoch
+                            )
+                            if state.weights_live and state.finished is None
+                            else None
+                        )
+                        if stalled:
+                            line = f"{line}, {stalled}"
                         files.write_status(f"{line} | {fleet_line(status)}")
                         if state.spec.autoscale and state.stop_requested is None:
                             change = autoscale(

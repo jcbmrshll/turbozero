@@ -564,6 +564,18 @@ def test_run_files_follow_the_learner_with_the_fleets_numbers(tmp_path):
     ]
 
 
+def test_a_learner_quiet_for_many_epochs_is_flagged():
+    rows = [{"step": i, "epoch_seconds": 35.0} for i in range(5)]
+    assert modal_dist.stall_note(rows, 299) is None
+    assert modal_dist.stall_note(rows, 1020) == "no new epoch for 17 min"
+    # slow epochs take longer to count as stalled: 5 of them
+    slow = [{"step": i, "epoch_seconds": 120.0} for i in range(5)]
+    assert modal_dist.stall_note(slow, 500) is None
+    assert modal_dist.stall_note(slow, 600) is not None
+    # before any epoch, the floor alone
+    assert modal_dist.stall_note([], 301) is not None
+
+
 # --- checkpoints, against the learner's manifest ---
 
 
