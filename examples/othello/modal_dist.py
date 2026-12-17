@@ -702,7 +702,7 @@ class ModalBackend:
 
     def stop_app(self, app_id: str) -> None:
         subprocess.run(
-            ["modal", "app", "stop", "--yes", app_id],
+            [sys.executable, "-m", "modal", "app", "stop", "--yes", app_id],
             check=False,
             capture_output=True,
             timeout=60,
@@ -1053,18 +1053,26 @@ class Orchestrator:
         )
 
     def reconcile(self) -> None:
-        """Makes the slots the target's number, each with a call unless it's given up: excess slots are retired empty/unlanded first, then youngest
-        calls first (preserving landed workers), cancelled gently so they flush."""
+        """Makes the slots the target's number, each with a call unless it's given up: excess
+        slots are retired empty/unlanded first, then slowest landed actors first (keeping fast
+        VNNI hosts on mixed fleets; tie-break youngest first), cancelled gently so they flush."""
         s = self.state
         if not self.accepting_workers():
             return
 
-        def _drop_rank(i: int) -> tuple[int, int, float, int]:
+        rates: dict[str, float] = {}
+        for hb in self.heartbeats:
+            key = call_of(hb.worker_id)
+            rates[key] = max(rates.get(key, 0.0), hb.samples_per_s)
+
+        def _drop_rank(i: int) -> tuple[int, float, float, int]:
             sl = s.slots[i]
             if sl.call_id is None:
-                return (3, 0, 0.0, sl.index)
+                return (3, 0.0, 0.0, sl.index)
             rec = s.calls[sl.call_id]
-            return (2 if not rec.landed else 1, 0, rec.started, sl.index)
+            if not rec.landed:
+                return (2, 0.0, rec.started, sl.index)
+            return (1, -rates.get(rec.worker_id or "", 0.0), rec.started, sl.index)
 
         while len(s.slots) > s.target_workers:
             slot = s.slots.pop(max(range(len(s.slots)), key=_drop_rank))
@@ -1446,11 +1454,21 @@ def format_sizing(sizing: Sizing, workers: int) -> str:
 class AutoscaleSettings:
     """`autoscale`'s settings."""
 
-    epochs: int = 3  # the learner's last epochs it measures
+    epochs: int = (
+        10  # up to this many recent epochs measured (median resists save spikes)
+    )
+    min_epochs: int = 3  # minimum epochs before scaling
     cooldown_s: float = 180.0  # between changes
     most_factor: float = 2.0  # the most one change multiplies the actors by
     margin: float = 1.05  # actors over the measured need
-    slack: float = 0.1  # a target this much over the margin's is left alone
+    slack: float = 0.25  # wider downward deadband so noise doesn't thrash
+    scale_down_wait_s: float = 1.0  # never scale down while median wait exceeds this
+
+
+def _median(values: list[float]) -> float:
+    s = sorted(values)
+    mid = len(s) // 2
+    return s[mid] if len(s) % 2 else 0.5 * (s[mid - 1] + s[mid])
 
 
 def landing_seconds(state: RunState, now: float) -> float:
@@ -1500,25 +1518,32 @@ def autoscale(
         if all(k in r for k in MEASURED)
         and r["fleet_actors"] > r.get("fleet_paused_actors", 0)
     ][-settings.epochs :]
-    if since < settings.cooldown_s or len(recent) < settings.epochs:
+    if since < settings.cooldown_s or len(recent) < settings.min_epochs:
         return None
-    n = len(recent)
-    train_s = sum(
-        max(r["epoch_seconds"] - r["learner_wait_seconds"], 1e-3) for r in recent
+    train_s = _median(
+        [max(r["epoch_seconds"] - r["learner_wait_seconds"], 1e-3) for r in recent]
     )
-    train_s /= n
-    making = sum(r["fleet_actors"] - r.get("fleet_paused_actors", 0) for r in recent)
-    per_actor = sum(r["fleet_samples_per_s"] for r in recent) / making
-    positions = spec.epoch_positions or (
-        sum(r.get("positions_taken", 0) for r in recent) / n
+    wait_s = _median([float(r["learner_wait_seconds"]) for r in recent])
+    per_actor = _median(
+        [
+            r["fleet_samples_per_s"]
+            / (r["fleet_actors"] - r.get("fleet_paused_actors", 0))
+            for r in recent
+        ]
+    )
+    positions = spec.epoch_positions or _median(
+        [float(r.get("positions_taken", 0)) for r in recent]
     )
     if per_actor <= 0 or positions <= 0:
         return None
     need = positions / train_s / per_actor
     want = math.ceil(settings.margin * need)
     want = max(1, min(want, cap, math.ceil(max(target, 1) * settings.most_factor)))
-    # up as soon as the target falls short of the need; down only past the slack
+    # up as soon as the target falls short of the need; down only past the wider slack
+    # and only when the learner is not waiting
     if want == target or need <= target <= want * (1 + settings.slack):
+        return None
+    if want < target and wait_s >= settings.scale_down_wait_s:
         return None
     landed = sum(rec.landed for rec in state.live_actors())
     if want > target and landed < target and since < landing_seconds(state, now):

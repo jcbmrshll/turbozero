@@ -751,17 +751,17 @@ def test_autoscale_counts_only_actors_that_are_playing():
     clock = Clock()
     state = autoscaled_state(clock, 150)
     clock.advance(300)
-    # 30 paused (the learner's backlog was full) make nothing: the others' rate is the measure
-    rows = [FakeFleet().epoch(60, paused=30) for _ in range(3)]
+    # 30 paused (the learner's backlog was full) make nothing: the 90 active actors' rate is the measure
+    rows = [FakeFleet().epoch(90, paused=30) for _ in range(3)]
     change = modal_dist.autoscale(state, rows, clock())
     assert change is not None and change[0] == math.ceil(1.05 * 75_000 / 5 / 179)
 
 
 def test_autoscale_holds_a_target_between_the_need_and_the_slack():
-    """84 actors keep the learner busy, and the margin makes 88: anything from 84 to 96 is
-    left alone, so the target doesn't move with the rates' noise."""
+    """84 actors keep the learner busy, and the margin makes 88: anything from 84 to 110
+    (88 * 1.25) is left alone, so noise doesn't thrash the fleet."""
     clock = Clock()
-    for workers, moves in ((83, True), (84, False), (96, False), (97, True)):
+    for workers, moves in ((83, True), (84, False), (110, False), (111, True)):
         state = autoscaled_state(clock, workers)
         clock.advance(300)
         rows = [FakeFleet().epoch(workers) for _ in range(3)]
@@ -769,6 +769,45 @@ def test_autoscale_holds_a_target_between_the_need_and_the_slack():
         assert (change is not None) == moves, workers
         if moves:
             assert change is not None and change[0] == 88
+
+
+def test_autoscale_resists_single_slow_epoch_and_refuses_scale_down_while_waiting():
+    clock = Clock()
+    state = autoscaled_state(clock, 100)
+    clock.advance(300)
+    # 9 normal 5s epochs + 1 slow 12s state-save epoch: median train_s stays 5s -> no scale-down
+    normal = FakeFleet().epoch(100)
+    slow = {**normal, "epoch_seconds": 12.0, "learner_wait_seconds": 0.0}
+    rows = [normal] * 9 + [slow]
+    assert modal_dist.autoscale(state, rows, clock()) is None
+    # even past the downward deadband, never scale down while median wait >= 1 s
+    waiting_state = autoscaled_state(clock, 150)
+    clock.advance(300)
+    waiting = [
+        {**FakeFleet().epoch(150), "learner_wait_seconds": 2.0, "epoch_seconds": 7.0}
+    ] * 5
+    assert modal_dist.autoscale(waiting_state, waiting, clock()) is None
+
+
+def test_scale_down_evicts_slowest_actors_first(scene):
+    """On a mixed Milan + Genoa fleet, scaling down drops slower Milan actors before a faster
+    younger Genoa actor."""
+    # mark all 3 existing actors landed; give w0003 (the youngest) Genoa throughput
+    for rec in scene.state.live_actors():
+        rec.landed = True
+    scene.volumes.put_worker_status(
+        heartbeat("w0001-t1", "Milan", scene.clock(), samples=900.0)
+    )
+    scene.volumes.put_worker_status(
+        heartbeat("w0002-t2", "Milan", scene.clock(), samples=850.0)
+    )
+    scene.volumes.put_worker_status(
+        heartbeat("w0003-t3", "Genoa", scene.clock(), samples=2000.0)
+    )
+    scene.orch.scale(1)
+    scene.orch.tick()
+    remaining = [rec.worker_id for rec in scene.state.live_actors()]
+    assert remaining == ["w0003"]
 
 
 def test_autoscale_steps_at_most_doubling():
