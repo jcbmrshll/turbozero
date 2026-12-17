@@ -1263,3 +1263,31 @@ def test_a_branched_run_puts_its_state_on_the_weights_volume_once(tmp_path):
     scene.volumes.upload_weights_file = refuse
     scene.orch.launch()
     assert any("already" in line for line in scene.lines)
+
+
+def test_read_range_at_eof_skips_block_urls(monkeypatch):
+    """Modal's VolumeGetFile2 can still return a block URL when `start == response.size`,
+    which HTTP-400s on fetch. `_read_range` must return empty bytes without fetching it."""
+    from types import SimpleNamespace
+
+    from modal._utils.async_utils import synchronizer
+    from modal._utils.http_utils import ClientSessionRegistry
+
+    class Stub:
+        async def VolumeGetFile2(self, req):
+            return SimpleNamespace(
+                size=req.start, get_urls=["https://example.invalid/400"]
+            )
+
+    class RefusingSession:
+        def get(self, url):
+            raise AssertionError(f"should not fetch at EOF: {url}")
+
+    impl = SimpleNamespace(object_id="vo-1", client=SimpleNamespace(stub=Stub()))
+    marker = object()
+    monkeypatch.setattr(
+        synchronizer, "_translate_in", lambda x: impl if x is marker else x
+    )
+    monkeypatch.setattr(ClientSessionRegistry, "get_session", lambda: RefusingSession())
+    vol = SimpleNamespace(hydrate=lambda: marker)
+    assert modal_dist._read_range(vol, "arm-1574/MANIFEST", 4096) == b""

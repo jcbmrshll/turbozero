@@ -437,6 +437,8 @@ def _read_range(volume: Any, path: str, start: int) -> bytes:
                 client_pads_blocks=True,
             )
         )
+        if start >= response.size:
+            return b""
         out, pos = [], start
         session = ClientSessionRegistry.get_session()
         for url in response.get_urls:
