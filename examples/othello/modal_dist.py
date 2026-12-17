@@ -702,7 +702,7 @@ class ModalBackend:
 
     def stop_app(self, app_id: str) -> None:
         subprocess.run(
-            ["modal", "app", "stop", "--yes", app_id],
+            [sys.executable, "-m", "modal", "app", "stop", "--yes", app_id],
             check=False,
             capture_output=True,
             timeout=60,
@@ -1053,18 +1053,26 @@ class Orchestrator:
         )
 
     def reconcile(self) -> None:
-        """Makes the slots the target's number, each with a call unless it's given up: excess slots are retired empty/unlanded first, then youngest
-        calls first (preserving landed workers), cancelled gently so they flush."""
+        """Makes the slots the target's number, each with a call unless it's given up: excess
+        slots are retired empty/unlanded first, then slowest landed actors first (keeping fast
+        VNNI hosts on mixed fleets; tie-break youngest first), cancelled gently so they flush."""
         s = self.state
         if not self.accepting_workers():
             return
 
-        def _drop_rank(i: int) -> tuple[int, int, float, int]:
+        rates: dict[str, float] = {}
+        for hb in self.heartbeats:
+            key = call_of(hb.worker_id)
+            rates[key] = max(rates.get(key, 0.0), hb.samples_per_s)
+
+        def _drop_rank(i: int) -> tuple[int, float, float, int]:
             sl = s.slots[i]
             if sl.call_id is None:
-                return (3, 0, 0.0, sl.index)
+                return (3, 0.0, 0.0, sl.index)
             rec = s.calls[sl.call_id]
-            return (2 if not rec.landed else 1, 0, rec.started, sl.index)
+            if not rec.landed:
+                return (2, 0.0, rec.started, sl.index)
+            return (1, -rates.get(rec.worker_id or "", 0.0), rec.started, sl.index)
 
         while len(s.slots) > s.target_workers:
             slot = s.slots.pop(max(range(len(s.slots)), key=_drop_rank))
@@ -1238,13 +1246,21 @@ class Orchestrator:
         if s.stop_requested is None:
             s.stop_requested, s.stop_reason = self.clock(), reason
             self.log(f"stopping: {reason}")
-        control, readable = self._read_control()
-        if readable and (control is None or not control.stop):
-            self._write_stop(control)
         if now:
+            try:
+                control, readable = self._read_control()
+                if readable and (control is None or not control.stop):
+                    self._write_stop(control)
+            except Exception as error:  # noqa: BLE001 - still cancel calls and stop apps
+                self.log(f"writing stop control failed: {error}")
             for rec in s.live_calls():
                 self._cancel(rec, terminate=True)
             self.log("every call cancelled")
+            self._drive_stop(None, readable=False)
+            return
+        control, readable = self._read_control()
+        if readable and (control is None or not control.stop):
+            self._write_stop(control)
         self._drive_stop(*self._read_control())
 
     def _drive_stop(self, control: Control | None, readable: bool = True) -> None:
@@ -1273,7 +1289,10 @@ class Orchestrator:
         if not s.live_calls():
             for app_id in (s.actors_app_id, s.learner_app_id):
                 if app_id:
-                    self.backend.stop_app(app_id)
+                    try:
+                        self.backend.stop_app(app_id)
+                    except Exception as error:  # noqa: BLE001 - still stop the other app
+                        self.log(f"stopping app {app_id}: {error}")
             s.finished = self.clock()
             self.log(
                 f"finished ({s.stop_reason}): ${s.dollars_spent(s.finished):.2f} spent"
@@ -1435,26 +1454,21 @@ def format_sizing(sizing: Sizing, workers: int) -> str:
 class AutoscaleSettings:
     """`autoscale`'s settings."""
 
-    epochs: int = 3  # the learner's last epochs it measures
+    epochs: int = (
+        10  # up to this many recent epochs measured (median resists save spikes)
+    )
+    min_epochs: int = 3  # minimum epochs before scaling
     cooldown_s: float = 180.0  # between changes
     most_factor: float = 2.0  # the most one change multiplies the actors by
     margin: float = 1.05  # actors over the measured need
-    slack: float = 0.1  # a target this much over the margin's is left alone
+    slack: float = 0.25  # wider downward deadband so noise doesn't thrash
+    scale_down_wait_s: float = 1.0  # never scale down while median wait exceeds this
 
 
-def budget_workers(state: RunState, now: float) -> int | None:
-    """The most actors the run can afford for the rest of its hours, at its spend so far, or
-    None without a dollar limit."""
-    spec = state.spec
-    if spec.max_dollars is None:
-        return None
-    left_s = spec.hours * 3600 - (now - state.created)
-    if left_s <= 0:
-        return 0
-    per_s = (spec.max_dollars - state.dollars_spent(now)) / left_s
-    return max(
-        0, int((per_s - spec.learner_dollars_per_s()) / spec.worker_dollars_per_s())
-    )
+def _median(values: list[float]) -> float:
+    s = sorted(values)
+    mid = len(s) // 2
+    return s[mid] if len(s) % 2 else 0.5 * (s[mid - 1] + s[mid])
 
 
 def landing_seconds(state: RunState, now: float) -> float:
@@ -1487,17 +1501,14 @@ def autoscale(
     measured numbers. From the learner's last epochs (`rows`, its metrics with the fleet's),
     the seconds it trains an epoch (its epoch less its wait for samples), and the samples/s
     an unpaused actor makes, whatever hosts it landed on; the target is the actors whose
-    samples are the epoch's new positions in that time. Never past --max-workers or the
-    budget, nor more than `most_factor` times the target at once, and no more while the
-    last ones are still landing."""
+    samples are the epoch's new positions in that time. Never past --max-workers, nor more
+    than `most_factor` times the target at once, and no more while the last ones are still
+    landing. (--max-dollars stops the run through `limit_reached`, rather than starving the
+    GPU to stretch spend across --hours.)"""
     settings = settings or AutoscaleSettings()
     spec = state.spec
     target = state.target_workers
-    cap = min(
-        x
-        for x in (spec.max_workers, budget_workers(state, now), 10**6)
-        if x is not None
-    )
+    cap = spec.max_workers if spec.max_workers is not None else 10**6
     if target > cap:
         return cap, f"limit {cap}"
     since = now - (state.last_scaled or state.created)
@@ -1507,25 +1518,32 @@ def autoscale(
         if all(k in r for k in MEASURED)
         and r["fleet_actors"] > r.get("fleet_paused_actors", 0)
     ][-settings.epochs :]
-    if since < settings.cooldown_s or len(recent) < settings.epochs:
+    if since < settings.cooldown_s or len(recent) < settings.min_epochs:
         return None
-    n = len(recent)
-    train_s = sum(
-        max(r["epoch_seconds"] - r["learner_wait_seconds"], 1e-3) for r in recent
+    train_s = _median(
+        [max(r["epoch_seconds"] - r["learner_wait_seconds"], 1e-3) for r in recent]
     )
-    train_s /= n
-    making = sum(r["fleet_actors"] - r.get("fleet_paused_actors", 0) for r in recent)
-    per_actor = sum(r["fleet_samples_per_s"] for r in recent) / making
-    positions = spec.epoch_positions or (
-        sum(r.get("positions_taken", 0) for r in recent) / n
+    wait_s = _median([float(r["learner_wait_seconds"]) for r in recent])
+    per_actor = _median(
+        [
+            r["fleet_samples_per_s"]
+            / (r["fleet_actors"] - r.get("fleet_paused_actors", 0))
+            for r in recent
+        ]
+    )
+    positions = spec.epoch_positions or _median(
+        [float(r.get("positions_taken", 0)) for r in recent]
     )
     if per_actor <= 0 or positions <= 0:
         return None
     need = positions / train_s / per_actor
     want = math.ceil(settings.margin * need)
     want = max(1, min(want, cap, math.ceil(max(target, 1) * settings.most_factor)))
-    # up as soon as the target falls short of the need; down only past the slack
+    # up as soon as the target falls short of the need; down only past the wider slack
+    # and only when the learner is not waiting
     if want == target or need <= target <= want * (1 + settings.slack):
+        return None
+    if want < target and wait_s >= settings.scale_down_wait_s:
         return None
     landed = sum(rec.landed for rec in state.live_actors())
     if want > target and landed < target and since < landing_seconds(state, now):
@@ -1903,14 +1921,33 @@ class Cli:
         try:
             return self._watch(run_id, poll, log_dir, sync_dest, sync_every)
         except _Stopped as why:
-            for sig, handler in handlers.items():
-                signal.signal(sig, handler)
-            self.err(f"[{run_id}] {why}: stopping the run")
-            self.stop(run_id, now=True)
-            if log_dir is not None:
-                RunFiles(self.backend.volumes(RunSpec(run_id)), log_dir).write_status(
-                    f"cancelled ({why})"
-                )
+            # ignore further hangup/pipe/term signals while tearing down Modal apps:
+            # `tmux kill-session` closes the pty (making stderr raise EIO) and sends SIGHUP
+            prev_pipe = signal.getsignal(signal.SIGPIPE)
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGPIPE):
+                signal.signal(sig, signal.SIG_IGN)
+            real_err = self.err
+
+            def quiet_err(line: str) -> None:
+                try:
+                    real_err(line)
+                except OSError:
+                    pass
+
+            self.err = quiet_err
+            try:
+                self.err(f"[{run_id}] {why}: stopping the run")
+                self.stop(run_id, now=True)
+                if log_dir is not None:
+                    try:
+                        RunFiles(
+                            self.backend.volumes(RunSpec(run_id)), log_dir
+                        ).write_status(f"cancelled ({why})")
+                    except OSError:
+                        pass
+            finally:
+                self.err = real_err
+                signal.signal(signal.SIGPIPE, prev_pipe)
             return False
         finally:
             for sig, handler in handlers.items():
@@ -2013,7 +2050,8 @@ class Cli:
 
     def stop(self, run_id: str, now: bool) -> None:
         with self.run(run_id) as orch:
-            orch.tick()
+            if not now:
+                orch.tick()
             orch.request_stop("asked to stop", now=now)
 
     def _sync(self, state: RunState, dest: Path | None, states: str) -> None:

@@ -67,6 +67,7 @@ from core.memory.replay_memory import (
     ReplayBufferState,
     buffer_capacity,
 )
+from core.monitoring.run_dir import RunDirMonitor
 from core.monitoring.run_monitor import RunMonitor
 from core.training.train import (
     SavedState,
@@ -483,6 +484,71 @@ class _EpochData:
     episode_games: int = 0
 
 
+class _CommittingMonitor:
+    """Wraps a `RunDirMonitor` writing under the weights volume so its files (`config.json`,
+    `status`, `metrics.jsonl`) are committed to the volume under `lock` and show up live
+    without waiting for the next weights publish. Activity commits are throttled unless a
+    long phase is starting (`compiling`, `waiting`, `saving the final state`) or
+    `activity_interval_s` has passed, so fast steady-state epochs don't add extra commits."""
+
+    def __init__(
+        self,
+        inner: RunDirMonitor,
+        lock: threading.Lock,
+        commit: Callable[[], None],
+        activity_interval_s: float = 15.0,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.inner = inner
+        self.run_id: str | None = inner.run_id
+        self._lock = lock
+        self._commit = commit
+        self._activity_interval_s = activity_interval_s
+        self._clock = clock
+        self._last_phase: str | None = None
+        self._last_commit = -float("inf")
+
+    def start(
+        self, config: dict[str, Any] | None = None, total: int | None = None
+    ) -> Any:
+        with self._lock:
+            self.inner.run_id = self.run_id
+            self.inner.start(config=config, total=total)
+            self.run_id = self.inner.run_id
+            self._commit()
+            self._last_commit = self._clock()
+        return self
+
+    def log(self, step: int, data: dict[str, Any]) -> None:
+        with self._lock:
+            self.inner.log(step, data)
+            self._commit()
+            self._last_commit = self._clock()
+
+    def activity(self, text: str | None) -> None:
+        line = text.splitlines()[0] if text else ""
+        phase = re.sub(r"\d+", "", line)
+        now = self._clock()
+        blocking = (
+            "compiling" in line or "waiting for" in line or "saving the final" in line
+        )
+        commit = (blocking and phase != self._last_phase) or (
+            now - self._last_commit >= self._activity_interval_s
+        )
+        with self._lock:
+            self.inner.activity(text)
+            if commit:
+                self._commit()
+                self._last_commit = now
+                self._last_phase = phase
+
+    def finish(self, status: str = "finished") -> None:
+        with self._lock:
+            self.inner.finish(status)
+            self._commit()
+            self._last_commit = self._clock()
+
+
 class Learner:
     """Trains `trainer`'s network on the shards `transport` brings, holding the ratio, and
     publishes its weight average for actors (see this module). Run it with `run`."""
@@ -544,6 +610,12 @@ class Learner:
         self._weights_lock = threading.Lock()
         self._shards_lock = threading.Lock()
         self._pause_lock = threading.Lock()
+        if isinstance(trainer.monitor, RunDirMonitor):
+            weights_root = Path(transport.weights_local_path("")).resolve()
+            if trainer.monitor.path.resolve().is_relative_to(weights_root):
+                trainer.monitor = _CommittingMonitor(
+                    trainer.monitor, self._weights_lock, transport.commit_weights
+                )
         self.ingestor = ShardIngestor(
             transport, self._shards_lock, settings.bad_shard_after_s
         )
