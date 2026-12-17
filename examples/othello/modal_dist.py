@@ -719,7 +719,10 @@ def input_relpath(local_path: str | Path) -> str:
 
 def learner_argv(spec: RunSpec) -> list[str]:
     """`modal_learner.py learn`'s arguments in the container: the run's, on the volumes, with
-    its run files, compiled programs and inputs where the container has them."""
+    its run files, compiled programs and inputs where the container has them. A learner on a
+    CPU keeps no compiled programs: JAX's cache doesn't tell Modal's CPU hosts apart, and run
+    arm-1485's learner, loading programs another host compiled, took over 20 minutes on an
+    epoch its predecessor trained in 35 s."""
     run_dir = f"{modal_learner.WEIGHTS_MOUNT}/{spec.run_id}"
     validation = (
         ["--engine-set", f"{run_dir}/{input_relpath(spec.engine_set)}"]
@@ -734,6 +737,7 @@ def learner_argv(spec: RunSpec) -> list[str]:
         if spec.branch_from is not None
         else []
     )
+    cache = ["--compile-cache", f"{CACHE_MOUNT}/jax"] if spec.gpu != "CPU" else []
     return [
         "--run-id",
         spec.run_id,
@@ -742,8 +746,7 @@ def learner_argv(spec: RunSpec) -> list[str]:
         *branch,
         "--log-dir",
         f"{run_dir}/{RUN_FILES}",
-        "--compile-cache",
-        f"{CACHE_MOUNT}/jax",
+        *cache,
         "--weights-volume",
         spec.weights_volume,
         "--shards-volume",

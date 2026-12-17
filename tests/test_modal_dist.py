@@ -9,6 +9,7 @@ import os
 import signal
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1049,6 +1050,8 @@ def test_cli_up_parses_the_spec(tmp_path):
     )
     assert argv[argv.index("--log-dir") + 1] == f"/vol/weights/{RUN}/run"
     assert argv[argv.index("--compile-cache") + 1] == "/vol/cache/jax"
+    # no compiled programs kept for a CPU learner: Modal's hosts differ
+    assert "--compile-cache" not in modal_dist.learner_argv(replace(spec, gpu="CPU"))
     for flag in ("--run-id", "--engine-set", "--branch-from", "--log-dir"):
         with pytest.raises(SystemExit, match="before --"):
             modal_dist.spec_from_args(args, [flag, "x"])
