@@ -1,7 +1,9 @@
 """The distributed learner, offline: its ratio controller, replay buffer splices, shard ingestion,
 and whole runs on a tiny Othello net against a fake actor writing shards to local directories."""
 
+import hashlib
 import json
+import os
 import threading
 from dataclasses import replace
 from functools import partial
@@ -13,8 +15,11 @@ import numpy as np
 import pytest
 from example_modules import load_example
 
+from core.distributed import learner as learner_module
 from core.distributed.contract import (
     SAMPLE_DTYPE,
+    Control,
+    ControlUnreadable,
     ShardMeta,
     encode_shard,
     unpack_samples,
@@ -81,7 +86,9 @@ def make_samples(
     return s
 
 
-def shard_bytes(worker: str, seq: int, samples: np.ndarray) -> bytes:
+def shard_bytes(
+    worker: str, seq: int, samples: np.ndarray, num_solves: int = 0
+) -> bytes:
     meta = ShardMeta(
         worker_id=worker,
         seq=seq,
@@ -90,6 +97,7 @@ def shard_bytes(worker: str, seq: int, samples: np.ndarray) -> bytes:
         num_moves=len(samples),
         num_evals=0,
         elapsed_s=0.1,
+        num_solves=num_solves,
         created_at=float(seq),
     )
     return encode_shard(meta, samples)
@@ -231,21 +239,126 @@ def test_splice_wraps_pads_and_never_recompiles(score):
 # shard ingestion
 
 
-def test_ingestor_stages_new_shards_oldest_first_and_sets_aside_bad_ones(tmp_path):
+def test_ingestor_stages_new_shards_oldest_first(tmp_path):
     transport = LocalDirTransport("run", tmp_path / "w", tmp_path / "s")
     rng = np.random.default_rng(1)
     ingestor = ShardIngestor(transport, threading.Lock())
     transport.put_shard("b", 2, shard_bytes("b", 2, make_samples(rng, 5, 1)))
     transport.put_shard("a", 3, shard_bytes("a", 3, make_samples(rng, 7, 1)))
-    transport.put_shard("a", 1, b"not a shard")
     assert ingestor.poll() == 12
     assert ingestor.poll() == 0
     assert ingestor.staged_positions == 12
     taken = ingestor.take(1)
     assert [s.relpath for s in taken] == ["shards/b/000002.tzs.zst"]
+    assert (taken[0].games, taken[0].moves) == (1, 5)
     assert ingestor.staged_positions == 7
-    assert ingestor.take_bad() == ["shards/a/000001.tzs.zst"]
+
+
+class TornShards(LocalDirTransport):
+    """Serves some shards as a Modal volume can, to a reader outside their writer's container:
+    `served[relpath]` is what each read gets until that list runs out (b"" for nothing yet,
+    zeros at the shard's full size, its header then zeros), then the real bytes."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.served: dict[str, list[bytes]] = {}
+        self.reads: dict[str, int] = {}
+
+    def get_shard(self, relpath):
+        self.reads[relpath] = self.reads.get(relpath, 0) + 1
+        queued = self.served.get(relpath)
+        if queued:
+            return queued.pop(0)
+        return super().get_shard(relpath)
+
+
+def test_a_shard_read_before_its_bytes_arrive_is_read_again_not_deleted(tmp_path):
+    transport = TornShards("run", tmp_path / "w", tmp_path / "s")
+    now = [0.0]
+    ingestor = ShardIngestor(
+        transport, threading.Lock(), bad_after_s=120.0, clock=lambda: now[0]
+    )
+    rng = np.random.default_rng(2)
+    real = shard_bytes("w", 1, make_samples(rng, 9, 1))
+    relpath = transport.put_shard("w", 1, real)
+    header = 8 + int.from_bytes(real[4:8], "little")
+    transport.served[relpath] = [
+        b"",
+        bytes(len(real)),
+        real[:header] + bytes(len(real) - header),
+    ]
+    for _ in range(3):
+        assert ingestor.poll() == 0
+        now[0] += 30.0
+    assert relpath in ingestor.failing and relpath not in ingestor.seen
+    # 90 s after it was first listed, its bytes are there
+    assert ingestor.poll() == 9
+    assert ingestor.take_all()[0].relpath == relpath
+    assert transport.reads[relpath] == 4
     assert ingestor.take_bad() == []
+    assert (ingestor.dropped_shards, ingestor.dropped_positions) == (0, 0)
+    assert relpath in transport.list_shards() and not ingestor.failing
+    # taken in once
+    assert ingestor.poll() == 0 and transport.reads[relpath] == 4
+
+
+def test_a_shard_unreadable_past_the_limit_is_dropped_and_counted(tmp_path):
+    transport = TornShards("run", tmp_path / "w", tmp_path / "s")
+    now = [0.0]
+    ingestor = ShardIngestor(
+        transport, threading.Lock(), bad_after_s=120.0, clock=lambda: now[0]
+    )
+    rng = np.random.default_rng(3)
+    real = shard_bytes("w", 1, make_samples(rng, 11, 1))
+    header = 8 + int.from_bytes(real[4:8], "little")
+    # its header readable, its samples never: 11 positions lost
+    torn = transport.put_shard("w", 1, real)
+    transport.served[torn] = [real[:header] + bytes(len(real) - header)] * 100
+    # nothing readable at all
+    zeros = transport.put_shard("w", 2, real)
+    transport.served[zeros] = [bytes(len(real))] * 100
+    assert ingestor.poll() == 0
+    now[0] = 119.0
+    assert ingestor.poll() == 0
+    assert ingestor.take_bad() == [] and ingestor.dropped_shards == 0
+    now[0] = 120.0
+    assert ingestor.poll() == 0
+    assert sorted(ingestor.take_bad()) == [torn, zeros]
+    assert (ingestor.dropped_shards, ingestor.dropped_positions) == (2, 11)
+    # given up on: not read again
+    reads = dict(transport.reads)
+    assert ingestor.poll() == 0 and transport.reads == reads
+
+
+def test_get_control_reads_a_torn_control_json_again(tmp_path):
+    sleeps: list[float] = []
+    transport = LocalDirTransport(
+        "run", tmp_path / "w", tmp_path / "s", sleep=sleeps.append
+    )
+    assert transport.get_control() is None
+    real = Control(run_id="run", version=7)
+    path = transport.weights_dir / "control.json"
+
+    # the bytes arrive after the first read
+    path.write_bytes(bytes(len(real.to_bytes())))
+
+    def arrive(seconds: float) -> None:
+        sleeps.append(seconds)
+        transport.put_control(real)
+
+    transport.sleep = arrive
+    control = transport.get_control()
+    assert control is not None and control.version == 7
+    assert sleeps == [1.0]
+
+    # never: 3 reads 1 s apart, then ControlUnreadable, not "no control"
+    sleeps.clear()
+    transport.sleep = sleeps.append
+    for torn in (b"", b"\0" * 40, b'{"run_id": "ru'):
+        path.write_bytes(torn)
+        with pytest.raises(ControlUnreadable):
+            transport.get_control()
+    assert sleeps == [1.0, 1.0] * 3
 
 
 # whole runs
@@ -425,9 +538,14 @@ def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path):
             "active_version",
             "paused",
             "engine_value_mse",
+            "moves",
+            "episodes",
+            "buffer_samples",
+            "buffer_distinct_fraction",
         ):
             assert k in m, k
         assert m["weights_lag"] >= 0 and m["weights_lag_max"] >= m["weights_lag"]
+        assert (m["dropped_shards"], m["dropped_positions"]) == (0, 0)
     assert [metrics[e]["active_version"] for e in range(4)] == [2, 3, 3, 4]
     assert validator.calls == 4
     assert monitor.statuses == ["finished"]
@@ -469,6 +587,124 @@ def test_learner_trains_publishes_saves_prunes_and_resumes(tmp_path):
     assert resumed.ratio.train_steps == 12
     assert resumed.version == 6
     assert saved_state_epochs(ckpt) == [4, 6]
+
+    # every file written under checkpoints/ is in the manifest, once, as it is on disk
+    manifest = [
+        json.loads(line) for line in (ckpt / "manifest.jsonl").read_text().splitlines()
+    ]
+    listed = [entry["path"] for entry in manifest]
+    assert len(listed) == len(set(listed))
+    on_disk = {
+        str(f.relative_to(transport.weights_dir))
+        for f in ckpt.rglob("*")
+        if f.is_file() and f.name != "manifest.jsonl"
+    }
+    # state-2.npz listed, then let go
+    assert set(listed) == on_disk | {"checkpoints/state-2.npz"}
+    for entry in manifest:
+        path = transport.weights_dir / entry["path"]
+        if path.exists():
+            data = path.read_bytes()
+            assert entry["size"] == len(data)
+            assert entry["sha256"] == hashlib.sha256(data).hexdigest()
+
+
+def test_a_state_saves_in_the_background_loads_back_equal_and_resumes(
+    tmp_path, monkeypatch
+):
+    transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
+    learner, _ = make_learner(transport, 10, FakeMonitor(), FakeValidator())
+    learner.start()
+    rng = np.random.default_rng(6)
+    for seq in (1, 2):
+        transport.put_shard("w", seq, shard_bytes("w", seq, make_samples(rng, 40, 1)))
+    learner.ingestor.poll()
+    learner.fill(2, _EpochData())
+    learner.train_epoch()
+    learner.epoch += 1
+    snapshot = jax.tree.map(
+        np.array,
+        (
+            learner.train_state,
+            learner.average,
+            learner.long_average,
+            learner.buffer_state,
+        ),
+    )
+    covered = list(learner.uncovered)
+
+    # the write waits until let go: training goes on meanwhile
+    go, writing = threading.Event(), threading.Event()
+    write = learner_module.write_state_arrays
+
+    def held_write(path, arrays):
+        writing.set()
+        assert go.wait(10)
+        write(path, arrays)
+
+    monkeypatch.setattr(learner_module, "write_state_arrays", held_write)
+    path = learner.save_state()
+    assert writing.wait(10)
+    assert not os.path.exists(path) and learner.uncovered == []
+    # the arrays saved are copies: the buffer they came from is donated by the next splice
+    transport.put_shard("w", 3, shard_bytes("w", 3, make_samples(rng, 40, 2)))
+    learner.ingestor.poll()
+    learner.fill(2, _EpochData())
+    learner.train_epoch()
+    assert set(covered) <= set(transport.list_shards())
+    go.set()
+    assert learner.wait_for_save() == path
+    assert os.path.exists(path)
+    assert not set(covered) & set(transport.list_shards())
+    entry = json.loads(
+        (transport.weights_local_path("checkpoints") / "manifest.jsonl")
+        .read_text()
+        .splitlines()[-1]
+    )
+    assert entry["path"] == "checkpoints/state-1.npz"
+
+    resumed, _ = make_learner(transport, 10, FakeMonitor(), FakeValidator())
+    resumed.start()
+    assert resumed.epoch == 1
+    loaded = (
+        resumed.train_state,
+        resumed.average,
+        resumed.long_average,
+        resumed.buffer_state,
+    )
+    for saved, back in zip(
+        jax.tree.leaves(snapshot), jax.tree.leaves(loaded), strict=True
+    ):
+        np.testing.assert_array_equal(saved, np.asarray(back))
+
+
+def test_intake_counts_the_shards_games_moves_and_solves(tmp_path):
+    transport = LocalDirTransport("run", tmp_path / "weights", tmp_path / "shards")
+    learner, _ = make_learner(
+        transport,
+        1,
+        FakeMonitor(),
+        FakeValidator(),
+        episode_metrics_fn=game.episode_metrics,
+    )
+    learner.start()
+    rng = np.random.default_rng(7)
+    # 60 samples: games 0 and 1 (30 each), and 45: games 0 and 1 (30 and 15)
+    for seq, (n, solves) in enumerate([(60, 5), (45, 7)], 1):
+        transport.put_shard(
+            "w", seq, shard_bytes("w", seq, make_samples(rng, n, 1), solves)
+        )
+    learner.ingestor.poll()
+    data = _EpochData()
+    before = jnp.copy(learner.buffer_state.next_idx)
+    learner.fill(2, data)
+    metrics = learner.intake_metrics(data, before)
+    assert (metrics["moves"], metrics["episodes"]) == (105, 2)
+    assert data.episode_games == 4 and 0 <= metrics["episode_draw"] <= 1
+    # solves are counted only when actors solve
+    assert "solve_positions" not in metrics
+    learner.search = replace(learner.search, solve_empties=18)
+    assert learner.intake_metrics(data, before)["solve_positions"] == 12
 
 
 def test_lag_counts_versions_behind_the_published_one(tmp_path):

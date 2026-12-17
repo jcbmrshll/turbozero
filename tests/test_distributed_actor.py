@@ -186,8 +186,8 @@ def test_mock_engine_plays_valid_games_while_running(tmp_path):
     good.write_bytes(npz_bytes())
     bad = tmp_path / "bad.npz"
     bad.write_bytes(b"not an npz")
-    assert engine.load_weights(good, 1)
-    assert not engine.load_weights(bad, 2)
+    assert engine.load_weights(good, 1) is None
+    assert engine.load_weights(bad, 2) is not None
     assert engine.stats().active_weight_version == 1
 
     engine.start(4)
@@ -212,7 +212,7 @@ def test_mock_engine_plays_valid_games_while_running(tmp_path):
     assert len(engine.drain_samples(1000)) == 0
     engine.resume()
     clock.now += 0.5
-    assert engine.load_weights(good, 2)
+    assert engine.load_weights(good, 2) is None
     clock.now += 0.5
     later = engine.drain_samples(1000)
     assert len(later) == 10 * 6
@@ -422,6 +422,26 @@ def test_worker_stops_before_weights(tmp_path):
     assert h.engines == [] and h.transport.list_shards() == []
 
 
+def test_worker_waits_out_a_control_json_whose_bytes_havent_arrived(tmp_path):
+    h = Harness(tmp_path)
+    h.transport.control_retry_s = 0.0
+    publish(h.transport, 1, npz_bytes())
+    control = h.transport.weights_dir / "control.json"
+    real = control.read_bytes()
+    control.write_bytes(bytes(len(real)))
+    h.start()
+    wait_until(
+        lambda: any("unreadable control.json" in line for line in h.lines),
+        what="an unreadable control.json",
+    )
+    assert h.thread.is_alive() and h.engines == []
+    control.write_bytes(real)
+    wait_until(lambda: h.transport.list_shards(), what="a shard")
+    h.worker.request_stop("test")
+    h.join()
+    assert h.result is not None and h.result.versions_loaded == [1]
+
+
 def test_worker_waits_out_a_corrupted_first_version(tmp_path):
     h = Harness(tmp_path)
     publish(h.transport, 1, b"garbage")
@@ -514,8 +534,22 @@ def test_actor_leaves_at_once_on_the_wrong_cpu(monkeypatch):
         raise AssertionError("went past the CPU check")
 
     monkeypatch.setattr(modal_actor, "library_path", touched)
+    monkeypatch.setattr(modal_actor, "container_started", lambda: 123.0)
     said = modal_actor.actor.local("run")
-    assert said == f"{modal_actor.WRONG_CPU}AuthenticAMD-25-1 in ta-1"
+    assert said.pop("ended") >= 123.0
+    assert said == {
+        "wrong_cpu": "AuthenticAMD-25-1",
+        "task": "ta-1",
+        "container_started": 123.0,
+    }
+
+
+def test_container_started_is_before_now():
+    import time
+
+    started = modal_actor.container_started()
+    # this test's process started before the test did, and not long before
+    assert time.time() - 3600 < started < time.time()
 
 
 def test_library_path_prefers_v4_where_it_runs(tmp_path, monkeypatch):
@@ -524,8 +558,12 @@ def test_library_path_prefers_v4_where_it_runs(tmp_path, monkeypatch):
     for level in ("v4", "v3"):
         (tmp_path / "build" / level).mkdir(parents=True)
         (tmp_path / "build" / level / modal_actor.LIBRARY).write_bytes(b"")
-    v4 = {"avx512f", "avx512bw", "avx512vl", "avx512dq", "avx512cd", "avx2"}
-    monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", v4))
+    avx512 = {"avx512f", "avx512bw", "avx512vl", "avx512dq", "avx512cd", "avx2"}
+    vnni = avx512 | {"avx512_vnni"}
+    monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", vnni))
     assert modal_actor.library_path(tmp_path).parent.name == "v4"
+    # v4 is compiled with VNNI: AVX-512 without it (Skylake-X) takes v3
+    monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", avx512))
+    assert modal_actor.library_path(tmp_path).parent.name == "v3"
     monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", {"avx2"}))
     assert modal_actor.library_path(tmp_path).parent.name == "v3"

@@ -3365,15 +3365,9 @@ def data_buffer(trainer, env):
 
 
 def before_writing(state, count):
-    """Counters as they stood `count` writes before `state`'s."""
+    """`state`'s `next_idx` as it stood `count` writes before."""
     capacity = state.populated.shape[1]
-    zeros = jnp.zeros(2, jnp.int32)
-    return CollectionStats(
-        episodes=zeros,
-        moves=zeros,
-        episode_metrics={},
-        next_idx=(state.next_idx - count) % capacity,
-    )
+    return (state.next_idx - count) % capacity
 
 
 def test_data_metrics_score_the_epochs_positions_and_the_last_two_epochs_outcomes(

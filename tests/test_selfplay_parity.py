@@ -161,11 +161,7 @@ def test_self_play_the_actors_cant_play_is_refused(flags):
 
 
 def test_branch_and_self_play_flags_reach_up():
-    args = modal_dist.parser().parse_args(
-        ["up", "--run-id", "r", "--donnager-commit", "abc"]
-    )
-    args.commit = "abc123"
-    spec = modal_dist.spec_from_args(args, ["--net", "resnet:2x32", *SELFPLAY])
+    spec = modal_dist.RunSpec("r", learner_args=["--net", "resnet:2x32", *SELFPLAY])
     argv = modal_dist.learner_argv(spec)
     assert (
         modal_learner.search_config(modal_learner.parse_learn_args(argv)).sims == 2048

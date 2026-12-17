@@ -36,6 +36,7 @@ from core.distributed.contract import (
     SAMPLE_BYTES,
     SAMPLE_DTYPE,
     Control,
+    ControlUnreadable,
     SearchConfig,
     ShardMeta,
     WorkerStatus,
@@ -65,12 +66,22 @@ class Openings(NamedTuple):
     ply: np.ndarray  # (N,) uint8
 
 
+# why donnager's sp_load_weights refused a file, by its code (c_api.h)
+LOAD_ERRORS = {
+    1: "no handle or path",
+    2: "unreadable",
+    3: "not a well-formed .npz",
+    4: "a network of another architecture (donnager runs width 64, heads 32, pre-activation)",
+}
+
+
 class SelfplayEngine(Protocol):
     """A self-play engine: plays games on its own threads with the weights last loaded, and
     queues each finished game's samples (`SAMPLE_DTYPE`) until drained."""
 
-    def load_weights(self, npz_path: str | Path, version: int) -> bool:
-        """Loads a `-native.npz` net as `version`; False (the previous net kept) if it can't."""
+    def load_weights(self, npz_path: str | Path, version: int) -> str | None:
+        """Loads a `-native.npz` net as `version`; None if it did, else why not (the previous
+        net kept)."""
         ...
 
     def start(self, threads: int) -> None: ...
@@ -326,9 +337,11 @@ class CtypesSelfplayEngine:
             raise RuntimeError("engine is closed")
         return self._handle
 
-    def load_weights(self, npz_path: str | Path, version: int) -> bool:
+    def load_weights(self, npz_path: str | Path, version: int) -> str | None:
         code = self._lib.sp_load_weights(self._h(), os.fsencode(str(npz_path)), version)
-        return code == 0
+        if code == 0:
+            return None
+        return LOAD_ERRORS.get(code, f"error {code}")
 
     def start(self, threads: int) -> None:
         code = self._lib.sp_start(self._h(), threads)
@@ -417,7 +430,7 @@ class MockSelfplayEngine:
         # every call, for tests: ("load", version, ok), ("start", threads), ("pause",), ...
         self.calls: list[tuple] = []
 
-    def load_weights(self, npz_path: str | Path, version: int) -> bool:
+    def load_weights(self, npz_path: str | Path, version: int) -> str | None:
         try:
             loaded = np.load(io.BytesIO(Path(npz_path).read_bytes()))
             if not isinstance(loaded, np.lib.npyio.NpzFile):
@@ -425,12 +438,12 @@ class MockSelfplayEngine:
             loaded.close()
         except Exception as error:  # noqa: BLE001 - any unreadable file is refused
             self.calls.append(("load", version, False, str(error)))
-            return False
+            return str(error)
         with self._lock:
             self._produce()
             self._version = version
         self.calls.append(("load", version, True))
-        return True
+        return None
 
     def _active(self) -> bool:
         return self._running and not self._paused and not self._stopped
@@ -563,6 +576,7 @@ class ActorSettings:
         max_seconds: the worker drains, flushes and leaves after this long (None, never)
         tmp_dir: where local copies of the weights go (never the weights volume)
         cpu_model, isa: reported in heartbeats; this host's (`core.evals.hardware`) if None
+        container_started: when the worker's container started, reported in heartbeats
         rate_window_s: the heartbeat's rates are over the last this many seconds
         handle_signals: SIGTERM and SIGINT stop the worker as `control.stop` does (from the
             main thread only)
@@ -581,6 +595,7 @@ class ActorSettings:
     tmp_dir: str | Path | None = None
     cpu_model: str | None = None
     isa: list[str] | None = None
+    container_started: float | None = None
     rate_window_s: float = 60.0
     handle_signals: bool = True
     log: Callable[[str], None] = field(default=lambda line: print(line, flush=True))
@@ -645,12 +660,13 @@ class ActorWorker:
             self._wake.wait(seconds)
 
     def _poll(self) -> Control | None:
-        """`control.json` as the weights volume has it now (no handle stays open)."""
+        """`control.json` as the weights volume has it now (no handle stays open); None if
+        there's none yet or it can't be read this pass."""
         self.transport.reload_weights()
         try:
             return self.transport.get_control()
-        except (ValueError, KeyError) as error:
-            # a control file from a newer schema, or half-written outside the atomic replace
+        except ControlUnreadable as error:
+            # its bytes not all arrived yet (or a newer schema): skip this pass
             self._log(f"unreadable control.json: {error}")
             return None
 
@@ -672,12 +688,14 @@ class ActorWorker:
         local = Path(name)
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        if not self._engine.load_weights(local, control.version):
+        refused = self._engine.load_weights(local, control.version)
+        if refused is not None:
             local.unlink(missing_ok=True)
             self.result.failed_loads += 1
             self._log(
                 f"v{control.version}: engine refused {control.weights_path} "
-                f"({len(data)} bytes); keeping v{self.weight_version}, retrying next poll"
+                f"({len(data)} bytes): {refused}; keeping v{self.weight_version}, retrying "
+                "next poll"
             )
             return False
         if self._weights_file is not None:
@@ -732,6 +750,7 @@ class ActorWorker:
             total_games=stats.games,
             total_samples=stats.samples,
             paused=self.paused,
+            container_started=self.settings.container_started,
         )
 
     def _flush(self) -> None:
@@ -753,6 +772,7 @@ class ActorWorker:
                 num_games=len(np.unique(samples["game_id"])),
                 num_moves=stats.moves - last.moves,
                 num_evals=stats.evals - last.evals,
+                num_solves=stats.solves - last.solves,
                 elapsed_s=elapsed,
                 cpu_model=self.settings.cpu_model or "",
             )

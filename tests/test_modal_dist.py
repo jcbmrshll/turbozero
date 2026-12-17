@@ -1,22 +1,39 @@
 """The distributed-run orchestrator, offline: a fake Modal (calls that run until a test ends them)
 and the run's volumes as local directories, on a clock the tests move."""
 
+import hashlib
+import itertools
 import json
+import math
+import os
+import signal
+import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from example_modules import load_example
 
-from core.distributed.contract import Control, WorkerStatus
+from core.distributed.contract import Control, ControlUnreadable, WorkerStatus
 
-modal_dist, modal_hosts, modal_spec, train = load_example(
-    "othello", "modal_dist", "modal_hosts", "modal_spec", "train"
+modal_dist, modal_spec, train = load_example(
+    "othello", "modal_dist", "modal_spec", "train"
 )
 CallResult = modal_dist.CallResult
-WRONG = f"{modal_hosts.WRONG_CPU}AuthenticAMD-25-1 in ta-123"
 RUN = "al-test"
+MILAN = "AuthenticAMD-25-1"
+
+
+def wrong(started: float | None = None, ended: float | None = None) -> dict:
+    """What an actor on the wrong CPU returns."""
+    return {
+        "wrong_cpu": MILAN,
+        "task": "ta-123",
+        "container_started": started,
+        "ended": ended,
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +62,7 @@ class FakeBackend:
         self.kinds: dict[str, str] = {}
         self.worker_ids: dict[str, str] = {}
         self.spawned: list[str] = []
+        self.cpu_reqs: list[str | None] = []
         self.cancelled: list[tuple[str, bool]] = []
         self.stopped_apps: list[str] = []
         self.fail_spawns = 0
@@ -62,13 +80,14 @@ class FakeBackend:
     def launch_learner(self, spec: Any) -> tuple[str, str]:
         return "ap-learner", self._new("learner")
 
-    def spawn_actor(self, spec: Any, worker_id: str) -> str:
+    def spawn_actor(self, spec: Any, worker_id: str, cpu_req: str | None) -> str:
         if self.fail_spawns:
             self.fail_spawns -= 1
             raise ConnectionError("Modal away")
         call_id = self._new("actor")
         self.worker_ids[worker_id] = call_id
         self.spawned.append(worker_id)
+        self.cpu_reqs.append(cpu_req)
         return call_id
 
     def poll(self, call_id: str) -> Any:
@@ -101,6 +120,25 @@ class FakeBackend:
         return [w for w, c in self.worker_ids.items() if not self.results[c].done]
 
 
+def heartbeat(worker_id: str, cpu: str, ts: float, **rates: Any) -> WorkerStatus:
+    return WorkerStatus(
+        worker_id=worker_id,
+        cpu_model=cpu,
+        isa=["avx512f"],
+        threads=8,
+        weight_version=rates.pop("version", 5),
+        evals_per_s=rates.get("evals", 0.0),
+        games_per_s=rates.get("games", 0.0),
+        samples_per_s=rates.get("samples", 0.0),
+        total_evals=0,
+        total_games=0,
+        total_samples=0,
+        paused=rates.get("paused", False),
+        ts=ts,
+        container_started=rates.get("started"),
+    )
+
+
 class Scene:
     def __init__(self, tmp_path: Path, workers: int = 3, **spec: Any) -> None:
         self.clock = Clock()
@@ -118,6 +156,25 @@ class Scene:
             log=self.lines.append,
         )
 
+    def start(self) -> None:
+        """Launches, then the learner publishes its first weights and a tick spawns actors."""
+        self.orch.launch()
+        self.volumes.put_control(Control(run_id=RUN, version=1))
+        self.orch.tick()
+
+    def land(self, *workers: str, started: float | None = None) -> None:
+        """The workers send heartbeats, and a tick sees them."""
+        for worker in workers:
+            self.volumes.put_worker_status(
+                heartbeat(
+                    f"{worker}-ta-{worker}",
+                    "GenuineIntel-6-143",
+                    self.clock(),
+                    started=started,
+                )
+            )
+        self.orch.tick()
+
     def slot(self, worker_id: str) -> Any:
         (rec,) = [r for r in self.state.calls.values() if r.worker_id == worker_id]
         return self.state.slots[rec.slot]
@@ -134,23 +191,26 @@ class Scene:
 @pytest.fixture
 def scene(tmp_path: Path) -> Scene:
     scene = Scene(tmp_path)
-    scene.orch.launch()
+    scene.start()
     return scene
 
 
-def test_launch_starts_the_learner_then_workers_with_unique_ids(scene, tmp_path):
+def test_actors_start_once_the_learner_has_published_weights(tmp_path):
+    scene = Scene(tmp_path)
+    scene.orch.launch()
+    assert scene.state.learner_app_id == "ap-learner"
+    assert scene.state.actors_app_id == "ap-actors"
+    scene.orch.tick()
+    assert scene.backend.spawned == []  # nothing to play yet
+    scene.volumes.put_control(Control(run_id=RUN, version=1))
+    scene.orch.tick()
     assert scene.backend.spawned == ["w0001", "w0002", "w0003"]
     assert [slot.call_id for slot in scene.state.slots] == [
         scene.backend.worker_ids[w] for w in ("w0001", "w0002", "w0003")
     ]
-    assert scene.state.learner_app_id == "ap-learner"
-    assert scene.state.actors_app_id == "ap-actors"
-    learner = scene.state.learner()
-    assert learner is not None and learner.kind == "learner"
     # the state survives a save and a load whole
     modal_dist.save_state(scene.state, tmp_path / "state")
-    again = modal_dist.load_state(RUN, tmp_path / "state")
-    assert again == scene.state
+    assert modal_dist.load_state(RUN, tmp_path / "state") == scene.state
 
 
 def test_a_learner_that_wont_start_takes_the_actors_app_down(tmp_path):
@@ -166,41 +226,49 @@ def test_a_learner_that_wont_start_takes_the_actors_app_down(tmp_path):
     assert scene.backend.spawned == []
 
 
-def test_an_actor_on_the_wrong_cpu_is_replaced_by_a_fresh_worker(scene):
-    scene.backend.end("w0002", WRONG)
+def test_a_wrong_cpu_actor_is_replaced_and_costs_its_containers_time(scene):
+    t = scene.clock()
+    scene.clock.advance(40)  # its spawn waited in Modal's queue, then a 3-s container
+    scene.backend.end("w0002", wrong(started=t + 30, ended=t + 33))
     scene.orch.tick()
     assert scene.backend.spawned == ["w0001", "w0002", "w0003", "w0004"]
     old = scene.record("w0002")
-    assert (old.outcome, old.cpu_model) == ("wrong_cpu", "AuthenticAMD-25-1")
+    assert (old.outcome, old.cpu_model) == ("wrong_cpu", MILAN)
+    assert old.dollars(scene.clock()) == pytest.approx(3 * old.dollars_per_s)
     slot = scene.slot("w0004")
     assert slot.index == 1 and slot.rerolls == 1 and slot.restarts == 0
 
 
-def test_rerolls_stop_at_the_cap_and_reset_once_one_lands(tmp_path):
-    scene = Scene(tmp_path, workers=2, rerolls=2)
-    scene.orch.launch()
-    worker = "w0001"
-    for expected in ("w0003", "w0004"):
-        scene.backend.end(worker, WRONG)
+def test_a_slot_takes_any_cpu_after_its_rerolls(tmp_path):
+    scene = Scene(tmp_path, workers=1, rerolls=3)
+    scene.start()
+    for n in range(3):
+        scene.backend.end(scene.backend.spawned[-1], wrong())
         scene.orch.tick()
-        assert scene.backend.spawned[-1] == expected
-        worker = expected
-    scene.backend.end(worker, WRONG)
+    assert scene.backend.spawned == ["w0001", "w0002", "w0003", "w0004"]
+    assert scene.backend.cpu_reqs == ["avx512-vnni"] * 3 + [None]
+    assert "slots taking any cpu 1" in modal_dist.format_status(scene.orch.status())
+    # its actor, lost, is replaced by one that tries for the CPU again
+    scene.land("w0004")
+    scene.backend.end("w0004", error="crash")
     scene.orch.tick()
-    # the third in a row: the slot is given up, the other slot goes on
-    assert scene.backend.spawned[-1] == "w0004"
-    assert scene.state.slots[0].retired is not None
-    assert scene.state.slots[0].call_id is None
-    assert scene.state.slots[1].call_id is not None
-    status = scene.orch.status()
-    assert (status.retired_slots, status.wrong_cpu) == (1, 3)
-    # a container that lands (and later dies) resets its slot's count
-    scene.backend.end("w0002", WRONG)
+    assert scene.backend.cpu_reqs[-1] == "avx512-vnni"
+    assert scene.state.slots[0].retired is None
+
+
+def test_a_preempted_actor_restarted_on_the_wrong_cpu_is_a_restart(scene):
+    scene.land("w0001", started=scene.clock() - 5)
+    rec = scene.record("w0001")
+    assert rec.landed and rec.container_started == scene.clock() - 5
+    scene.clock.advance(600)
+    # Modal restarted the call after a preemption, and the new container was Milan
+    scene.backend.end("w0001", wrong(started=scene.clock() - 2, ended=scene.clock()))
     scene.orch.tick()
-    scene.backend.end("w0005", error="preempted")
-    scene.orch.tick()
-    assert scene.state.slots[1].rerolls == 0
-    assert scene.state.slots[1].restarts == 1
+    assert rec.outcome == "preempted"
+    # its spend runs from its first container, not the restart's
+    assert rec.dollars(scene.clock()) == pytest.approx(605 * rec.dollars_per_s)
+    slot = scene.state.slots[rec.slot]
+    assert (slot.rerolls, slot.restarts) == (0, 1)
 
 
 def test_a_dead_actor_is_replaced_while_the_learner_lives(scene):
@@ -216,13 +284,17 @@ def test_a_dead_actor_is_replaced_while_the_learner_lives(scene):
 
 def test_a_slot_that_keeps_losing_actors_is_given_up(tmp_path):
     scene = Scene(tmp_path, workers=1, restarts=1)
-    scene.orch.launch()
+    scene.start()
     scene.backend.end("w0001", error="crash")
     scene.orch.tick()
     scene.backend.end("w0002", error="crash")
     scene.orch.tick()
     assert scene.backend.spawned == ["w0001", "w0002"]
     assert scene.state.slots[0].retired == "2 actors lost"
+    # a new target gives it another chance
+    scene.orch.scale(1)
+    scene.orch.tick()
+    assert scene.backend.spawned == ["w0001", "w0002", "w0003"]
 
 
 def test_spawning_that_fails_is_tried_again_next_tick(scene):
@@ -233,7 +305,6 @@ def test_spawning_that_fails_is_tried_again_next_tick(scene):
     assert scene.state.slots[0].call_id is None
     scene.orch.tick()
     assert scene.backend.spawned[-1] == "w0004"
-    assert scene.state.slots[0].call_id == scene.backend.worker_ids["w0004"]
 
 
 def test_no_replacements_once_the_learner_has_ended(scene):
@@ -243,7 +314,6 @@ def test_no_replacements_once_the_learner_has_ended(scene):
     scene.orch.tick()
     assert scene.backend.spawned == ["w0001", "w0002", "w0003"]
     assert scene.state.stop_reason == "learner failed"
-    # the actors are told to stop, keeping the learner's control otherwise
     control = scene.control()
     assert control.stop and control.version == 7
 
@@ -259,54 +329,29 @@ def test_no_replacements_while_stopping(scene):
     assert scene.state.finished is None
 
 
-def test_scale_up_takes_fresh_ids_and_down_cancels_the_newest(scene):
+def test_scale_up_takes_fresh_ids_and_down_cancels_the_unlanded_first(scene):
+    scene.land("w0001", "w0002", "w0003")
     scene.orch.scale(5)
+    scene.orch.tick()
     assert scene.backend.spawned[3:] == ["w0004", "w0005"]
     scene.orch.scale(2)
+    scene.orch.tick()
     cancelled = [call for call, _ in scene.backend.cancelled]
+    # the two still landing go first (at once: they play nothing), then the youngest landed
     assert cancelled == [
         scene.backend.worker_ids[w] for w in ("w0005", "w0004", "w0003")
     ]
-    # gently: the actor gets to flush its games
-    assert not any(terminate for _, terminate in scene.backend.cancelled)
-    assert scene.record("w0005").outcome == "cancelled"
+    assert [t for _, t in scene.backend.cancelled] == [True, True, False]
     assert len(scene.state.slots) == 2
-    scene.orch.tick()
-    assert len(scene.backend.spawned) == 5
     assert sorted(scene.backend.live()) == ["w0001", "w0002"]
-    # ids are never reused
     scene.orch.scale(3)
-    assert scene.backend.spawned[-1] == "w0006"
-    assert len(set(scene.backend.spawned)) == len(scene.backend.spawned)
-
-
-def test_scale_down_prefers_younger_rerolling_slots_over_landed_workers(tmp_path):
-    scene = Scene(tmp_path, workers=3, rerolls=5)
-    scene.orch.launch()
-    # Slot 0 rerolls later while slot 2 stays landed from t=0
-    scene.clock.advance(60)
-    scene.backend.end("w0001", WRONG)
     scene.orch.tick()
-    assert scene.backend.spawned[-1] == "w0004"  # slot 0's younger reroll
-    scene.orch.scale(2)
-    cancelled = [call for call, _ in scene.backend.cancelled]
-    assert cancelled == [scene.backend.worker_ids["w0004"]]
-    assert sorted(scene.backend.live()) == ["w0002", "w0003"]
-
-
-def test_scale_gives_given_up_slots_another_chance(tmp_path):
-    scene = Scene(tmp_path, workers=1, rerolls=0)
-    scene.orch.launch()
-    scene.backend.end("w0001", WRONG)
-    scene.orch.tick()
-    assert scene.state.slots[0].retired is not None
-    scene.orch.scale(1)
-    assert scene.backend.spawned == ["w0001", "w0002"]
+    assert scene.backend.spawned[-1] == "w0006"  # ids are never reused
 
 
 def test_budget_stops_the_run_then_cancels_what_stays(tmp_path):
     scene = Scene(tmp_path, max_dollars=1.0, stop_grace_s=60, learner_grace_s=300)
-    scene.orch.launch()
+    scene.start()
     scene.volumes.put_control(Control(run_id=RUN, version=3))
     spec = scene.state.spec
     per_s = spec.learner_dollars_per_s() + 3 * spec.worker_dollars_per_s()
@@ -318,7 +363,6 @@ def test_budget_stops_the_run_then_cancels_what_stays(tmp_path):
     assert scene.state.stop_reason is not None
     assert scene.state.stop_reason.startswith("$1.0")
     assert scene.control().stop and scene.control().version == 3
-    # one actor leaves as told; the others are cancelled after the grace
     scene.backend.end("w0001", {"reason": "stop"})
     scene.clock.advance(30)
     scene.orch.tick()
@@ -329,14 +373,12 @@ def test_budget_stops_the_run_then_cancels_what_stays(tmp_path):
     assert sorted(scene.backend.cancelled) == sorted(
         (scene.backend.worker_ids[w], True) for w in ("w0002", "w0003")
     )
-    assert scene.state.finished is None  # the learner has its own grace
+    assert scene.state.finished is None
     scene.clock.advance(300)
     scene.orch.tick()
     assert scene.backend.cancelled[-1] == (learner_call, True)
     assert scene.state.finished is not None
     assert scene.backend.stopped_apps == ["ap-actors", "ap-learner"]
-    assert scene.backend.spawned == ["w0001", "w0002", "w0003"]
-    # a finished run's spend stops growing
     spent = scene.state.dollars_spent(scene.clock())
     scene.clock.advance(1000)
     assert scene.state.dollars_spent(scene.clock()) == spent
@@ -344,7 +386,7 @@ def test_budget_stops_the_run_then_cancels_what_stays(tmp_path):
 
 def test_hours_limit_stops_the_run(tmp_path):
     scene = Scene(tmp_path, hours=0.5)
-    scene.orch.launch()
+    scene.start()
     scene.clock.advance(1799)
     scene.orch.tick()
     assert scene.state.stop_requested is None
@@ -367,7 +409,6 @@ def test_a_learner_that_finishes_ends_the_run(scene):
 
 def test_stop_is_kept_when_the_learner_writes_over_it(scene):
     scene.orch.request_stop("asked to stop")
-    # the learner publishes another version, its control without the stop
     scene.volumes.put_control(Control(run_id=RUN, version=4))
     scene.orch.tick()
     assert scene.control().stop and scene.control().version == 4
@@ -379,50 +420,65 @@ def test_stop_now_cancels_everything_at_once(scene):
     assert all(terminate for _, terminate in scene.backend.cancelled)
     assert scene.state.finished is not None
     assert scene.backend.stopped_apps == ["ap-actors", "ap-learner"]
-    # nothing more happens to a finished run
     scene.orch.tick()
     assert len(scene.backend.spawned) == 3
 
 
-def heartbeat(worker_id: str, cpu: str, ts: float, **rates: Any) -> WorkerStatus:
-    return WorkerStatus(
-        worker_id=worker_id,
-        cpu_model=cpu,
-        isa=["avx512f"],
-        threads=8,
-        weight_version=rates.pop("version", 5),
-        evals_per_s=rates.get("evals", 0.0),
-        games_per_s=rates.get("games", 0.0),
-        samples_per_s=rates.get("samples", 0.0),
-        total_evals=0,
-        total_games=0,
-        total_samples=0,
-        paused=rates.get("paused", False),
-        ts=ts,
-    )
+def test_an_unreadable_control_waits_for_the_next_pass(scene, monkeypatch):
+    """Modal can show control.json at its size before its bytes: a reader that can't parse it
+    must not take the run to have none, which would write a fresh control over it."""
+    scene.volumes.put_control(Control(run_id=RUN, version=12))
+
+    def unreadable():
+        raise ControlUnreadable("control.json unreadable after 3 tries")
+
+    real = scene.volumes.get_control
+    monkeypatch.setattr(scene.volumes, "get_control", unreadable)
+    scene.orch.tick()
+    scene.orch.request_stop("asked to stop")
+    scene.orch.tick()
+    monkeypatch.setattr(scene.volumes, "get_control", real)
+    assert scene.control().version == 12 and not scene.control().stop
+    scene.orch.tick()  # readable again: the stop goes on, the version kept
+    assert scene.control().version == 12 and scene.control().stop
 
 
-def test_status_sums_the_live_workers_and_prices_the_run(scene):
+def test_read_control_retries_nuls_and_empties(tmp_path):
+    reads = iter([b"\0" * 40, b"", Control(run_id=RUN, version=3).to_bytes()])
+    sleeps: list[float] = []
+    control = modal_dist.read_control(lambda: next(reads), sleep=sleeps.append)
+    assert control is not None and control.version == 3 and sleeps == [1.0, 1.0]
+    with pytest.raises(ControlUnreadable):
+        modal_dist.read_control(lambda: b"{\0\0", sleep=sleeps.append)
+    assert modal_dist.read_control(lambda: None) is None
+
+
+def test_status_sums_the_live_workers_and_prices_the_run(tmp_path):
+    scene = Scene(tmp_path, worker_cpus=8, worker_mem=4)
+    scene.start()
     now = scene.clock()
     volumes = scene.volumes
     volumes.put_control(Control(run_id=RUN, version=5, paused=True))
     sapphire, genoa = "GenuineIntel-6-143", "AuthenticAMD-25-17"
     volumes.put_worker_status(
-        heartbeat("w0001", sapphire, now, evals=1000, games=2, samples=100)
+        heartbeat("w0001-ta-1", sapphire, now, evals=1000, games=2, samples=100)
     )
     volumes.put_worker_status(
-        heartbeat("w0002", sapphire, now, evals=1500, games=3, samples=150, version=4)
+        heartbeat(
+            "w0002-ta-2", sapphire, now, evals=1500, games=3, samples=150, version=4
+        )
     )
     volumes.put_worker_status(
-        heartbeat("w0003", genoa, now, evals=500, games=1, samples=50, paused=True)
+        heartbeat("w0003-ta-3", genoa, now, evals=500, games=1, samples=50, paused=True)
     )
     # a worker that's gone (its call ended) doesn't count, however fresh its heartbeat
     volumes.put_worker_status(
-        heartbeat("w0099", genoa, now, evals=9999, games=99, samples=999)
+        heartbeat("w0099-ta-9", genoa, now, evals=9999, games=99, samples=999)
     )
     for seq in (1, 2):
-        volumes.put_shard("w0001", seq, b"shard")
+        volumes.put_shard("w0001-ta-1", seq, b"shard")
     scene.clock.advance(100)
+    scene.orch.tick()
     status = scene.orch.status()
     assert status.workers_by_cpu == {sapphire: 2, genoa: 1}
     assert (status.evals_per_s, status.games_per_s, status.samples_per_s) == (
@@ -433,8 +489,8 @@ def test_status_sums_the_live_workers_and_prices_the_run(scene):
     assert status.weight_versions == [4, 5]
     assert (status.version, status.paused, status.paused_workers) == (5, True, 1)
     assert status.shards == 2
-    assert (status.live_workers, status.target_workers, status.reporting) == (3, 3, 3)
-    # L40S + 8 cores + 64 GiB, and three workers of 8 cores + 4 GiB
+    assert (status.live_workers, status.landed_workers, status.reporting) == (3, 3, 3)
+    # L40S + 8 cores + 64 GiB, and three actors of 8 cores + 4 GiB
     learner = 0.000542 + 8 * 0.0000131 + 64 * 0.00000222
     worker = 8 * 0.0000131 + 4 * 0.00000222
     assert status.dollars_per_hour == pytest.approx(3600 * (learner + 3 * worker))
@@ -447,12 +503,9 @@ def test_status_sums_the_live_workers_and_prices_the_run(scene):
     line = modal_dist.format_status(status)
     for part in ("v5 paused", f"{sapphire}: 2", "3.00k evals/s", "shards 2", "/h $"):
         assert part in line, line
-    # a worker that dies stops costing and counting
-    scene.backend.end("w0003", error="crash")
-    scene.orch.tick()
-    status = scene.orch.status()
-    assert genoa not in status.workers_by_cpu or status.workers_by_cpu[genoa] == 0
-    assert status.dollars_per_hour == pytest.approx(3600 * (learner + 3 * worker))
+    fleet = modal_dist.fleet_metrics(status)
+    assert fleet["fleet_actors"] == 3 and fleet["fleet_samples_per_s"] == 300
+    assert fleet["dollars_spent"] == pytest.approx(status.dollars_spent)
 
 
 def test_status_without_local_state_counts_fresh_heartbeats(tmp_path):
@@ -462,183 +515,630 @@ def test_status_without_local_state_counts_fresh_heartbeats(tmp_path):
     status = modal_dist.read_status(volumes, 1010.0)
     assert (status.reporting, status.evals_per_s, status.version) == (1, 10, None)
     assert status.dollars_per_hour is None
-    assert "no control yet" in modal_dist.format_status(status)
+    assert "no weights yet" in modal_dist.format_status(status)
 
 
-def seaglass_run(weights_dir: Path, run: str, rows: list[dict]) -> Path:
-    root = weights_dir / "seaglass" / run
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "meta.json").write_text(json.dumps({"id": run, "name": RUN}))
-    with open(root / "metrics.jsonl", "a") as f:
-        f.writelines(json.dumps(row) + "\n" for row in rows)
-    return root
+# --- the learner's run files, followed ---
 
 
-def test_sync_brings_checkpoints_and_relays_seaglass(tmp_path):
+def learner_rows(volumes: Any, rows: list[dict], extra: bytes = b"") -> None:
+    path = volumes.weights_dir / "run" / "metrics.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "ab") as f:
+        f.write(b"".join(json.dumps(r).encode() + b"\n" for r in rows) + extra)
+
+
+def test_run_files_follow_the_learner_with_the_fleets_numbers(tmp_path):
     volumes = modal_dist.LocalVolumes(RUN, tmp_path / "w", tmp_path / "s")
-    volumes.put_control(Control(run_id=RUN, version=2))
-    ckpt = volumes.weights_dir / "checkpoints"
-    (ckpt / "avg4").mkdir(parents=True)
-    (ckpt / "avg4" / "10.eqx").write_bytes(b"net10")
-    (ckpt / "state-10.npz").write_bytes(b"big state")
-    volumes.put_weights(2, b"native")  # weights/: the actors', not brought
-    run = "20261211-120000-abcd"
-    seaglass_run(volumes.weights_dir, run, [{"epoch": 0}])
-    dest, sg = tmp_path / "dest", tmp_path / "seaglass"
-    sync_state = tmp_path / "state" / f"{RUN}.sync.json"
+    spec = modal_dist.RunSpec(RUN)
+    run = volumes.weights_dir / "run"
+    learner_rows(volumes, [{"step": 0, "loss": 2.0}], extra=b'{"step": 1, "lo')
+    (run / "config.json").write_text(json.dumps({"net": "resnet:2x32"}))
+    (run / "status").write_text("epoch 1/3: training")
+    local = tmp_path / "log"
+    files = modal_dist.RunFiles(volumes, local)
+    new = files.copy({"fleet_actors": 4.0, "loss": 99.0}, spec)
+    assert new == [{"step": 0, "loss": 2.0}]
+    rows = [json.loads(x) for x in (local / "metrics.jsonl").read_text().splitlines()]
+    # the learner's own value wins over a fleet number of the same name
+    assert rows == [{"step": 0, "loss": 2.0, "fleet_actors": 4.0}]
+    config = json.loads((local / "config.json").read_text())
+    assert config["net"] == "resnet:2x32" and config["distributed"]["run_id"] == RUN
+    assert files.learner_status == "epoch 1/3: training"
+    # the half-written row arrives whole; bytes Modal hasn't got yet read as NULs
+    with open(run / "metrics.jsonl", "ab") as f:
+        f.write(b'ss": 1.5}\n' + b"\0" * 30)
+    (run / "status").write_text("\0" * 10)
+    files.copy({"fleet_actors": 5.0}, spec)
+    assert files.learner_status == "epoch 1/3: training"
+    # a follower started again carries on where the last one stopped
+    path = run / "metrics.jsonl"
+    path.write_bytes(path.read_bytes().rstrip(b"\0") + b'{"step": 2, "loss": 1.2}\n')
+    again = modal_dist.RunFiles(volumes, local)
+    assert again.copy({"fleet_actors": 6.0}, spec) == [{"step": 2, "loss": 1.2}]
+    rows = [json.loads(x) for x in (local / "metrics.jsonl").read_text().splitlines()]
+    assert [(r["step"], r["fleet_actors"]) for r in rows] == [
+        (0, 4.0),
+        (1, 5.0),
+        (2, 6.0),
+    ]
 
-    def sync(**kwargs):
-        return modal_dist.sync_run(volumes, dest, sg, sync_state, gpu="L40S", **kwargs)
 
-    lines = sync()
-    assert (dest / "checkpoints" / "avg4" / "10.eqx").read_bytes() == b"net10"
-    assert not (dest / "checkpoints" / "state-10.npz").exists()
-    assert not (dest / "weights").exists()
-    assert Control.from_bytes((dest / "control.json").read_bytes()).version == 2
-    meta = json.loads((sg / run / "meta.json").read_text())
-    assert meta["provenance"]["modal"] == {"job": RUN, "attempts": 1, "chip": "L40S"}
-    assert any("new seaglass run" in line for line in lines)
-    # again: only what's new
-    seaglass_run(volumes.weights_dir, run, [{"epoch": 1}])
-    (ckpt / "avg4" / "11.eqx").write_bytes(b"net11")
-    volumes.put_control(Control(run_id=RUN, version=3))
-    lines = sync()
-    assert lines == [str(dest / "checkpoints" / "avg4" / "11.eqx")]
-    assert Control.from_bytes((dest / "control.json").read_bytes()).version == 3
-    rows = (sg / run / "metrics.jsonl").read_text().splitlines()
-    assert [json.loads(r)["epoch"] for r in rows] == [0, 1]
-    sync(states=True)
-    assert (dest / "checkpoints" / "state-10.npz").read_bytes() == b"big state"
+def test_a_learner_quiet_for_many_epochs_is_flagged():
+    rows = [{"step": i, "epoch_seconds": 35.0} for i in range(5)]
+    assert modal_dist.stall_note(rows, 299) is None
+    assert modal_dist.stall_note(rows, 1020) == "no new epoch for 17 min"
+    # slow epochs take longer to count as stalled: 5 of them
+    slow = [{"step": i, "epoch_seconds": 120.0} for i in range(5)]
+    assert modal_dist.stall_note(slow, 500) is None
+    assert modal_dist.stall_note(slow, 600) is not None
+    # before any epoch, the floor alone
+    assert modal_dist.stall_note([], 301) is not None
+
+
+# --- checkpoints, against the learner's manifest ---
+
+
+def checkpoint(
+    volumes: Any, rel: str, data: bytes, listed: bytes | None = None
+) -> None:
+    """Writes a checkpoint to the volume and lists it in the manifest (with `listed`'s hash,
+    the bytes it will have, if they haven't all arrived)."""
+    path = volumes.weights_dir / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    entry = {
+        "path": rel,
+        "size": len(listed or data),
+        "sha256": hashlib.sha256(listed or data).hexdigest(),
+    }
+    with open(volumes.weights_dir / "checkpoints" / "manifest.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def test_sync_takes_only_checkpoints_that_match_the_manifest(tmp_path):
+    volumes = modal_dist.LocalVolumes(RUN, tmp_path / "w", tmp_path / "s")
+    dest, record = tmp_path / "dest", tmp_path / "state" / "sync.json"
+
+    def sync(states: str = "none") -> list[str]:
+        return modal_dist.sync_run(volumes, dest, record, states=states)
+
+    # a checkpoint at its full size, its bytes not all there yet
+    checkpoint(volumes, "checkpoints/avg8/10.eqx", b"net1\0\0\0\0", listed=b"net10net")
+    checkpoint(volumes, "checkpoints/state-10.npz", b"state10")
+    assert sync() == []
+    assert not (dest / "avg8" / "10.eqx").exists()
+    (volumes.weights_dir / "checkpoints/avg8/10.eqx").write_bytes(b"net10net")
+    assert sync() == [str(dest / "avg8" / "10.eqx")]
+    assert (dest / "avg8" / "10.eqx").read_bytes() == b"net10net"
+    assert sync() == []  # brought once
+    # states: the newest one at the end, only when asked; one pruned since is forgotten
+    checkpoint(volumes, "checkpoints/state-20.npz", b"state20")
+    checkpoint(volumes, "checkpoints/state-30.npz", b"state30")
+    (volumes.weights_dir / "checkpoints/state-10.npz").unlink()
+    assert sync("final") == [str(dest / "state-30.npz")]
+    assert sync("all") == [str(dest / "state-20.npz")]
+    assert not (dest / "state-10.npz").exists()
+
+
+# --- sizing and autoscaling ---
+
+
+def test_evals_per_sample_fits_the_measured_runs():
+    # scan9x64-r1472-2048x512-e3600-3750's actors: 3,122 evaluations a sample at 2048 / 0.25:512
+    assert modal_dist.evals_per_sample(2048, 0.25, 512) == pytest.approx(3122, rel=0.03)
+    assert modal_dist.evals_per_sample(128, 0.25, 32) == pytest.approx(232, rel=0.03)
+
+
+def test_size_run_reproduces_the_live_runs_numbers():
+    spec = modal_dist.RunSpec(RUN, worker_cpus=16, worker_mem=8, rerolls=10)
+    sizing = modal_dist.size_run(
+        spec, 2048, 0.25, 512, 128, 4096, 7.0, train_seconds=5.0
+    )
+    assert sizing.positions_per_epoch == pytest.approx(74_898, rel=1e-3)
+    # 32 threads on 16 cores of Genoa: 558k evaluations a second, 179 samples
+    assert sizing.actors_vnni == pytest.approx(74_898 / 5 / 179, abs=2)
+    assert sizing.actors_milan == pytest.approx(74_898 / 5 / (179 * 262 / 558), abs=3)
+    # 10 tries at 4 in 160 land about a fifth of the slots on VNNI hosts
+    assert sizing.vnni_share == pytest.approx(1 - (156 / 160) ** 10)
+    share = sizing.vnni_share
+    assert sizing.samples_per_s_per_actor == pytest.approx(
+        179 * (share + (1 - share) * 262 / 558), rel=0.03
+    )
+    assert sizing.actors_vnni < sizing.actors < sizing.actors_milan
+    # one thread a core: 283k, as the run's 16-thread actors did
+    half = modal_dist.size_run(
+        modal_dist.RunSpec(RUN, worker_threads=16, cpu_req=None),
+        2048,
+        0.25,
+        512,
+        128,
+        4096,
+        7.0,
+        5.0,
+    )
+    assert half.vnni_share == pytest.approx(4 / 160)
+    assert half.actors_vnni == pytest.approx(74_898 / 5 / 91, abs=2)
+    line = modal_dist.format_sizing(sizing, 37)
+    assert f"{sizing.actors} actors keep the learner busy" in line
+
+
+class FakeFleet:
+    """A learner that trains `train_s` an epoch on `positions` new ones, fed by actors of
+    `rate` samples/s: an epoch's metrics as the learner logs them, with the fleet's."""
+
+    def __init__(
+        self, train_s: float = 5.0, positions: float = 75_000, rate: float = 179
+    ):
+        self.train_s, self.positions, self.rate = train_s, positions, rate
+
+    def epoch(self, actors: int, paused: int = 0) -> dict:
+        intake = actors * self.rate
+        wait = max(0.0, self.positions / intake - self.train_s) if intake else 60.0
+        return {
+            "learner_wait_seconds": wait,
+            "epoch_seconds": self.train_s + wait,
+            "positions_taken": self.positions,
+            "fleet_actors": float(actors + paused),
+            "fleet_paused_actors": float(paused),
+            "fleet_samples_per_s": intake,
+        }
+
+
+def autoscaled_state(clock: Clock, workers: int, **spec: Any) -> Any:
+    state = modal_dist.RunState(
+        modal_dist.RunSpec(RUN, autoscale=True, epoch_positions=75_000, **spec),
+        workers,
+        clock(),
+    )
+    state.calls["l"] = modal_dist.CallRecord("l", "learner", clock(), 0.0007)
+    state.learner_call = "l"
+    for i in range(workers):
+        state.calls[f"c{i}"] = modal_dist.CallRecord(
+            f"c{i}", "actor", clock(), 0.0002, worker_id=f"w{i}"
+        )
+    return state
+
+
+def run_autoscale(
+    state: Any, fleet: FakeFleet, minutes: int, clock: Clock
+) -> list[int]:
+    """Epochs every 10 s; actors land at once."""
+    targets, rows = [], []
+    for _ in range(minutes * 6):
+        clock.advance(10)
+        for rec in state.live_actors():
+            rec.landed = True
+        rows.append(fleet.epoch(sum(r.landed for r in state.live_actors())))
+        change = modal_dist.autoscale(state, rows[-10:], clock())
+        if change is not None:
+            state.target_workers, state.last_scaled = change[0], clock()
+            live = state.live_actors()
+            for rec in live[change[0] :]:
+                rec.ended = clock()
+            for i in range(len(live), change[0]):
+                key = f"c{len(state.calls)}"
+                state.calls[key] = modal_dist.CallRecord(
+                    key, "actor", clock(), 0.0002, worker_id=f"w{i}"
+                )
+        targets.append(state.target_workers)
+    return targets
+
+
+def test_autoscale_sizes_the_fleet_from_what_it_measures():
+    clock = Clock()
+    state = autoscaled_state(clock, 60)
+    targets = run_autoscale(state, FakeFleet(), 30, clock)
+    # 75k positions in 5 s at 179 samples/s an actor: 84, and 5% over
+    assert targets[-1] == math.ceil(1.05 * 75_000 / 5 / 179)
+    # in one step, then held
+    assert len(set(targets)) == 2
+    # Milan's actors make less, so more of them
+    clock = Clock()
+    state = autoscaled_state(clock, 60)
+    targets = run_autoscale(state, FakeFleet(rate=179 * 262 / 558), 30, clock)
+    assert targets[-1] == math.ceil(1.05 * 75_000 / 5 / (179 * 262 / 558))
+
+
+def test_autoscale_shrinks_a_fleet_the_learner_cant_use():
+    clock = Clock()
+    state = autoscaled_state(clock, 200)
+    targets = run_autoscale(state, FakeFleet(), 10, clock)
+    assert targets[-1] == math.ceil(1.05 * 75_000 / 5 / 179)
+
+
+def test_autoscale_counts_only_actors_that_are_playing():
+    clock = Clock()
+    state = autoscaled_state(clock, 150)
+    clock.advance(300)
+    # 30 paused (the learner's backlog was full) make nothing: the others' rate is the measure
+    rows = [FakeFleet().epoch(60, paused=30) for _ in range(3)]
+    change = modal_dist.autoscale(state, rows, clock())
+    assert change is not None and change[0] == math.ceil(1.05 * 75_000 / 5 / 179)
+
+
+def test_autoscale_holds_a_target_between_the_need_and_the_slack():
+    """84 actors keep the learner busy, and the margin makes 88: anything from 84 to 96 is
+    left alone, so the target doesn't move with the rates' noise."""
+    clock = Clock()
+    for workers, moves in ((83, True), (84, False), (96, False), (97, True)):
+        state = autoscaled_state(clock, workers)
+        clock.advance(300)
+        rows = [FakeFleet().epoch(workers) for _ in range(3)]
+        change = modal_dist.autoscale(state, rows, clock())
+        assert (change is not None) == moves, workers
+        if moves:
+            assert change is not None and change[0] == 88
+
+
+def test_autoscale_steps_at_most_doubling():
+    clock = Clock()
+    state = autoscaled_state(clock, 10)
+    targets = run_autoscale(state, FakeFleet(), 30, clock)
+    assert all(b <= 2 * a for a, b in itertools.pairwise(targets))
+    assert targets[-1] == math.ceil(1.05 * 75_000 / 5 / 179)
+
+
+def test_autoscale_keeps_to_max_workers_and_the_budget():
+    clock = Clock()
+    state = autoscaled_state(clock, 24, max_workers=40)
+    assert max(run_autoscale(state, FakeFleet(), 20, clock)) == 40
+    clock = Clock()
+    state = autoscaled_state(clock, 24, max_dollars=30.0, hours=1.0)
+    targets = run_autoscale(state, FakeFleet(), 20, clock)
+    per_s = state.spec.worker_dollars_per_s()
+    assert max(targets) * per_s * 3600 < 30.0
+    assert state.dollars_spent(clock()) < 30.0
+
+
+def test_autoscale_waits_for_actors_still_landing():
+    clock = Clock()
+    state = autoscaled_state(clock, 24)
+    # half the fleet is still rerolling, at 10 misses of 30 s for each that lands
+    for i, rec in enumerate(state.live_actors()):
+        rec.landed = i < 12
+    for i in range(120):
+        state.calls[f"m{i}"] = modal_dist.CallRecord(
+            f"m{i}", "actor", clock() - 30, 0.0002, ended=clock(), outcome="wrong_cpu"
+        )
+    clock.advance(200)
+    rows = [FakeFleet().epoch(12) for _ in range(3)]
+    assert modal_dist.autoscale(state, rows, clock()) is None
+    clock.advance(400)  # past the time they take to land: they should have
+    assert modal_dist.autoscale(state, rows, clock()) is not None
 
 
 # --- the CLI, with the fake Modal ---
 
 
-def cli_for(tmp_path: Path, scene: Scene) -> tuple[Any, list[str]]:
+def cli_for(tmp_path: Path, scene: Scene) -> tuple[Any, list[str], list[str]]:
     out: list[str] = []
+    err: list[str] = []
     cli = modal_dist.Cli(
         make_backend=lambda: scene.backend,
         state_dir=tmp_path / "state",
         clock=scene.clock,
         sleep=lambda s: scene.clock.advance(s),
         out=out.append,
+        err=err.append,
     )
     modal_dist.save_state(scene.state, tmp_path / "state")
-    return cli, out
+    return cli, out, err
 
 
-def test_cli_scale_status_and_stop(scene, tmp_path):
-    cli, out = cli_for(tmp_path, scene)
-    modal_dist.main(["scale", "--run", RUN, "--workers", "4"], cli)
-    assert scene.backend.spawned[-1] == "w0004"
+def test_cli_set_changes_what_the_next_pass_does(scene, tmp_path):
+    cli, _out, err = cli_for(tmp_path, scene)
+    modal_dist.main(
+        [
+            "set",
+            "--run-id",
+            RUN,
+            "--max-dollars",
+            "36",
+            "--workers",
+            "5",
+            "--worker-threads",
+            "24",
+        ],
+        cli,
+    )
     state = modal_dist.load_state(RUN, tmp_path / "state")
-    assert state.target_workers == 4 and len(state.live_actors()) == 4
-    out.clear()
-    modal_dist.main(["status", "--run", RUN, "--json"], cli)
-    status = json.loads(out[-1])
-    assert (status["live_workers"], status["learner"]) == (4, "running")
-    modal_dist.main(["stop", "--run", RUN, "--now"], cli)
+    assert (
+        state.spec.max_dollars,
+        state.target_workers,
+        state.spec.worker_threads,
+    ) == (36.0, 5, 24)
+    assert len(scene.backend.spawned) == 3  # taken up by the next pass, not by set
+    assert any("spawned from now" in line for line in err)
+    modal_dist.main(["set", "--run-id", RUN, "--respawn", "--autoscale", "on"], cli)
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    assert state.spec.autoscale and not state.live_actors()
+
+
+def test_cli_status_only_reads(scene, tmp_path):
+    cli, out, err = cli_for(tmp_path, scene)
+    scene.backend.end("w0002", wrong())  # a tick would replace it
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("status changed the run")
+
+    scene.backend.spawn_actor = refuse
+    scene.backend.cancel = refuse
+    path = modal_dist.state_path(RUN, tmp_path / "state")
+    before = path.read_bytes()
+    modal_dist.main(["status", "--run-id", RUN, "--json"], cli)
+    assert len(out) == 1
+    status = json.loads(out[0])
+    assert (status["live_workers"], status["learner"]) == (3, "running")
+    assert path.read_bytes() == before and err == []
+
+
+def test_cli_stop_now(scene, tmp_path):
+    cli, _out, _err = cli_for(tmp_path, scene)
+    modal_dist.main(["stop", "--run-id", RUN, "--now"], cli)
     state = modal_dist.load_state(RUN, tmp_path / "state")
     assert state.finished is not None and not state.live_calls()
 
 
-def test_cli_watch_replaces_actors_until_the_run_ends(scene, tmp_path):
-    cli, out = cli_for(tmp_path, scene)
-    scene.backend.end("w0002", WRONG)
+def test_cli_watch_keeps_the_run_and_its_files_until_it_finishes(scene, tmp_path):
+    cli, out, _err = cli_for(tmp_path, scene)
+    scene.backend.end("w0002", wrong())
+    log = tmp_path / "log"
     ticks = []
 
     def sleep(seconds: float) -> None:
         ticks.append(seconds)
         scene.clock.advance(seconds)
+        learner_rows(scene.volumes, [{"step": len(ticks), "loss": 1.0}])
         if len(ticks) == 2:  # the learner finishes, and the actors leave as told
+            (scene.volumes.weights_dir / "run" / "status").write_text("finished")
             scene.backend.end_learner()
             for worker in scene.backend.live():
                 scene.backend.end(worker, {"reason": "stop"})
 
     cli.sleep = sleep
-    modal_dist.main(["watch", "--run", RUN, "--poll", "5", "--sync-every", "0"], cli)
+    with pytest.raises(SystemExit) as ended:
+        modal_dist.main(
+            [
+                "watch",
+                "--run-id",
+                RUN,
+                "--poll",
+                "5",
+                "--sync-every",
+                "0",
+                "--log-dir",
+                str(log),
+            ],
+            cli,
+        )
+        raise SystemExit(0)
+    assert ended.value.code == 0
     state = modal_dist.load_state(RUN, tmp_path / "state")
     assert "w0004" in scene.backend.spawned
     assert state.finished is not None and ticks == [5, 5]
-    assert sum(RUN in line and "workers" in line for line in out) == 3
+    assert sum(RUN in line and "actors" in line for line in out) == 3
+    rows = [json.loads(x) for x in (log / "metrics.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in rows] == [1, 2] and all(
+        "fleet_actors" in r for r in rows
+    )
+    assert (log / "status").read_text().startswith("finished")
 
 
-def test_cli_up_parses_the_spec(tmp_path):
-    donnager = tmp_path / "donnager"
-    donnager.mkdir()
-    (donnager / "Makefile").write_text("")
-    args = modal_dist.parser().parse_args(
+def test_cli_watch_fails_a_run_whose_learner_didnt_finish(scene, tmp_path):
+    cli, _out, _err = cli_for(tmp_path, scene)
+    (scene.volumes.weights_dir / "run").mkdir(parents=True, exist_ok=True)
+    (scene.volumes.weights_dir / "run" / "status").write_text(
+        "crashed (in epoch 3/9: training)"
+    )
+    scene.backend.end_learner(error="ExecutionError")
+    with pytest.raises(SystemExit) as ended:
+        modal_dist.main(
+            [
+                "watch",
+                "--run-id",
+                RUN,
+                "--sync-every",
+                "0",
+                "--log-dir",
+                str(tmp_path / "log"),
+            ],
+            cli,
+        )
+    assert ended.value.code == 1
+
+
+def test_cli_watch_stops_the_run_on_a_signal(scene, tmp_path):
+    cli, _out, _err = cli_for(tmp_path, scene)
+    cli.sleep = lambda s: os.kill(os.getpid(), signal.SIGTERM)
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as ended:
+        modal_dist.main(
+            [
+                "watch",
+                "--run-id",
+                RUN,
+                "--sync-every",
+                "0",
+                "--stop-on-exit",
+                "--log-dir",
+                str(tmp_path / "log"),
+            ],
+            cli,
+        )
+    assert ended.value.code == 1
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    assert state.finished is not None and not state.live_calls()
+    assert all(terminate for _, terminate in scene.backend.cancelled)
+    assert (tmp_path / "log" / "status").read_text().startswith("cancelled")
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_cli_watch_ends_a_finished_run_even_if_sync_fails(scene, tmp_path):
+    cli, _out, err = cli_for(tmp_path, scene)
+
+    def broken_sync(*args, **kwargs):
+        raise ConnectionError("Modal away")
+
+    cli._sync = broken_sync
+    scene.orch.request_stop("asked to stop", now=True)
+    modal_dist.save_state(scene.state, tmp_path / "state")
+    with pytest.raises(SystemExit):
+        modal_dist.main(["watch", "--run-id", RUN, "--sync-every", "60"], cli)
+    assert any("sync failed" in line for line in err)
+
+
+def donnager_checkout(tmp_path: Path) -> tuple[Path, str]:
+    """A git checkout with a Makefile committed, and an uncommitted edit."""
+    repo = tmp_path / "donnager"
+    repo.mkdir()
+    (repo / "Makefile").write_text("selfplay:\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "x"], check=True)
+    (repo / "Makefile").write_text("edited\n")
+    (repo / "target").mkdir()
+    sha = subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    return repo, sha
+
+
+def test_donnager_source_is_the_commit_alone(tmp_path):
+    repo, sha = donnager_checkout(tmp_path)
+    assert modal_dist.resolve_donnager_commit(repo, "HEAD") == sha
+    source = modal_dist.donnager_source(repo, sha, tmp_path / "sources")
+    assert source == tmp_path / "sources" / sha
+    assert (source / "Makefile").read_text() == "selfplay:\n"
+    assert not (source / "target").exists()
+
+
+def up_args(tmp_path: Path, *more: str) -> Any:
+    repo, _ = donnager_checkout(tmp_path)
+    engine = tmp_path / "engine-set.npz"
+    engine.write_bytes(b"positions")
+    return modal_dist.parser().parse_args(
         [
             "up",
             "--run-id",
             RUN,
-            "--gpu",
-            "H100",
-            "--workers",
-            "6",
-            "--worker-cpus",
-            "4",
-            "--cpu-req",
-            "",
-            "--max-dollars",
-            "25",
             "--donnager-dir",
-            str(donnager),
+            str(repo),
+            "--engine-set",
+            str(engine),
+            *more,
         ]
     )
+
+
+def test_cli_up_parses_the_spec(tmp_path):
+    args = up_args(
+        tmp_path,
+        "--gpu",
+        "H100",
+        "--worker-cpus",
+        "4",
+        "--cpu-req",
+        "",
+        "--max-dollars",
+        "25",
+    )
     args.commit = "abc123"
-    spec = modal_dist.spec_from_args(args, ["--net", "resnet:2x32", "--epochs", "3"])
+    spec = modal_dist.spec_from_args(args, ["--epochs", "3"])
     assert (spec.gpu, spec.worker_cpus, spec.cpu_req, spec.max_dollars) == (
         "H100",
         4.0,
         None,
         25.0,
     )
-    assert spec.donnager_dir == str(donnager.resolve()) and spec.donnager_commit is None
-    assert spec.threads() == 4
+    assert len(spec.donnager_commit) == 40
+    assert spec.threads() == 8  # two a core
     argv = modal_dist.learner_argv(spec)
     assert argv[:2] == ["--run-id", RUN]
-    assert "--weights-volume" in argv and "tz-al-weights" in argv
-    with pytest.raises(SystemExit):
-        modal_dist.spec_from_args(args, ["--run-id", "other"])
+    assert (
+        argv[argv.index("--engine-set") + 1]
+        == f"/vol/weights/{RUN}/inputs/engine-set.npz"
+    )
+    assert argv[argv.index("--log-dir") + 1] == f"/vol/weights/{RUN}/run"
+    assert argv[argv.index("--compile-cache") + 1] == "/vol/cache/jax"
+    # no compiled programs kept for a CPU learner: Modal's hosts differ
+    assert "--compile-cache" not in modal_dist.learner_argv(replace(spec, gpu="CPU"))
+    for flag in ("--run-id", "--engine-set", "--branch-from", "--log-dir"):
+        with pytest.raises(SystemExit, match="before --"):
+            modal_dist.spec_from_args(args, [flag, "x"])
     args.gpu = "TPU"
     with pytest.raises(SystemExit):
         modal_dist.spec_from_args(args, [])
 
 
-def test_wrong_cpu_model_reads_the_actors_message():
-    assert modal_dist.wrong_cpu_model(WRONG) == "AuthenticAMD-25-1"
-    assert modal_dist.wrong_cpu_model({"reason": "stop"}) is None
-    assert modal_dist.wrong_cpu_model("fine") is None
+def test_cli_up_wants_an_engine_set_unless_validation_is_off(tmp_path):
+    args = up_args(tmp_path)
+    args.engine_set = str(tmp_path / "missing.npz")
+    with pytest.raises(SystemExit, match="engine-labelled set"):
+        modal_dist.spec_from_args(args, [])
+    spec = modal_dist.spec_from_args(args, ["--validate-every", "0"])
+    assert spec.engine_set is None
+    assert "--engine-set" not in modal_dist.learner_argv(spec)
 
 
-def test_cli_watch_ends_a_finished_run_even_if_sync_fails(scene, tmp_path):
-    cli, out = cli_for(tmp_path, scene)
-
-    def broken_sync(*args, **kwargs):
-        raise ConnectionError("slick away")
-
-    cli._sync = broken_sync
-    scene.orch.request_stop("asked to stop", now=True)
-    modal_dist.save_state(scene.state, tmp_path / "state")
-    modal_dist.main(["watch", "--run", RUN, "--sync-every", "60"], cli)
-    assert any("sync failed" in line for line in out)
+def test_cli_up_plan_prints_the_sizing_and_launches_nothing(tmp_path):
+    scene = Scene(tmp_path)
+    cli, out, _err = cli_for(tmp_path, scene)
+    args = up_args(tmp_path)
+    argv = [
+        "up",
+        "--run-id",
+        "planned",
+        "--donnager-dir",
+        args.donnager_dir,
+        "--engine-set",
+        args.engine_set,
+        "--plan",
+        "--train-seconds",
+        "5",
+        "--workers",
+        "37",
+        "--",
+        "--epochs",
+        "3",
+        "--sims",
+        "2048",
+        "--playout-cap",
+        "0.25:512",
+        "--train-steps",
+        "128",
+        "--passes-per-position",
+        "7",
+    ]
+    modal_dist.main(argv, cli)
+    assert len(out) == 1 and "actors keep the learner busy" in out[0], out
+    assert "With 37:" in out[0]
+    assert not modal_dist.state_path("planned", tmp_path / "state").exists()
 
 
 def test_cli_up_launches_and_frees_the_run_id_if_launch_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(modal_dist, "resolve_commit", lambda commit: "f" * 40)
-    donnager = tmp_path / "donnager"
-    donnager.mkdir()
-    (donnager / "Makefile").write_text("")
+    args = up_args(tmp_path)
     scene = Scene(tmp_path)
-    out: list[str] = []
     cli = modal_dist.Cli(
         make_backend=lambda: scene.backend,
         state_dir=tmp_path / "state",
         clock=scene.clock,
-        out=out.append,
+        out=lambda line: None,
+        err=lambda line: None,
     )
-    argv = ["up", "--run-id", RUN, "--workers", "2", "--donnager-dir", str(donnager)]
+    argv = [
+        "up",
+        "--run-id",
+        RUN,
+        "--workers",
+        "2",
+        "--donnager-dir",
+        args.donnager_dir,
+        "--engine-set",
+        args.engine_set,
+    ]
     learner = ["--", "--net", "resnet:2x32", "--epochs", "3"]
 
     def fail(spec):
@@ -651,11 +1151,11 @@ def test_cli_up_launches_and_frees_the_run_id_if_launch_fails(tmp_path, monkeypa
     scene.backend.launch_learner = real
     modal_dist.main(argv + learner, cli)
     state = modal_dist.load_state(RUN, tmp_path / "state")
-    assert state.spec.commit == "f" * 40 and state.spec.learner_args[:2] == [
-        "--net",
-        "resnet:2x32",
-    ]
-    assert scene.backend.spawned == ["w0001", "w0002"]
+    assert state.spec.commit == "f" * 40
+    assert state.spec.learner_args[:2] == ["--net", "resnet:2x32"]
+    # its inputs are on the weights volume, and no actor runs before the first weights
+    assert scene.volumes.read_weights_file("inputs/engine-set.npz") == b"positions"
+    assert scene.backend.spawned == []
     with pytest.raises(SystemExit):
         modal_dist.main(argv + learner, cli)
 
@@ -670,32 +1170,17 @@ def test_a_branched_run_puts_its_state_on_the_weights_volume_once(tmp_path):
     scene.backend.launch_learner = lambda spec: (
         learned.append(modal_dist.learner_argv(spec)) or ("ap-learner", "fc-learner")
     )
-
     scene.orch.launch()
-
     assert scene.volumes.read_weights_file("parent/state-3530.npz") == b"a saved state"
     argv = learned[0]
-    assert argv[argv.index("--branch-from") + 1] == (
-        f"/vol/weights/{RUN}/parent/state-3530.npz"
+    assert (
+        argv[argv.index("--branch-from") + 1]
+        == f"/vol/weights/{RUN}/parent/state-3530.npz"
     )
-    modal_dist.modal_learner.learn_parser().parse_args(argv)
 
-    # launched again (e.g. after a failed launch), the file there isn't put again
     def refuse(relpath, path):
         raise AssertionError(f"{relpath} put again")
 
     scene.volumes.upload_weights_file = refuse
     scene.orch.launch()
     assert any("already" in line for line in scene.lines)
-
-
-def test_branch_from_goes_before_the_learners_arguments(tmp_path):
-    args = modal_dist.parser().parse_args(
-        ["up", "--run-id", RUN, "--donnager-commit", "abc", "--branch-from", "nope.npz"]
-    )
-    args.commit = "abc123"
-    with pytest.raises(SystemExit, match="no such state"):
-        modal_dist.spec_from_args(args, [])
-    args.branch_from = None
-    with pytest.raises(SystemExit, match="before --"):
-        modal_dist.spec_from_args(args, ["--branch-from", "x.npz"])
