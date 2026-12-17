@@ -153,6 +153,7 @@ class LocalDirTransport:
         for read in range(self.control_reads):
             if read:
                 self.sleep(self.control_retry_s)
+                self.reload_weights()
             try:
                 raw = path.read_bytes()
             except FileNotFoundError:

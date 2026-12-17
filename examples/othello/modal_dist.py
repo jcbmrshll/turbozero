@@ -1238,13 +1238,21 @@ class Orchestrator:
         if s.stop_requested is None:
             s.stop_requested, s.stop_reason = self.clock(), reason
             self.log(f"stopping: {reason}")
-        control, readable = self._read_control()
-        if readable and (control is None or not control.stop):
-            self._write_stop(control)
         if now:
+            try:
+                control, readable = self._read_control()
+                if readable and (control is None or not control.stop):
+                    self._write_stop(control)
+            except Exception as error:  # noqa: BLE001 - still cancel calls and stop apps
+                self.log(f"writing stop control failed: {error}")
             for rec in s.live_calls():
                 self._cancel(rec, terminate=True)
             self.log("every call cancelled")
+            self._drive_stop(None, readable=False)
+            return
+        control, readable = self._read_control()
+        if readable and (control is None or not control.stop):
+            self._write_stop(control)
         self._drive_stop(*self._read_control())
 
     def _drive_stop(self, control: Control | None, readable: bool = True) -> None:
@@ -1273,7 +1281,10 @@ class Orchestrator:
         if not s.live_calls():
             for app_id in (s.actors_app_id, s.learner_app_id):
                 if app_id:
-                    self.backend.stop_app(app_id)
+                    try:
+                        self.backend.stop_app(app_id)
+                    except Exception as error:  # noqa: BLE001 - still stop the other app
+                        self.log(f"stopping app {app_id}: {error}")
             s.finished = self.clock()
             self.log(
                 f"finished ({s.stop_reason}): ${s.dollars_spent(s.finished):.2f} spent"
@@ -1442,21 +1453,6 @@ class AutoscaleSettings:
     slack: float = 0.1  # a target this much over the margin's is left alone
 
 
-def budget_workers(state: RunState, now: float) -> int | None:
-    """The most actors the run can afford for the rest of its hours, at its spend so far, or
-    None without a dollar limit."""
-    spec = state.spec
-    if spec.max_dollars is None:
-        return None
-    left_s = spec.hours * 3600 - (now - state.created)
-    if left_s <= 0:
-        return 0
-    per_s = (spec.max_dollars - state.dollars_spent(now)) / left_s
-    return max(
-        0, int((per_s - spec.learner_dollars_per_s()) / spec.worker_dollars_per_s())
-    )
-
-
 def landing_seconds(state: RunState, now: float) -> float:
     """How long a new actor takes to land, from the run so far: a container's time on the
     wrong CPU, times the misses for each that landed."""
@@ -1487,17 +1483,14 @@ def autoscale(
     measured numbers. From the learner's last epochs (`rows`, its metrics with the fleet's),
     the seconds it trains an epoch (its epoch less its wait for samples), and the samples/s
     an unpaused actor makes, whatever hosts it landed on; the target is the actors whose
-    samples are the epoch's new positions in that time. Never past --max-workers or the
-    budget, nor more than `most_factor` times the target at once, and no more while the
-    last ones are still landing."""
+    samples are the epoch's new positions in that time. Never past --max-workers, nor more
+    than `most_factor` times the target at once, and no more while the last ones are still
+    landing. (--max-dollars stops the run through `limit_reached`, rather than starving the
+    GPU to stretch spend across --hours.)"""
     settings = settings or AutoscaleSettings()
     spec = state.spec
     target = state.target_workers
-    cap = min(
-        x
-        for x in (spec.max_workers, budget_workers(state, now), 10**6)
-        if x is not None
-    )
+    cap = spec.max_workers if spec.max_workers is not None else 10**6
     if target > cap:
         return cap, f"limit {cap}"
     since = now - (state.last_scaled or state.created)
@@ -1903,14 +1896,33 @@ class Cli:
         try:
             return self._watch(run_id, poll, log_dir, sync_dest, sync_every)
         except _Stopped as why:
-            for sig, handler in handlers.items():
-                signal.signal(sig, handler)
-            self.err(f"[{run_id}] {why}: stopping the run")
-            self.stop(run_id, now=True)
-            if log_dir is not None:
-                RunFiles(self.backend.volumes(RunSpec(run_id)), log_dir).write_status(
-                    f"cancelled ({why})"
-                )
+            # ignore further hangup/pipe/term signals while tearing down Modal apps:
+            # `tmux kill-session` closes the pty (making stderr raise EIO) and sends SIGHUP
+            prev_pipe = signal.getsignal(signal.SIGPIPE)
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGPIPE):
+                signal.signal(sig, signal.SIG_IGN)
+            real_err = self.err
+
+            def quiet_err(line: str) -> None:
+                try:
+                    real_err(line)
+                except OSError:
+                    pass
+
+            self.err = quiet_err
+            try:
+                self.err(f"[{run_id}] {why}: stopping the run")
+                self.stop(run_id, now=True)
+                if log_dir is not None:
+                    try:
+                        RunFiles(
+                            self.backend.volumes(RunSpec(run_id)), log_dir
+                        ).write_status(f"cancelled ({why})")
+                    except OSError:
+                        pass
+            finally:
+                self.err = real_err
+                signal.signal(signal.SIGPIPE, prev_pipe)
             return False
         finally:
             for sig, handler in handlers.items():
@@ -2013,7 +2025,8 @@ class Cli:
 
     def stop(self, run_id: str, now: bool) -> None:
         with self.run(run_id) as orch:
-            orch.tick()
+            if not now:
+                orch.tick()
             orch.request_stop("asked to stop", now=now)
 
     def _sync(self, state: RunState, dest: Path | None, states: str) -> None:

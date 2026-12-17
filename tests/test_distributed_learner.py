@@ -332,33 +332,90 @@ def test_a_shard_unreadable_past_the_limit_is_dropped_and_counted(tmp_path):
 
 def test_get_control_reads_a_torn_control_json_again(tmp_path):
     sleeps: list[float] = []
+    reloads = 0
     transport = LocalDirTransport(
         "run", tmp_path / "w", tmp_path / "s", sleep=sleeps.append
     )
-    assert transport.get_control() is None
     real = Control(run_id="run", version=7)
     path = transport.weights_dir / "control.json"
 
-    # the bytes arrive after the first read
+    def reload_weights() -> None:
+        nonlocal reloads
+        reloads += 1
+
+    transport.reload_weights = reload_weights  # type: ignore[method-assign]
+    assert transport.get_control() is None and reloads == 0
+
+    # the bytes arrive after the first read, once the volume reloads
     path.write_bytes(bytes(len(real.to_bytes())))
 
-    def arrive(seconds: float) -> None:
-        sleeps.append(seconds)
+    def arrive_on_reload() -> None:
+        nonlocal reloads
+        reloads += 1
         transport.put_control(real)
 
-    transport.sleep = arrive
+    transport.reload_weights = arrive_on_reload  # type: ignore[method-assign]
     control = transport.get_control()
     assert control is not None and control.version == 7
-    assert sleeps == [1.0]
+    assert sleeps == [1.0] and reloads == 1
 
-    # never: 3 reads 1 s apart, then ControlUnreadable, not "no control"
+    # never: 3 reads 1 s apart (2 reloads), then ControlUnreadable, not "no control"
     sleeps.clear()
-    transport.sleep = sleeps.append
+    reloads = 0
+    transport.reload_weights = reload_weights  # type: ignore[method-assign]
     for torn in (b"", b"\0" * 40, b'{"run_id": "ru'):
         path.write_bytes(torn)
         with pytest.raises(ControlUnreadable):
             transport.get_control()
-    assert sleeps == [1.0, 1.0] * 3
+    assert sleeps == [1.0, 1.0] * 3 and reloads == 6
+
+
+def test_run_dir_monitor_commits_weights_volume(tmp_path):
+    from core.distributed.learner import _CommittingMonitor
+    from core.monitoring.run_dir import RunDirMonitor
+
+    now = [100.0]
+    commits: list[str] = []
+    run_dir = tmp_path / "run"
+    inner = RunDirMonitor(run_dir)
+    mon = _CommittingMonitor(
+        inner,
+        threading.Lock(),
+        lambda: commits.append(
+            (run_dir / "status").read_text()
+            if (run_dir / "status").exists()
+            else "init"
+        ),
+        activity_interval_s=15.0,
+        clock=lambda: now[0],
+    )
+    mon.start(config={"a": 1})
+    assert len(commits) == 1
+    # blocking startup / wait phases commit immediately, even right after start
+    mon.activity("compiling train_epoch")
+    assert commits[-1] == "compiling train_epoch"
+    mon.activity("epoch 0: waiting for 65536 positions")
+    assert commits[-1] == "epoch 0: waiting for 65536 positions"
+    before = len(commits)
+    # repeated wait countdown within 15s does not spam commits
+    now[0] += 2.0
+    mon.activity("epoch 0: waiting for 50000 positions")
+    assert len(commits) == before
+    # after 15s, waiting count commits again
+    now[0] += 14.0
+    mon.activity("epoch 0: waiting for 10000 positions")
+    assert len(commits) == before + 1 and "10000" in commits[-1]
+    # steady-state log commits immediately, and fast training/validation right after don't spam
+    mon.log(0, {"loss": 1.2})
+    after_log = len(commits)
+    now[0] += 1.0
+    mon.activity("epoch 1: training")
+    now[0] += 4.0
+    mon.activity("epoch 1: validation")
+    assert len(commits) == after_log
+    # finish always commits
+    mon.finish("finished")
+    assert len(commits) == after_log + 1 and commits[-1] == "finished"
 
 
 # whole runs

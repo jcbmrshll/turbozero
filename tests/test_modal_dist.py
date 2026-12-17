@@ -779,16 +779,16 @@ def test_autoscale_steps_at_most_doubling():
     assert targets[-1] == math.ceil(1.05 * 75_000 / 5 / 179)
 
 
-def test_autoscale_keeps_to_max_workers_and_the_budget():
+def test_autoscale_keeps_to_max_workers_and_ignores_hours_budget():
     clock = Clock()
     state = autoscaled_state(clock, 24, max_workers=40)
     assert max(run_autoscale(state, FakeFleet(), 20, clock)) == 40
+    # a loose --hours timeout with a small --max-dollars must not slash actors below saturation:
+    # starving the GPU raises $/epoch; limit_reached enforces --max-dollars directly
     clock = Clock()
-    state = autoscaled_state(clock, 24, max_dollars=30.0, hours=1.0)
+    state = autoscaled_state(clock, 12, max_workers=32, max_dollars=5.0, hours=12.0)
     targets = run_autoscale(state, FakeFleet(), 20, clock)
-    per_s = state.spec.worker_dollars_per_s()
-    assert max(targets) * per_s * 3600 < 30.0
-    assert state.dollars_spent(clock()) < 30.0
+    assert min(targets) >= 12 and targets[-1] == 32
 
 
 def test_autoscale_waits_for_actors_still_landing():
@@ -972,6 +972,46 @@ def test_cli_watch_stops_the_run_on_a_signal(scene, tmp_path):
     assert all(terminate for _, terminate in scene.backend.cancelled)
     assert (tmp_path / "log" / "status").read_text().startswith("cancelled")
     assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_cli_watch_stops_apps_on_sighup_with_closed_stderr(scene, tmp_path):
+    """When `tmux kill-session` cancels a run, it closes the pty (making stderr raise EIO)
+    and sends SIGHUP: teardown must still cancel every call and stop both Modal apps."""
+    import errno
+
+    cli, _out, _err = cli_for(tmp_path, scene)
+
+    def broken_err(_line: str) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    def hangup(_s: float) -> None:
+        cli.err = broken_err
+        os.kill(os.getpid(), signal.SIGHUP)
+
+    cli.sleep = hangup
+    before = signal.getsignal(signal.SIGHUP)
+    with pytest.raises(SystemExit) as ended:
+        modal_dist.main(
+            [
+                "watch",
+                "--run-id",
+                RUN,
+                "--sync-every",
+                "0",
+                "--stop-on-exit",
+                "--log-dir",
+                str(tmp_path / "log"),
+            ],
+            cli,
+        )
+    assert ended.value.code == 1
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    assert state.finished is not None and not state.live_calls()
+    assert set(scene.backend.stopped_apps) == {
+        state.actors_app_id,
+        state.learner_app_id,
+    }
+    assert signal.getsignal(signal.SIGHUP) == before
 
 
 def test_cli_watch_ends_a_finished_run_even_if_sync_fails(scene, tmp_path):
