@@ -153,6 +153,58 @@ def test_a_branch_needs_its_parents_arguments(tmp_path):
         modal_learner.parse_learn_args(["--run-id", "r", "--branch-from", str(path)])
 
 
+def test_a_branch_from_a_learner_state_inherits_buffer_and_legacy_playout_cap(tmp_path):
+    path = tmp_path / "state-3750.npz"
+    meta = {
+        "format": 1,
+        "epoch": 3750,
+        "config": {
+            "args": {
+                "run_id": "old-run",
+                "epochs": 3750,
+                "weights_volume": "old-vol",
+                "shards_volume": "old-shards",
+                "net": "resnet:2x32,scan=rays",
+                "buffer_positions": 2_211_840,
+                "buffer_window": None,
+                "lr": 5e-5,
+                "sims": 2048,
+                "playout_cap": "PlayoutCap(full_probability=0.25, fast_iterations=512, noisy='full')",
+                "passes_per_position": 7.0,
+                "average_epochs": 8.0,
+                "long_average_epochs": 32.0,
+            }
+        },
+    }
+    write_state_arrays(str(path), {"meta": np.array(json.dumps(meta))})
+    args = modal_learner.parse_learn_args(
+        [
+            *("--run-id", "new-run", "--branch-from", str(path)),
+            *("--epochs", "3825", "--sims", "4096", "--playout-cap", "0.25:1024"),
+        ]
+    )
+    assert args.run_id == "new-run"
+    assert args.weights_volume is None and args.shards_volume is None
+    assert (args.buffer_positions, args.lr, args.passes_per_position) == (
+        2_211_840,
+        5e-5,
+        7.0,
+    )
+    assert (args.epochs, args.sims, args.playout_cap.fast_iterations) == (
+        3825,
+        4096,
+        1024,
+    )
+    # without overriding --playout-cap, legacy repr string still parses cleanly
+    inherited = modal_learner.parse_learn_args(
+        ["--run-id", "new-run", "--branch-from", str(path)]
+    )
+    assert (
+        inherited.playout_cap.full_probability == 0.25
+        and inherited.playout_cap.fast_iterations == 512
+    )
+
+
 def tiny_engine_set(path: Path, positions: int = 16) -> None:
     """An engine-labelled set of `positions` positions of random games, their moves scored at
     random."""
