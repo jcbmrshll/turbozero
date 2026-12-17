@@ -48,6 +48,15 @@ class MoveTemperature:
         }
 
 
+def sample_legal(key: jax.Array, logits: jax.Array, mask: jax.Array) -> jax.Array:
+    """Samples an action from `logits`, or uniformly among the legal actions in `mask` if every
+    logit is -inf (all-zero weights over the legal moves, e.g. a search of no visits)."""
+    logits = jnp.where(
+        jnp.isneginf(logits).all(), jnp.where(mask, 0.0, -jnp.inf), logits
+    )
+    return jax.random.categorical(key, logits)
+
+
 @dataclass(frozen=True)
 class Exploration:
     """Chooses the move data collection actually plays, given the evaluator's output.
@@ -77,6 +86,19 @@ class Exploration:
             schedule, sharpening through the game without ever turning greedy. The policy weights
             are the evaluator's target (for MCTS by default the root's visits, or pruned visits
             when policy target pruning is enabled), whatever move it chose itself.
+        value_gap_temperature: sample in proportion to each move's policy weight times
+            `exp(-gap / value_gap_temperature)`, rather than the weight alone, where `gap` is how far its value
+            falls below the value of the move with the highest weight, in expected score (half
+            the difference of values running from -1, a loss, to 1, a win). A move the search
+            rates nearly as good as its favourite keeps about its share of the weight, and one
+            it rates clearly worse is almost never played; one rated
+            better than the favourite gets more than its share. Moves with no weight (for MCTS,
+            the unvisited ones) are never played. Needs an evaluator whose output carries
+            `action_values`, such as MCTS. Leela Chess Zero's `--temp-value-cutoff` is the hard
+            version: sample by visits among the moves within a fixed gap. With
+            `num_sampling_moves`, it samples only the first `num_sampling_moves` moves and plays
+            the highest-weight move after, so that later sampled moves don't add noise to the
+            results earlier positions are labelled with; without, it samples every move.
 
     All are applied with traced arithmetic, so a schedule or adaptive controller can later
     pass them in as traced values. Changing the attributes of a `Trainer`'s instance between
@@ -86,10 +108,18 @@ class Exploration:
     num_sampling_moves: int | None = None
     random_move_prob: float = 0.0
     temperature: MoveTemperature | None = None
+    value_gap_temperature: float | None = None
 
     def __post_init__(self):
-        if self.temperature is not None and self.num_sampling_moves is not None:
-            raise ValueError("pass num_sampling_moves or temperature, not both")
+        if self.temperature is not None and (
+            self.num_sampling_moves is not None
+            or self.value_gap_temperature is not None
+        ):
+            raise ValueError(
+                "temperature replaces num_sampling_moves and value_gap_temperature: pass one"
+            )
+        if self.value_gap_temperature is not None and self.value_gap_temperature <= 0:
+            raise ValueError("value_gap_temperature must be positive")
 
     def choose_action(
         self, key: jax.Array, output: EvalOutput, metadata: StepMetadata
@@ -116,11 +146,21 @@ class Exploration:
                 jnp.log(jnp.maximum(output.policy_weights, 1e-30)) / temperature,
                 -jnp.inf,
             )
-            # all-zero weights over the legal moves (no visits): uniform over them
+            action = sample_legal(greedy_key, logits, mask)
+        if self.value_gap_temperature is not None:
+            if output.action_values is None:
+                raise ValueError(
+                    "value_gap_temperature needs an evaluator whose output has action_values"
+                )
+            weights = output.policy_weights
+            favourite = jnp.argmax(jnp.where(mask, weights, -jnp.inf))
+            gap = (output.action_values[favourite] - output.action_values) / 2
             logits = jnp.where(
-                jnp.isneginf(logits).all(), jnp.where(mask, 0.0, -jnp.inf), logits
+                mask & (weights > 0),
+                jnp.log(jnp.maximum(weights, 1e-30)) - gap / self.value_gap_temperature,
+                -jnp.inf,
             )
-            action = jax.random.categorical(greedy_key, logits)
+            action = sample_legal(greedy_key, logits, mask)
         if self.num_sampling_moves is not None:
             weights = jnp.where(mask, output.policy_weights, -jnp.inf)
             best = mask & (weights == weights.max())
@@ -140,4 +180,6 @@ class Exploration:
         }
         if self.temperature is not None:
             config["temperature"] = self.temperature.get_config()
+        if self.value_gap_temperature is not None:
+            config["value_gap_temperature"] = self.value_gap_temperature
         return config

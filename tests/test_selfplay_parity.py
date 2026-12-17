@@ -26,6 +26,7 @@ SHARED = [
     "fpu",
     "root_fpu",
     "sampling_moves",
+    "value_gap_temperature",
     "move_temperature",
     "forced_playouts",
     "policy_target",
@@ -122,6 +123,10 @@ def test_run_1472s_self_play_reaches_the_actors():
     )
 
 
+def test_actors_sample_train_pys_default_twenty_moves():
+    assert modal_learner.search_config(learn_args()).sampling_moves == 20
+
+
 def test_exploration_settings_reach_the_actors():
     search = modal_learner.search_config(
         learn_args(
@@ -147,6 +152,7 @@ def test_exploration_settings_reach_the_actors():
         ["--sims", "64", "--playout-cap", "0.25:64"],
         ["--move-temperature", "1:0.15:8", "--sampling-moves", "30"],
         ["--dirichlet-epsilon", "2"],
+        ["--value-gap-temperature", "0.2"],
     ],
 )
 def test_self_play_the_actors_cant_play_is_refused(flags):

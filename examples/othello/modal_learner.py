@@ -230,6 +230,8 @@ def parse_learn_args(argv: list[str]) -> argparse.Namespace:
     parser = learn_parser()
     args = parser.parse_args(argv)
     check_selfplay_args(parser, args)
+    if args.value_gap_temperature is not None:
+        parser.error("--value-gap-temperature: native actors don't implement it")
     if args.solve_empties is not None and args.solve_empties > NATIVE_MAX_SOLVE_EMPTIES:
         parser.error(
             f"--solve-empties: actors solve at {NATIVE_MAX_SOLVE_EMPTIES} empty squares at most"
@@ -248,7 +250,7 @@ def search_config(args: argparse.Namespace):
         pcr_fast_sims=0 if cap is None else cap.fast_iterations,
         dirichlet_alpha=args.dirichlet_alpha,
         dirichlet_epsilon=args.dirichlet_epsilon,
-        sampling_moves=args.sampling_moves,
+        sampling_moves=20 if args.sampling_moves is None else args.sampling_moves,
         move_temperature=None
         if temperature is None
         else f"{temperature.early}:{temperature.late}:{temperature.halflife}:"

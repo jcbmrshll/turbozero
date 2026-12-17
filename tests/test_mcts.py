@@ -394,6 +394,19 @@ def test_the_move_is_chosen_by_visits_whatever_the_policy_target(fixed_length_en
     assert weights[1] > weights[0]
 
 
+def test_the_action_values_are_the_root_childrens_values_for_the_root_player(
+    fixed_length_env,
+):
+    env = fixed_length_env(length=10, num_actions=3)
+    search = make_mcts()
+    # children store their values for the player to move there, the root's opponent
+    tree = build_tree(
+        search, env, [(None, None, 9, 0.0), (0, 0, 5, 0.5), (0, 1, 3, -0.5)]
+    )
+
+    np.testing.assert_allclose(search.root_action_values(tree), [-0.5, 0.5, 0.0])
+
+
 def test_a_root_without_visited_children_has_a_uniform_policy(fixed_length_env):
     env = fixed_length_env(length=10, num_actions=4)
     search = make_mcts(num_actions=4)
