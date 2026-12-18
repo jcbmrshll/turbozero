@@ -327,8 +327,6 @@ def parse_learn_args(
     check_training_args(parser, args)
     if args.value_gap_temperature is not None:
         parser.error("--value-gap-temperature: native actors don't implement it")
-    if args.search_value != "wdl":
-        parser.error("--search-value margin: native actors don't implement it")
     if args.solve_empties is not None and args.solve_empties > NATIVE_MAX_SOLVE_EMPTIES:
         parser.error(
             f"--solve-empties: actors solve at {NATIVE_MAX_SOLVE_EMPTIES} empty squares at most"
@@ -370,6 +368,8 @@ def search_config(args: argparse.Namespace):
         solve_balance_parity=args.solve_balance_parity,
         solve_past_labels=args.solve_past_labels,
         solve_exact=args.solve_exact,
+        search_value=args.search_value,
+        margin_tau=args.margin_tau,
     )
 
 
@@ -414,6 +414,10 @@ def learn(argv: list[str]) -> None:
     network, network_state = make_network(
         args.net, seed=args.seed, train_dtype=args.train_dtype, remat=args.remat
     )
+    if args.search_value == "margin" and getattr(network, "score_bins", None) is None:
+        learn_parser().error(
+            "--search-value margin requires a network with score_head=margin in --net"
+        )
     engine_set = load_engine_set(learn_parser(), args)
     # the network's own outputs only: searches (train.py's headroom probe) would hold up
     # training while every actor plays on

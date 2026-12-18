@@ -53,7 +53,7 @@ def test_c_sample_matches_sample_dtype():
 
 def test_c_config_and_stats_layout():
     # CONTRACT.md §4 under the x86-64 SysV ABI
-    assert ctypes.sizeof(CSelfplayConfig) == 152
+    assert ctypes.sizeof(CSelfplayConfig) == 160
     assert CSelfplayConfig.seed.offset == 56
     assert CSelfplayConfig.xot_me.offset == 64
     assert CSelfplayConfig.num_xot.offset == 88
@@ -67,6 +67,8 @@ def test_c_config_and_stats_layout():
     assert CSelfplayConfig.has_move_temperature.offset == 136
     assert CSelfplayConfig.forced_playouts_k.offset == 140
     assert CSelfplayConfig.policy_target.offset == 144
+    assert CSelfplayConfig.search_value.offset == 152
+    assert CSelfplayConfig.margin_tau.offset == 156
     assert ctypes.sizeof(CSelfplayStats) == 48
     assert CSelfplayStats.solves.offset == 32
     assert CSelfplayStats.active_weight_version.offset == 40
@@ -139,6 +141,7 @@ def test_c_config_from_search():
     assert default_cfg.solve_empties == 0
     assert default_cfg.has_move_temperature == 0
     assert (default_cfg.forced_playouts_k, default_cfg.policy_target) == (0.0, 0)
+    assert (default_cfg.search_value, default_cfg.margin_tau) == (0, 8.0)
 
 
 def test_c_config_carries_the_exploration_settings():
@@ -146,6 +149,8 @@ def test_c_config_carries_the_exploration_settings():
         move_temperature="0.75:0.15:8:8",
         forced_playouts=2.0,
         policy_target="pruned-visits",
+        search_value="margin",
+        margin_tau=6.0,
     )
     cfg = c_config(search, 0, None)
     assert cfg.has_move_temperature == 1
@@ -156,10 +161,17 @@ def test_c_config_carries_the_exploration_settings():
         cfg.move_temperature_start,
     ) == pytest.approx((0.75, 0.15, 8.0, 8))
     assert (cfg.forced_playouts_k, cfg.policy_target) == (2.0, 1)
+    assert (cfg.search_value, cfg.margin_tau) == (1, pytest.approx(6.0))
     with pytest.raises(ValueError):
         c_config(SearchConfig(policy_target="completed-q"), 0, None)
     with pytest.raises(ValueError):
         c_config(SearchConfig(move_temperature="0.1:0.5:8"), 0, None)
+    with pytest.raises(ValueError):
+        c_config(SearchConfig(search_value="score"), 0, None)
+    with pytest.raises(ValueError):
+        c_config(SearchConfig(margin_tau=0.0), 0, None)
+    with pytest.raises(ValueError):
+        c_config(SearchConfig(margin_tau=float("nan")), 0, None)
 
 
 # --- the mock engine ---
