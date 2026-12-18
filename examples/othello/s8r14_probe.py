@@ -164,7 +164,9 @@ def sample_xot_starts(count: int, rng: np.random.Generator) -> list[tuple[str, S
         b = Board()
         for mv in openings[int(idx)]:
             b.play(int(mv))
-        out.append((f"xot:{int(idx)}", Start(b.discs[0], b.discs[1], b.color).playable()))
+        out.append(
+            (f"xot:{int(idx)}", Start(b.discs[0], b.discs[1], b.color).playable())
+        )
     return out
 
 
@@ -224,7 +226,9 @@ def sample_unseen_legal_starts(
                     st = Start(b.discs[0], b.discs[1], b.color).playable()
                     with lock:
                         if len(accepted) < count:
-                            accepted.append((f"unseen:{len(accepted)}:e{best_score}", st))
+                            accepted.append(
+                                (f"unseen:{len(accepted)}:e{best_score}", st)
+                            )
         finally:
             analyst.close()
 
@@ -280,15 +284,15 @@ def sample_ggs_archive_starts(
             continue
         gen = "rs1" if is_in_central_box4(st.black, st.white) else "rs2"
         bkt = eval_bucket(abs(float(mv_raw[0][1])))
-        moves = [action(m[0]) for m in mv_raw if m[0].lower() not in ("pa", "ps", "pass")]
+        moves = [
+            action(m[0]) for m in mv_raw if m[0].lower() not in ("pa", "ps", "pass")
+        ]
         by_gen_bucket[gen][bkt].append((int(gid), st, moves, bkt))
 
     natural_props: dict[str, dict[str, float]] = {}
     for gen in ("rs1", "rs2"):
         tot = sum(len(by_gen_bucket[gen][b]) for b in EVAL_BUCKETS)
-        natural_props[gen] = {
-            b: len(by_gen_bucket[gen][b]) / tot for b in EVAL_BUCKETS
-        }
+        natural_props[gen] = {b: len(by_gen_bucket[gen][b]) / tot for b in EVAL_BUCKETS}
 
     def pick_stratified(
         gen: str, n: int, used_ids: set[int]
@@ -416,9 +420,7 @@ def sample_band_positions(
 
         for bkt_key, bkt_q in bkt_quotas.items():
             eligible = [
-                i
-                for i in range(n_games)
-                if (buckets is None or buckets[i] == bkt_key)
+                i for i in range(n_games) if (buckets is None or buckets[i] == bkt_key)
             ]
             order = rng.permutation(eligible)
             picked = 0
@@ -482,7 +484,12 @@ def cmd_build(args: argparse.Namespace) -> None:
     print(f"  natural GGS eval bucket shares: {json.dumps(natural_props)}", flush=True)
 
     arms_spec = [
-        ("xot-seen", "XOT openings (seen in training), Edax L16 vs NR L16", xot_starts, None),
+        (
+            "xot-seen",
+            "XOT openings (seen in training), Edax L16 vs NR L16",
+            xot_starts,
+            None,
+        ),
         (
             "legal-unseen-even",
             "Unseen balanced 8-ply legal openings (|Edax L12|<=2), Edax L16 vs NR L16",
@@ -510,7 +517,10 @@ def cmd_build(args: argparse.Namespace) -> None:
     next_gid = 0
 
     for arm_idx, (name, desc, starts, buckets) in enumerate(arms_spec):
-        print(f"[{arm_idx+2}/5] Rolling out {name} ({len(starts)} games, L{args.rollout_level})...", flush=True)
+        print(
+            f"[{arm_idx + 2}/5] Rolling out {name} ({len(starts)} games, L{args.rollout_level})...",
+            flush=True,
+        )
         trajs = rollout_games(
             starts, level=args.rollout_level, stop_empties=32, workers=args.workers
         )
@@ -636,7 +646,10 @@ def run_edax_analyst(
                     return
                 m_bb, o_bb = int(me[i]), int(opp[i])
                 squares = np.array(
-                    [1 if m_bb >> sq & 1 else 2 if o_bb >> sq & 1 else 0 for sq in range(64)]
+                    [
+                        1 if m_bb >> sq & 1 else 2 if o_bb >> sq & 1 else 0
+                        for sq in range(64)
+                    ]
                 )
                 analysis = analyst.analyse(squares, "b")
                 best_move[i] = analysis[0].line[0]
@@ -849,7 +862,9 @@ def cmd_neutrality(args: argparse.Namespace) -> None:
     print(f"Scoring {len(sel)} e=50 positions with Edax L{args.level}...", flush=True)
     ed_move, ed_score = run_edax_analyst(es.obs[sel], args.level, workers=args.workers)
 
-    best_nr = np.where(es.legal[sel], es.scores[sel], -999).max(axis=1).astype(np.float64)
+    best_nr = (
+        np.where(es.legal[sel], es.scores[sel], -999).max(axis=1).astype(np.float64)
+    )
     ed_on_nr = np.array(
         [float(es.scores[sel[k], ed_move[k]]) for k in range(len(sel))], np.float64
     )
@@ -990,10 +1005,14 @@ def summarize_fp32_slice(
     out["margin_rmse"] = math.sqrt(max(out["margin_mse"], 0.0))
     out["exp_regret_over_rand"] = out["exp_regret"] / max(out["rand_regret"], 1e-9)
     if decided.any():
-        vs_mu, vs_se = clustered_mean_se(val_sign_arr[decided], clusters[decided], w[decided])
+        vs_mu, vs_se = clustered_mean_se(
+            val_sign_arr[decided], clusters[decided], w[decided]
+        )
         out["value_sign"] = vs_mu
         out["value_sign_se"] = vs_se
-        sb_mu, sb_se = clustered_mean_se(signed_mag_err[decided], clusters[decided], w[decided])
+        sb_mu, sb_se = clustered_mean_se(
+            signed_mag_err[decided], clusters[decided], w[decided]
+        )
         out["signed_mag_bias"] = sb_mu
         out["signed_mag_bias_se"] = sb_se
     else:
@@ -1112,14 +1131,17 @@ def cmd_stage1(args: argparse.Namespace) -> None:
     }
 
     # Define band slices (individual bands + pooled early 40-50 and 44-50)
-    band_masks = {
-        bname: (bands_arr == bname) for bname, _, _, _ in BANDS
-    }
+    band_masks = {bname: (bands_arr == bname) for bname, _, _, _ in BANDS}
     band_masks["e44_50"] = (es.empties >= 44) & (es.empties <= 50)
     band_masks["e40_50"] = (es.empties >= 40) & (es.empties <= 50)
 
     def eval_fp32_table(preds: dict[str, np.ndarray]) -> dict[str, Any]:
-        tbl: dict[str, Any] = {"by_arm_band": {}, "by_arm_bucket_e50": {}, "by_arm_bucket_e44_50": {}, "s8r14_natural": {}}
+        tbl: dict[str, Any] = {
+            "by_arm_band": {},
+            "by_arm_bucket_e50": {},
+            "by_arm_bucket_e44_50": {},
+            "s8r14_natural": {},
+        }
         for arm in es.source_names:
             si = es.source_names.index(arm)
             am = es.source == si
@@ -1141,7 +1163,10 @@ def cmd_stage1(args: argparse.Namespace) -> None:
                     es.game[m],
                     weights=w,
                 )
-            for tag, bm in [("by_arm_bucket_e50", band_masks["e50"]), ("by_arm_bucket_e44_50", band_masks["e44_50"])]:
+            for tag, bm in [
+                ("by_arm_bucket_e50", band_masks["e50"]),
+                ("by_arm_bucket_e44_50", band_masks["e44_50"]),
+            ]:
                 tbl[tag][arm] = {}
                 for bkt in EVAL_BUCKETS:
                     m = am & bm & (true_bkt_arr == bkt)
@@ -1155,7 +1180,10 @@ def cmd_stage1(args: argparse.Namespace) -> None:
                             es.game[m],
                         )
         # Combined s8r14 (50% rs1 + 50% rs2, each post-stratified to natural GGS buckets)
-        si_rs1, si_rs2 = es.source_names.index("s8r14-rs1"), es.source_names.index("s8r14-rs2")
+        si_rs1, si_rs2 = (
+            es.source_names.index("s8r14-rs1"),
+            es.source_names.index("s8r14-rs2"),
+        )
         for bname, bm in band_masks.items():
             m1 = (es.source == si_rs1) & bm
             m2 = (es.source == si_rs2) & bm
@@ -1188,7 +1216,10 @@ def cmd_stage1(args: argparse.Namespace) -> None:
 
     # INT8 raw forward pass via donnager --visits 1 --synchro-margin 1
     if Path(args.donnager).exists() and Path(args.native_net).exists():
-        print(f"Scoring INT8 native net ({args.native_net}) via donnager --visits 1...", flush=True)
+        print(
+            f"Scoring INT8 native net ({args.native_net}) via donnager --visits 1...",
+            flush=True,
+        )
         int8 = run_donnager_batch(
             es.obs,
             Path(args.donnager),
@@ -1199,7 +1230,11 @@ def cmd_stage1(args: argparse.Namespace) -> None:
             threads_per_worker=1,
         )
         # In SynchroMargin mode, eval_discs is exact backed-up/root expected disc margin.
-        int8_tbl: dict[str, Any] = {"by_arm_band": {}, "by_arm_bucket_e50": {}, "s8r14_natural": {}}
+        int8_tbl: dict[str, Any] = {
+            "by_arm_band": {},
+            "by_arm_bucket_e50": {},
+            "s8r14_natural": {},
+        }
         for arm in es.source_names:
             si = es.source_names.index(arm)
             am = es.source == si
@@ -1236,11 +1271,18 @@ def cmd_stage1(args: argparse.Namespace) -> None:
         results["int8"]["r1574e3777"] = int8_tbl
 
     # External difficulty anchor: Edax level 6
-    print(f"Scoring Edax L{args.edax_anchor_level} external anchor across {len(es)} positions...", flush=True)
+    print(
+        f"Scoring Edax L{args.edax_anchor_level} external anchor across {len(es)} positions...",
+        flush=True,
+    )
     ed_move, ed_score = run_edax_analyst(
         es.obs, args.edax_anchor_level, workers=args.workers
     )
-    ed_tbl: dict[str, Any] = {"by_arm_band": {}, "by_arm_bucket_e50": {}, "s8r14_natural": {}}
+    ed_tbl: dict[str, Any] = {
+        "by_arm_band": {},
+        "by_arm_bucket_e50": {},
+        "s8r14_natural": {},
+    }
     for arm in es.source_names:
         si = es.source_names.index(arm)
         am = es.source == si
@@ -1283,7 +1325,9 @@ def cmd_stage1(args: argparse.Namespace) -> None:
     # Print readable summary for r1574e3777
     if "r1574e3777" in results["fp32"]:
         r = results["fp32"]["r1574e3777"]
-        print("\n=== Stage 1 Summary: r1574e3777 (FP32, GGS-natural post-stratified for s8r14) ===")
+        print(
+            "\n=== Stage 1 Summary: r1574e3777 (FP32, GGS-natural post-stratified for s8r14) ==="
+        )
         for bname in ("e50", "e48_49", "e44_47", "e40_43", "e32_37", "e44_50"):
             print(f"\n--- Band {bname} ---")
             print(
@@ -1335,12 +1379,17 @@ def cmd_stage2(args: argparse.Namespace) -> None:
                         & (bands_arr == bname)
                         & (np.array(arch_bkts) == bkt)
                     )[0]
-                    sel_list.append(rng.choice(pool, size=min(bq, len(pool)), replace=False))
+                    sel_list.append(
+                        rng.choice(pool, size=min(bq, len(pool)), replace=False)
+                    )
             else:
                 pool = np.nonzero((es.source == si) & (bands_arr == bname))[0]
                 sel_list.append(rng.choice(pool, size=min(q, len(pool)), replace=False))
     sel = np.concatenate(sel_list)
-    print(f"Stage 2 subsample: {len(sel)} positions across {len(ARM_NAMES)} arms", flush=True)
+    print(
+        f"Stage 2 subsample: {len(sel)} positions across {len(ARM_NAMES)} arms",
+        flush=True,
+    )
 
     configs: list[tuple[str, int, bool]] = [
         ("sm_v1", 1, True),
@@ -1375,12 +1424,17 @@ def cmd_stage2(args: argparse.Namespace) -> None:
         "e50": sub_bands == "e50",
         "e48_49": sub_bands == "e48_49",
         "e44_47": sub_bands == "e44_47",
-        "e44_50": (sub_bands == "e50") | (sub_bands == "e48_49") | (sub_bands == "e44_47"),
+        "e44_50": (sub_bands == "e50")
+        | (sub_bands == "e48_49")
+        | (sub_bands == "e44_47"),
         "e32_37": sub_bands == "e32_37",
     }
 
     for cname, visits, sm in configs:
-        print(f"Running {cname} (visits={visits}, synchro_margin={int(sm)})...", flush=True)
+        print(
+            f"Running {cname} (visits={visits}, synchro_margin={int(sm)})...",
+            flush=True,
+        )
         res = run_donnager_batch(
             sub_obs,
             Path(args.donnager),
@@ -1390,7 +1444,11 @@ def cmd_stage2(args: argparse.Namespace) -> None:
             workers=args.workers,
             threads_per_worker=args.threads_per_worker,
         )
-        cfg_tbl: dict[str, Any] = {"by_arm_band": {}, "by_arm_bucket_e44_50": {}, "s8r14_natural": {}}
+        cfg_tbl: dict[str, Any] = {
+            "by_arm_band": {},
+            "by_arm_bucket_e44_50": {},
+            "s8r14_natural": {},
+        }
         for arm in ARM_NAMES:
             si = es.source_names.index(arm)
             am = sub_src == si
@@ -1416,16 +1474,21 @@ def cmd_stage2(args: argparse.Namespace) -> None:
             for bkt in EVAL_BUCKETS:
                 m = am & band_groups["e44_50"] & (sub_true_bkts == bkt)
                 if m.any():
-                    cfg_tbl["by_arm_bucket_e44_50"][arm][bkt] = summarize_move_eval_slice(
-                        res["move"][m],
-                        res["eval_discs"][m],
-                        res["wdl_value"][m],
-                        sub_legal[m],
-                        sub_scores[m],
-                        sub_game[m],
+                    cfg_tbl["by_arm_bucket_e44_50"][arm][bkt] = (
+                        summarize_move_eval_slice(
+                            res["move"][m],
+                            res["eval_discs"][m],
+                            res["wdl_value"][m],
+                            sub_legal[m],
+                            sub_scores[m],
+                            sub_game[m],
+                        )
                     )
         # Combined s8r14 natural
-        si_rs1, si_rs2 = es.source_names.index("s8r14-rs1"), es.source_names.index("s8r14-rs2")
+        si_rs1, si_rs2 = (
+            es.source_names.index("s8r14-rs1"),
+            es.source_names.index("s8r14-rs2"),
+        )
         for bname, bm in band_groups.items():
             m1 = (sub_src == si_rs1) & bm
             m2 = (sub_src == si_rs2) & bm
@@ -1478,10 +1541,15 @@ def cmd_stage2(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Early-game s8r14 vs XOT generalization probe.")
+    parser = argparse.ArgumentParser(
+        description="Early-game s8r14 vs XOT generalization probe."
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("build", help="Sample 4 arms, roll out with Edax L16 vs NR L16, save positions.npz")
+    p = sub.add_parser(
+        "build",
+        help="Sample 4 arms, roll out with Edax L16 vs NR L16, save positions.npz",
+    )
     p.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     p.add_argument("--ggs-db", default=str(GGS_ARCHIVE_DB))
     p.add_argument("--starts-per-arm", type=int, default=600)
