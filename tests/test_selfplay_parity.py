@@ -33,6 +33,8 @@ SHARED = [
     "dirichlet_alpha",
     "dirichlet_epsilon",
     "prior_temperature",
+    "search_value",
+    "margin_tau",
     "standard_starts",
     "solve_empties",
     "solve_stop_empties",
@@ -153,6 +155,8 @@ def test_exploration_settings_reach_the_actors():
         ["--move-temperature", "1:0.15:8", "--sampling-moves", "30"],
         ["--dirichlet-epsilon", "2"],
         ["--value-gap-temperature", "0.2"],
+        ["--search-value", "margin", "--solve-exact"],
+        ["--margin-tau", "0"],
     ],
 )
 def test_self_play_the_actors_cant_play_is_refused(flags):

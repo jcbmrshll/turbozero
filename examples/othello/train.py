@@ -318,6 +318,24 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
         "alternatives deeper in the tree; play uses PLAY_PRIOR_TEMPERATURE=2.0)",
     )
     parser.add_argument(
+        "--search-value",
+        choices=["wdl", "margin"],
+        default="wdl",
+        help="what self-play MCTS backs up as node Q-values: wdl (default, the value head on "
+        "[-1, 1] and terminal game results) or margin (expected final disc margin in [-64, 64] "
+        "from score_head=margin and exact terminal margins, with parent-centered PUCT at "
+        "--margin-tau, matching donnager's GGS SynchroMargin M-MCTS)",
+    )
+    parser.add_argument(
+        "--margin-tau",
+        type=float,
+        default=8.0,
+        metavar="DISCS",
+        help="with --search-value margin, parent-centered PUCT logistic scale in discs: "
+        "sigmoid(2 * (child_m - parent_m) / tau) (default 8.0, matching donnager's "
+        "DEFAULT_MARGIN_TAU)",
+    )
+    parser.add_argument(
         "--standard-starts",
         type=float,
         default=0.0,
@@ -830,10 +848,12 @@ def use_compile_cache(path: str | None) -> None:
 def evaluator_settings(args: argparse.Namespace, network) -> dict:
     """Self-play's search settings with `network`, but its budget, tree size and playout cap,
     as `AlphaZero(MCTS)` takes them."""
+    margin_mode = args.search_value == "margin"
     selector = PUCTSelector(
         fpu=args.fpu,
         root_fpu=args.root_fpu,
         forced_playouts_k=args.forced_playouts,
+        margin_tau=args.margin_tau if margin_mode else None,
     )
     policy_target = (
         PrunedVisitCounts(selector, prior_temperature=args.prior_temperature)
@@ -841,7 +861,9 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
         else VisitCounts()
     )
     return {
-        "eval_fn": make_nn_eval_fn(network, state_to_nn_input),
+        "eval_fn": make_nn_eval_fn(
+            network, state_to_nn_input, value="score" if margin_mode else "value"
+        ),
         "branching_factor": env.num_actions,
         "action_selector": selector,
         "policy_target": policy_target,
@@ -851,6 +873,7 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
         "dirichlet_epsilon": args.dirichlet_epsilon,
         "traversal_steps": args.traversal_steps,
         "max_depth": MAX_DEPTH,
+        "terminal_value": "score" if margin_mode else "reward",
     }
 
 
@@ -940,6 +963,17 @@ def check_selfplay_args(
         )
     if args.value_gap_temperature is not None and args.value_gap_temperature <= 0:
         parser.error("--value-gap-temperature must be positive")
+    if args.margin_tau <= 0:
+        parser.error("--margin-tau must be positive")
+    if (
+        args.search_value == "margin"
+        and args.solve_empties is not None
+        and not args.solve_exact
+    ):
+        parser.error(
+            "--search-value margin with --solve-empties needs --solve-exact so solved "
+            "games label the margin head"
+        )
 
 
 def check_training_args(
@@ -1199,6 +1233,10 @@ def main():
         train_dtype=args.train_dtype,
         remat=args.remat,
     )
+    if args.search_value == "margin" and getattr(network, "score_bins", None) is None:
+        parser.error(
+            "--search-value margin requires a network with score_head=margin in --net"
+        )
     evaluator = make_evaluator(args, network)
 
     # the average's raw moves and values against an engine's, on the engine-labelled set, in

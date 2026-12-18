@@ -259,6 +259,7 @@ class PUCTSelector(MCTSActionSelector):
         fpu: FPU = LOSS_FPU,
         root_fpu: FPU | None = None,
         forced_playouts_k: float = 0.0,
+        margin_tau: float | None = None,
     ):
         """Initializes a PUCTSelector.
 
@@ -266,7 +267,8 @@ class PUCTSelector(MCTSActionSelector):
             c_init: exploration constant (larger values encourage exploration)
             c_base: visit count over which the exploration constant grows (by log(2) at N = c_base)
             epsilon: small value to avoid division by zero
-            q_transform: function mapping q-values to [0, 1] before selection
+            q_transform: function mapping q-values to [0, 1] before selection (ignored when
+                `margin_tau` is set)
             fpu: first-play urgency, an unvisited child's Q (default -1, a loss)
             root_fpu: (optional) the root's, if not `fpu`: e.g. KataGo's and Leela Zero's
                 self-play take no reduction at the root, whose noise already spreads the search
@@ -276,11 +278,19 @@ class PUCTSelector(MCTSActionSelector):
                 non-forced children, regardless of Q, so exploratory moves get enough depth to
                 prove themselves; pair with `PrunedVisitCounts` so failed tests are stripped from
                 the policy target. Inactive on fast PCR searches (`tree.fast`).
+            margin_tau: (optional) parent-centered logistic scaling temperature (in score units,
+                e.g. 8.0 discs, matching donnager's `ValueMode::SynchroMargin`) when the tree
+                backs up expected scores/margins instead of values on [-1, 1]. Visited children
+                take `sigmoid(2 * (child_q - parent_q) / margin_tau) == (tanh((child_q -
+                parent_q) / margin_tau) + 1) / 2` in (0, 1), and unvisited children apply FPU on
+                the centered [-1, 1] scale (where the parent sits at 0) before mapping to [0, 1].
         """
         if forced_playouts_k < 0:
             raise ValueError(
                 f"forced_playouts_k must be non-negative, got {forced_playouts_k}"
             )
+        if margin_tau is not None and margin_tau <= 0:
+            raise ValueError(f"margin_tau must be positive, got {margin_tau}")
         super().__init__(epsilon=epsilon)
         self.c_init = c_init
         self.c_base = c_base
@@ -288,6 +298,7 @@ class PUCTSelector(MCTSActionSelector):
         self.fpu = fpu
         self.root_fpu = fpu if root_fpu is None else root_fpu
         self.forced_playouts_k = float(forced_playouts_k)
+        self.margin_tau = None if margin_tau is None else float(margin_tau)
 
     def get_config(self) -> dict:
         """Returns the configuration of the PUCT action selector. Used for logging."""
@@ -298,11 +309,16 @@ class PUCTSelector(MCTSActionSelector):
             "fpu": str(self.fpu),
             "root_fpu": str(self.root_fpu),
             "forced_playouts_k": self.forced_playouts_k,
+            "margin_tau": self.margin_tau,
             **super().get_config(),
         }
 
     def unvisited_q(
-        self, node: MCTSNode, is_root: ArrayLike, visited: jax.Array
+        self,
+        node: MCTSNode,
+        is_root: ArrayLike,
+        visited: jax.Array,
+        parent_q: ArrayLike | None = None,
     ) -> jax.Array:
         """The Q an unvisited child of `node` takes (see `FPU`): `root_fpu`'s at the root.
 
@@ -310,15 +326,41 @@ class PUCTSelector(MCTSActionSelector):
             node: the node choosing
             is_root: whether it's the root
             visited: (F) which of its children are visited
+            parent_q: (optional) override for the parent's Q used by relative FPU (defaults to
+                `node.q`; margin mode passes `0.0` so relative FPU is applied on the centered
+                [-1, 1] scale)
 
         Returns:
             jax.Array: the Q, ()
         """
         visited_prior = jnp.sum(jnp.where(visited, node.p, 0.0))
-        q = self.fpu.q(node.q, visited_prior)
+        base_q = node.q if parent_q is None else parent_q
+        q = self.fpu.q(base_q, visited_prior)
         if self.root_fpu != self.fpu:
-            q = jnp.where(is_root, self.root_fpu.q(node.q, visited_prior), q)
+            q = jnp.where(is_root, self.root_fpu.q(base_q, visited_prior), q)
         return q
+
+    def child_q(
+        self,
+        node: MCTSNode,
+        q_values: jax.Array,
+        n_values: jax.Array,
+        is_root: ArrayLike,
+    ) -> jax.Array:
+        """Children's Q-values on [0, 1] as PUCT scores them, unvisited children taking FPU.
+
+        Shared by `__call__` and `PrunedVisitCounts` so pruning evaluates the exact PUCT rule
+        selection used.
+        """
+        visited = n_values > 0
+        if self.margin_tau is not None:
+            visited_q = jax.nn.sigmoid(2.0 * (q_values - node.q) / self.margin_tau)
+            unvisited_unit = jnp.clip(
+                self.unvisited_q(node, is_root, visited, parent_q=0.0), -1.0, 1.0
+            )
+            return jnp.where(visited, visited_q, (unvisited_unit + 1.0) / 2.0)
+        q = jnp.where(visited, q_values, self.unvisited_q(node, is_root, visited))
+        return self.q_transform(q, n_values, node.q, self.epsilon)
 
     def __call__(
         self, key: jax.Array, tree: MCTSTree, index: ArrayLike, discount: float
@@ -340,12 +382,8 @@ class PUCTSelector(MCTSActionSelector):
         n_values = tree.get_child_data("n", index)
         visited = n_values > 0
         is_root = index == tree.ROOT_INDEX
-        # unvisited children take the first-play urgency
-        q_values = jnp.where(
-            visited, q_values, self.unvisited_q(node, is_root, visited)
-        )
-        # normalize/transform q-values
-        q_values = self.q_transform(q_values, n_values, node.q, self.epsilon)
+        # unvisited children take FPU, and Q-values map to [0, 1]
+        q_values = self.child_q(node, q_values, n_values, is_root)
         # calculate U-values
         c = self.c_init + jnp.log((node.n + self.c_base + 1) / self.c_base)
         u_values = c * node.p * jnp.sqrt(node.n) / (n_values + 1)

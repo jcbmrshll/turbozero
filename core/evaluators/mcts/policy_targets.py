@@ -116,11 +116,9 @@ class PrunedVisitCounts(PolicyTarget):
         root = tree.data_at(tree.ROOT_INDEX)
         n = tree.get_child_data("n", tree.ROOT_INDEX).astype(jnp.float32)
         total = n.sum(axis=-1)
-        visited = n > 0
         # children's values from the root player's perspective, transformed as PUCTSelector sees them
         q = tree.get_child_data("q", tree.ROOT_INDEX) * discount
-        q = jnp.where(visited, q, self.selector.unvisited_q(root, True, visited))
-        q = self.selector.q_transform(q, n, root.q, self.selector.epsilon)
+        q = self.selector.child_q(root, q, n, True)
 
         k = self.selector.forced_playouts_k
         if k > 0:

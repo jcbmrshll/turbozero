@@ -484,3 +484,62 @@ def test_forced_playouts_inactive_below_root_and_on_fast_searches():
 def test_forced_playouts_config_recorded():
     assert PUCTSelector().get_config()["forced_playouts_k"] == 0.0
     assert PUCTSelector(forced_playouts_k=2.0).get_config()["forced_playouts_k"] == 2.0
+
+
+# Parent-centered margin PUCT (donnager SynchroMargin parity)
+
+
+@pytest.mark.parametrize("parent_m", [-30.0, 0.0, 30.0])
+def test_margin_puct_centers_visited_children_around_parent_margin(parent_m):
+    # Children's stored Q values are from the child's side (negated by discount=-1).
+    # Child 0 is +4 discs above parent_m, child 1 is -4 discs below parent_m, child 2 is unvisited.
+    tau = 8.0
+    child_from_parent = [parent_m + 4.0, parent_m - 4.0, 0.0]
+    stored_child_q = [-q for q in child_from_parent]
+    prior = [0.45, 0.45, 0.10]
+    tree, index = node_with_children(prior, parent_m, [10, 10, 0], stored_child_q)
+    selector = PUCTSelector(fpu=FPU(-1.0), margin_tau=tau)
+
+    node = tree.data_at(index)
+    q = selector.child_q(
+        node,
+        tree.get_child_data("q", index) * -1.0,
+        tree.get_child_data("n", index),
+        True,
+    )
+    # Visited: sigmoid(2 * (±4) / 8) = sigmoid(±1); unvisited with FPU(-1.0): (-1 + 1)/2 = 0.0
+    expected = [
+        float(jax.nn.sigmoid(1.0)),
+        float(jax.nn.sigmoid(-1.0)),
+        0.0,
+    ]
+    np.testing.assert_allclose(np.asarray(q), expected, rtol=1e-6, atol=1e-6)
+    # Selection prefers child 0 regardless of parent_m (-30, 0, or +30)
+    assert int(selector(KEY, tree, index, -1.0)) == 0
+
+
+def test_margin_puct_applies_relative_fpu_on_centered_unit_scale():
+    # Matches donnager/src/search.rs:2336-2338: unvisited = (clamp(0 - R * sqrt(visited_prior), -1, 1) + 1) / 2
+    prior = [0.64, 0.36]
+    # Child 0 visited at +20 discs (stored -20), parent at +20 discs, child 1 unvisited.
+    tree, index = node_with_children(prior, 20.0, [5, 0], [-20.0, 0.0])
+    selector = PUCTSelector(fpu=FPU.parse("parent-0.25"), margin_tau=8.0)
+
+    node = tree.data_at(index)
+    q = selector.child_q(
+        node,
+        tree.get_child_data("q", index) * -1.0,
+        tree.get_child_data("n", index),
+        False,
+    )
+    # visited_prior = 0.64 => sqrt = 0.8 => unit fpu = -0.25 * 0.8 = -0.2 => [0, 1] value = 0.4
+    np.testing.assert_allclose(np.asarray(q), [0.5, 0.4], rtol=1e-6, atol=1e-6)
+
+
+def test_margin_tau_validation_and_config():
+    assert PUCTSelector().get_config()["margin_tau"] is None
+    assert PUCTSelector(margin_tau=8.0).get_config()["margin_tau"] == 8.0
+    with pytest.raises(ValueError, match="margin_tau"):
+        PUCTSelector(margin_tau=0.0)
+    with pytest.raises(ValueError, match="margin_tau"):
+        PUCTSelector(margin_tau=-4.0)
