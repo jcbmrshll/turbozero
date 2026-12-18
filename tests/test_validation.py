@@ -555,12 +555,35 @@ def test_the_validator_calibrates_outcome_heads_on_the_exact_positions():
     )
     assert "engine_exact_wdl_ece_odd" in late
     assert not any(k.startswith("engine_exact") and k.endswith("_late") for k in late)
+    # score head also reports margin_value_mse and margin_value_sign across all groups
+    probs = jax.nn.softmax(jnp.asarray(observations[:, 7:10]), axis=-1)
+    expected_margin = jnp.sum(probs * jnp.array([-2.0, 0.0, 2.0]), axis=-1)
+    margin_value = jnp.tanh(expected_margin / 6.5)
+    z = jnp.sign(jnp.asarray(best))
+    np.testing.assert_allclose(
+        metrics["engine_margin_value_mse"],
+        jnp.mean((margin_value - z) ** 2),
+        rtol=1e-5,
+    )
+    decided = z != 0
+    np.testing.assert_allclose(
+        metrics["engine_margin_value_sign"],
+        jnp.mean((jnp.sign(expected_margin) == z)[decided]),
+        rtol=1e-5,
+    )
+    odd_mask = groups["odd"]
+    np.testing.assert_allclose(
+        metrics["engine_margin_value_mse_odd"],
+        jnp.mean((margin_value[odd_mask] - z[odd_mask]) ** 2),
+        rtol=1e-5,
+    )
     # a network without outcome heads has none
     echo, echo_state = eqx.nn.make_with_state(Echo)()
     plain = ScoredPositionsValidator(positions, echo)(
         (eqx.filter(echo, eqx.is_inexact_array), echo_state)
     )
     assert not any("exact" in name for name in plain)
+    assert not any("margin_value" in name for name in plain)
 
 
 def test_the_validator_measures_a_score_heads_expected_margin_on_every_position():
