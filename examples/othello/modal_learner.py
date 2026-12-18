@@ -272,6 +272,7 @@ NATIVE_MAX_SOLVE_EMPTIES = 32
 # a parent's arguments a branch doesn't take: its length, where it logged and kept its files,
 # and its saves at its own epochs. A learner always saves states (see --save-state-every)
 NOT_INHERITED = (
+    "run_id",
     "epochs",
     "engine_set",
     "log_dir",
@@ -282,29 +283,34 @@ NOT_INHERITED = (
     "branch_from",
     "save_state_at",
     "save_state_every",
+    "weights_volume",
+    "shards_volume",
+    "weights_root",
+    "shards_root",
 )
 
 
 def parent_defaults(parser: argparse.ArgumentParser, state: str) -> dict:
-    """A train.py state's run's arguments as `learn`'s defaults (see `NOT_INHERITED`), with
-    its replay buffer, --envs x --buffer, as --buffer-positions (and --buffer-window
-    likewise)."""
+    """A parent state's run's arguments as `learn`'s defaults (see `NOT_INHERITED`). For a
+    `train.py` state, translates its `--envs x --buffer` replay buffer into `--buffer-positions`
+    (and `--buffer-window` likewise); a distributed learner state already records those."""
     from train import recorded_defaults
 
     from core.training.train import latest_state_path, read_state_meta
 
     recorded = read_state_meta(latest_state_path(state))["config"].get("args")
     if recorded is None:
-        parser.error(f"--branch-from {state}: its state records no train.py arguments")
+        parser.error(f"--branch-from {state}: its state records no run arguments")
     recorded = {k: v for k, v in recorded.items() if k not in NOT_INHERITED}
     if recorded.get("long_average_epochs") is None:
         # recorded once resolved: none, which 0 asks for
         recorded["long_average_epochs"] = 0.0
     defaults = recorded_defaults(parser, recorded)
-    envs = recorded["envs"]
-    defaults["buffer_positions"] = envs * recorded["buffer"]
-    if recorded.get("buffer_window") is not None:
-        defaults["buffer_window"] = envs * recorded["buffer_window"]
+    if "envs" in recorded:
+        envs = recorded["envs"]
+        defaults["buffer_positions"] = envs * recorded["buffer"]
+        if recorded.get("buffer_window") is not None:
+            defaults["buffer_window"] = envs * recorded["buffer_window"]
     return defaults
 
 

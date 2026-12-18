@@ -146,6 +146,60 @@ def test_a_branch_takes_its_parents_arguments_as_defaults(tmp_path):
     assert again.playout_cap == parent.playout_cap
 
 
+def test_a_branch_from_a_learner_state_inherits_its_arguments(tmp_path):
+    parent = modal_learner.parse_learn_args(
+        [
+            *(
+                "--run-id",
+                "parent-run",
+                "--net",
+                "resnet:2x16,value_head=wdl,score_head=margin",
+            ),
+            *("--weights-volume", "tz-al-weights", "--shards-volume", "tz-al-shards"),
+            *("--buffer-positions", "2211840", "--buffer-window", "1105920"),
+            *(
+                "--sims",
+                "128",
+                "--playout-cap",
+                "0.25:32",
+                "--prior-temperature",
+                "1.5",
+            ),
+            *("--solve-empties", "18", "--solve-exact"),
+            *("--search-value", "margin", "--margin-tau", "6.0"),
+            *("--score-weight", "0.25", "--value-weight", "0.05", "--lr", "5e-4"),
+            *("--epochs", "100", "--save-state-at", "100"),
+        ]
+    )
+    local = tmp_path / "learner-parent" / "state-100.npz"
+    local.parent.mkdir(parents=True, exist_ok=True)
+    meta = {"config": {"args": train.record_args(parent, skip=("branch_from",))}}
+    write_state_arrays(str(local), {"meta": np.array(json.dumps(meta))})
+
+    child = modal_learner.parse_learn_args(
+        [
+            *(
+                "--run-id",
+                "child-run",
+                "--branch-from",
+                "/vol/weights/child/state-100.npz",
+            ),
+            *("--epochs", "200", "--save-state-at", "200"),
+        ],
+        branch_state=str(local),
+    )
+    assert (child.run_id, child.epochs, child.save_state_at) == (
+        "child-run",
+        200,
+        [200],
+    )
+    assert (child.weights_volume, child.shards_volume) == (None, None)
+    assert (child.buffer_positions, child.buffer_window) == (2211840, 1105920)
+    assert (child.search_value, child.margin_tau) == ("margin", 6.0)
+    assert (child.score_weight, child.value_weight, child.lr) == (0.25, 0.05, 5e-4)
+    assert child.playout_cap == parent.playout_cap
+
+
 def test_a_branch_needs_its_parents_arguments(tmp_path):
     path = tmp_path / "state-1.npz"
     write_state_arrays(str(path), {"meta": np.array(json.dumps({"config": {}}))})
