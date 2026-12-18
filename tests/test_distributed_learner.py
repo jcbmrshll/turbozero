@@ -999,3 +999,28 @@ def test_a_branched_learner_trains_on_and_resumes_its_own_state(tmp_path):
         np.asarray(jax.tree.leaves(resumed.train_state.params)[0]),
         np.asarray(jax.tree.leaves(saved.train_state.params)[0]),
     )
+
+    # a new learner can branch directly from the first learner's saved state (format 1)
+    # without double-averaging weights, keeping the replay buffer and parent chain
+    child_transport = LocalDirTransport(
+        "child", tmp_path / "child_w", tmp_path / "child_s"
+    )
+    child_monitor = FakeMonitor()
+    child, _ = make_learner(
+        child_transport,
+        40,
+        child_monitor,
+        FakeValidator(),
+        buffer_positions=64,
+        branch_from=str(ckpt / "state-39.npz"),
+    )
+    child.start()
+    assert (child.epoch, child.averaged) == (39, learner.averaged)
+    assert child.buffered == 64
+    assert np.array_equal(
+        np.asarray(jax.tree.leaves(child.average)[0]),
+        np.asarray(jax.tree.leaves(learner.average)[0]),
+        equal_nan=True,
+    )
+    parent = child.get_config()["parent"]
+    assert parent["epoch"] == 39 and parent["parent"]["epoch"] == 37

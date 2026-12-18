@@ -1087,7 +1087,7 @@ class Learner:
         )
 
     def branch(self, path: str) -> dict:
-        """Continues a `Trainer`'s saved state (e.g. train.py's `state-<epoch>.npz`, or the
+        """Continues a `Trainer`'s or `Learner`'s saved state (`state-<epoch>.npz`, or the
         newest in a directory) with this learner's settings; returns its metadata.
 
         Carried over: the network and its normalization state, the optimizer state (with this
@@ -1105,10 +1105,37 @@ class Learner:
         path = latest_state_path(path)
         trainer = self.trainer
         with SavedState(path) as saved:
-            meta = trainer._read_state(path, saved)
-            train_state, self.average, self.long_average, self.averaged = (
-                trainer._load_networks(path, saved, meta)
-            )
+            raw_meta = json.loads(str(saved["meta"]))
+            if "buffer_state" in raw_meta.get("leaves", {}):
+                if raw_meta.get("format") != LEARNER_STATE_FORMAT:
+                    raise ValueError(
+                        f"{path} is a learner state of format {raw_meta.get('format')}, this "
+                        f"version reads {LEARNER_STATE_FORMAT}"
+                    )
+                meta = raw_meta
+                train_template = jax.eval_shape(trainer.init_train_state)
+                train_state = self._load_part(
+                    saved, meta, "train_state", train_template
+                )
+                self.average = self._load_part(
+                    saved, meta, "average", train_template.params
+                )
+                self.averaged = meta["averaged"]
+                if trainer.long_average_epochs is None:
+                    self.long_average = None
+                elif "long_average" in meta["leaves"]:
+                    self.long_average = self._load_part(
+                        saved, meta, "long_average", train_template.params
+                    )
+                else:
+                    self.long_average = jax.tree.map(jnp.copy, self.average)
+                parent_chain = meta.get("config", {}).get("parent")
+            else:
+                meta = trainer._read_state(path, saved)
+                train_state, self.average, self.long_average, self.averaged = (
+                    trainer._load_networks(path, saved, meta)
+                )
+                parent_chain = meta["parent"]
             buffer = saved.replay_buffer(meta)
         self.train_state = trainer.with_fixed_hyperparams(train_state)
         self.buffer_state = self._branched_buffer(path, buffer)
@@ -1119,7 +1146,7 @@ class Learner:
             "epoch": meta["epoch"],
             "branch": True,
             "monitor_run": meta["monitor_run"],
-            "parent": meta["parent"],
+            "parent": parent_chain,
         }
         print(
             f"branching from {path}: {self.epoch} epochs done, "
