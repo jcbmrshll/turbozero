@@ -14,8 +14,8 @@ import pytest
 
 from core.evaluators.alphazero import AlphaZero
 from core.evaluators.mcts.action_selection import FPU, MCTSActionSelector, PUCTSelector
-from core.evaluators.mcts.mcts import MCTS, PlayoutCap
-from core.evaluators.mcts.policy_targets import CompletedQ
+from core.evaluators.mcts.mcts import MARGIN_VALUE_SCALE, MCTS, PlayoutCap
+from core.evaluators.mcts.policy_targets import CompletedQ, PrunedVisitCounts
 from core.evaluators.mcts.weighted_mcts import WeightedMCTS, WeightedMCTSNode
 
 AZ_MCTS = AlphaZero(MCTS)
@@ -1482,3 +1482,147 @@ def test_mean_iterations_mixes_full_and_fast_searches():
 def test_a_playout_cap_must_be_a_probability_and_fewer_iterations(cap):
     with pytest.raises(ValueError, match="playout cap"):
         make_mcts(num_iterations=5, playout_cap=cap)
+
+
+# Expected-margin MCTS (terminal_value="score" + PUCTSelector(margin_tau=...))
+
+
+def test_score_terminal_value_backs_up_exact_margins_and_squashes_get_value(
+    fixed_length_env,
+):
+    # 1-move game: player 0 moves, terminal state has player 0 winning by +20 discs.
+    # StepMetadata.scores holds [20.0, -20.0] (for player 0, player 1).
+    # At the terminal state cur_player_id is 1, so terminal value from player 1's view is -20.0,
+    # which backs up with discount=-1.0 as +20.0 at the root (player 0's view).
+    score_env = fixed_length_env(
+        length=1, num_actions=2, rewards=(1.0, -1.0), scores=(20.0, -20.0)
+    )
+    state, meta = score_env.init_fn(jax.random.PRNGKey(0))
+    selector = PUCTSelector(margin_tau=8.0)
+    search = make_mcts(
+        num_actions=2,
+        max_nodes=8,
+        value=0.0,
+        selector=selector,
+        num_iterations=4,
+        terminal_value="score",
+    )
+    assert search.get_config()["terminal_value"] == "score"
+
+    out = search.evaluate(
+        jax.random.PRNGKey(0),
+        search.init(template_embedding=state),
+        state,
+        meta,
+        None,
+        score_env.step_fn,
+    )
+    # Root started at q=0 (1 visit), plus 4 backups of +20 => mean root q = 80 / 5 = 16.0 discs
+    root_q = float(out.eval_state.data_at(out.eval_state.ROOT_INDEX).q)
+    assert root_q == pytest.approx(16.0, rel=1e-5)
+    # get_value maps raw discs onto [-1, 1] via tanh(q / MARGIN_VALUE_SCALE)
+    assert float(search.get_value(out.eval_state)) == pytest.approx(
+        float(jnp.tanh(root_q / MARGIN_VALUE_SCALE)), rel=1e-5
+    )
+    # root_action_values centers visited children at root_q on [-1, 1]: tanh((20 - 16) / 8)
+    assert out.action_values is not None
+    np.testing.assert_allclose(
+        np.asarray(out.action_values),
+        [float(jnp.tanh((20.0 - 16.0) / 8.0))] * 2,
+        rtol=1e-5,
+    )
+
+
+def test_margin_mcts_prefers_higher_disc_advantage_among_winning_moves(
+    fixed_length_env,
+):
+    # 1-move game where action 0 wins by +24 discs and action 1 wins by +2 discs.
+    # Both have WDL reward (+1, -1), so WDL MCTS splits visits evenly while margin MCTS
+    # concentrates policy target weight on action 0.
+    base_env = fixed_length_env(length=1, num_actions=2, rewards=(1.0, -1.0))
+
+    def step_fn(state, action):
+        next_state, meta = base_env.step_fn(state, action)
+        p0_margin = jnp.where(action == 0, 24.0, 2.0)
+        scores = jnp.array([p0_margin, -p0_margin], dtype=jnp.float32)
+        return next_state, replace(meta, scores=scores)
+
+    state, meta = base_env.init_fn(jax.random.PRNGKey(0))
+    wdl_search = make_mcts(num_actions=2, max_nodes=64, num_iterations=40)
+    margin_search = make_mcts(
+        num_actions=2,
+        max_nodes=64,
+        num_iterations=40,
+        selector=PUCTSelector(margin_tau=8.0),
+        terminal_value="score",
+    )
+
+    wdl_out = wdl_search.evaluate(
+        jax.random.PRNGKey(0),
+        wdl_search.init(template_embedding=state),
+        state,
+        meta,
+        None,
+        step_fn,
+    )
+    margin_out = margin_search.evaluate(
+        jax.random.PRNGKey(0),
+        margin_search.init(template_embedding=state),
+        state,
+        meta,
+        None,
+        step_fn,
+    )
+    # WDL cannot tell +24 from +2: visits split ~50/50
+    assert abs(float(wdl_out.policy_weights[0]) - 0.5) < 0.1
+    # Margin MCTS puts the vast majority of visits on the +24-disc move
+    assert float(margin_out.policy_weights[0]) > 0.85
+
+
+def test_pruned_visit_counts_works_with_margin_tau(fixed_length_env):
+    base_env = fixed_length_env(length=1, num_actions=2, rewards=(1.0, -1.0))
+
+    def step_fn(state, action):
+        next_state, meta = base_env.step_fn(state, action)
+        p0_margin = jnp.where(action == 0, 24.0, -24.0)
+        return next_state, replace(
+            meta, scores=jnp.array([p0_margin, -p0_margin], dtype=jnp.float32)
+        )
+
+    state, meta = base_env.init_fn(jax.random.PRNGKey(0))
+    selector = PUCTSelector(margin_tau=8.0, forced_playouts_k=2.0)
+    search = make_mcts(
+        num_actions=2,
+        max_nodes=64,
+        num_iterations=32,
+        selector=selector,
+        policy_target=PrunedVisitCounts(selector),
+        terminal_value="score",
+    )
+    out = search.evaluate(
+        jax.random.PRNGKey(0),
+        search.init(template_embedding=state),
+        state,
+        meta,
+        None,
+        step_fn,
+    )
+    assert float(out.policy_weights.sum()) == pytest.approx(1.0, abs=1e-6)
+    assert float(out.policy_weights[0]) > 0.9
+
+
+def test_score_terminal_value_validation(env):
+    with pytest.raises(ValueError, match="terminal_value"):
+        make_mcts(terminal_value="other")  # type: ignore[arg-type]
+    # `env` has no scores on StepMetadata
+    state, meta = env.init_fn(jax.random.PRNGKey(0))
+    search = make_mcts(terminal_value="score")
+    with pytest.raises(ValueError, match="scores"):
+        search.evaluate(
+            jax.random.PRNGKey(0),
+            search.init(template_embedding=state),
+            state,
+            meta,
+            None,
+            env.step_fn,
+        )

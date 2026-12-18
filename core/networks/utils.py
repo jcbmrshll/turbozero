@@ -1,5 +1,5 @@
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 
 import equinox as eqx
@@ -43,6 +43,12 @@ def wdl_value(logits: jax.Array, draw_value: float = 0.0) -> jax.Array:
     in float32."""
     p = jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
     return p[..., 0] - p[..., 2] + draw_value * p[..., 1]
+
+
+def expected_score(logits: jax.Array, bins: Sequence[float] | jax.Array) -> jax.Array:
+    """Expected score of (..., B) score-head logits over `bins` (B,), in float32."""
+    p = jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
+    return p @ jnp.asarray(bins, dtype=jnp.float32)
 
 
 def apply_nn_with_outputs(
