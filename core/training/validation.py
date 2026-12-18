@@ -11,6 +11,7 @@ from jax.typing import ArrayLike
 
 from core.common import two_player_game
 from core.evaluators.evaluator import Evaluator
+from core.evaluators.mcts.mcts import MARGIN_VALUE_SCALE
 from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.training.calibration import outcome_calibration
 from core.training.selfplay_data import floored_kl
@@ -18,6 +19,8 @@ from core.types import EnvInitFn, EnvStepFn, StepMetadata
 
 # what `scored_position_metrics` reports, for all positions and for each group
 METRICS = ("top1", "regret", "exp_regret", "value_mse", "value_sign", "result_change")
+# additional per-group value metrics from a score head's expected margin, when present
+SCORE_HEAD_METRICS = ("margin_value_mse", "margin_value_sign")
 # which way each of them is better: +1 higher, -1 lower. A comparison of two of a metric's
 # values is logged as a gain, (a - b) times this, so it's positive where a is better whatever
 # the metric
@@ -28,8 +31,10 @@ BETTER = {
     "value_mse": -1,
     "value_sign": 1,
     "result_change": -1,
+    "margin_value_mse": -1,
+    "margin_value_sign": 1,
 }
-assert set(BETTER) == set(METRICS)
+assert set(BETTER) == set(METRICS) | set(SCORE_HEAD_METRICS)
 
 
 @dataclass(frozen=True)
@@ -231,6 +236,41 @@ def scored_position_metrics(
     return (w * values).sum(1) / jnp.maximum(w.sum(1), 1)
 
 
+def score_head_value_metrics(
+    score_logits: ArrayLike,
+    score_bins: Sequence[float],
+    best: ArrayLike,
+    groups: ArrayLike,
+) -> jax.Array:
+    """How a score head's expected disc advantage measures up to the engine's predicted outcome
+    `z = sign(best)`, for each group of `groups`:
+    - `margin_value_mse`: `(tanh(E[margin] / MARGIN_VALUE_SCALE) - z)^2`, using the same
+      margin-to-value scale (`MARGIN_VALUE_SCALE = 6.5`) as margin MCTS `get_value`
+    - `margin_value_sign`: how often `E[margin]` has `z`'s sign, over positions where `z != 0`
+
+    Returns:
+        jax.Array: (G, len(SCORE_HEAD_METRICS)), in the order of `SCORE_HEAD_METRICS`
+    """
+    probs = jax.nn.softmax(jnp.asarray(score_logits, jnp.float32), axis=-1)
+    bins = jnp.asarray(score_bins, jnp.float32)
+    expected_margin = jnp.sum(probs * bins, axis=-1)
+    margin_value = jnp.tanh(expected_margin / MARGIN_VALUE_SCALE)
+    z = jnp.sign(jnp.asarray(best, jnp.float32))
+    values = jnp.stack(
+        [
+            (margin_value - z) ** 2,
+            (jnp.sign(expected_margin) == z).astype(jnp.float32),
+        ],
+        axis=1,
+    )
+    weights = jnp.stack(
+        [jnp.ones_like(z), (z != 0).astype(jnp.float32)],
+        axis=1,
+    )
+    w = jnp.asarray(groups, jnp.float32)[:, :, None] * weights
+    return (w * values).sum(1) / jnp.maximum(w.sum(1), 1)
+
+
 class ScoredPositionsValidator:
     """Scores a network against an engine on fixed positions (see `ScoredPositions` and
     `scored_position_metrics`): one forward pass over them, no games, so it's cheap enough to
@@ -334,10 +374,16 @@ class ScoredPositionsValidator:
                 )
                 for g, group in calibrated
             }
+            margin_table = (
+                score_head_value_metrics(outputs["score"], score_bins, best, groups)
+                if "score" in outputs and score_bins is not None
+                else None
+            )
             return (
                 scored_position_metrics(
                     logits, value, legal, scores, groups, prior_temperature
                 ),
+                margin_table,
                 calibration,
             )
 
@@ -354,7 +400,7 @@ class ScoredPositionsValidator:
 
     def __call__(self, params: Any) -> dict[str, jax.Array]:
         """The metrics of the network with `params`, its (parameters, network state)."""
-        table, calibration = self._evaluate(
+        table, margin_table, calibration = self._evaluate(
             params,
             self.observations,
             self.legal,
@@ -370,6 +416,11 @@ class ScoredPositionsValidator:
             for g, group in enumerate(self.group_names)
             for m, metric in enumerate(METRICS)
         }
+        if margin_table is not None:
+            for g, group in enumerate(self.group_names):
+                suffix = "" if group == "all" else f"_{group}"
+                for m, metric in enumerate(SCORE_HEAD_METRICS):
+                    out[f"{self.name}_{metric}{suffix}"] = margin_table[g, m]
         for group, metrics in calibration.items():
             suffix = "" if group == "all" else f"_{group}"
             out.update(
