@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import math
 import os
 import signal
 import tempfile
@@ -71,7 +72,7 @@ LOAD_ERRORS = {
     1: "no handle or path",
     2: "unreadable",
     3: "not a well-formed .npz",
-    4: "a network of another architecture (donnager runs width 64, heads 32, pre-activation)",
+    4: "a network of another architecture (donnager runs width 64, heads 32, pre-activation, and margin search requires a margin head)",
 }
 
 
@@ -136,6 +137,8 @@ class CSelfplayConfig(ctypes.Structure):
         ("forced_playouts_k", ctypes.c_float),
         ("policy_target", ctypes.c_int32),
         ("_pad_targets", ctypes.c_int32),
+        ("search_value", ctypes.c_int32),
+        ("margin_tau", ctypes.c_float),
     ]
 
 
@@ -189,6 +192,8 @@ def parse_fpu(text: str) -> tuple[float, bool]:
 
 # `SearchConfig.policy_target` as `SelfplayConfig.policy_target`
 POLICY_TARGETS = {"visits": 0, "pruned-visits": 1}
+# `SearchConfig.search_value` as `SelfplayConfig.search_value`
+SEARCH_VALUES = {"wdl": 0, "margin": 1}
 
 
 def parse_move_temperature(text: str) -> tuple[float, float, float, int]:
@@ -221,6 +226,15 @@ def c_config(
         raise ValueError(
             f"policy_target must be one of {', '.join(POLICY_TARGETS)}, got "
             f"{search.policy_target!r}"
+        )
+    if search.search_value not in SEARCH_VALUES:
+        raise ValueError(
+            f"search_value must be one of {', '.join(SEARCH_VALUES)}, got "
+            f"{search.search_value!r}"
+        )
+    if not (search.margin_tau > 0 and math.isfinite(search.margin_tau)):
+        raise ValueError(
+            f"margin_tau must be positive and finite, got {search.margin_tau!r}"
         )
     temperature = (
         parse_move_temperature(search.move_temperature)
@@ -256,6 +270,8 @@ def c_config(
         has_move_temperature=int(search.move_temperature is not None),
         forced_playouts_k=search.forced_playouts,
         policy_target=POLICY_TARGETS[search.policy_target],
+        search_value=SEARCH_VALUES[search.search_value],
+        margin_tau=search.margin_tau,
     )
     if openings is not None and len(openings.me):
         cfg.xot_me = openings.me.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))

@@ -89,6 +89,10 @@ class SearchConfig:
     solve_balance_parity: bool = True
     solve_past_labels: str = "outcome"
     solve_exact: bool = False
+    # What MCTS backs up: "wdl" (value head on [-1, 1]) or "margin" (expected final disc margin
+    # on [-64, 64] with parent-centred PUCT scaled by margin_tau discs)
+    search_value: str = "wdl"
+    margin_tau: float = 8.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

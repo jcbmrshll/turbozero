@@ -71,7 +71,9 @@ Both repos test independently against mocked local directories using `LocalDirTr
     "solve_stop_low": 6,
     "solve_balance_parity": true,
     "solve_past_labels": "outcome",
-    "solve_exact": false
+    "solve_exact": false,
+    "search_value": "wdl",
+    "margin_tau": 8.0
   }
 }
 ```
@@ -156,7 +158,9 @@ typedef struct {
     float    forced_playouts_k;         // KataGo forced playouts at full-search roots; 0 disables
     int32_t  policy_target;             // 0 = visits, 1 = pruned visits (KataGo policy target pruning)
     int32_t  _pad_targets;
-} SelfplayConfig;  // 152 bytes; a new setting appends fields here
+    int32_t  search_value;              // 0 = WDL [-1, 1], 1 = expected disc margin [-64, 64]
+    float    margin_tau;                // parent-centred margin PUCT scale in discs (> 0; 0 -> 8)
+} SelfplayConfig;  // 160 bytes; a new setting appends fields here
 
 typedef struct {
     uint64_t evals;

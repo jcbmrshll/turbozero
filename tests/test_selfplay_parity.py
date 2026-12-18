@@ -118,10 +118,14 @@ def test_run_1472s_self_play_reaches_the_actors():
         native.has_move_temperature,
         native.forced_playouts_k,
         native.policy_target,
+        native.search_value,
+        native.margin_tau,
     ) == (
         0,
         0.0,
         0,
+        0,
+        8.0,
     )
 
 
@@ -135,16 +139,19 @@ def test_exploration_settings_reach_the_actors():
             *("--move-temperature", "0.75:0.15:8:8", "--forced-playouts", "2"),
             *("--policy-target", "pruned-visits", "--fpu", "parent-0.2"),
             *("--root-fpu", "parent", "--solve-empties", "off"),
+            *("--search-value", "margin", "--margin-tau", "6.0"),
         )
     )
     assert search.move_temperature == "0.75:0.15:8.0:8"
     assert (search.forced_playouts, search.policy_target) == (2.0, "pruned-visits")
     assert (search.fpu, search.root_fpu) == ("parent-0.2", "parent")
     assert search.solve_empties == 0
+    assert (search.search_value, search.margin_tau) == ("margin", 6.0)
     native = c_config(search, 0, None)
     assert native.has_move_temperature == 1 and native.move_temperature_start == 8
     assert (native.fpu_value, native.fpu_relative) == pytest.approx((0.2, 1))
     assert (native.root_fpu_value, native.root_fpu_relative) == (0.0, 1)
+    assert (native.search_value, native.margin_tau) == (1, pytest.approx(6.0))
 
 
 @pytest.mark.parametrize(
@@ -155,7 +162,7 @@ def test_exploration_settings_reach_the_actors():
         ["--move-temperature", "1:0.15:8", "--sampling-moves", "30"],
         ["--dirichlet-epsilon", "2"],
         ["--value-gap-temperature", "0.2"],
-        ["--search-value", "margin", "--solve-exact"],
+        ["--search-value", "margin", "--solve-empties", "18"],
         ["--margin-tau", "0"],
     ],
 )
