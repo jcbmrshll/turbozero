@@ -70,6 +70,8 @@ ARCHIVE_CHECK_ARM = "s8r14-archive-check"
 
 GGS_ARCHIVE_DB = Path.home() / ".cache" / "obench" / "ggs-archive.sqlite"
 DEFAULT_OUT_DIR = CACHE_DIR / "s8r14-probe"
+DEFAULT_SET = CACHE_DIR / "engine-sets" / "nr26-s8r14-probe-6200.npz"
+DEFAULT_META = CACHE_DIR / "engine-sets" / "nr26-s8r14-probe-6200.meta.json"
 DEFAULT_DONNAGER = Path(
     "/home/jcbmrshll/.cache/obench/engines/"
     "donnager-local-auditfix-dag-s35-h256/b5120adda97cebd6/bin/donnager-v4"
@@ -1488,8 +1490,10 @@ def main() -> None:
     p.add_argument("--workers", type=int, default=12)
     p.add_argument("--seed", type=int, default=0)
 
-    p = sub.add_parser("neutrality", help="Check Edax L24 vs NR L26 neutrality on e=50 subsample")
-    p.add_argument("--set", required=True)
+    p = sub.add_parser(
+        "neutrality", help="Check Edax L24 vs NR L26 neutrality on e=50 subsample"
+    )
+    p.add_argument("--set", default=str(DEFAULT_SET))
     p.add_argument("--level", type=int, default=24)
     p.add_argument("--per-arm", type=int, default=50)
     p.add_argument("--workers", type=int, default=10)
@@ -1497,9 +1501,11 @@ def main() -> None:
     p.add_argument("--out", default=None)
 
     p = sub.add_parser("stage1", help="Raw FP32, INT8, and Edax L6 DiD probe")
-    p.add_argument("--set", required=True)
-    p.add_argument("--meta", required=True)
-    p.add_argument("--checkpoint", action="append", default=[], help="LABEL=PATH (repeatable)")
+    p.add_argument("--set", default=str(DEFAULT_SET))
+    p.add_argument("--meta", default=str(DEFAULT_META))
+    p.add_argument(
+        "--checkpoint", action="append", default=[], help="LABEL=PATH (repeatable)"
+    )
     p.add_argument("--donnager", default=str(DEFAULT_DONNAGER))
     p.add_argument("--native-net", default=str(DEFAULT_NATIVE_NET))
     p.add_argument("--edax-anchor-level", type=int, default=6)
@@ -1507,8 +1513,8 @@ def main() -> None:
     p.add_argument("--out", required=True)
 
     p = sub.add_parser("stage2", help="donnager SynchroMargin & WDL search ladder")
-    p.add_argument("--set", required=True)
-    p.add_argument("--meta", required=True)
+    p.add_argument("--set", default=str(DEFAULT_SET))
+    p.add_argument("--meta", default=str(DEFAULT_META))
     p.add_argument("--donnager", default=str(DEFAULT_DONNAGER))
     p.add_argument("--native-net", default=str(DEFAULT_NATIVE_NET))
     p.add_argument("--n-e50", type=int, default=100)
