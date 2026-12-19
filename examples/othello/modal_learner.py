@@ -368,6 +368,7 @@ def search_config(args: argparse.Namespace):
         fpu=str(args.fpu),
         root_fpu=None if args.root_fpu is None else str(args.root_fpu),
         standard_starts=args.standard_starts,
+        s8r14_starts=args.s8r14_starts,
         solve_empties=0 if args.solve_empties is None else args.solve_empties,
         solve_stop_high=args.solve_stop_empties[0],
         solve_stop_low=args.solve_stop_empties[1],

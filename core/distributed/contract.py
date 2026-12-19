@@ -82,6 +82,9 @@ class SearchConfig:
     fpu: str = "-1"
     root_fpu: str | None = None
     standard_starts: float = 0.0
+    # Fraction of non-standard actor openings drawn from GGS s8r14 random 14-disc starts
+    # (the rest are XOT openings); 0.0 keeps pure XOT.
+    s8r14_starts: float = 0.0
     # Actor-side exact endgame solving (solve_empties == 0 disables)
     solve_empties: int = 0
     solve_stop_high: int = 12

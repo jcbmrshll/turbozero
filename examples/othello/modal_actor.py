@@ -162,6 +162,150 @@ def play(moves: list[int]) -> tuple[int, int, int]:
     return me, opp, len(moves)
 
 
+def legal_moves_mask(me: int, opp: int) -> int:
+    """Bitboard of legal squares for `me` against `opp` (Kogge-Stone)."""
+    empty = ~(me | opp) & _FULL
+    moves = 0
+    for shift, mask in _DIRECTIONS:
+        x = _step(me, shift, mask) & opp
+        x |= _step(x, shift, mask) & opp
+        x |= _step(x, shift, mask) & opp
+        x |= _step(x, shift, mask) & opp
+        x |= _step(x, shift, mask) & opp
+        x |= _step(x, shift, mask) & opp
+        moves |= _step(x, shift, mask) & empty
+    return moves
+
+
+_CORNERS = (0, 7, 56, 63)
+_AVOID = frozenset(
+    s
+    for s in range(64)
+    if any(abs(s % 8 - c % 8) <= 1 and abs(s // 8 - c // 8) <= 1 for c in _CORNERS)
+)
+_AVOID_MASK = sum(1 << s for s in _AVOID)
+_S8R14_RINGS: tuple[tuple[int, ...], ...] = tuple(
+    tuple(
+        s
+        for s in range(64)
+        if s not in _AVOID
+        and (max(abs(2 * (s % 8) - 7), abs(2 * (s // 8) - 7)) - 1) // 2 == ring
+    )
+    for ring in range(4)
+)
+
+
+def _shuffle_inplace(
+    items: list[int], rng: np.random.Generator, end: int | None = None
+) -> None:
+    end = len(items) if end is None else end
+    for i in range(1, end):
+        j = int(rng.integers(i + 1))
+        items[i], items[j] = items[j], items[i]
+
+
+def _ggs_random_setup(n: int, rng: np.random.Generator) -> tuple[int, int, bool]:
+    """GGS `Board::random_setup(n)` -> (black, white, white_to_move)."""
+    order: list[int] = []
+    for ring in _S8R14_RINGS:
+        r = list(ring)
+        _shuffle_inplace(r, rng)
+        order.extend(r)
+    n = min(max(n, 4), len(order))
+    _shuffle_inplace(order, rng, n)
+    whites = n // 2
+    if n % 2 and rng.integers(2):
+        whites += 1
+    imbalance = whites // 3
+    whites += int(rng.integers(2 * imbalance + 1)) - imbalance
+    colors = [1] * whites + [0] * (n - whites)
+    _shuffle_inplace(colors, rng)
+    black = 0
+    white = 0
+    for s, c in zip(order[:n], colors):
+        if c:
+            white |= 1 << s
+        else:
+            black |= 1 << s
+    return black, white, bool(n % 2)
+
+
+def _ggs_random_setup_2(
+    n: int, rng: np.random.Generator, tries: int = 5
+) -> tuple[int, int, bool]:
+    """GGS `Board::random_setup_2(n)` (Nicolet random) -> (black, white, white_to_move)."""
+    least = max(n // 4, 3)
+    for _ in range(tries):
+        black, white, side = _ggs_random_setup(5, rng)
+        discs = [black, white]
+        for _ in range(n - 5):
+            mine, theirs = discs[side], discs[not side]
+            mask = legal_moves_mask(mine, theirs) & ~_AVOID_MASK
+            if not mask:
+                break
+            moves = []
+            while mask:
+                lsb = mask & -mask
+                moves.append(lsb.bit_length() - 1)
+                mask ^= lsb
+            move = moves[int(rng.integers(len(moves)))]
+            turned = flips(mine, theirs, move)
+            discs[side] |= turned | (1 << move)
+            discs[not side] &= ~turned
+            side = not side
+        else:
+            if min(discs[0].bit_count(), discs[1].bit_count()) > least:
+                return discs[0], discs[1], side
+    return _ggs_random_setup(n, rng)
+
+
+def s8r14_openings(count: int, seed: int = 0) -> Any:
+    """`count` playable GGS s8r14 (14-disc) starts as `core.distributed.actor.Openings`."""
+    from core.distributed.actor import Openings
+
+    rng = np.random.default_rng(seed)
+    me_arr = np.empty(count, dtype=np.uint64)
+    opp_arr = np.empty(count, dtype=np.uint64)
+    ply_arr = np.empty(count, dtype=np.uint8)
+    i = 0
+    while i < count:
+        black, white, white_to_move = (
+            _ggs_random_setup(14, rng)
+            if rng.integers(2)
+            else _ggs_random_setup_2(14, rng)
+        )
+        me, opp = (white, black) if white_to_move else (black, white)
+        ply = 11 if white_to_move else 10
+        if not legal_moves_mask(me, opp):
+            if not legal_moves_mask(opp, me):
+                continue
+            me, opp, ply = opp, me, ply + 1
+        me_arr[i] = me
+        opp_arr[i] = opp
+        ply_arr[i] = ply
+        i += 1
+    return Openings(me_arr, opp_arr, ply_arr)
+
+
+def openings_for(search: Any, seed: int, xot_path: str | Path = XOT_PATH) -> Any:
+    """Actor openings matching `search.s8r14_starts`: pure XOT (0), pure s8r14 (1), or a mix."""
+    from core.distributed.actor import Openings
+
+    frac = float(getattr(search, "s8r14_starts", 0.0))
+    if frac <= 0.0:
+        return xot_openings(xot_path)
+    if frac >= 1.0:
+        return s8r14_openings(16384, seed)
+    xot = xot_openings(xot_path)
+    n_s8 = max(1, round(len(xot.me) * frac / (1.0 - frac)))
+    s8 = s8r14_openings(n_s8, seed)
+    return Openings(
+        np.concatenate([xot.me, s8.me]),
+        np.concatenate([xot.opp, s8.opp]),
+        np.concatenate([xot.ply, s8.ply]),
+    )
+
+
 def xot_openings(path: str | Path = XOT_PATH) -> Any:
     """`xot.load_xot`'s openings, played out, as `core.distributed.actor.Openings`."""
     from core.distributed.actor import Openings
@@ -235,7 +379,6 @@ def actor(
     from core.distributed.transport import ModalVolumeTransport
 
     lib = library_path()
-    openings = xot_openings()
     worker_id = f"{worker_id}-{task}" if worker_id else task
     seed = seed if seed is not None else uuid.uuid4().int & ((1 << 63) - 1)
     transport = ModalVolumeTransport(
@@ -243,6 +386,7 @@ def actor(
     )
 
     def make_engine(search: SearchConfig) -> CtypesSelfplayEngine:
+        openings = openings_for(search, seed)
         return CtypesSelfplayEngine(lib, search, openings, seed=seed)
 
     settings = ActorSettings(

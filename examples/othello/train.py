@@ -342,6 +342,13 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
         help="fraction of self-play games from the standard start; the rest start from "
         "XOT openings",
     )
+    parser.add_argument(
+        "--s8r14-starts",
+        type=float,
+        default=0.0,
+        help="distributed actors: fraction of non-standard openings drawn from GGS s8r14 "
+        "random 14-disc starts (0.0 keeps pure XOT, 0.5 mixes 50/50 XOT and s8r14)",
+    )
     # exact endgame labels
     parser.add_argument(
         "--solve-empties",
@@ -965,6 +972,8 @@ def check_selfplay_args(
         parser.error("--value-gap-temperature must be positive")
     if args.margin_tau <= 0:
         parser.error("--margin-tau must be positive")
+    if not 0 <= args.s8r14_starts <= 1:
+        parser.error("--s8r14-starts must be between 0 and 1")
     if (
         args.search_value == "margin"
         and args.solve_empties is not None
