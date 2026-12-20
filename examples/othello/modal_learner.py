@@ -333,8 +333,6 @@ def parse_learn_args(
     check_training_args(parser, args)
     if args.value_gap_temperature is not None:
         parser.error("--value-gap-temperature: native actors don't implement it")
-    if args.s8r12_starts > 0:
-        parser.error("--s8r12-starts: native actors don't implement it yet")
     if args.solve_empties is not None and args.solve_empties > NATIVE_MAX_SOLVE_EMPTIES:
         parser.error(
             f"--solve-empties: actors solve at {NATIVE_MAX_SOLVE_EMPTIES} empty squares at most"
@@ -370,6 +368,7 @@ def search_config(args: argparse.Namespace):
         fpu=str(args.fpu),
         root_fpu=None if args.root_fpu is None else str(args.root_fpu),
         standard_starts=args.standard_starts,
+        s8r12_starts=args.s8r12_starts,
         solve_empties=0 if args.solve_empties is None else args.solve_empties,
         solve_stop_high=args.solve_stop_empties[0],
         solve_stop_low=args.solve_stop_empties[1],
@@ -426,6 +425,12 @@ def learn(argv: list[str]) -> None:
         learn_parser().error(
             "--search-value margin requires a network with score_head=margin in --net"
         )
+    if args.value_weight == 0 and getattr(network, "score_bins", None) is None:
+        learn_parser().error(
+            "--value-weight 0 requires a network with score_head=margin in --net"
+        )
+    if getattr(network, "value_head", None) == "none" and args.value_weight > 0:
+        learn_parser().error("value_head=none has no value head; pass --value-weight 0")
     engine_set = load_engine_set(learn_parser(), args)
     # the network's own outputs only: searches (train.py's headroom probe) would hold up
     # training while every actor plays on

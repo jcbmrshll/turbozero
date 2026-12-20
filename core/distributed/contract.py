@@ -82,6 +82,7 @@ class SearchConfig:
     fpu: str = "-1"
     root_fpu: str | None = None
     standard_starts: float = 0.0
+    s8r12_starts: float = 0.0
     # Actor-side exact endgame solving (solve_empties == 0 disables)
     solve_empties: int = 0
     solve_stop_high: int = 12
