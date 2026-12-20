@@ -1019,8 +1019,10 @@ def check_training_args(
         parser.error("--data-positions can't be negative")
     if args.save_raw_every is not None and args.save_raw_every < 1:
         parser.error("--save-raw-every must be positive")
-    if args.value_weight <= 0:
-        parser.error("--value-weight must be positive")
+    if args.value_weight < 0:
+        parser.error("--value-weight can't be negative")
+    if args.value_weight == 0 and args.score_weight <= 0:
+        parser.error("--value-weight 0 requires a positive --score-weight")
 
 
 def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -1251,6 +1253,10 @@ def main():
     if args.search_value == "margin" and getattr(network, "score_bins", None) is None:
         parser.error(
             "--search-value margin requires a network with score_head=margin in --net"
+        )
+    if args.value_weight == 0 and getattr(network, "score_bins", None) is None:
+        parser.error(
+            "--value-weight 0 requires a network with score_head=margin in --net"
         )
     evaluator = make_evaluator(args, network)
 

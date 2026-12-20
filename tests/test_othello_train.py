@@ -845,6 +845,35 @@ def test_a_value_head_alone_stores_no_scores(monkeypatch):
     assert built.value.kwargs["score_targets"] is False
 
 
+def test_zero_value_weight_allowed_with_score_head_and_rejected_without(monkeypatch):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=wdl,score_head=margin",
+            "--value-weight",
+            "0",
+            "--score-weight",
+            "0.5",
+        )
+    assert built.value.kwargs["loss_fn"].keywords == {
+        "value_weight": 0.0,
+        "score_weight": 0.5,
+    }
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, "--value-weight", "0")
+    with pytest.raises(SystemExit):
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=wdl,score_head=margin",
+            "--value-weight",
+            "-0.1",
+            "--score-weight",
+            "0.5",
+        )
+
+
 @pytest.mark.parametrize("options, exact", [((), False), (("--solve-exact",), True)])
 def test_solve_exact_asks_the_solver_for_margins(monkeypatch, options, exact):
     asked = []
