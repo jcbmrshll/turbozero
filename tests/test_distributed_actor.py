@@ -53,7 +53,7 @@ def test_c_sample_matches_sample_dtype():
 
 def test_c_config_and_stats_layout():
     # CONTRACT.md §4 under the x86-64 SysV ABI
-    assert ctypes.sizeof(CSelfplayConfig) == 160
+    assert ctypes.sizeof(CSelfplayConfig) == 168
     assert CSelfplayConfig.seed.offset == 56
     assert CSelfplayConfig.xot_me.offset == 64
     assert CSelfplayConfig.num_xot.offset == 88
@@ -69,6 +69,7 @@ def test_c_config_and_stats_layout():
     assert CSelfplayConfig.policy_target.offset == 144
     assert CSelfplayConfig.search_value.offset == 152
     assert CSelfplayConfig.margin_tau.offset == 156
+    assert CSelfplayConfig.s8r12_starts.offset == 160
     assert ctypes.sizeof(CSelfplayStats) == 48
     assert CSelfplayStats.solves.offset == 32
     assert CSelfplayStats.active_weight_version.offset == 40
@@ -355,7 +356,8 @@ def test_worker_lifecycle(tmp_path):
     ]
 
     # version 2 corrupted: refused, kept on version 1, retried while the control says 2
-    publish(t, 2, b"PK\x03\x04 truncated")
+    s64 = SearchConfig(sims=64)
+    publish(t, 2, b"PK\x03\x04 truncated", search=s64)
     wait_until(
         lambda: sum(c[:3] == ("load", 2, False) for c in engine.calls) >= 2,
         what="the corrupted file refused twice",
@@ -380,7 +382,7 @@ def test_worker_lifecycle(tmp_path):
     wait_until(lambda: (h.status() or status).weight_version == 2, what="status v2")
 
     # paused: the engine pauses, games stop coming, heartbeats go on
-    publish(t, 2, npz_bytes(w=np.ones(3)), paused=True)
+    publish(t, 2, npz_bytes(w=np.ones(3)), paused=True, search=s64)
     wait_until(lambda: (h.status() or status).paused, what="paused heartbeat")
     assert engine.calls[-1] == ("pause",)
     # (the games finished before the pause are written within a flush)
@@ -392,12 +394,12 @@ def test_worker_lifecycle(tmp_path):
     assert (h.status() or status).ts > before
 
     # resumed: games again
-    publish(t, 2, npz_bytes(w=np.ones(3)), paused=False)
+    publish(t, 2, npz_bytes(w=np.ones(3)), paused=False, search=s64)
     wait_until(lambda: len(t.list_shards()) > count, what="shards after resume")
     assert ("resume",) in engine.calls
 
     # stop: the engine stops, its last games are written, and the worker leaves
-    publish(t, 2, npz_bytes(w=np.ones(3)), stop=True)
+    publish(t, 2, npz_bytes(w=np.ones(3)), stop=True, search=s64)
     h.join()
     assert h.result is not None and h.result.reason == "stop"
     assert engine.calls[-3:] == [("pause",), ("stop",), ("close",)]
@@ -413,6 +415,67 @@ def test_worker_lifecycle(tmp_path):
     plies = np.concatenate([s for _, s in found])
     _, per_game = np.unique(plies["game_id"], return_counts=True)
     assert (per_game == 10).all()
+
+
+def test_worker_restarts_engine_on_search_change(tmp_path):
+    """When control.json changes SearchConfig (e.g. --sim-schedule), the worker flushes the
+    old engine, swaps to a new engine with the new search config and active weights, keeps
+    cumulative counters monotonic, and never drops samples."""
+    h = Harness(tmp_path).start()
+    t = h.transport
+
+    s1 = SearchConfig(sims=64, pcr_prob=0.25, pcr_fast_sims=16)
+    publish(t, 1, npz_bytes(), search=s1)
+    wait_until(
+        lambda: len(t.list_shards()) >= 1 and h.status() is not None,
+        what="first shard and status at 64 sims",
+    )
+    e0 = h.engines[0]
+    st0 = h.status()
+    assert st0 is not None and h.searches == [s1]
+
+    # Switch both sims and weight version simultaneously
+    s2 = SearchConfig(sims=256, pcr_prob=0.25, pcr_fast_sims=64)
+    publish(t, 2, npz_bytes(w=np.ones(3)), search=s2)
+    wait_until(lambda: len(h.engines) == 2, what="engine restarted for 256 sims")
+    e1 = h.engines[1]
+    assert h.searches == [s1, s2]
+    assert e0.calls[-2:] == [("stop",), ("close",)]
+    assert e1.calls[:2] == [("load", 2, True), ("start", 3)]
+    wait_until(
+        lambda: any((s["weight_version"] == 2).all() for _, s in shards(t)),
+        what="shard from restarted engine on v2",
+    )
+    st1 = h.status()
+    assert st1 is not None and st1.total_samples >= st0.total_samples
+
+    # Switch sims again WITHOUT bumping weights version: reloads local v2 weights
+    s3 = SearchConfig(sims=512, pcr_prob=0.25, pcr_fast_sims=128)
+    t.put_control(
+        Control(
+            run_id=RUN, version=2, weights_path="weights/v000002-native.npz", search=s3
+        )
+    )
+    wait_until(lambda: len(h.engines) == 3, what="engine restarted for 512 sims")
+    e2 = h.engines[2]
+    assert e2.calls[:2] == [("load", 2, True), ("start", 3)]
+    wait_until(lambda: e2.stats().samples > 0, what="new engine playing games")
+
+    t.put_control(
+        Control(
+            run_id=RUN,
+            version=2,
+            weights_path="weights/v000002-native.npz",
+            search=s3,
+            stop=True,
+        )
+    )
+    h.join()
+    assert h.result is not None and h.result.reason == "stop"
+    found = shards(t)
+    assert sum(len(s) for _, s in found) == h.result.samples
+    assert h.result.samples == sum(e.stats().samples for e in h.engines)
+    assert all(m.num_moves >= 0 and m.num_evals >= 0 for m, _ in found)
 
 
 def test_worker_writes_early_once_a_shard_is_full(tmp_path):

@@ -1517,7 +1517,17 @@ def autoscale(
         for r in rows
         if all(k in r for k in MEASURED)
         and r["fleet_actors"] > r.get("fleet_paused_actors", 0)
-    ][-settings.epochs :]
+    ]
+    # after an in-run --sim-schedule switch, measure only the contiguous tail at the new sim count
+    latest_sims = recent[-1].get("selfplay_sims") if recent else None
+    if latest_sims is not None:
+        tail: list[dict[str, Any]] = []
+        for row in reversed(recent):
+            if row.get("selfplay_sims") != latest_sims:
+                break
+            tail.append(row)
+        recent = list(reversed(tail))
+    recent = recent[-settings.epochs :]
     if since < settings.cooldown_s or len(recent) < settings.min_epochs:
         return None
     train_s = _median(

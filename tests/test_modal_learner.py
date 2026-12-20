@@ -310,3 +310,29 @@ def test_learn_logs_train_pys_metrics_to_a_log_dir_and_appends_on_resume(
     assert steps[: len(rows)] == [row["step"] for row in rows]
     assert set(steps[len(rows) :]) == {3}
     assert (log_dir / "status").read_text() == "finished"
+
+
+def test_sim_schedule_flag_validation_and_not_inherited(tmp_path):
+    args = modal_learner.parse_learn_args(
+        [
+            *("--run-id", "sched-parent", "--sims", "2048"),
+            *("--playout-cap", "0.25:512"),
+            *("--sim-schedule", "1780:4096:1024,1830:8192"),
+        ]
+    )
+    assert args.sim_schedule == "1780:4096:1024,1830:8192"
+
+    # Bad schedule fails at parse time
+    with pytest.raises(SystemExit):
+        modal_learner.parse_learn_args(
+            ["--run-id", "bad", "--sims", "128", "--sim-schedule", "10:256:64"]
+        )
+
+    # Child branched from a scheduled run does NOT inherit its parent's sim_schedule
+    state_path = tmp_path / "state-100.npz"
+    meta = {"config": {"args": train.record_args(args, skip=("branch_from",))}}
+    write_state_arrays(str(state_path), {"meta": np.array(json.dumps(meta))})
+    child = modal_learner.parse_learn_args(
+        ["--run-id", "sched-child", "--branch-from", str(state_path)]
+    )
+    assert child.sim_schedule == ""

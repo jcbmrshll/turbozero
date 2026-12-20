@@ -228,6 +228,14 @@ def learn_parser() -> argparse.ArgumentParser:
     ratio.add_argument("--calibration-positions", type=int, default=4096)
     ratio.add_argument("--idle-timeout-s", type=float, default=1800.0)
     ratio.add_argument("--exporter", default="jax")
+    ratio.add_argument(
+        "--sim-schedule",
+        default="",
+        metavar="EPOCH:SIMS[:FAST|:PROB:FAST],...",
+        help="in-run self-play simulation schedule, e.g. 1780:4096:1024,1830:8192:2048 "
+        "(actors hot-swap engines without container restarts; EPOCH:SIMS scales PCR fast "
+        "sims proportionally if --playout-cap is active; EPOCH:SIMS:0 disables PCR)",
+    )
     saves = parser.add_argument_group("saves (train.py's)")
     saves.add_argument("--save-weights-every", type=int, default=1)
     saves.add_argument("--save-raw-every", type=int, default=None)
@@ -283,6 +291,7 @@ NOT_INHERITED = (
     "branch_from",
     "save_state_at",
     "save_state_every",
+    "sim_schedule",
     "weights_volume",
     "shards_volume",
     "weights_root",
@@ -343,6 +352,15 @@ def parse_learn_args(
         parser.error("--buffer-window is 1 to --buffer-positions positions")
     if args.save_state_every < 1:
         parser.error("--save-state-every must be positive")
+    if args.sim_schedule:
+        from core.distributed.contract import parse_sim_schedule, resolve_sim_schedule
+
+        try:
+            resolve_sim_schedule(
+                search_config(args), parse_sim_schedule(args.sim_schedule)
+            )
+        except ValueError as err:
+            parser.error(f"--sim-schedule: {err}")
     return args
 
 
@@ -519,13 +537,17 @@ def learn(argv: list[str]) -> None:
         bad_shard_after_s=args.bad_shard_after_s,
         seed=args.seed,
     )
+    from core.distributed.contract import parse_sim_schedule, resolve_sim_schedule
+
     search = search_config(args)
+    schedule = resolve_sim_schedule(search, parse_sim_schedule(args.sim_schedule))
     Learner(
         trainer,
         transport,
         load_exporter(args.exporter, network=network),
         settings,
         search=search,
+        search_schedule=schedule,
         initial_calibration=random_positions(args.calibration_positions, args.seed),
         branch_from=args.branch_from,
     ).run()

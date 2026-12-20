@@ -1024,3 +1024,62 @@ def test_a_branched_learner_trains_on_and_resumes_its_own_state(tmp_path):
     )
     parent = child.get_config()["parent"]
     assert parent["epoch"] == 39 and parent["parent"]["epoch"] == 37
+
+
+def test_learner_advances_search_schedule_and_restores_on_resume(tmp_path):
+    """Scheduled search switches update control.json on epoch boundaries (even when
+    publish_every_epochs > 1), log selfplay_sims per epoch, and restore on resume."""
+    from core.distributed.contract import SearchConfig
+
+    transport = LocalDirTransport("sched", tmp_path / "weights", tmp_path / "shards")
+    base = SearchConfig(sims=128, pcr_prob=0.25, pcr_fast_sims=32)
+    s2 = SearchConfig(sims=256, pcr_prob=0.25, pcr_fast_sims=64)
+    s3 = SearchConfig(sims=512, pcr_prob=0.25, pcr_fast_sims=128)
+    schedule = [(2, s2), (4, s3)]
+
+    def build(num_epochs: int, monitor: FakeMonitor) -> Learner:
+        learner, _ = make_learner(transport, num_epochs, monitor, FakeValidator())
+        learner.settings = replace(
+            learner.settings, publish_early_epochs=0, publish_every_epochs=10
+        )
+        learner._base_search = base
+        learner.search = base
+        learner._search_schedule = tuple(schedule)
+        return learner
+
+    # First run: epochs 0, 1 (128), 2 (256), stopping after epoch 2 (epoch=3)
+    m1 = FakeMonitor()
+    learner1 = build(3, m1)
+    actor = FakeActor(transport, seed=0)
+    actor.start()
+    try:
+        learner1.run()
+    finally:
+        actor.done.set()
+        actor.join()
+
+    by_epoch = m1.metrics()
+    assert by_epoch[0]["selfplay_sims"] == 128
+    assert by_epoch[1]["selfplay_sims"] == 128
+    assert by_epoch[2]["selfplay_sims"] == 256
+    ctrl = transport.get_control()
+    assert ctrl is not None and ctrl.search == s2 and ctrl.version >= 2
+
+    # Resumed run: epochs 3 (256), 4 (512) -> restores s2 on start, switches to s3 at epoch 4
+    m2 = FakeMonitor()
+    learner2 = build(5, m2)
+    actor = FakeActor(transport, seed=1)
+    actor.seq = 5000
+    actor.start()
+    try:
+        learner2.run()
+    finally:
+        actor.done.set()
+        actor.join()
+
+    by_epoch2 = m2.metrics()
+    assert by_epoch2[3]["selfplay_sims"] == 256
+    assert by_epoch2[4]["selfplay_sims"] == 512
+    assert by_epoch2[4]["selfplay_pcr_fast_sims"] == 128
+    ctrl2 = transport.get_control()
+    assert ctrl2 is not None and ctrl2.search == s3

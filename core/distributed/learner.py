@@ -560,6 +560,7 @@ class Learner:
         export_weights_fn: ExportWeightsFn,
         settings: LearnerSettings,
         search: SearchConfig | None = None,
+        search_schedule: Sequence[tuple[int, SearchConfig]] = (),
         initial_calibration: np.ndarray | None = None,
         branch_from: str | None = None,
     ):
@@ -586,7 +587,9 @@ class Learner:
         self.transport = transport
         self.export_weights_fn = export_weights_fn
         self.settings = settings
-        self.search = search or SearchConfig()
+        self._base_search = search or SearchConfig()
+        self._search_schedule = tuple(sorted(search_schedule, key=lambda item: item[0]))
+        self.search = self._base_search
         self.initial_calibration = initial_calibration
         self.branch_from = branch_from
         self.capacity = trainer.memory_buffer.capacity
@@ -673,6 +676,17 @@ class Learner:
             / self.settings.passes_per_position
         )
 
+    def search_for_epoch(self, epoch: int) -> SearchConfig:
+        """The `SearchConfig` active at `epoch` (latest scheduled step with `step_epoch <= epoch`,
+        else the base `search`)."""
+        active = self._base_search
+        for step_epoch, cfg in self._search_schedule:
+            if step_epoch <= epoch:
+                active = cfg
+            else:
+                break
+        return active
+
     def get_config(self) -> dict:
         s = self.settings
         parent = self.trainer.parent
@@ -692,6 +706,16 @@ class Learner:
                 "save_state_at": sorted(s.save_state_at),
                 "bad_shard_after_s": s.bad_shard_after_s,
                 "search": self.search.to_dict(),
+                **(
+                    {
+                        "search_schedule": [
+                            {"epoch": ep, **cfg.to_dict()}
+                            for ep, cfg in self._search_schedule
+                        ]
+                    }
+                    if self._search_schedule
+                    else {}
+                ),
             },
             **self.trainer.extra_config,
         }
@@ -1214,6 +1238,7 @@ class Learner:
         self.buffered = int(
             jnp.sum(self.buffer_state.populated & self.buffer_state.has_reward)
         )
+        self.search = self.search_for_epoch(self.epoch)
         # no reload: the learner is weights_vol's only writer, so its mount is already current.
         # A learner restarted in another container may find control.json's bytes not yet
         # arrived: the weights files on the volume give the versions published too
@@ -1338,8 +1363,20 @@ class Learner:
                 intake = self.intake_metrics(data, next_idx_before)
                 metrics = {**intake, **self.train_epoch()}
                 epoch = self.epoch
+                epoch_search = self.search
                 self.epoch += 1
-                if self.publish_due():
+                search_changed = False
+                if self.epoch < self.settings.num_epochs:
+                    next_search = self.search_for_epoch(self.epoch)
+                    if next_search != self.search:
+                        self.search = next_search
+                        search_changed = True
+                        print(
+                            f"epoch {self.epoch}: search schedule -> sims={next_search.sims}, "
+                            f"pcr={next_search.pcr_prob}:{next_search.pcr_fast_sims}",
+                            flush=True,
+                        )
+                if self.publish_due() or search_changed:
                     trainer.set_activity(f"epoch {epoch}: publishing")
                     metrics["publish_seconds"] = self.publish()
                 if (
@@ -1371,6 +1408,8 @@ class Learner:
                     "backlog_positions": self.ingestor.staged_positions,
                     "buffer_positions": self.buffered,
                     "active_version": self.version,
+                    "selfplay_sims": epoch_search.sims,
+                    "selfplay_pcr_fast_sims": epoch_search.pcr_fast_sims,
                     "paused": int(self.ratio.paused),
                     "actors_seen": len(data.workers),
                     "learner_wait_seconds": data.wait_seconds,

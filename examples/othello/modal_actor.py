@@ -241,9 +241,15 @@ def actor(
         run_id, WEIGHTS_MOUNT, SHARDS_MOUNT, weights_vol, shards_vol
     )
 
+    engine_index = 0
+
     def make_engine(search: SearchConfig) -> CtypesSelfplayEngine:
+        nonlocal engine_index
+        # Decorrelate the RNG stream on in-place engine restarts (e.g. --sim-schedule)
+        engine_seed = (seed + engine_index * 0x9E3779B97F4A7C15) & ((1 << 63) - 1)
+        engine_index += 1
         openings = None if search.s8r12_starts >= 1.0 else xot_openings()
-        return CtypesSelfplayEngine(lib, search, openings, seed=seed)
+        return CtypesSelfplayEngine(lib, search, openings, seed=engine_seed)
 
     settings = ActorSettings(
         worker_id=worker_id,
