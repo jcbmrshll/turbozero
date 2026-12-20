@@ -139,6 +139,8 @@ class CSelfplayConfig(ctypes.Structure):
         ("_pad_targets", ctypes.c_int32),
         ("search_value", ctypes.c_int32),
         ("margin_tau", ctypes.c_float),
+        ("s8r12_starts", ctypes.c_float),
+        ("_pad_starts", ctypes.c_int32),
     ]
 
 
@@ -272,6 +274,7 @@ def c_config(
         policy_target=POLICY_TARGETS[search.policy_target],
         search_value=SEARCH_VALUES[search.search_value],
         margin_tau=search.margin_tau,
+        s8r12_starts=search.s8r12_starts,
     )
     if openings is not None and len(openings.me):
         cfg.xot_me = openings.me.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))

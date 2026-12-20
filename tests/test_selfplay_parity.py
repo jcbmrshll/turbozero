@@ -171,20 +171,20 @@ def test_self_play_the_actors_cant_play_is_refused(flags):
         learn_args(*flags)
 
 
-def test_s8r12_starts_reaches_search_config_and_modal_actor_openings():
-    import modal_actor
+def test_s8r12_starts_reaches_search_config_and_native_config():
+    import ctypes
+
+    from core.distributed.actor import CSelfplayConfig
 
     args = learn_args("--s8r12-starts", "1.0", "--standard-starts", "0")
     search = modal_learner.search_config(args)
     assert search.s8r12_starts == 1.0
     assert search.standard_starts == 0.0
-    openings = modal_actor.s8r12_openings(count=64, seed=7)
-    assert len(openings.me) == 64
-    assert all(
-        int((int(m) | int(o)).bit_count()) == 12
-        for m, o in zip(openings.me, openings.opp, strict=True)
-    )
-    assert set(openings.ply.tolist()) <= {8, 9}
+    native = c_config(search, 0, None)
+    assert native.s8r12_starts == pytest.approx(1.0)
+    assert native.standard_starts == pytest.approx(0.0)
+    assert native.num_xot == 0
+    assert ctypes.sizeof(CSelfplayConfig) == 168
 
 
 def test_branch_and_self_play_flags_reach_up():

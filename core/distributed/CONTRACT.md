@@ -160,7 +160,9 @@ typedef struct {
     int32_t  _pad_targets;
     int32_t  search_value;              // 0 = WDL [-1, 1], 1 = expected disc margin [-64, 64]
     float    margin_tau;                // parent-centred margin PUCT scale in discs (> 0; 0 -> 8)
-} SelfplayConfig;  // 160 bytes; a new setting appends fields here
+    float    s8r12_starts;              // share of non-standard games drawn on the fly from GGS s8r12 [0, 1]
+    int32_t  _pad_starts;
+} SelfplayConfig;  // 168 bytes; a new setting appends fields here
 
 typedef struct {
     uint64_t evals;
