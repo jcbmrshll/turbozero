@@ -164,6 +164,7 @@ def test_exploration_settings_reach_the_actors():
         ["--value-gap-temperature", "0.2"],
         ["--search-value", "margin", "--solve-empties", "18"],
         ["--margin-tau", "0"],
+        ["--s8r12-starts", "1.0"],
     ],
 )
 def test_self_play_the_actors_cant_play_is_refused(flags):

@@ -73,6 +73,7 @@ from game import (
     state_to_nn_input,
     step_fn,
 )
+from ggs_jax import make_ggs_init_fn
 from xot import load_xot, make_xot_init_fn
 
 from core.evaluators.alphazero import AlphaZero
@@ -340,7 +341,14 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=0.0,
         help="fraction of self-play games from the standard start; the rest start from "
-        "XOT openings",
+        "XOT openings (or s8r12 starts with --s8r12-starts)",
+    )
+    parser.add_argument(
+        "--s8r12-starts",
+        type=float,
+        default=0.0,
+        help="fraction of non-standard self-play starts drawn on the fly from GGS s8r12 "
+        "random 12-disc starts (0.0 keeps pure XOT, 1.0 uses pure s8r12)",
     )
     # exact endgame labels
     parser.add_argument(
@@ -965,6 +973,8 @@ def check_selfplay_args(
         parser.error("--value-gap-temperature must be positive")
     if args.margin_tau <= 0:
         parser.error("--margin-tau must be positive")
+    if not 0 <= args.s8r12_starts <= 1:
+        parser.error("--s8r12-starts must be between 0 and 1")
     if (
         args.search_value == "margin"
         and args.solve_empties is not None
@@ -1096,13 +1106,14 @@ def make_trainer(
 ) -> Trainer:
     """Builds the trainer of a run with `args` (as `check_args` left them): `network` trains,
     and self-play searches with `evaluator`."""
-    openings = load_xot()
+    openings = None if args.s8r12_starts >= 1.0 else load_xot()
     endgame_solve = None
     if args.solve_empties is not None:
         search = evaluator.search_cycles()
         cap = args.playout_cap
-        # the standard start has 60 empty squares, an XOT opening's 8 fewer
-        start_empties = 60 if args.standard_starts >= 1 else 60 - openings.shape[1]
+        # the standard start has 60 empty squares; XOT (8 moves) and s8r12 (12 discs) have 52
+        opening_empties = 52 if openings is None else 60 - openings.shape[1]
+        start_empties = 60 if args.standard_starts >= 1 else opening_empties
         endgame_solve = EndgameSolve(
             depth_fn=empty_squares,
             solve_depth=args.solve_empties,
@@ -1156,8 +1167,12 @@ def make_trainer(
         ),
         max_episode_steps=80,
         env_step_fn=step_fn,
-        # self-play starts games from XOT openings (see xot.py) for varied, balanced games
-        env_init_fn=make_xot_init_fn(openings, args.standard_starts),
+        # self-play starts from XOT openings (xot.py) or on-the-fly GGS s8r12 starts (ggs_jax.py)
+        env_init_fn=(
+            make_ggs_init_fn(12, args.s8r12_starts, args.standard_starts, openings)
+            if args.s8r12_starts > 0
+            else make_xot_init_fn(openings, args.standard_starts)
+        ),
         state_to_nn_input_fn=state_to_nn_input,
         grad_accum_steps=args.grad_accum,
         average_epochs=args.average_epochs,

@@ -333,6 +333,8 @@ def parse_learn_args(
     check_training_args(parser, args)
     if args.value_gap_temperature is not None:
         parser.error("--value-gap-temperature: native actors don't implement it")
+    if args.s8r12_starts > 0:
+        parser.error("--s8r12-starts: native actors don't implement it yet")
     if args.solve_empties is not None and args.solve_empties > NATIVE_MAX_SOLVE_EMPTIES:
         parser.error(
             f"--solve-empties: actors solve at {NATIVE_MAX_SOLVE_EMPTIES} empty squares at most"
