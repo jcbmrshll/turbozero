@@ -872,6 +872,28 @@ def test_zero_value_weight_allowed_with_score_head_and_rejected_without(monkeypa
             "--score-weight",
             "0.5",
         )
+    with pytest.raises(BuiltTrainer) as built_none:
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=none,score_head=margin",
+            "--value-weight",
+            "0",
+            "--score-weight",
+            "0.5",
+        )
+    assert built_none.value.kwargs["nn"].value_head == "none"
+    assert built_none.value.kwargs["nn"].heads.value_linear is None
+    with pytest.raises(SystemExit):
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=none,score_head=margin",
+            "--value-weight",
+            "0.25",
+            "--score-weight",
+            "0.5",
+        )
 
 
 @pytest.mark.parametrize("options, exact", [((), False), (("--solve-exact",), True)])

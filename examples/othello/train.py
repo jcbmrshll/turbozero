@@ -1258,6 +1258,8 @@ def main():
         parser.error(
             "--value-weight 0 requires a network with score_head=margin in --net"
         )
+    if getattr(network, "value_head", None) == "none" and args.value_weight > 0:
+        parser.error("value_head=none has no value head; pass --value-weight 0")
     evaluator = make_evaluator(args, network)
 
     # the average's raw moves and values against an engine's, on the engine-labelled set, in

@@ -178,7 +178,7 @@ class AZResnetConfig:
     value_pool_norm: bool = False
     value_pool_norm_eps: float = 1e-5
     value_hidden_size: int = 256
-    value_head: Literal["tanh", "wdl"] = "tanh"
+    value_head: Literal["tanh", "wdl", "none"] = "tanh"
     draw_value: float = 0.0
     score_bins: tuple[float, ...] | None = None
     inference_dtype: str = "float32"
@@ -1024,7 +1024,7 @@ def checkpointed(
 
 # the heads' outputs: the policy logits, the value head's outputs (before its tanh or softmax, see
 # `AZResnetConfig.value_head`), and the score head's logits, None without one
-HeadOutputs = tuple[jax.Array, jax.Array, jax.Array | None]
+HeadOutputs = tuple[jax.Array, jax.Array | None, jax.Array | None]
 
 
 def score_head(hidden: int, bins: int, key: jax.Array) -> eqx.nn.Linear | None:
@@ -1037,7 +1037,7 @@ def score_head(hidden: int, bins: int, key: jax.Array) -> eqx.nn.Linear | None:
 
 
 def value_outputs(
-    value_linear: eqx.nn.Linear,
+    value_linear: eqx.nn.Linear | None,
     score_linear: eqx.nn.Linear | None,
     policy: jax.Array,
     hidden: jax.Array,
@@ -1045,7 +1045,7 @@ def value_outputs(
     """The heads' outputs from the policy logits and the value head's hidden layer."""
     return (
         policy,
-        value_linear(hidden),
+        None if value_linear is None else value_linear(hidden),
         None if score_linear is None else score_linear(hidden),
     )
 
@@ -1059,7 +1059,7 @@ class AlphaZeroHeads(eqx.Module):
     value_conv: eqx.nn.Conv2d
     value_norm: Norm
     value_hidden: eqx.nn.Linear
-    value_linear: eqx.nn.Linear
+    value_linear: eqx.nn.Linear | None
     score_linear: eqx.nn.Linear | None
 
     def __init__(
@@ -1085,7 +1085,11 @@ class AlphaZeroHeads(eqx.Module):
         self.value_conv = conv(channels, 1, 1, keys[2])
         self.value_norm = make_norm(1, stats, 1)
         self.value_hidden = eqx.nn.Linear(squares, value_hidden_size, key=keys[3])
-        self.value_linear = eqx.nn.Linear(value_hidden_size, value_outputs, key=keys[4])
+        self.value_linear = (
+            None
+            if not value_outputs
+            else eqx.nn.Linear(value_hidden_size, value_outputs, key=keys[4])
+        )
         self.score_linear = score_head(value_hidden_size, score_bins, key)
 
     def __call__(
@@ -1125,7 +1129,7 @@ class PooledHeads(eqx.Module):
     value_norm: Norm
     value_pool_norm: Norm | None
     value_hidden: eqx.nn.Linear
-    value_linear: eqx.nn.Linear
+    value_linear: eqx.nn.Linear | None
     score_linear: eqx.nn.Linear | None
 
     def __init__(
@@ -1167,7 +1171,11 @@ class PooledHeads(eqx.Module):
         self.value_hidden = eqx.nn.Linear(
             2 * head_channels, value_hidden_size, key=keys[6]
         )
-        self.value_linear = eqx.nn.Linear(value_hidden_size, value_outputs, key=keys[7])
+        self.value_linear = (
+            None
+            if not value_outputs
+            else eqx.nn.Linear(value_hidden_size, value_outputs, key=keys[7])
+        )
         self.score_linear = score_head(value_hidden_size, score_bins, key)
 
     def __call__(
@@ -1369,17 +1377,25 @@ class AZResnet(eqx.Module):
             raise ValueError(
                 f"norm={config.norm} scales a convolution: value_pool_norm has none to scale"
             )
-        if config.value_head not in ("tanh", "wdl"):
+        if config.value_head not in ("tanh", "wdl", "none"):
             raise ValueError(
-                f'value_head is "tanh" or "wdl", not {config.value_head!r}'
+                f'value_head is "tanh", "wdl" or "none", not {config.value_head!r}'
             )
         if config.draw_value and config.value_head != "wdl":
             raise ValueError('draw_value is value_head="wdl"\'s option')
+        if config.value_head == "none" and not config.score_bins:
+            raise ValueError(
+                'value_head="none" requires score_bins (e.g. score_head=margin)'
+            )
         if config.score_bins is not None and list(config.score_bins) != sorted(
             set(config.score_bins)
         ):
             raise ValueError("score_bins are distinct scores in increasing order")
-        value_outputs = 3 if config.value_head == "wdl" else 1
+        value_outputs = (
+            3
+            if config.value_head == "wdl"
+            else (0 if config.value_head == "none" else 1)
+        )
         score_bins = len(config.score_bins or ())
         self.value_head = config.value_head
         self.draw_value = float(config.draw_value)
@@ -1499,9 +1515,18 @@ class AZResnet(eqx.Module):
         (policy, value_out, score), state = self.heads(x, state, dtype)
         outputs = {}
         if self.value_head == "wdl":
+            assert value_out is not None
             outputs["wdl"] = value_out
             value = wdl_value(value_out, self.draw_value)[None]
+        elif self.value_head == "none":
+            assert score is not None and self.score_bins is not None
+            probs = jax.nn.softmax(score.astype(jnp.float32), axis=-1)
+            expected_margin = jnp.sum(
+                probs * jnp.asarray(self.score_bins, jnp.float32), axis=-1
+            )
+            value = jnp.tanh(expected_margin / 6.5)[None]
         else:
+            assert value_out is not None
             value = jnp.tanh(value_out)
         if score is not None:
             outputs["score"] = score

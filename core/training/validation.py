@@ -352,6 +352,7 @@ class ScoredPositionsValidator:
         self.best = jnp.concatenate([self.best, jnp.zeros(padded - n, jnp.float32)])
         self.score_thresholds = tuple(score_thresholds)
         score_bins = getattr(nn, "score_bins", None)
+        self.has_value_head = getattr(nn, "value_head", None) != "none"
         self.prior_temperature = prior_temperature
         static = eqx.filter(nn, eqx.is_inexact_array, inverse=True)
         structure = jax.tree.structure(eqx.filter(nn, eqx.is_inexact_array))
@@ -428,6 +429,7 @@ class ScoredPositionsValidator:
             ]
             for g, group in enumerate(self.group_names)
             for m, metric in enumerate(METRICS)
+            if self.has_value_head or metric not in ("value_mse", "value_sign")
         }
         if margin_mae is not None:
             for g, group in enumerate(self.group_names):
