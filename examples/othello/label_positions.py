@@ -26,7 +26,9 @@ Neural Reversi at --level 26 scores every legal move: exactly (to the end of the
 pruning) up to 30 empty squares, 26 moves ahead with ProbCut beyond. On one of razorback's
 cores a position takes about 8 s at 21-26 empties, 20-160 s at 27-29, minutes at 30, and 4 s
 past that; Modal's cores take about twice as long. 30,000 positions spread over 21-51 took
-about 600 core-hours on Modal (about $45), most of it on the exact positions at 27-30.
+about 600 core-hours on Modal (about $45), most of it on the exact positions at 27-30. With
+--end-depth 24 (a build with neural_reversi_end_depth.patch) it solves exactly only up to 24,
+and searches 26 moves ahead beyond: 1-15 s a position on razorback, whatever its empties.
 """
 
 import argparse
@@ -317,8 +319,10 @@ def label(
     return scores, depth, exact
 
 
-def neural_reversi(level: int, engine_dir: Path | None) -> Callable[[], Analyst]:
-    return lambda: NeuralReversiAnalyst(level, engine_dir)
+def neural_reversi(
+    level: int, engine_dir: Path | None, end_depth: int | None = None
+) -> Callable[[], Analyst]:
+    return lambda: NeuralReversiAnalyst(level, engine_dir, end_depth=end_depth)
 
 
 def assemble(
@@ -326,6 +330,7 @@ def assemble(
     labels: list[Path],
     level: int,
     partial: bool = False,
+    end_depth: int | None = None,
 ) -> EngineSet:
     """The set from the positions and their label files (`label`'s outputs, which together
     cover every position once, or with `partial` some of them: the set is then those)."""
@@ -355,13 +360,19 @@ def assemble(
         depth=depth[done],
         exact=exact[done],
         labeller=np.zeros(len(obs), np.int8),
-        labeller_names=[f"neural-reversi level {level}"],
+        labeller_names=[labeller_name(level, end_depth)],
         source=positions["source"][done],
         source_names=[str(s) for s in positions["source_names"]],
         source_descriptions=[str(s) for s in positions["source_descriptions"]],
         game=positions["game"][done],
         empties=(64 - obs.sum(axis=(1, 2, 3))).astype(np.int8),
     )
+
+
+def labeller_name(level: int, end_depth: int | None) -> str:
+    """What scored a set's positions, as its `labeller_names` say."""
+    name = f"neural-reversi level {level}"
+    return name if end_depth is None else f"{name} end-depth {end_depth}"
 
 
 def in_cache(path: str) -> Path:
@@ -414,7 +425,7 @@ def cmd_label(args: argparse.Namespace) -> None:
     scores, depth, exact = label(
         positions["obs"][index],
         args.workers,
-        neural_reversi(args.level, engine_dir),
+        neural_reversi(args.level, engine_dir, args.end_depth),
         progress,
     )
     missing = (scores != ILLEGAL) != positions["legal"][index]
@@ -439,6 +450,7 @@ def cmd_cloud(args: argparse.Namespace) -> None:
     )
     n = len(load_positions(path)["game"])
     jobs = []
+    depth = [] if args.end_depth is None else ["--end-depth", str(args.end_depth)]
     parts = args.hosts * args.jobs_per_host
     for k in range(parts):
         first, last = n * k // parts, n * (k + 1) // parts
@@ -449,7 +461,7 @@ def cmd_cloud(args: argparse.Namespace) -> None:
             "name": f"{args.name}-{k}",
             "cmd": ["python", "label_positions.py", "label", relative, "--first", str(first),
                     "--last", str(last), "--workers", str(args.cpu), "--level", str(args.level),
-                    "--engine-dir", str(engine), "--out", out],
+                    *depth, "--engine-dir", str(engine), "--out", out],
             "outputs": [out],
         })  # fmt: skip
     store, config = open_store()
@@ -470,7 +482,7 @@ def cmd_cloud(args: argparse.Namespace) -> None:
 def cmd_assemble(args: argparse.Namespace) -> None:
     labels = sorted(p for d in args.labels for p in Path(d).rglob("labels-*.npz"))
     engine_set = assemble(
-        load_positions(args.positions), labels, args.level, args.partial
+        load_positions(args.positions), labels, args.level, args.partial, args.end_depth
     )
     engine_set.save(args.out)
     print(
@@ -506,6 +518,9 @@ def main() -> None:
         "--workers", type=int, default=1, help="Neural Reversi processes, a core each"
     )
     p.add_argument("--level", type=int, default=LEVEL)
+    p.add_argument("--end-depth", type=int, default=None,
+                   help="solve exactly only up to this many empty squares (a build with "
+                   "neural_reversi_end_depth.patch); default: the level's own")  # fmt: skip
     p.add_argument(
         "--engine-dir",
         default=None,
@@ -527,6 +542,9 @@ def main() -> None:
     p.add_argument("--memory", type=int, default=16, help="a container's GiB")
     p.add_argument("--hours", type=float, default=2.0, help="a container's limit")
     p.add_argument("--level", type=int, default=LEVEL)
+    p.add_argument("--end-depth", type=int, default=None,
+                   help="solve exactly only up to this many empty squares (a build with "
+                   "neural_reversi_end_depth.patch); default: the level's own")  # fmt: skip
     p.add_argument("--engine-dir", default=str(CACHE_DIR / "engines-2026-11" / "neural-reversi-v3"),
                    help="a Neural Reversi build under the cache, for any x86 CPU (x86-64-v3)")  # fmt: skip
     p.add_argument(
@@ -547,6 +565,9 @@ def main() -> None:
         help="keep only the labelled positions (e.g. while some jobs are still running)",
     )
     p.add_argument("--level", type=int, default=LEVEL)
+    p.add_argument("--end-depth", type=int, default=None,
+                   help="solve exactly only up to this many empty squares (a build with "
+                   "neural_reversi_end_depth.patch); default: the level's own")  # fmt: skip
     p.add_argument("--out", required=True)
     args = parser.parse_args()
     {"positions": cmd_positions, "label": cmd_label, "cloud": cmd_cloud,

@@ -122,7 +122,7 @@ class Scene:
             ".cache/x", b""
         )  # an unrelated object: nothing should trip on it
         self.store.put_bytes(
-            "files/.cache/turbozero/othello/engine-sets/nr26-evals-29k.npz", b"set"
+            "files/.cache/turbozero/othello/engine-sets/nr26-ggs-25k.npz", b"set"
         )
 
     def job(self, *steps: str, hours: float = 1.0, name: str = "j", **more):

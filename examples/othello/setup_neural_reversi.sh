@@ -11,7 +11,9 @@
 # Its GTP is patched (neural_reversi_search_log.patch) to write what each genmove's search made of
 # the position to stderr: score, depth, nodes. That doesn't change how it plays, so its identity
 # (`engines.build_digest`) is the upstream build's binary, built first and its sha256 kept in
-# target/release/upstream.sha256, the same build that played before the patch.
+# target/release/upstream.sha256, the same build that played before the patch. Its `solve` also
+# takes --end-depth (neural_reversi_end_depth.patch): exact solves only up to that many empty
+# squares, for labelling at a flat cost (label_positions.py); without it, it solves as before.
 #
 # Needs git, curl and rustup (it builds with the nightly its rust-toolchain.toml names). The
 # build takes about 700 MB of disk under target/.
@@ -57,6 +59,7 @@ build() {
 build
 sha256sum target/release/cli | cut -d' ' -f1 >target/release/upstream.sha256
 git apply "$HERE/neural_reversi_search_log.patch"
+git apply "$HERE/neural_reversi_end_depth.patch"
 build
 
 echo "Neural Reversi is in $NEURAL_REVERSI_DIR (binary target/release/cli, weights built in)"

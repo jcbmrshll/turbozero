@@ -803,16 +803,17 @@ never be a move to find. The file keeps the positions as stored.
 
 Scoring takes a forward pass over the positions, about 20 ms for 5000 on the GPU.
 `--engine-set PATH` scores on another set, and `--validate-every N` sets the cadence (0
-for never). Without a set at the default path, `~/.cache/turbozero/othello/engine-sets/nr26-evals-29k.npz`,
+for never). Without a set at the default path, `~/.cache/turbozero/othello/engine-sets/nr26-ggs-25k.npz`,
 training warns and goes on unscored; a missing `--engine-set` is an error.
 
-The default set has 29,100 positions with 21-51 empty squares from the evals store's games of
-2026-11 (networks against six engines at 30 s, the engines' round robin, and 2048-visit head to
-heads between 4x64 and ray-filter networks), scored by Neural Reversi at level 26. Its positions
-are close to even (73% within 2 discs of a draw), so its values and errors run higher than the
-earlier Edax set's (`edax-l24-5k.npz`, 5,000 self-play positions): compare runs on one set. On
-29 rated 11x64 checkpoints its `value_mse` ranked them by 2048-visit Elo at Spearman 0.78
-(0.54 on the Edax set), `top1` at 0.81 (0.13).
+The default set has 25,000 positions from GGS's random starts (`ggs_set.py`): 23,500 with 21-50
+empty squares from GGS's own `s8r14` games (2025 on, both players rated 2600 or more, one
+position a game), and 1,500 new `s8r12` starts at 52 empty squares or one move later. Neural
+Reversi scored them at level 26, exactly up to 24 empty squares (`--end-depth 24`). Metrics are
+also reported by how lopsided a position is: `even` (the best score within 2 discs of a draw),
+`moderate` (3-8) and `lopsided` (9 or more). The set it replaced, `nr26-evals-29k.npz` (29,100
+positions from XOT openings, 73% within 2 discs of a draw), rewarded knowing the XOT openings
+and hid what a network does from random starts; compare runs on one set.
 
 To build a set, from the games in the evals store (evaluation games, which nothing trains on):
 sample positions from kinds of match, score every legal move of each with Neural Reversi
@@ -832,7 +833,9 @@ uv run examples/othello/label_positions.py assemble ~/.cache/turbozero/othello/s
 At level 26, Neural Reversi scores a position's moves exactly up to 30 empty squares (on a
 razorback core 8 s at 21-26, 20-160 s at 27-29, minutes at 30) and 26 moves ahead beyond
 (about 4 s); Modal's cores take about twice as long. 30,000 positions spread over 21-51 empty
-squares took about 600 core-hours on Modal, about $45.
+squares took about 600 core-hours on Modal, about $45. With `--end-depth 24` (a build with
+`neural_reversi_end_depth.patch`) it solves exactly only up to 24 empty squares, and every
+position costs about the same, 1-15 s on a razorback core.
 To score saved checkpoints on a set:
 
 ```

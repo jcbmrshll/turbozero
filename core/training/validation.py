@@ -241,7 +241,12 @@ class ScoredPositionsValidator:
     calibrated they are on the positions whose scores are exact (see
     `core.training.calibration.outcome_calibration`), against the result and the final score
     of perfect play from each, the best action's score: `<name>_exact_<metric>`, and
-    `<name>_exact_<metric>_<group>` for each group with exact positions."""
+    `<name>_exact_<metric>_<group>` for each group with exact positions.
+
+    A network with a score head is also scored on its expected final score, the mean of the
+    head's distribution over `score_bins`, against the engine's best action's score, on every
+    position: `<name>_margin_mae` (its mean absolute error, in the score's units, e.g. discs),
+    and `<name>_margin_mae_<group>` for each group."""
 
     def __init__(
         self,
@@ -334,11 +339,20 @@ class ScoredPositionsValidator:
                 )
                 for g, group in calibrated
             }
+            margin_mae = None
+            if "score" in outputs and score_bins is not None:
+                probs = jax.nn.softmax(outputs["score"].astype(jnp.float32), axis=-1)
+                margin = probs @ jnp.asarray(score_bins, jnp.float32)
+                w = groups.astype(jnp.float32)
+                margin_mae = (w * jnp.abs(margin - best)).sum(1) / jnp.maximum(
+                    w.sum(1), 1
+                )
             return (
                 scored_position_metrics(
                     logits, value, legal, scores, groups, prior_temperature
                 ),
                 calibration,
+                margin_mae,
             )
 
         self._evaluate = evaluate
@@ -354,7 +368,7 @@ class ScoredPositionsValidator:
 
     def __call__(self, params: Any) -> dict[str, jax.Array]:
         """The metrics of the network with `params`, its (parameters, network state)."""
-        table, calibration = self._evaluate(
+        table, calibration, margin_mae = self._evaluate(
             params,
             self.observations,
             self.legal,
@@ -370,6 +384,10 @@ class ScoredPositionsValidator:
             for g, group in enumerate(self.group_names)
             for m, metric in enumerate(METRICS)
         }
+        if margin_mae is not None:
+            for g, group in enumerate(self.group_names):
+                suffix = "" if group == "all" else f"_{group}"
+                out[f"{self.name}_margin_mae{suffix}"] = margin_mae[g]
         for group, metrics in calibration.items():
             suffix = "" if group == "all" else f"_{group}"
             out.update(
