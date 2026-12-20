@@ -87,27 +87,23 @@ def test_a_subset_keeps_its_positions_with_every_source():
 
 def test_a_set_reports_its_phases_and_on_request_its_sources():
     s = tiny_set(np.random.default_rng(0))
-    s = EngineSet(**{**s.__dict__, "empties": np.array([45, 30, 10, 51], np.int8)})
+    # a 12-disc random start (52 empty squares) is an opening position too
+    s = EngineSet(**{**s.__dict__, "empties": np.array([45, 30, 10, 52], np.int8)})
 
     groups = s.groups()
     by_source = s.groups(by_source=True)
 
-    # metrics by game phase; by source only when asked (for checking a set)
-    assert list(groups) == ["opening", "midgame", "endgame"]
-    assert list(by_source) == [
-        "vs-engines",
-        "head_to_head",
-        "opening",
-        "midgame",
-        "endgame",
-    ]
+    # metrics by game phase and by balance; by source only when asked (for checking a set)
+    names = ["opening", "midgame", "endgame", "even", "moderate", "lopsided"]
+    assert list(groups) == names
+    assert list(by_source) == ["vs-engines", "head_to_head", *names]
     np.testing.assert_array_equal(by_source["head_to_head"], [False, False, True, True])
     np.testing.assert_array_equal(groups["opening"], [True, False, False, True])
     np.testing.assert_array_equal(groups["endgame"], [False, False, True, False])
     positions = s.scored_positions()
     assert positions.scores.dtype == np.float32
     assert positions.observations.shape == (4, 8, 8, 2)
-    assert list(positions.groups) == ["opening", "midgame", "endgame"]
+    assert list(positions.groups) == names
     # standard errors resample games whole
     np.testing.assert_array_equal(positions.clusters, s.game)
     assert list(s.scored_positions(by_source=True).groups)[:2] == [
@@ -130,16 +126,31 @@ def test_filtered_positions_are_those_the_network_decides_in_halves():
     np.testing.assert_array_equal(filtered.scores, seen.scores[[0, 1, 3]])
     np.testing.assert_array_equal(filtered.legal, seen.legal[[0, 1, 3]])
     np.testing.assert_array_equal(filtered.clusters, s.game[[0, 1, 3]])
-    assert {k: v.tolist() for k, v in filtered.groups.items()} == {
-        "opening": [True, False, False],
-        "midgame": [False, True, True],
-    }
-    assert list(s.scored_positions(by_source=True, filtered=True).groups) == [
+    groups = {k: v.tolist() for k, v in filtered.groups.items()}
+    assert list(groups) == ["opening", "midgame", "even", "moderate", "lopsided"]
+    assert groups["opening"] == [True, False, False]
+    assert groups["midgame"] == [False, True, True]
+    assert list(s.scored_positions(by_source=True, filtered=True).groups)[:4] == [
         "vs-engines",
         "head_to_head",
         "opening",
         "midgame",
     ]
+
+
+def test_balance_groups_go_by_the_best_scores_size():
+    s = tiny_set(np.random.default_rng(0))
+    best = [-2, 3, -9, 8]
+    scores = np.where(s.legal, -64, ILLEGAL).astype(np.int16)
+    for i, b in enumerate(best):
+        scores[i, np.nonzero(s.legal[i])[0][0]] = b
+    s = EngineSet(**{**s.__dict__, "scores": scores})
+
+    groups = s.groups()
+
+    assert groups["even"].tolist() == [True, False, False, False]
+    assert groups["moderate"].tolist() == [False, True, False, True]
+    assert groups["lopsided"].tolist() == [False, False, True, False]
 
 
 def real_set(seed: int = 0, games: int = 6) -> EngineSet:
@@ -281,11 +292,11 @@ def test_a_position_keeps_its_symmetry_wherever_it_is():
     in_phase = s.scored_positions(symmetrize=False, filtered=True)
     np.testing.assert_array_equal(
         engine_set.symmetry_indices(in_phase.observations),
-        indices[np.isin(s.empties, range(21, 52))],
+        indices[np.isin(s.empties, range(21, 53))],
     )
     np.testing.assert_array_equal(
         filtered.observations,
-        s.symmetrized().obs[(s.empties >= 21) & (s.empties <= 51)],
+        s.symmetrized().obs[(s.empties >= 21) & (s.empties <= 52)],
     )
     # a hash of the discs, the same on every machine: the start position's is pinned
     start = label_positions.game_positions([19])[0][0][None]

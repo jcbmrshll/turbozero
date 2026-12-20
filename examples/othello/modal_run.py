@@ -297,7 +297,7 @@ def ensure_input(mirror: Mirror, path: str | None) -> None:
 
 def engine_set_path(home: str) -> str:
     """train.py's default engine-labelled set."""
-    return os.path.join(home, ".cache/turbozero/othello/engine-sets/nr26-evals-29k.npz")
+    return os.path.join(home, ".cache/turbozero/othello/engine-sets/nr26-ggs-25k.npz")
 
 
 class Runner:

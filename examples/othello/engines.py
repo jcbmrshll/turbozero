@@ -1193,17 +1193,26 @@ class NeuralReversiAnalyst:
     """Neural Reversi scoring every legal move of positions (`cli solve --all-moves`), one
     process reading them a line at a time, one search thread. At a level it searches as it
     plays at that level: at 26, exactly (every move to the end of the game) up to 30
-    empty squares, and 26 moves ahead with ProbCut beyond. It clears its hash table before
-    each position, so a position's scores don't depend on the ones before it.
+    empty squares, and 26 moves ahead with ProbCut beyond. With `end_depth` (a build with
+    neural_reversi_end_depth.patch), exactly only up to that many empty squares, and `level`
+    moves ahead beyond: at 24, no position costs much more than another. It clears its hash
+    table before each position, so a position's scores don't depend on the ones before it.
 
     Called as analyse(the mover's discs, the opponent's), a position with a legal move."""
 
-    def __init__(self, level: int, engine_dir: Path | None = None, hash_mb: int = 512):
+    def __init__(
+        self,
+        level: int,
+        engine_dir: Path | None = None,
+        hash_mb: int = 512,
+        end_depth: int | None = None,
+    ):
         engine_dir = engine_dir or NeuralReversi.default_dir()
         self.errors = tempfile.TemporaryFile("w+")  # noqa: SIM115
+        depth = [] if end_depth is None else ["--end-depth", str(end_depth)]
         self.process = subprocess.Popen(
             [str(engine_dir / "target" / "release" / "cli"), "solve", "/dev/stdin",
-             "--all-moves", "--level", str(level), "--threads", "1",
+             "--all-moves", "--level", str(level), *depth, "--threads", "1",
              "--hash-size", str(hash_mb)],
             cwd=engine_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=self.errors, text=True, bufsize=1,

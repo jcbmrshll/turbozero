@@ -561,3 +561,33 @@ def test_the_validator_calibrates_outcome_heads_on_the_exact_positions():
         (eqx.filter(echo, eqx.is_inexact_array), echo_state)
     )
     assert not any("exact" in name for name in plain)
+
+
+def test_the_validator_measures_a_score_heads_expected_margin_on_every_position():
+    rng = np.random.default_rng(4)
+    n = 6
+    legal = np.ones((n, 3), bool)
+    best = np.array([2, 0, -2, 2, -2, 0], np.float32)
+    scores = np.stack([best, best - 2, best - 4], -1)
+    observations = rng.normal(size=(n, 10)).astype(np.float32)
+    groups = {"odd": np.arange(n) % 2 == 1}
+    # no exact positions: the margin is measured against every position's best all the same
+    positions = ScoredPositions(observations, legal, scores, groups)
+    net, state = eqx.nn.make_with_state(OutcomeEcho)()
+
+    metrics = ScoredPositionsValidator(positions, net, batch_size=4)(
+        (eqx.filter(net, eqx.is_inexact_array), state)
+    )
+
+    margin = np.asarray(jax.nn.softmax(observations[:, 7:10])) @ np.array([-2.0, 0, 2])
+    error = np.abs(margin - best)
+    np.testing.assert_allclose(metrics["engine_margin_mae"], error.mean(), rtol=1e-5)
+    np.testing.assert_allclose(
+        metrics["engine_margin_mae_odd"], error[groups["odd"]].mean(), rtol=1e-5
+    )
+    # a network without a score head has none
+    echo, echo_state = eqx.nn.make_with_state(Echo)()
+    plain = ScoredPositionsValidator(positions, echo)(
+        (eqx.filter(echo, eqx.is_inexact_array), echo_state)
+    )
+    assert not any("margin" in name for name in plain)

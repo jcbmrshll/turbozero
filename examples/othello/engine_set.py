@@ -39,18 +39,21 @@ from game import PASS, symmetry_actions
 from core.training.validation import ScoredPositions
 
 # where training runs look for a set unless told otherwise
-DEFAULT_PATH = CACHE_DIR / "engine-sets" / "nr26-evals-29k.npz"
+DEFAULT_PATH = CACHE_DIR / "engine-sets" / "nr26-ggs-25k.npz"
 # the score of an illegal action
 ILLEGAL = -999
-# positions with this many empty squares or more are XOT openings' (8 moves from the standard
-# start), which every game shares
+# in games from XOT openings (8 moves from the standard start), positions with this many empty
+# squares or more are the opening's, which every such game shares (`selectable`); a random
+# start of 12 discs (GGS's s8r12) has as many, and is a position to measure
 OPENING_EMPTIES = 52
 # the game phases metrics are reported for, by empty squares, over every position
-PHASES = {"opening": (40, 51), "midgame": (25, 39), "endgame": (1, 24)}
+PHASES = {"opening": (40, 52), "midgame": (25, 39), "endgame": (1, 24)}
 # the phases the filtered metrics are reported for: the positions the network decides, from the
-# XOT opening's to the exact solver's (which plays and labels positions with 20 empty squares or
+# opening's to the exact solver's (which plays and labels positions with 20 empty squares or
 # fewer), in halves; the filtered metrics are over these positions only
-FILTERED_PHASES = {"opening": (36, 51), "midgame": (21, 35)}
+FILTERED_PHASES = {"opening": (36, 52), "midgame": (21, 35)}
+# groups by how lopsided a position is, |the engine's best score|: (least, most)
+BALANCE = {"even": (0, 2), "moderate": (3, 8), "lopsided": (9, 64)}
 # the board's 8 symmetries as (quarter turns, transpose), as game.make_symmetry_transform_fn
 # takes them, by index: the identity first
 SYMMETRIES = [(turns, transpose) for transpose in (False, True) for turns in range(4)]
@@ -160,9 +163,9 @@ class EngineSet:
     def groups(
         self, by_source: bool = False, phases: dict[str, tuple[int, int]] = PHASES
     ) -> dict[str, np.ndarray]:
-        """The subsets metrics are reported for: each game phase of `phases`, and with
-        `by_source` each source too (where positions came from matters for checking a set, not
-        for reading a network's metrics)."""
+        """The subsets metrics are reported for: each game phase of `phases`, each of
+        `BALANCE`'s groups, and with `by_source` each source too (where positions came from
+        matters for checking a set, not for reading a network's metrics)."""
         groups = (
             {name: self.source == i for i, name in enumerate(self.source_names)}
             if by_source
@@ -170,6 +173,9 @@ class EngineSet:
         )
         for name, (lo, hi) in phases.items():
             groups[name] = (self.empties >= lo) & (self.empties <= hi)
+        best = np.abs(np.where(self.legal, self.scores, ILLEGAL).max(axis=1))
+        for name, (lo, hi) in BALANCE.items():
+            groups[name] = (best >= lo) & (best <= hi)
         return groups
 
     def symmetrized(self) -> "EngineSet":
@@ -255,8 +261,8 @@ def symmetry_indices(obs: np.ndarray) -> np.ndarray:
 
 
 def selectable(obs: np.ndarray, legal: np.ndarray) -> np.ndarray:
-    """Which positions are worth scoring: past the XOT opening, with at least two legal moves
-    (a pass is never a choice), and the first of each distinct position.
+    """Which positions of games from XOT openings are worth scoring: past the opening, with at
+    least two legal moves (a pass is never a choice), and the first of each distinct position.
 
     Args:
         obs: (N, 8, 8, 2) bool
