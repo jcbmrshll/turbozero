@@ -336,7 +336,13 @@ def parse_learn_args(
     args = parser.parse_args(argv)
     state = branch_state if branch_state is not None else args.branch_from
     if state is not None:
-        parser.set_defaults(**parent_defaults(parser, state))
+        defaults = parent_defaults(parser, state)
+        if args.move_temperature is not None:
+            defaults.pop("sampling_moves", None)
+            defaults.pop("value_gap_temperature", None)
+        elif args.sampling_moves is not None or args.value_gap_temperature is not None:
+            defaults.pop("move_temperature", None)
+        parser.set_defaults(**defaults)
         args = parser.parse_args(argv)
     check_selfplay_args(parser, args)
     check_training_args(parser, args)
