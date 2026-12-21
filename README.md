@@ -1,6 +1,9 @@
-# *turbozero* 🏎️ 🏎️ 🏎️ 🏎️
+new release coming late Dec - early Jan, 10x speedups + distributed training + many bug fixes + more examples
 
-📣 If you're looking for the old PyTorch version of turbozero, it's been moved here: [turbozero_torch](https://github.com/jcbmrshll/turbozero_torch) 📣
+
+
+
+# *turbozero* 🏎️ 🏎️ 🏎️ 🏎️
 
 #### *`turbozero`* is a vectorized implementation of [AlphaZero](https://deepmind.google/discover/blog/alphazero-shedding-new-light-on-chess-shogi-and-go/) written in JAX
 
