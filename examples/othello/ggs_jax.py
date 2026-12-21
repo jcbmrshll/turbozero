@@ -200,7 +200,7 @@ def ggs_start_state(n: int, key: jax.Array):
     mask = (
         jnp.zeros(65, jnp.bool_).at[:64].set(final_legal).at[64].set(~final_legal.any())
     )
-    return state.replace(
+    return state.replace(  # type: ignore[attr-defined]
         observation=obs,
         legal_action_mask=mask,
         _step_count=step_count,

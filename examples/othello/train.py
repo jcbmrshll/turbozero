@@ -1140,6 +1140,14 @@ def make_trainer(
             past_labels=args.solve_past_labels,
         )
 
+    if args.s8r12_starts > 0:
+        env_init_fn = make_ggs_init_fn(
+            12, args.s8r12_starts, args.standard_starts, openings
+        )
+    else:
+        assert openings is not None
+        env_init_fn = make_xot_init_fn(openings, args.standard_starts)
+
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix="turbozero-othello-")
     return Trainer(
         batch_size=args.envs,
@@ -1170,11 +1178,7 @@ def make_trainer(
         max_episode_steps=80,
         env_step_fn=step_fn,
         # self-play starts from XOT openings (xot.py) or on-the-fly GGS s8r12 starts (ggs_jax.py)
-        env_init_fn=(
-            make_ggs_init_fn(12, args.s8r12_starts, args.standard_starts, openings)
-            if args.s8r12_starts > 0
-            else make_xot_init_fn(openings, args.standard_starts)
-        ),
+        env_init_fn=env_init_fn,
         state_to_nn_input_fn=state_to_nn_input,
         grad_accum_steps=args.grad_accum,
         average_epochs=args.average_epochs,
@@ -1266,13 +1270,10 @@ def main():
     # float32: in bfloat16 a checkpoint's value MSE is off by up to 0.006, more than ten epochs
     # of a slow run's progress
     engine_set = load_engine_set(parser, args)
-    val_net = (
-        make_network(args.net, inference_dtype="float32")[0]
-        if engine_set is not None
-        else None
-    )
-    validators: list[Validator] = (
-        [
+    validators: list[Validator] = []
+    if engine_set is not None:
+        val_net = make_network(args.net, inference_dtype="float32")[0]
+        validators.append(
             ScoredPositionsValidator(
                 engine_set.scored_positions(),
                 val_net,
@@ -1289,10 +1290,7 @@ def main():
                     else None
                 ),
             )
-        ]
-        if engine_set is not None
-        else []
-    )
+        )
     if engine_set is not None and args.headroom_every:
         validators.append(
             headroom_validator(

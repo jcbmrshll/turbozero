@@ -34,7 +34,9 @@ def _make_tiny_net(value_head: str) -> tuple[AZResnet, eqx.nn.State]:
         f"resnet:1x8,pool_every=1,heads=pooled,pool_channels=4,layout=pre,"
         f"value_pool_norm=true,value_head={value_head},score_head=margin"
     )
-    return make_network(spec, seed=0)
+    net, state = make_network(spec, seed=0)
+    assert isinstance(net, AZResnet)
+    return net, state
 
 
 def test_value_head_none_has_no_value_linear_and_no_wdl_outputs():
