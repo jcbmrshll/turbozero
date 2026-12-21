@@ -845,6 +845,57 @@ def test_a_value_head_alone_stores_no_scores(monkeypatch):
     assert built.value.kwargs["score_targets"] is False
 
 
+def test_zero_value_weight_allowed_with_score_head_and_rejected_without(monkeypatch):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=wdl,score_head=margin",
+            "--value-weight",
+            "0",
+            "--score-weight",
+            "0.5",
+        )
+    assert built.value.kwargs["loss_fn"].keywords == {
+        "value_weight": 0.0,
+        "score_weight": 0.5,
+    }
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, "--value-weight", "0")
+    with pytest.raises(SystemExit):
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=wdl,score_head=margin",
+            "--value-weight",
+            "-0.1",
+            "--score-weight",
+            "0.5",
+        )
+    with pytest.raises(BuiltTrainer) as built_none:
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=none,score_head=margin",
+            "--value-weight",
+            "0",
+            "--score-weight",
+            "0.5",
+        )
+    assert built_none.value.kwargs["nn"].value_head == "none"
+    assert built_none.value.kwargs["nn"].heads.value_linear is None
+    with pytest.raises(SystemExit):
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=none,score_head=margin",
+            "--value-weight",
+            "0.25",
+            "--score-weight",
+            "0.5",
+        )
+
+
 @pytest.mark.parametrize("options, exact", [((), False), (("--solve-exact",), True)])
 def test_solve_exact_asks_the_solver_for_margins(monkeypatch, options, exact):
     asked = []
@@ -957,3 +1008,56 @@ def test_value_gap_temperature_cli(monkeypatch):
             "--move-temperature",
             "1.0:0.15:8:8",
         )
+
+
+def test_search_value_margin_cli(monkeypatch):
+    # Default: WDL search
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch)
+    ev = built.value.kwargs["evaluator"]
+    assert ev.terminal_value == "reward"
+    assert ev.action_selector.margin_tau is None
+    assert ev.eval_fn.__name__ == "eval_fn"
+
+    # Margin search with score_head=margin and --solve-exact
+    margin_net = "resnet:1x4,heads=pooled,value_head=wdl,score_head=margin"
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--net",
+            margin_net,
+            "--search-value",
+            "margin",
+            "--margin-tau",
+            "6.0",
+            "--solve-exact",
+        )
+    ev = built.value.kwargs["evaluator"]
+    assert ev.terminal_value == "score"
+    assert ev.action_selector.margin_tau == 6.0
+    assert ev.eval_fn.__name__ == "score_eval_fn"
+
+    # Margin search with --solve-empties off needs no --solve-exact
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--net",
+            margin_net,
+            "--search-value",
+            "margin",
+            "--solve-empties",
+            "off",
+        )
+    assert built.value.kwargs["evaluator"].terminal_value == "score"
+
+    # Refused without score_head=margin in --net
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, "--search-value", "margin", "--solve-exact")
+
+    # Refused with --solve-empties on and no --solve-exact
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, "--net", margin_net, "--search-value", "margin")
+
+    # Refused with non-positive --margin-tau
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, "--margin-tau", "0")

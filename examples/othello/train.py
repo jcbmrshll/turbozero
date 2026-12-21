@@ -73,6 +73,7 @@ from game import (
     state_to_nn_input,
     step_fn,
 )
+from ggs_jax import make_ggs_init_fn
 from xot import load_xot, make_xot_init_fn
 
 from core.evaluators.alphazero import AlphaZero
@@ -318,11 +319,36 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
         "alternatives deeper in the tree; play uses PLAY_PRIOR_TEMPERATURE=2.0)",
     )
     parser.add_argument(
+        "--search-value",
+        choices=["wdl", "margin"],
+        default="wdl",
+        help="what self-play MCTS backs up as node Q-values: wdl (default, the value head on "
+        "[-1, 1] and terminal game results) or margin (expected final disc margin in [-64, 64] "
+        "from score_head=margin and exact terminal margins, with parent-centered PUCT at "
+        "--margin-tau, matching donnager's GGS SynchroMargin M-MCTS)",
+    )
+    parser.add_argument(
+        "--margin-tau",
+        type=float,
+        default=8.0,
+        metavar="DISCS",
+        help="with --search-value margin, parent-centered PUCT logistic scale in discs: "
+        "sigmoid(2 * (child_m - parent_m) / tau) (default 8.0, matching donnager's "
+        "DEFAULT_MARGIN_TAU)",
+    )
+    parser.add_argument(
         "--standard-starts",
         type=float,
         default=0.0,
         help="fraction of self-play games from the standard start; the rest start from "
-        "XOT openings",
+        "XOT openings (or s8r12 starts with --s8r12-starts)",
+    )
+    parser.add_argument(
+        "--s8r12-starts",
+        type=float,
+        default=0.0,
+        help="fraction of non-standard self-play starts drawn on the fly from GGS s8r12 "
+        "random 12-disc starts (0.0 keeps pure XOT, 1.0 uses pure s8r12)",
     )
     # exact endgame labels
     parser.add_argument(
@@ -830,10 +856,12 @@ def use_compile_cache(path: str | None) -> None:
 def evaluator_settings(args: argparse.Namespace, network) -> dict:
     """Self-play's search settings with `network`, but its budget, tree size and playout cap,
     as `AlphaZero(MCTS)` takes them."""
+    margin_mode = args.search_value == "margin"
     selector = PUCTSelector(
         fpu=args.fpu,
         root_fpu=args.root_fpu,
         forced_playouts_k=args.forced_playouts,
+        margin_tau=args.margin_tau if margin_mode else None,
     )
     policy_target = (
         PrunedVisitCounts(selector, prior_temperature=args.prior_temperature)
@@ -841,7 +869,9 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
         else VisitCounts()
     )
     return {
-        "eval_fn": make_nn_eval_fn(network, state_to_nn_input),
+        "eval_fn": make_nn_eval_fn(
+            network, state_to_nn_input, value="score" if margin_mode else "value"
+        ),
         "branching_factor": env.num_actions,
         "action_selector": selector,
         "policy_target": policy_target,
@@ -851,6 +881,7 @@ def evaluator_settings(args: argparse.Namespace, network) -> dict:
         "dirichlet_epsilon": args.dirichlet_epsilon,
         "traversal_steps": args.traversal_steps,
         "max_depth": MAX_DEPTH,
+        "terminal_value": "score" if margin_mode else "reward",
     }
 
 
@@ -940,6 +971,19 @@ def check_selfplay_args(
         )
     if args.value_gap_temperature is not None and args.value_gap_temperature <= 0:
         parser.error("--value-gap-temperature must be positive")
+    if args.margin_tau <= 0:
+        parser.error("--margin-tau must be positive")
+    if not 0 <= args.s8r12_starts <= 1:
+        parser.error("--s8r12-starts must be between 0 and 1")
+    if (
+        args.search_value == "margin"
+        and args.solve_empties is not None
+        and not args.solve_exact
+    ):
+        parser.error(
+            "--search-value margin with --solve-empties needs --solve-exact so solved "
+            "games label the margin head"
+        )
 
 
 def check_training_args(
@@ -975,8 +1019,10 @@ def check_training_args(
         parser.error("--data-positions can't be negative")
     if args.save_raw_every is not None and args.save_raw_every < 1:
         parser.error("--save-raw-every must be positive")
-    if args.value_weight <= 0:
-        parser.error("--value-weight must be positive")
+    if args.value_weight < 0:
+        parser.error("--value-weight can't be negative")
+    if args.value_weight == 0 and args.score_weight <= 0:
+        parser.error("--value-weight 0 requires a positive --score-weight")
 
 
 def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -1062,13 +1108,14 @@ def make_trainer(
 ) -> Trainer:
     """Builds the trainer of a run with `args` (as `check_args` left them): `network` trains,
     and self-play searches with `evaluator`."""
-    openings = load_xot()
+    openings = None if args.s8r12_starts >= 1.0 else load_xot()
     endgame_solve = None
     if args.solve_empties is not None:
         search = evaluator.search_cycles()
         cap = args.playout_cap
-        # the standard start has 60 empty squares, an XOT opening's 8 fewer
-        start_empties = 60 if args.standard_starts >= 1 else 60 - openings.shape[1]
+        # the standard start has 60 empty squares; XOT (8 moves) and s8r12 (12 discs) have 52
+        opening_empties = 52 if openings is None else 60 - openings.shape[1]
+        start_empties = 60 if args.standard_starts >= 1 else opening_empties
         endgame_solve = EndgameSolve(
             depth_fn=empty_squares,
             solve_depth=args.solve_empties,
@@ -1092,6 +1139,14 @@ def make_trainer(
             balance_parity=args.solve_balance_parity,
             past_labels=args.solve_past_labels,
         )
+
+    if args.s8r12_starts > 0:
+        env_init_fn = make_ggs_init_fn(
+            12, args.s8r12_starts, args.standard_starts, openings
+        )
+    else:
+        assert openings is not None
+        env_init_fn = make_xot_init_fn(openings, args.standard_starts)
 
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix="turbozero-othello-")
     return Trainer(
@@ -1122,8 +1177,8 @@ def make_trainer(
         ),
         max_episode_steps=80,
         env_step_fn=step_fn,
-        # self-play starts games from XOT openings (see xot.py) for varied, balanced games
-        env_init_fn=make_xot_init_fn(openings, args.standard_starts),
+        # self-play starts from XOT openings (xot.py) or on-the-fly GGS s8r12 starts (ggs_jax.py)
+        env_init_fn=env_init_fn,
         state_to_nn_input_fn=state_to_nn_input,
         grad_accum_steps=args.grad_accum,
         average_epochs=args.average_epochs,
@@ -1199,17 +1254,29 @@ def main():
         train_dtype=args.train_dtype,
         remat=args.remat,
     )
+    if args.search_value == "margin" and getattr(network, "score_bins", None) is None:
+        parser.error(
+            "--search-value margin requires a network with score_head=margin in --net"
+        )
+    if args.value_weight == 0 and getattr(network, "score_bins", None) is None:
+        parser.error(
+            "--value-weight 0 requires a network with score_head=margin in --net"
+        )
+    if getattr(network, "value_head", None) == "none" and args.value_weight > 0:
+        parser.error("value_head=none has no value head; pass --value-weight 0")
     evaluator = make_evaluator(args, network)
 
     # the average's raw moves and values against an engine's, on the engine-labelled set, in
     # float32: in bfloat16 a checkpoint's value MSE is off by up to 0.006, more than ten epochs
     # of a slow run's progress
     engine_set = load_engine_set(parser, args)
-    validators: list[Validator] = (
-        [
+    validators: list[Validator] = []
+    if engine_set is not None:
+        val_net = make_network(args.net, inference_dtype="float32")[0]
+        validators.append(
             ScoredPositionsValidator(
                 engine_set.scored_positions(),
-                make_network(args.net, inference_dtype="float32")[0],
+                val_net,
                 name="engine",
                 config={
                     "path": str(args.engine_set or DEFAULT_ENGINE_SET),
@@ -1217,11 +1284,13 @@ def main():
                 },
                 prior_temperature=PLAY_PRIOR_TEMPERATURE,
                 score_thresholds=SCORE_THRESHOLDS,
+                child_positions=(
+                    engine_set.child_positions()
+                    if getattr(val_net, "score_bins", None) is not None
+                    else None
+                ),
             )
-        ]
-        if engine_set is not None
-        else []
-    )
+        )
     if engine_set is not None and args.headroom_every:
         validators.append(
             headroom_validator(

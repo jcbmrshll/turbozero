@@ -146,6 +146,60 @@ def test_a_branch_takes_its_parents_arguments_as_defaults(tmp_path):
     assert again.playout_cap == parent.playout_cap
 
 
+def test_a_branch_from_a_learner_state_inherits_its_arguments(tmp_path):
+    parent = modal_learner.parse_learn_args(
+        [
+            *(
+                "--run-id",
+                "parent-run",
+                "--net",
+                "resnet:2x16,value_head=wdl,score_head=margin",
+            ),
+            *("--weights-volume", "tz-al-weights", "--shards-volume", "tz-al-shards"),
+            *("--buffer-positions", "2211840", "--buffer-window", "1105920"),
+            *(
+                "--sims",
+                "128",
+                "--playout-cap",
+                "0.25:32",
+                "--prior-temperature",
+                "1.5",
+            ),
+            *("--solve-empties", "18", "--solve-exact"),
+            *("--search-value", "margin", "--margin-tau", "6.0"),
+            *("--score-weight", "0.25", "--value-weight", "0.05", "--lr", "5e-4"),
+            *("--epochs", "100", "--save-state-at", "100"),
+        ]
+    )
+    local = tmp_path / "learner-parent" / "state-100.npz"
+    local.parent.mkdir(parents=True, exist_ok=True)
+    meta = {"config": {"args": train.record_args(parent, skip=("branch_from",))}}
+    write_state_arrays(str(local), {"meta": np.array(json.dumps(meta))})
+
+    child = modal_learner.parse_learn_args(
+        [
+            *(
+                "--run-id",
+                "child-run",
+                "--branch-from",
+                "/vol/weights/child/state-100.npz",
+            ),
+            *("--epochs", "200", "--save-state-at", "200"),
+        ],
+        branch_state=str(local),
+    )
+    assert (child.run_id, child.epochs, child.save_state_at) == (
+        "child-run",
+        200,
+        [200],
+    )
+    assert (child.weights_volume, child.shards_volume) == (None, None)
+    assert (child.buffer_positions, child.buffer_window) == (2211840, 1105920)
+    assert (child.search_value, child.margin_tau) == ("margin", 6.0)
+    assert (child.score_weight, child.value_weight, child.lr) == (0.25, 0.05, 5e-4)
+    assert child.playout_cap == parent.playout_cap
+
+
 def test_a_branch_needs_its_parents_arguments(tmp_path):
     path = tmp_path / "state-1.npz"
     write_state_arrays(str(path), {"meta": np.array(json.dumps({"config": {}}))})
@@ -256,3 +310,57 @@ def test_learn_logs_train_pys_metrics_to_a_log_dir_and_appends_on_resume(
     assert steps[: len(rows)] == [row["step"] for row in rows]
     assert set(steps[len(rows) :]) == {3}
     assert (log_dir / "status").read_text() == "finished"
+
+
+def test_sim_schedule_flag_validation_and_not_inherited(tmp_path):
+    args = modal_learner.parse_learn_args(
+        [
+            *("--run-id", "sched-parent", "--sims", "2048"),
+            *("--playout-cap", "0.25:512"),
+            *("--sim-schedule", "1780:4096:1024,1830:8192"),
+        ]
+    )
+    assert args.sim_schedule == "1780:4096:1024,1830:8192"
+
+    # Bad schedule fails at parse time
+    with pytest.raises(SystemExit):
+        modal_learner.parse_learn_args(
+            ["--run-id", "bad", "--sims", "128", "--sim-schedule", "10:256:64"]
+        )
+
+    # Child branched from a scheduled run does NOT inherit its parent's sim_schedule
+    state_path = tmp_path / "state-100.npz"
+    meta = {"config": {"args": train.record_args(args, skip=("branch_from",))}}
+    write_state_arrays(str(state_path), {"meta": np.array(json.dumps(meta))})
+    child = modal_learner.parse_learn_args(
+        ["--run-id", "sched-child", "--branch-from", str(state_path)]
+    )
+    assert child.sim_schedule == ""
+
+    # Switching from inherited --sampling-moves to --move-temperature (and back) works cleanly
+    sm_args = modal_learner.parse_learn_args(
+        ["--run-id", "sm-parent", "--sampling-moves", "0"]
+    )
+    sm_state = tmp_path / "state-sm.npz"
+    write_state_arrays(
+        str(sm_state),
+        {
+            "meta": np.array(
+                json.dumps(
+                    {
+                        "config": {
+                            "args": train.record_args(sm_args, skip=("branch_from",))
+                        }
+                    }
+                )
+            )
+        },
+    )
+    mt_child = modal_learner.parse_learn_args(
+        [
+            *("--run-id", "mt-child", "--branch-from", str(sm_state)),
+            *("--move-temperature", "0.5:0.05:8:8"),
+        ]
+    )
+    assert mt_child.sampling_moves is None
+    assert modal_learner.search_config(mt_child).move_temperature == "0.5:0.05:8.0:8"

@@ -233,3 +233,55 @@ def test_a_shard_header_without_solves_counts_none():
     )
     older = {k: v for k, v in meta.to_dict().items() if k != "num_solves"}
     assert ShardMeta.from_dict(older).num_solves == 0
+
+
+def test_parse_and_resolve_sim_schedule():
+    from core.distributed import (
+        SimScheduleEntry,
+        parse_sim_schedule,
+        resolve_sim_schedule,
+    )
+
+    assert parse_sim_schedule("") == ()
+    entries = parse_sim_schedule(
+        "1780:4096, 1830:8192:2048, 1880:16384:0.5:4096, 1930:512:0"
+    )
+    assert entries == (
+        SimScheduleEntry(1780, 4096, None, None),
+        SimScheduleEntry(1830, 8192, 2048, None),
+        SimScheduleEntry(1880, 16384, 4096, 0.5),
+        SimScheduleEntry(1930, 512, 0, None),
+    )
+
+    base_pcr = SearchConfig(sims=2048, pcr_prob=0.25, pcr_fast_sims=512, margin_tau=6.0)
+    resolved = resolve_sim_schedule(base_pcr, entries)
+    assert [
+        (ep, c.sims, c.pcr_prob, c.pcr_fast_sims, c.margin_tau) for ep, c in resolved
+    ] == [
+        (1780, 4096, 0.25, 1024, 6.0),
+        (1830, 8192, 0.25, 2048, 6.0),
+        (1880, 16384, 0.5, 4096, 6.0),
+        (1930, 512, 1.0, 0, 6.0),
+    ]
+
+    # without base PCR, 2-part keeps PCR off; 3-part with fast>0 requires explicit prob
+    base_plain = SearchConfig(sims=256)
+    r_plain = resolve_sim_schedule(base_plain, parse_sim_schedule("10:512"))
+    assert r_plain == ((10, SearchConfig(sims=512, pcr_prob=1.0, pcr_fast_sims=0)),)
+    with pytest.raises(ValueError, match="playout-cap"):
+        resolve_sim_schedule(base_plain, parse_sim_schedule("10:512:128"))
+
+    # invalid schedule syntax / ordering / bounds
+    for bad in (
+        "10:0",
+        "-1:128",
+        "20:256,10:512",
+        "10:256,10:512",
+        "10:256:256",
+        "10:256:1.0:64",
+        "10:256:0.25:0",
+        "10:256:1.5:64",
+        "10",
+    ):
+        with pytest.raises(ValueError):
+            parse_sim_schedule(bad)

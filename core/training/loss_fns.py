@@ -122,15 +122,24 @@ def az_default_loss_fn(
         "policy_target_entropy": target_entropy,
         "policy_kl": policy_loss - target_entropy,
     }
-    # total loss (value_loss is 0.5 * MSE, so 2 * value_weight weights MSE by value_weight)
+    # total loss (value_loss is 0.5 * MSE, so 2 * value_weight weights MSE by value_weight);
+    # value_weight == 0 disables the value/wdl term completely while still logging its metrics
     if "wdl" in outputs:
         wdl_loss = optax.softmax_cross_entropy(
             outputs["wdl"].astype(jnp.float32), wdl_target(target_value)
         ).mean()
         aux_metrics["wdl_loss"] = wdl_loss
-        loss = policy_loss + (2.0 * value_weight) * wdl_loss
+        loss = (
+            policy_loss
+            if value_weight == 0
+            else policy_loss + (2.0 * value_weight) * wdl_loss
+        )
     else:
-        loss = policy_loss + (2.0 * value_weight) * value_loss
+        loss = (
+            policy_loss
+            if value_weight == 0
+            else policy_loss + (2.0 * value_weight) * value_loss
+        )
 
     if "score" in outputs:
         if experience.score is None:

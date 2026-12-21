@@ -57,6 +57,11 @@ class PlayoutCap:
         }
 
 
+# Disc scale for converting expected disc margins into [-1, 1] values in `MCTS.get_value`,
+# matching donnager's `Search::root_value()` (`tanh(root_margin / 6.5)`).
+MARGIN_VALUE_SCALE = 6.5
+
+
 class MCTS(Evaluator):
     """Batched implementation of Monte Carlo Tree Search (MCTS).
 
@@ -82,6 +87,7 @@ class MCTS(Evaluator):
         playout_cap: PlayoutCap | None = None,
         prior_temperature: float = 1.0,
         max_depth: int | None = None,
+        terminal_value: Literal["reward", "score"] = "reward",
     ):
         """Initializes an MCTS evaluator.
 
@@ -132,7 +138,18 @@ class MCTS(Evaluator):
                 of a scan 9x64 Othello search cycle at 512 nodes, 5% of a 2x32's. It doesn't change
                 the search, as long as no node is deeper; one that is would back its value up to
                 only some of its ancestors, the root not among them
+            terminal_value: (optional) which `StepMetadata` field supplies a terminal leaf's
+                value: "reward" (default, `metadata.rewards[cur_player_id]` on [-1, 1]) or
+                "score" (`metadata.scores[cur_player_id]`, e.g. Othello's exact final disc
+                margin in [-64, 64] for expected-margin MCTS). With "score", `get_value` maps
+                the backed-up root score onto [-1, 1] via `tanh(q / MARGIN_VALUE_SCALE)` so
+                callers expecting [-1, 1] values (self-play metrics, validators, resignation)
+                remain on a comparable scale.
         """
+        if terminal_value not in ("reward", "score"):
+            raise ValueError(
+                f'terminal_value must be "reward" or "score", got {terminal_value!r}'
+            )
         if max_depth is not None and max_depth < 1:
             raise ValueError(f"max_depth must be at least 1, got {max_depth}")
         if prior_temperature <= 0:
@@ -171,6 +188,7 @@ class MCTS(Evaluator):
         self.traversal_steps = traversal_steps
         self.prior_temperature = prior_temperature
         self.max_depth = max_depth
+        self.terminal_value = terminal_value
 
     def get_config(self) -> dict:
         """Returns a config object for checkpoints."""
@@ -192,6 +210,7 @@ class MCTS(Evaluator):
             else None,
             "prior_temperature": self.prior_temperature,
             "max_depth": self.max_depth,
+            "terminal_value": self.terminal_value,
         }
 
     def evaluate(
@@ -413,13 +432,23 @@ class MCTS(Evaluator):
 
     def root_action_values(self, tree: MCTSTree) -> jax.Array:
         """The root children's mean values, from the root player's perspective; 0 for
-        unvisited children."""
+        unvisited children. Under parent-centered margin PUCT (`margin_tau` set on the selector),
+        maps each visited child's margin difference into [-1, 1] via
+        `tanh((child_q - root_q) / margin_tau)` so downstream value-gap sampling stays on the
+        same scale as PUCT."""
         n = tree.get_child_data("n", tree.ROOT_INDEX)
         q = tree.get_child_data("q", tree.ROOT_INDEX) * self.discount
+        tau = getattr(self.action_selector, "margin_tau", None)
+        if tau is not None:
+            root_q = tree.data_at(tree.ROOT_INDEX).q
+            q = jnp.tanh((q - root_q) / tau)
         return jnp.where(n > 0, q, 0.0)
 
     def get_value(self, state: MCTSTree) -> jax.Array:
         """Returns value estimate of the environment state stored in the root node of the tree.
+
+        When `terminal_value == "score"`, maps the backed-up expected score onto [-1, 1] via
+        `tanh(q / MARGIN_VALUE_SCALE)` (matching donnager's `Search::root_value`).
 
         Args:
             state: MCTSTree to evaluate
@@ -427,7 +456,10 @@ class MCTS(Evaluator):
         Returns:
             jax.Array: value estimate of the environment state stored in the root node of the tree
         """
-        return state.data_at(state.ROOT_INDEX).q
+        q = state.data_at(state.ROOT_INDEX).q
+        if self.terminal_value == "score":
+            return jnp.tanh(q / MARGIN_VALUE_SCALE)
+        return q
 
     def search_record(self, state: MCTSTree) -> SearchRecord:
         """The record of what the search in `state` explored, see `SearchRecord`."""
@@ -626,11 +658,19 @@ class MCTS(Evaluator):
         """
         parent, action = leaf.parent, leaf.action
         new_embedding, metadata = leaf.embedding, leaf.metadata
-        player_reward = metadata.rewards[metadata.cur_player_id]
+        if self.terminal_value == "score":
+            if metadata.scores is None:
+                raise ValueError(
+                    'terminal_value="score" requires an environment whose StepMetadata '
+                    "populates `scores`"
+                )
+            player_terminal = metadata.scores[metadata.cur_player_id]
+        else:
+            player_terminal = metadata.rewards[metadata.cur_player_id]
         policy = self.legal_prior(
             self.prior(policy_logits, metadata.action_mask), metadata.action_mask
         )
-        value = jnp.where(metadata.terminated, player_reward, value)
+        value = jnp.where(metadata.terminated, player_terminal, value)
         # add leaf node to tree, or update it if it's already there (e.g. a terminal node)
         node_exists = tree.is_edge(parent, action)
         node_idx = tree.edge_map[parent, action]

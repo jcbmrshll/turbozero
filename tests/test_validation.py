@@ -9,6 +9,7 @@ from core.training.calibration import score_cdf_calibration, wdl_calibration
 from core.training.selfplay_data import KL_FLOOR
 from core.training.validation import (
     METRICS,
+    ChildPositions,
     ScoredPositions,
     ScoredPositionsValidator,
     SearchTargetValidator,
@@ -555,12 +556,35 @@ def test_the_validator_calibrates_outcome_heads_on_the_exact_positions():
     )
     assert "engine_exact_wdl_ece_odd" in late
     assert not any(k.startswith("engine_exact") and k.endswith("_late") for k in late)
+    # score head also reports margin_value_mse and margin_value_sign across all groups
+    probs = jax.nn.softmax(jnp.asarray(observations[:, 7:10]), axis=-1)
+    expected_margin = jnp.sum(probs * jnp.array([-2.0, 0.0, 2.0]), axis=-1)
+    margin_value = jnp.tanh(expected_margin / 6.5)
+    z = jnp.sign(jnp.asarray(best))
+    np.testing.assert_allclose(
+        metrics["engine_margin_value_mse"],
+        jnp.mean((margin_value - z) ** 2),
+        rtol=1e-5,
+    )
+    decided = z != 0
+    np.testing.assert_allclose(
+        metrics["engine_margin_value_sign"],
+        jnp.mean((jnp.sign(expected_margin) == z)[decided]),
+        rtol=1e-5,
+    )
+    odd_mask = groups["odd"]
+    np.testing.assert_allclose(
+        metrics["engine_margin_value_mse_odd"],
+        jnp.mean((margin_value[odd_mask] - z[odd_mask]) ** 2),
+        rtol=1e-5,
+    )
     # a network without outcome heads has none
     echo, echo_state = eqx.nn.make_with_state(Echo)()
     plain = ScoredPositionsValidator(positions, echo)(
         (eqx.filter(echo, eqx.is_inexact_array), echo_state)
     )
     assert not any("exact" in name for name in plain)
+    assert not any("margin_value" in name for name in plain)
 
 
 def test_the_validator_measures_a_score_heads_expected_margin_on_every_position():
@@ -585,9 +609,55 @@ def test_the_validator_measures_a_score_heads_expected_margin_on_every_position(
     np.testing.assert_allclose(
         metrics["engine_margin_mae_odd"], error[groups["odd"]].mean(), rtol=1e-5
     )
+    want_r = np.corrcoef(margin, best)[0, 1]
+    want_slope = np.cov(margin, best, bias=True)[0, 1] / np.var(best)
+    np.testing.assert_allclose(metrics["engine_margin_r"], want_r, rtol=1e-5)
+    np.testing.assert_allclose(metrics["engine_margin_slope"], want_slope, rtol=1e-5)
     # a network without a score head has none
     echo, echo_state = eqx.nn.make_with_state(Echo)()
     plain = ScoredPositionsValidator(positions, echo)(
         (eqx.filter(echo, eqx.is_inexact_array), echo_state)
     )
     assert not any("margin" in name for name in plain)
+
+
+def test_validator_computes_1ply_child_margin_metrics_with_sign_flip():
+    # Two parent positions (3 actions each); position 0 has 3 legal actions, position 1 has 2.
+    # OutcomeEcho reads observations[:, 7:10] as score logits over bins [-2, 0, 2].
+    legal = np.array([[True, True, True], [True, True, False]], bool)
+    scores = np.array([[4.0, 0.0, -4.0], [2.0, -2.0, -999.0]], np.float32)
+    groups = {"g1": np.array([False, True])}
+    root_obs = np.zeros((2, 10), np.float32)
+    positions = ScoredPositions(root_obs, legal, scores, groups)
+
+    c_obs = np.zeros((5, 10), np.float32)
+    c_obs[0, 7:10] = [
+        10.0,
+        0.0,
+        0.0,
+    ]  # child ~ -2 -> with sign=-1 => +2 (best for pos 0)
+    c_obs[1, 7:10] = [0.0, 10.0, 0.0]  # child ~  0 -> with sign=-1 =>  0
+    c_obs[2, 7:10] = [0.0, 0.0, 10.0]  # child ~ +2 -> with sign=-1 => -2
+    # For pos 1, make the worse move (act 1) look better to test regret & pair ordering:
+    c_obs[3, 7:10] = [10.0, 0.0, 0.0]  # child ~ -2 -> with sign=+1 => -2
+    c_obs[4, 7:10] = [0.0, 0.0, 10.0]  # child ~ +2 -> with sign=+1 => +2
+    sign = np.array([-1.0, -1.0, -1.0, 1.0, 1.0], np.float32)
+    pos_index = np.array([0, 0, 0, 1, 1], np.int32)
+    act_index = np.array([0, 1, 2, 0, 1], np.int32)
+    child_pos = ChildPositions(c_obs, pos_index, act_index, sign, legal, scores, groups)
+
+    net, state = eqx.nn.make_with_state(OutcomeEcho)()
+    metrics = ScoredPositionsValidator(
+        positions, net, batch_size=2, child_positions=child_pos
+    )((eqx.filter(net, eqx.is_inexact_array), state))
+
+    np.testing.assert_allclose(metrics["engine_v1_top1"], 0.5, atol=1e-4)
+    np.testing.assert_allclose(metrics["engine_v1_regret"], 2.0, atol=1e-4)
+    np.testing.assert_allclose(metrics["engine_v1_pair"], 3.0 / 4.0, atol=1e-4)
+    np.testing.assert_allclose(
+        metrics["engine_v1_dmae"], (4.0 / 3.0 + 4.0) / 2.0, atol=1e-3
+    )
+    np.testing.assert_allclose(metrics["engine_v1_top1_g1"], 0.0, atol=1e-4)
+    np.testing.assert_allclose(metrics["engine_v1_regret_g1"], 4.0, atol=1e-4)
+    np.testing.assert_allclose(metrics["engine_v1_pair_g1"], 0.0, atol=1e-4)
+    np.testing.assert_allclose(metrics["engine_v1_dmae_g1"], 4.0, atol=1e-3)

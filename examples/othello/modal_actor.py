@@ -235,15 +235,21 @@ def actor(
     from core.distributed.transport import ModalVolumeTransport
 
     lib = library_path()
-    openings = xot_openings()
     worker_id = f"{worker_id}-{task}" if worker_id else task
     seed = seed if seed is not None else uuid.uuid4().int & ((1 << 63) - 1)
     transport = ModalVolumeTransport(
         run_id, WEIGHTS_MOUNT, SHARDS_MOUNT, weights_vol, shards_vol
     )
 
+    engine_index = 0
+
     def make_engine(search: SearchConfig) -> CtypesSelfplayEngine:
-        return CtypesSelfplayEngine(lib, search, openings, seed=seed)
+        nonlocal engine_index
+        # Decorrelate the RNG stream on in-place engine restarts (e.g. --sim-schedule)
+        engine_seed = (seed + engine_index * 0x9E3779B97F4A7C15) & ((1 << 63) - 1)
+        engine_index += 1
+        openings = None if search.s8r12_starts >= 1.0 else xot_openings()
+        return CtypesSelfplayEngine(lib, search, openings, seed=engine_seed)
 
     settings = ActorSettings(
         worker_id=worker_id,

@@ -142,6 +142,7 @@ def unfolded(net: AZResnet, state, x):
     value = jax.nn.relu(conv_bn(heads.value_conv, heads.value_norm, x))
     policy = heads.policy_linear(policy.reshape(-1))
     value = jax.nn.relu(heads.value_hidden(value.reshape(-1)))
+    assert heads.value_linear is not None
     value = jnp.tanh(heads.value_linear(value))
     return policy, value
 
@@ -1564,6 +1565,8 @@ def test_outcome_heads_leave_the_rest_of_the_network_as_it_starts(heads):
     assert plain.heads.score_linear is None
     assert wdl.heads.score_linear is not None
     assert wdl.heads.score_linear.out_features == len(bins)
+    assert plain.heads.value_linear is not None
+    assert wdl.heads.value_linear is not None
     assert (
         plain.heads.value_linear.out_features,
         wdl.heads.value_linear.out_features,

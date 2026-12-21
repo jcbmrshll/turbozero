@@ -757,6 +757,24 @@ def test_autoscale_counts_only_actors_that_are_playing():
     assert change is not None and change[0] == math.ceil(1.05 * 75_000 / 5 / 179)
 
 
+def test_autoscale_measures_only_current_selfplay_sims_after_switch():
+    """After an in-run --sim-schedule switch doubles sims (halving samples/s per actor),
+    autoscale ignores older epochs at the prior sim count and scales up after 3 epochs."""
+    clock = Clock()
+    state = autoscaled_state(clock, 40)
+    clock.advance(300)
+    old_fleet = FakeFleet(rate=400.0)
+    new_fleet = FakeFleet(rate=200.0)
+    rows = [{**old_fleet.epoch(40), "selfplay_sims": 2048} for _ in range(10)]
+    # Only 2 epochs at 4096 so far -> wait for min_epochs=3 at the new sim count
+    rows.extend([{**new_fleet.epoch(40), "selfplay_sims": 4096} for _ in range(2)])
+    assert modal_dist.autoscale(state, rows, clock()) is None
+    # 3rd epoch at 4096 -> scales up immediately based on 200 samples/s (not 400!)
+    rows.append({**new_fleet.epoch(40), "selfplay_sims": 4096})
+    change = modal_dist.autoscale(state, rows, clock())
+    assert change is not None and change[0] == math.ceil(1.05 * 75_000 / 5 / 200)
+
+
 def test_autoscale_holds_a_target_between_the_need_and_the_slack():
     """84 actors keep the learner busy, and the margin makes 88: anything from 84 to 110
     (88 * 1.25) is left alone, so noise doesn't thrash the fleet."""

@@ -336,3 +336,41 @@ def test_a_score_head_needs_experiences_with_scores():
     )
     with pytest.raises(ValueError, match="score"):
         az_default_loss_fn(net, None, batch)
+
+
+def test_zero_value_weight_disables_wdl_gradient_while_keeping_score_and_metrics():
+    bins = (-2.0, 0.0, 2.0)
+    batch = with_scores(
+        experience(
+            rewards=[[1, -1], [-1, 1]],
+            cur_player_id=[0, 0],
+            policy_weights=[[1.0, 0.0]] * 2,
+            policy_mask=[[True, True]] * 2,
+        ),
+        [[2, -2], [-2, 2]],
+    )
+    policy = jnp.zeros((2, 2))
+    wdl = jnp.array([[1.0, 0.0, -1.0], [-0.5, 0.2, 0.8]])
+    score = jnp.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
+
+    def total(wdl_logits, score_logits):
+        net = OutcomeOutputs(policy, wdl_logits, score_logits, bins)
+        return az_default_loss_fn(net, None, batch, value_weight=0.0, score_weight=0.5)[
+            0
+        ]
+
+    loss, (metrics, _) = az_default_loss_fn(
+        OutcomeOutputs(policy, wdl, score, bins),
+        None,
+        batch,
+        value_weight=0.0,
+        score_weight=0.5,
+    )
+    grad_wdl, grad_score = jax.grad(total, argnums=(0, 1))(wdl, score)
+
+    np.testing.assert_allclose(
+        loss, metrics["policy_loss"] + 0.5 * metrics["score_loss"], rtol=1e-6
+    )
+    assert "wdl_loss" in metrics
+    np.testing.assert_array_equal(grad_wdl, jnp.zeros_like(wdl))
+    assert float(jnp.linalg.norm(grad_score)) > 0.0

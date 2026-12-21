@@ -228,6 +228,14 @@ def learn_parser() -> argparse.ArgumentParser:
     ratio.add_argument("--calibration-positions", type=int, default=4096)
     ratio.add_argument("--idle-timeout-s", type=float, default=1800.0)
     ratio.add_argument("--exporter", default="jax")
+    ratio.add_argument(
+        "--sim-schedule",
+        default="",
+        metavar="EPOCH:SIMS[:FAST|:PROB:FAST],...",
+        help="in-run self-play simulation schedule, e.g. 1780:4096:1024,1830:8192:2048 "
+        "(actors hot-swap engines without container restarts; EPOCH:SIMS scales PCR fast "
+        "sims proportionally if --playout-cap is active; EPOCH:SIMS:0 disables PCR)",
+    )
     saves = parser.add_argument_group("saves (train.py's)")
     saves.add_argument("--save-weights-every", type=int, default=1)
     saves.add_argument("--save-raw-every", type=int, default=None)
@@ -272,6 +280,7 @@ NATIVE_MAX_SOLVE_EMPTIES = 32
 # a parent's arguments a branch doesn't take: its length, where it logged and kept its files,
 # and its saves at its own epochs. A learner always saves states (see --save-state-every)
 NOT_INHERITED = (
+    "run_id",
     "epochs",
     "engine_set",
     "log_dir",
@@ -282,29 +291,35 @@ NOT_INHERITED = (
     "branch_from",
     "save_state_at",
     "save_state_every",
+    "sim_schedule",
+    "weights_volume",
+    "shards_volume",
+    "weights_root",
+    "shards_root",
 )
 
 
 def parent_defaults(parser: argparse.ArgumentParser, state: str) -> dict:
-    """A train.py state's run's arguments as `learn`'s defaults (see `NOT_INHERITED`), with
-    its replay buffer, --envs x --buffer, as --buffer-positions (and --buffer-window
-    likewise)."""
+    """A parent state's run's arguments as `learn`'s defaults (see `NOT_INHERITED`). For a
+    `train.py` state, translates its `--envs x --buffer` replay buffer into `--buffer-positions`
+    (and `--buffer-window` likewise); a distributed learner state already records those."""
     from train import recorded_defaults
 
     from core.training.train import latest_state_path, read_state_meta
 
     recorded = read_state_meta(latest_state_path(state))["config"].get("args")
     if recorded is None:
-        parser.error(f"--branch-from {state}: its state records no train.py arguments")
+        parser.error(f"--branch-from {state}: its state records no run arguments")
     recorded = {k: v for k, v in recorded.items() if k not in NOT_INHERITED}
     if recorded.get("long_average_epochs") is None:
         # recorded once resolved: none, which 0 asks for
         recorded["long_average_epochs"] = 0.0
     defaults = recorded_defaults(parser, recorded)
-    envs = recorded["envs"]
-    defaults["buffer_positions"] = envs * recorded["buffer"]
-    if recorded.get("buffer_window") is not None:
-        defaults["buffer_window"] = envs * recorded["buffer_window"]
+    if "envs" in recorded:
+        envs = recorded["envs"]
+        defaults["buffer_positions"] = envs * recorded["buffer"]
+        if recorded.get("buffer_window") is not None:
+            defaults["buffer_window"] = envs * recorded["buffer_window"]
     return defaults
 
 
@@ -321,7 +336,13 @@ def parse_learn_args(
     args = parser.parse_args(argv)
     state = branch_state if branch_state is not None else args.branch_from
     if state is not None:
-        parser.set_defaults(**parent_defaults(parser, state))
+        defaults = parent_defaults(parser, state)
+        if args.move_temperature is not None:
+            defaults.pop("sampling_moves", None)
+            defaults.pop("value_gap_temperature", None)
+        elif args.sampling_moves is not None or args.value_gap_temperature is not None:
+            defaults.pop("move_temperature", None)
+        parser.set_defaults(**defaults)
         args = parser.parse_args(argv)
     check_selfplay_args(parser, args)
     check_training_args(parser, args)
@@ -337,6 +358,15 @@ def parse_learn_args(
         parser.error("--buffer-window is 1 to --buffer-positions positions")
     if args.save_state_every < 1:
         parser.error("--save-state-every must be positive")
+    if args.sim_schedule:
+        from core.distributed.contract import parse_sim_schedule, resolve_sim_schedule
+
+        try:
+            resolve_sim_schedule(
+                search_config(args), parse_sim_schedule(args.sim_schedule)
+            )
+        except ValueError as err:
+            parser.error(f"--sim-schedule: {err}")
     return args
 
 
@@ -362,12 +392,15 @@ def search_config(args: argparse.Namespace):
         fpu=str(args.fpu),
         root_fpu=None if args.root_fpu is None else str(args.root_fpu),
         standard_starts=args.standard_starts,
+        s8r12_starts=args.s8r12_starts,
         solve_empties=0 if args.solve_empties is None else args.solve_empties,
         solve_stop_high=args.solve_stop_empties[0],
         solve_stop_low=args.solve_stop_empties[1],
         solve_balance_parity=args.solve_balance_parity,
         solve_past_labels=args.solve_past_labels,
         solve_exact=args.solve_exact,
+        search_value=args.search_value,
+        margin_tau=args.margin_tau,
     )
 
 
@@ -412,15 +445,26 @@ def learn(argv: list[str]) -> None:
     network, network_state = make_network(
         args.net, seed=args.seed, train_dtype=args.train_dtype, remat=args.remat
     )
+    if args.search_value == "margin" and getattr(network, "score_bins", None) is None:
+        learn_parser().error(
+            "--search-value margin requires a network with score_head=margin in --net"
+        )
+    if args.value_weight == 0 and getattr(network, "score_bins", None) is None:
+        learn_parser().error(
+            "--value-weight 0 requires a network with score_head=margin in --net"
+        )
+    if getattr(network, "value_head", None) == "none" and args.value_weight > 0:
+        learn_parser().error("value_head=none has no value head; pass --value-weight 0")
     engine_set = load_engine_set(learn_parser(), args)
     # the network's own outputs only: searches (train.py's headroom probe) would hold up
     # training while every actor plays on
     validators: list[Validator] = []
     engine_validator = None
     if engine_set is not None:
+        val_net = make_network(args.net, inference_dtype="float32")[0]
         engine_validator = ScoredPositionsValidator(
             engine_set.scored_positions(),
-            make_network(args.net, inference_dtype="float32")[0],
+            val_net,
             name="engine",
             config={
                 "path": str(args.engine_set or DEFAULT_ENGINE_SET),
@@ -428,6 +472,11 @@ def learn(argv: list[str]) -> None:
             },
             prior_temperature=PLAY_PRIOR_TEMPERATURE,
             score_thresholds=SCORE_THRESHOLDS,
+            child_positions=(
+                engine_set.child_positions()
+                if getattr(val_net, "score_bins", None) is not None
+                else None
+            ),
         )
         validators.append(engine_validator)
     monitor = (
@@ -500,13 +549,17 @@ def learn(argv: list[str]) -> None:
         bad_shard_after_s=args.bad_shard_after_s,
         seed=args.seed,
     )
+    from core.distributed.contract import parse_sim_schedule, resolve_sim_schedule
+
     search = search_config(args)
+    schedule = resolve_sim_schedule(search, parse_sim_schedule(args.sim_schedule))
     Learner(
         trainer,
         transport,
         load_exporter(args.exporter, network=network),
         settings,
         search=search,
+        search_schedule=schedule,
         initial_calibration=random_positions(args.calibration_positions, args.seed),
         branch_from=args.branch_from,
     ).run()

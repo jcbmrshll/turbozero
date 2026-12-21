@@ -6,9 +6,11 @@ See `core/distributed/CONTRACT.md` for the complete cross-repo specification.
 from __future__ import annotations
 
 import json
+import math
 import struct
 import time
-from dataclasses import asdict, dataclass, field
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -82,6 +84,7 @@ class SearchConfig:
     fpu: str = "-1"
     root_fpu: str | None = None
     standard_starts: float = 0.0
+    s8r12_starts: float = 0.0
     # Actor-side exact endgame solving (solve_empties == 0 disables)
     solve_empties: int = 0
     solve_stop_high: int = 12
@@ -89,6 +92,10 @@ class SearchConfig:
     solve_balance_parity: bool = True
     solve_past_labels: str = "outcome"
     solve_exact: bool = False
+    # What MCTS backs up: "wdl" (value head on [-1, 1]) or "margin" (expected final disc margin
+    # on [-64, 64] with parent-centred PUCT scaled by margin_tau discs)
+    search_value: str = "wdl"
+    margin_tau: float = 8.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -96,6 +103,122 @@ class SearchConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SearchConfig:
         return cls(**{k: data[k] for k in cls.__dataclass_fields__ if k in data})
+
+
+@dataclass(frozen=True)
+class SimScheduleEntry:
+    """One step of `--sim-schedule`: starting at `epoch`, switch actors to `sims` (and
+    optional playout-cap settings `pcr_prob` / `pcr_fast_sims`)."""
+
+    epoch: int
+    sims: int
+    pcr_fast_sims: int | None = None
+    pcr_prob: float | None = None
+
+
+def parse_sim_schedule(text: str) -> tuple[SimScheduleEntry, ...]:
+    """Parses `--sim-schedule`, comma-separated `EPOCH:SIMS`, `EPOCH:SIMS:FAST`, or
+    `EPOCH:SIMS:PROB:FAST` entries in strictly increasing epoch order."""
+    raw = text.strip()
+    if not raw:
+        return ()
+    entries: list[SimScheduleEntry] = []
+    prev_epoch = -1
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            raise ValueError(f"empty entry in sim schedule {text!r}")
+        parts = item.split(":")
+        if len(parts) not in (2, 3, 4):
+            raise ValueError(
+                f"sim schedule entry {item!r}: expected EPOCH:SIMS, EPOCH:SIMS:FAST, "
+                "or EPOCH:SIMS:PROB:FAST"
+            )
+        try:
+            epoch = int(parts[0])
+            sims = int(parts[1])
+            if len(parts) == 2:
+                prob, fast = None, None
+            elif len(parts) == 3:
+                prob, fast = None, int(parts[2])
+            else:
+                prob, fast = float(parts[2]), int(parts[3])
+        except ValueError as err:
+            raise ValueError(f"sim schedule entry {item!r}: {err}") from err
+        if epoch < 0:
+            raise ValueError(f"sim schedule entry {item!r}: epoch must be >= 0")
+        if epoch <= prev_epoch:
+            raise ValueError(
+                f"sim schedule epochs must be strictly increasing, got {epoch} after {prev_epoch}"
+            )
+        if sims < 1:
+            raise ValueError(f"sim schedule entry {item!r}: sims must be >= 1")
+        if prob is not None and not (0.0 < prob <= 1.0 and math.isfinite(prob)):
+            raise ValueError(f"sim schedule entry {item!r}: prob must be in (0, 1]")
+        if fast is not None:
+            if fast < 0 or fast >= sims:
+                raise ValueError(
+                    f"sim schedule entry {item!r}: fast sims must be in [0, {sims - 1}]"
+                )
+            if prob is not None:
+                if prob == 1.0 and fast > 0:
+                    raise ValueError(
+                        f"sim schedule entry {item!r}: prob=1.0 requires fast=0"
+                    )
+                if prob < 1.0 and fast == 0:
+                    raise ValueError(
+                        f"sim schedule entry {item!r}: prob<1.0 requires fast>=1"
+                    )
+        entries.append(SimScheduleEntry(epoch, sims, pcr_fast_sims=fast, pcr_prob=prob))
+        prev_epoch = epoch
+    return tuple(entries)
+
+
+def resolve_sim_schedule(
+    base: SearchConfig, entries: Sequence[SimScheduleEntry]
+) -> tuple[tuple[int, SearchConfig], ...]:
+    """Resolves `entries` against `base` into `(epoch, SearchConfig)` pairs.
+
+    - `EPOCH:SIMS` keeps `base.pcr_prob`; if `base` uses PCR (`pcr_prob < 1` and
+      `pcr_fast_sims > 0`), `pcr_fast_sims` scales proportionally to `sims / base.sims`
+      (clamped to `[1, sims - 1]`).
+    - `EPOCH:SIMS:0` disables PCR (`pcr_prob=1.0, pcr_fast_sims=0`).
+    - `EPOCH:SIMS:FAST` (with `FAST > 0`) keeps `base.pcr_prob` (requires `base.pcr_prob < 1`).
+    - `EPOCH:SIMS:PROB:FAST` sets both explicitly.
+    """
+    resolved: list[tuple[int, SearchConfig]] = []
+    for entry in entries:
+        if entry.pcr_prob is not None:
+            prob = entry.pcr_prob
+            fast = 0 if entry.pcr_fast_sims is None else entry.pcr_fast_sims
+        elif entry.pcr_fast_sims is not None:
+            if entry.pcr_fast_sims == 0:
+                prob, fast = 1.0, 0
+            else:
+                if base.pcr_prob >= 1.0:
+                    raise ValueError(
+                        f"sim schedule epoch {entry.epoch}: fast={entry.pcr_fast_sims} "
+                        "requires --playout-cap or explicit EPOCH:SIMS:PROB:FAST"
+                    )
+                prob, fast = base.pcr_prob, entry.pcr_fast_sims
+        elif base.pcr_prob < 1.0 and base.pcr_fast_sims > 0:
+            prob = base.pcr_prob
+            if entry.sims < 2:
+                raise ValueError(
+                    f"sim schedule epoch {entry.epoch}: sims={entry.sims} too small for PCR "
+                    "(pass EPOCH:SIMS:0 to disable PCR)"
+                )
+            scaled = round(entry.sims * base.pcr_fast_sims / max(base.sims, 1))
+            fast = min(entry.sims - 1, max(1, scaled))
+        else:
+            prob, fast = 1.0, 0
+        resolved.append(
+            (
+                entry.epoch,
+                replace(base, sims=entry.sims, pcr_prob=prob, pcr_fast_sims=fast),
+            )
+        )
+    return tuple(resolved)
 
 
 class ControlUnreadable(Exception):

@@ -33,6 +33,8 @@ SHARED = [
     "dirichlet_alpha",
     "dirichlet_epsilon",
     "prior_temperature",
+    "search_value",
+    "margin_tau",
     "standard_starts",
     "solve_empties",
     "solve_stop_empties",
@@ -116,10 +118,14 @@ def test_run_1472s_self_play_reaches_the_actors():
         native.has_move_temperature,
         native.forced_playouts_k,
         native.policy_target,
+        native.search_value,
+        native.margin_tau,
     ) == (
         0,
         0.0,
         0,
+        0,
+        8.0,
     )
 
 
@@ -133,16 +139,19 @@ def test_exploration_settings_reach_the_actors():
             *("--move-temperature", "0.75:0.15:8:8", "--forced-playouts", "2"),
             *("--policy-target", "pruned-visits", "--fpu", "parent-0.2"),
             *("--root-fpu", "parent", "--solve-empties", "off"),
+            *("--search-value", "margin", "--margin-tau", "6.0"),
         )
     )
     assert search.move_temperature == "0.75:0.15:8.0:8"
     assert (search.forced_playouts, search.policy_target) == (2.0, "pruned-visits")
     assert (search.fpu, search.root_fpu) == ("parent-0.2", "parent")
     assert search.solve_empties == 0
+    assert (search.search_value, search.margin_tau) == ("margin", 6.0)
     native = c_config(search, 0, None)
     assert native.has_move_temperature == 1 and native.move_temperature_start == 8
     assert (native.fpu_value, native.fpu_relative) == pytest.approx((0.2, 1))
     assert (native.root_fpu_value, native.root_fpu_relative) == (0.0, 1)
+    assert (native.search_value, native.margin_tau) == (1, pytest.approx(6.0))
 
 
 @pytest.mark.parametrize(
@@ -153,11 +162,29 @@ def test_exploration_settings_reach_the_actors():
         ["--move-temperature", "1:0.15:8", "--sampling-moves", "30"],
         ["--dirichlet-epsilon", "2"],
         ["--value-gap-temperature", "0.2"],
+        ["--search-value", "margin", "--solve-empties", "18"],
+        ["--margin-tau", "0"],
     ],
 )
 def test_self_play_the_actors_cant_play_is_refused(flags):
     with pytest.raises(SystemExit):
         learn_args(*flags)
+
+
+def test_s8r12_starts_reaches_search_config_and_native_config():
+    import ctypes
+
+    from core.distributed.actor import CSelfplayConfig
+
+    args = learn_args("--s8r12-starts", "1.0", "--standard-starts", "0")
+    search = modal_learner.search_config(args)
+    assert search.s8r12_starts == 1.0
+    assert search.standard_starts == 0.0
+    native = c_config(search, 0, None)
+    assert native.s8r12_starts == pytest.approx(1.0)
+    assert native.standard_starts == pytest.approx(0.0)
+    assert native.num_xot == 0
+    assert ctypes.sizeof(CSelfplayConfig) == 168
 
 
 def test_branch_and_self_play_flags_reach_up():

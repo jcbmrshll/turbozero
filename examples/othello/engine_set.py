@@ -36,7 +36,7 @@ import numpy as np
 from engines import CACHE_DIR
 from game import PASS, symmetry_actions
 
-from core.training.validation import ScoredPositions
+from core.training.validation import ChildPositions, ScoredPositions
 
 # where training runs look for a set unless told otherwise
 DEFAULT_PATH = CACHE_DIR / "engine-sets" / "nr26-ggs-25k.npz"
@@ -217,6 +217,79 @@ class EngineSet:
             groups={name: group[keep] for name, group in groups.items()},
             clusters=self.game[keep],
             exact=self.exact[keep],
+        )
+
+    def child_positions(
+        self,
+        by_source: bool = False,
+        filtered: bool = False,
+        symmetrize: bool = True,
+        max_positions: int = 4096,
+        seed: int = 42,
+    ) -> ChildPositions:
+        """Pre-steps every legal 1-ply child of up to `max_positions` multi-move positions so
+        `ScoredPositionsValidator` can score sibling value comparisons (`v1_dmae`, `v1_pair`,
+        `v1_regret`, `v1_top1`) without stepping the environment per epoch."""
+        import jax
+        import jax.numpy as jnp
+        from game import position_states, state_to_nn_input, step_fn
+
+        sp = self.scored_positions(by_source, filtered, symmetrize)
+        has_choice = np.where(sp.legal.sum(axis=1) >= 2)[0]
+        if len(has_choice) > max_positions:
+            rng = np.random.default_rng(seed)
+            idx = np.sort(rng.choice(has_choice, size=max_positions, replace=False))
+        else:
+            idx = has_choice
+        obs = sp.observations[idx]
+        legal = sp.legal[idx]
+        scores = sp.scores[idx]
+        groups = {name: g[idx] for name, g in sp.groups.items()}
+        pos_ids, act_ids = np.where(legal)
+        if not len(pos_ids):
+            return ChildPositions(
+                observations=obs[:0],
+                pos_index=np.zeros((0,), np.int32),
+                act_index=np.zeros((0,), np.int32),
+                sign=np.zeros((0,), np.float32),
+                legal=legal,
+                scores=scores,
+                groups=groups,
+            )
+
+        states = position_states(obs, legal)
+
+        @jax.jit
+        def step_chunk(st, p_idx, a_idx):
+            def one(pi, ai):
+                s = jax.tree.map(lambda x: x[pi], st)
+                ns, _ = step_fn(s, ai)
+                flipped = ns.current_player != s.current_player
+                return state_to_nn_input(ns), flipped
+
+            return jax.vmap(one)(p_idx, a_idx)
+
+        child_obs_l, child_flip_l = [], []
+        chunk = 8192
+        for i in range(0, len(pos_ids), chunk):
+            co, cf = step_chunk(
+                states,
+                jnp.asarray(pos_ids[i : i + chunk], dtype=jnp.int32),
+                jnp.asarray(act_ids[i : i + chunk], dtype=jnp.int32),
+            )
+            child_obs_l.append(np.asarray(co, dtype=np.bool_))
+            child_flip_l.append(np.asarray(cf, dtype=np.bool_))
+
+        return ChildPositions(
+            observations=np.concatenate(child_obs_l, axis=0),
+            pos_index=pos_ids.astype(np.int32),
+            act_index=act_ids.astype(np.int32),
+            sign=np.where(np.concatenate(child_flip_l, axis=0), -1.0, 1.0).astype(
+                np.float32
+            ),
+            legal=legal,
+            scores=scores,
+            groups=groups,
         )
 
     def describe(self) -> dict:

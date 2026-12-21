@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import math
 import os
 import signal
 import tempfile
@@ -70,8 +71,8 @@ class Openings(NamedTuple):
 LOAD_ERRORS = {
     1: "no handle or path",
     2: "unreadable",
-    3: "not a well-formed .npz",
-    4: "a network of another architecture (donnager runs width 64, heads 32, pre-activation)",
+    3: "not a well-formed .npz or it evaluates to NaN or an infinity",
+    4: "a network of another architecture (donnager runs width 64, heads 32, pre-activation, and margin search requires a margin head)",
 }
 
 
@@ -136,6 +137,10 @@ class CSelfplayConfig(ctypes.Structure):
         ("forced_playouts_k", ctypes.c_float),
         ("policy_target", ctypes.c_int32),
         ("_pad_targets", ctypes.c_int32),
+        ("search_value", ctypes.c_int32),
+        ("margin_tau", ctypes.c_float),
+        ("s8r12_starts", ctypes.c_float),
+        ("_pad_starts", ctypes.c_int32),
     ]
 
 
@@ -189,6 +194,8 @@ def parse_fpu(text: str) -> tuple[float, bool]:
 
 # `SearchConfig.policy_target` as `SelfplayConfig.policy_target`
 POLICY_TARGETS = {"visits": 0, "pruned-visits": 1}
+# `SearchConfig.search_value` as `SelfplayConfig.search_value`
+SEARCH_VALUES = {"wdl": 0, "margin": 1}
 
 
 def parse_move_temperature(text: str) -> tuple[float, float, float, int]:
@@ -221,6 +228,15 @@ def c_config(
         raise ValueError(
             f"policy_target must be one of {', '.join(POLICY_TARGETS)}, got "
             f"{search.policy_target!r}"
+        )
+    if search.search_value not in SEARCH_VALUES:
+        raise ValueError(
+            f"search_value must be one of {', '.join(SEARCH_VALUES)}, got "
+            f"{search.search_value!r}"
+        )
+    if not (search.margin_tau > 0 and math.isfinite(search.margin_tau)):
+        raise ValueError(
+            f"margin_tau must be positive and finite, got {search.margin_tau!r}"
         )
     temperature = (
         parse_move_temperature(search.move_temperature)
@@ -256,6 +272,9 @@ def c_config(
         has_move_temperature=int(search.move_temperature is not None),
         forced_playouts_k=search.forced_playouts,
         policy_target=POLICY_TARGETS[search.policy_target],
+        search_value=SEARCH_VALUES[search.search_value],
+        margin_tau=search.margin_tau,
+        s8r12_starts=search.s8r12_starts,
     )
     if openings is not None and len(openings.me):
         cfg.xot_me = openings.me.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
@@ -636,6 +655,8 @@ class ActorWorker:
         self._stop_reason: str | None = None
         self._tmp_dir = Path(settings.tmp_dir or tempfile.gettempdir())
         self._weights_file: Path | None = None
+        self._search: SearchConfig | None = None
+        self._stats_offset = EngineStats()
         self.weight_version = 0
         self.paused = False
         self.seq = 0
@@ -706,8 +727,72 @@ class ActorWorker:
         self._log(f"loaded v{control.version} ({len(data)} bytes)")
         return True
 
+    def _total_stats(self) -> EngineStats:
+        """Cumulative counters across engine restarts (for search-config switches), with the
+        live engine's `active_weight_version`."""
+        cur = self._engine.stats()
+        off = self._stats_offset
+        return EngineStats(
+            evals=off.evals + cur.evals,
+            moves=off.moves + cur.moves,
+            games=off.games + cur.games,
+            samples=off.samples + cur.samples,
+            solves=off.solves + cur.solves,
+            active_weight_version=cur.active_weight_version,
+        )
+
+    def _restart_engine(self, control: Control) -> None:
+        """Swaps the self-play engine to a new `control.search` in place: stops, drains and
+        flushes the old engine's finished games, accumulates its stats offset, builds the new
+        engine, loads weights and starts threads with a fresh rate window."""
+        old_search = self._search
+        assert old_search is not None
+        self._log(
+            f"search changed (sims {old_search.sims} -> {control.search.sims}, "
+            f"pcr {old_search.pcr_prob}:{old_search.pcr_fast_sims} -> "
+            f"{control.search.pcr_prob}:{control.search.pcr_fast_sims}); restarting engine"
+        )
+        if not self.paused:
+            self._engine.pause()
+        self._engine.stop()
+        self._drain(everything=True)
+        self._flush()
+        self._stats_offset = self._total_stats()
+        self._engine.close()
+
+        self._engine = self.make_engine(control.search)
+        self._search = control.search
+        loaded_new = (
+            control.version > self.weight_version
+            and control.weights_path is not None
+            and self._load(control)
+        )
+        if not loaded_new:
+            assert self._weights_file is not None
+            refused = self._engine.load_weights(self._weights_file, self.weight_version)
+            if refused is not None:
+                raise RuntimeError(
+                    f"restarted engine refused local v{self.weight_version}: {refused}"
+                )
+        self._engine.start(self.settings.threads)
+        self.paused = False
+        if control.paused:
+            self._engine.pause()
+            self.paused = True
+        now = self.settings.clock()
+        self._rates.clear()
+        self._rates.append((now, self._total_stats()))
+        self._log(
+            f"restarted {self.settings.threads} threads on v{self.weight_version} "
+            f"(sims={control.search.sims}, pcr={control.search.pcr_prob}:{control.search.pcr_fast_sims})"
+        )
+
     def _follow(self, control: Control) -> None:
-        """Takes `control`'s new weights and pause state (its stop is the caller's)."""
+        """Takes `control`'s new search config, weights and pause state (its stop is the
+        caller's)."""
+        if self._search is not None and control.search != self._search:
+            self._restart_engine(control)
+            return
         if control.version > self.weight_version and control.weights_path:
             self._load(control)
         if control.paused != self.paused:
@@ -757,7 +842,7 @@ class ActorWorker:
         """Writes the pending samples as the next shard (none if there are none), with a
         heartbeat, and commits the shards volume."""
         now = self.settings.clock()
-        stats = self._engine.stats()
+        stats = self._total_stats()
         status = self._status(now, stats)
         last, self._last_flush_stats = self._last_flush_stats, stats
         elapsed, self._last_flush = now - self._last_flush, now
@@ -816,6 +901,7 @@ class ActorWorker:
             if control is None:
                 return self.result
             self._engine = self.make_engine(control.search)
+            self._search = control.search
             try:
                 self._play(control, deadline)
             finally:
@@ -864,7 +950,7 @@ class ActorWorker:
         self._log(f"started {s.threads} threads on v{self.weight_version}")
         now = s.clock()
         self._last_flush = now
-        self._rates.append((now, self._engine.stats()))
+        self._rates.append((now, self._total_stats()))
         if control.paused:
             self._follow(control)
         next_poll = now + s.poll_seconds

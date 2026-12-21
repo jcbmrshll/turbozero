@@ -160,7 +160,9 @@ def architecture(network: AZResnet) -> Shape:
         scan_order=tuple(first.dw.steps.index(d) for d in SCAN_DIRECTIONS),
         parity=network.parity_bias is not None,
         orbit=network.orbit_bias is not None,
-        value_outputs=int(heads.value_linear.weight.shape[0]),
+        value_outputs=(
+            3 if heads.value_linear is None else int(heads.value_linear.weight.shape[0])
+        ),
         score=heads.score_linear is not None,
         draw_value=float(network.draw_value),
         score_bins=network.score_bins,
@@ -237,7 +239,15 @@ def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
         p["value_hidden.b"] = p["value_hidden.b"] + jnp.dot(
             w, offset, precision=HIGHEST
         )
-    linear("value_out", heads.value_linear)
+    if heads.value_linear is None:
+        # value_head=none: emit zero WDL head weights for native format compatibility
+        # (unused when self-play runs with --search-value margin)
+        p["value_out.w"] = jnp.zeros(
+            (shape.value_outputs, heads.value_hidden.out_features), jnp.float32
+        )
+        p["value_out.b"] = zeros(shape.value_outputs)
+    else:
+        linear("value_out", heads.value_linear)
     if heads.score_linear is not None:
         linear("score_out", heads.score_linear)
     p["square_w"] = heads.policy_square_conv.weight.reshape(-1)

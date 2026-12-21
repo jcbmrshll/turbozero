@@ -11,6 +11,7 @@ from jax.typing import ArrayLike
 
 from core.common import two_player_game
 from core.evaluators.evaluator import Evaluator
+from core.evaluators.mcts.mcts import MARGIN_VALUE_SCALE
 from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.training.calibration import outcome_calibration
 from core.training.selfplay_data import floored_kl
@@ -18,6 +19,10 @@ from core.types import EnvInitFn, EnvStepFn, StepMetadata
 
 # what `scored_position_metrics` reports, for all positions and for each group
 METRICS = ("top1", "regret", "exp_regret", "value_mse", "value_sign", "result_change")
+# additional per-group value metrics from a score head's expected margin, when present
+SCORE_HEAD_METRICS = ("margin_value_mse", "margin_value_sign")
+# per-group 1-ply child-value metrics from a score head, when pre-stepped children are given
+CHILD_MARGIN_METRICS = ("v1_dmae", "v1_pair", "v1_regret", "v1_top1")
 # which way each of them is better: +1 higher, -1 lower. A comparison of two of a metric's
 # values is logged as a gain, (a - b) times this, so it's positive where a is better whatever
 # the metric
@@ -28,8 +33,17 @@ BETTER = {
     "value_mse": -1,
     "value_sign": 1,
     "result_change": -1,
+    "margin_value_mse": -1,
+    "margin_value_sign": 1,
+    "margin_r": 1,
+    "v1_dmae": -1,
+    "v1_pair": 1,
+    "v1_regret": -1,
+    "v1_top1": 1,
 }
-assert set(BETTER) == set(METRICS)
+assert set(BETTER) == (
+    set(METRICS) | set(SCORE_HEAD_METRICS) | set(CHILD_MARGIN_METRICS) | {"margin_r"}
+)
 
 
 @dataclass(frozen=True)
@@ -69,6 +83,32 @@ class ScoredPositions:
             clusters=None if self.clusters is None else self.clusters[keep],
             exact=None if self.exact is None else self.exact[keep],
         )
+
+
+@dataclass(frozen=True)
+class ChildPositions:
+    """Pre-stepped 1-ply legal child positions of a subset of `ScoredPositions`, so
+    `ScoredPositionsValidator` can measure how accurately a score head compares sibling moves
+    of the same position without stepping the environment every epoch.
+
+    Attributes:
+        observations: (M, ...) child observations as the network takes them
+        pos_index: (M,) int32, parent index in 0..K-1
+        act_index: (M,) int32, action index in 0..A-1
+        sign: (M,) float32, +1 if the same player is to move after the action, -1 if the
+            mover flipped (maps child margin back to the parent mover's perspective)
+        legal: (K, A) bool, legal actions of the K parent positions
+        scores: (K, A) float32, engine scores of each legal action of the K parent positions
+        groups: subsets to report metrics for besides all K positions, by name: (K,) bool each
+    """
+
+    observations: np.ndarray
+    pos_index: np.ndarray
+    act_index: np.ndarray
+    sign: np.ndarray
+    legal: np.ndarray
+    scores: np.ndarray
+    groups: dict[str, np.ndarray]
 
 
 def cluster_index(clusters: np.ndarray | None, n: int) -> np.ndarray:
@@ -231,6 +271,140 @@ def scored_position_metrics(
     return (w * values).sum(1) / jnp.maximum(w.sum(1), 1)
 
 
+def score_head_value_metrics(
+    score_logits: ArrayLike,
+    score_bins: Sequence[float],
+    best: ArrayLike,
+    groups: ArrayLike,
+) -> jax.Array:
+    """How a score head's expected disc advantage measures up to the engine's predicted outcome
+    `z = sign(best)`, for each group of `groups`:
+    - `margin_value_mse`: `(tanh(E[margin] / MARGIN_VALUE_SCALE) - z)^2`, using the same
+      margin-to-value scale (`MARGIN_VALUE_SCALE = 6.5`) as margin MCTS `get_value`
+    - `margin_value_sign`: how often `E[margin]` has `z`'s sign, over positions where `z != 0`
+
+    Returns:
+        jax.Array: (G, len(SCORE_HEAD_METRICS)), in the order of `SCORE_HEAD_METRICS`
+    """
+    probs = jax.nn.softmax(jnp.asarray(score_logits, jnp.float32), axis=-1)
+    bins = jnp.asarray(score_bins, jnp.float32)
+    expected_margin = jnp.sum(probs * bins, axis=-1)
+    margin_value = jnp.tanh(expected_margin / MARGIN_VALUE_SCALE)
+    z = jnp.sign(jnp.asarray(best, jnp.float32))
+    values = jnp.stack(
+        [
+            (margin_value - z) ** 2,
+            (jnp.sign(expected_margin) == z).astype(jnp.float32),
+        ],
+        axis=1,
+    )
+    weights = jnp.stack(
+        [jnp.ones_like(z), (z != 0).astype(jnp.float32)],
+        axis=1,
+    )
+    w = jnp.asarray(groups, jnp.float32)[:, :, None] * weights
+    return (w * values).sum(1) / jnp.maximum(w.sum(1), 1)
+
+
+def margin_correlation_and_slope(
+    margin: ArrayLike,
+    best: ArrayLike,
+    groups: ArrayLike,
+) -> tuple[jax.Array, jax.Array]:
+    """Per-group Pearson correlation `r` and regression slope `cov(margin, best) / var(best)`
+    between predicted expected margin and the engine's best score. Catches conservative
+    amplitude shrinkage (slope < 1) and cross-position ranking loss (`r` dropping) that raw
+    `margin_mae` hides.
+
+    Returns:
+        (r, slope), each (G,) float32; 0 where variance is degenerate.
+    """
+    margin = jnp.asarray(margin, jnp.float32)
+    best = jnp.asarray(best, jnp.float32)
+    w = jnp.asarray(groups, jnp.float32)
+    n = jnp.maximum(w.sum(1), 1.0)
+    mean_p = (w * margin[None, :]).sum(1) / n
+    mean_t = (w * best[None, :]).sum(1) / n
+    dp = (margin[None, :] - mean_p[:, None]) * w
+    dt = (best[None, :] - mean_t[:, None]) * w
+    cov = (dp * dt).sum(1) / n
+    var_p = (dp * dp).sum(1) / n
+    var_t = (dt * dt).sum(1) / n
+    denom_r = jnp.sqrt(jnp.maximum(var_p * var_t, 1e-12))
+    r = jnp.where(var_p * var_t > 1e-12, cov / denom_r, 0.0)
+    slope = jnp.where(var_t > 1e-12, cov / jnp.maximum(var_t, 1e-12), 0.0)
+    return r, slope
+
+
+def child_margin_metrics(
+    child_margin: ArrayLike,
+    pos_index: ArrayLike,
+    act_index: ArrayLike,
+    legal: ArrayLike,
+    scores: ArrayLike,
+    groups: ArrayLike,
+) -> jax.Array:
+    """How accurately a score head compares legal sibling moves of the same position (1-ply
+    lookahead, no search), for each group of `groups`:
+    - `v1_dmae`: within-position mean-centered child margin delta MAE,
+      `mean_a |(pred_a - mean(pred)) - (score_a - mean(score))|` over legal actions `a`.
+      Immune to global offset shifts and directly tests off-manifold sibling pricing.
+    - `v1_pair`: pairwise concordance over all legal sibling pairs `(j, k)` with
+      `score_j > score_k`, fraction where `pred_j > pred_k` (pair-weighted per group).
+    - `v1_regret`: score given up against the engine's best by `argmax_a pred_a`.
+    - `v1_top1`: how often `argmax_a pred_a` is one of the engine's best moves.
+
+    Returns:
+        jax.Array: (G, len(CHILD_MARGIN_METRICS)), in the order of `CHILD_MARGIN_METRICS`.
+    """
+    legal = jnp.asarray(legal, jnp.bool_)
+    scores = jnp.asarray(scores, jnp.float32)
+    k, a = legal.shape
+    pred = (
+        jnp.full((k, a), -jnp.inf, jnp.float32)
+        .at[jnp.asarray(pos_index, jnp.int32), jnp.asarray(act_index, jnp.int32)]
+        .set(jnp.asarray(child_margin, jnp.float32))
+    )
+    legal_f = legal.astype(jnp.float32)
+    n_legal = jnp.maximum(legal_f.sum(axis=1), 1.0)
+
+    best = jnp.max(jnp.where(legal, scores, -jnp.inf), axis=1)
+    loss = jnp.where(legal, best[:, None] - scores, 0.0)
+    v1_act = jnp.argmax(jnp.where(legal, pred, -jnp.inf), axis=1)
+    v1_regret = jnp.take_along_axis(loss, v1_act[:, None], axis=1)[:, 0]
+    v1_top1 = (v1_regret == 0).astype(jnp.float32)
+
+    pred_zero = jnp.where(legal, pred, 0.0)
+    true_zero = jnp.where(legal, scores, 0.0)
+    pred_mean = pred_zero.sum(axis=1, keepdims=True) / n_legal[:, None]
+    true_mean = true_zero.sum(axis=1, keepdims=True) / n_legal[:, None]
+    v1_dmae = (
+        jnp.where(
+            legal, jnp.abs((pred_zero - pred_mean) - (true_zero - true_mean)), 0.0
+        ).sum(axis=1)
+        / n_legal
+    )
+
+    def pair_counts(inputs):
+        leg, sc, pr = inputs
+        valid = leg[:, None] & leg[None, :]
+        gt = valid & (sc[:, None] > sc[None, :])
+        ok = gt & (pr[:, None] > pr[None, :])
+        return ok.sum().astype(jnp.float32), gt.sum().astype(jnp.float32)
+
+    pair_ok, pair_tot = jax.lax.map(pair_counts, (legal, scores, pred_zero))
+
+    w = jnp.asarray(groups, jnp.float32)
+    w_sum = jnp.maximum(w.sum(1), 1.0)
+    dmae_g = (w * v1_dmae[None, :]).sum(1) / w_sum
+    pair_g = (w * pair_ok[None, :]).sum(1) / jnp.maximum(
+        (w * pair_tot[None, :]).sum(1), 1.0
+    )
+    regret_g = (w * v1_regret[None, :]).sum(1) / w_sum
+    top1_g = (w * v1_top1[None, :]).sum(1) / w_sum
+    return jnp.stack([dmae_g, pair_g, regret_g, top1_g], axis=1)
+
+
 class ScoredPositionsValidator:
     """Scores a network against an engine on fixed positions (see `ScoredPositions` and
     `scored_position_metrics`): one forward pass over them, no games, so it's cheap enough to
@@ -257,6 +431,7 @@ class ScoredPositionsValidator:
         config: dict | None = None,
         prior_temperature: float = 1.0,
         score_thresholds: Sequence[float] = (),
+        child_positions: ChildPositions | None = None,
     ):
         """
         Args:
@@ -312,6 +487,7 @@ class ScoredPositionsValidator:
         self.best = jnp.concatenate([self.best, jnp.zeros(padded - n, jnp.float32)])
         self.score_thresholds = tuple(score_thresholds)
         score_bins = getattr(nn, "score_bins", None)
+        self.has_value_head = getattr(nn, "value_head", None) != "none"
         self.prior_temperature = prior_temperature
         static = eqx.filter(nn, eqx.is_inexact_array, inverse=True)
         structure = jax.tree.structure(eqx.filter(nn, eqx.is_inexact_array))
@@ -339,23 +515,90 @@ class ScoredPositionsValidator:
                 )
                 for g, group in calibrated
             }
+            margin_table = None
             margin_mae = None
+            margin_r = None
+            margin_slope = None
             if "score" in outputs and score_bins is not None:
+                margin_table = score_head_value_metrics(
+                    outputs["score"], score_bins, best, groups
+                )
                 probs = jax.nn.softmax(outputs["score"].astype(jnp.float32), axis=-1)
                 margin = probs @ jnp.asarray(score_bins, jnp.float32)
                 w = groups.astype(jnp.float32)
                 margin_mae = (w * jnp.abs(margin - best)).sum(1) / jnp.maximum(
                     w.sum(1), 1
                 )
+                margin_r, margin_slope = margin_correlation_and_slope(
+                    margin, best, groups
+                )
             return (
                 scored_position_metrics(
                     logits, value, legal, scores, groups, prior_temperature
                 ),
+                margin_table,
                 calibration,
                 margin_mae,
+                margin_r,
+                margin_slope,
             )
 
         self._evaluate = evaluate
+        self._evaluate_children = None
+        if (
+            child_positions is not None
+            and score_bins is not None
+            and len(child_positions.observations)
+        ):
+            m = len(child_positions.observations)
+            c_padded = -(-m // batch_size) * batch_size
+            c_obs = np.concatenate(
+                [
+                    child_positions.observations,
+                    np.repeat(child_positions.observations[:1], c_padded - m, axis=0),
+                ]
+            )
+            self.child_observations = jnp.asarray(c_obs)
+            self.child_num = m
+            self.child_pos_index = jnp.asarray(child_positions.pos_index, jnp.int32)
+            self.child_act_index = jnp.asarray(child_positions.act_index, jnp.int32)
+            self.child_sign = jnp.asarray(child_positions.sign, jnp.float32)
+            self.child_legal = jnp.asarray(child_positions.legal, jnp.bool_)
+            self.child_scores = jnp.asarray(child_positions.scores, jnp.float32)
+            k = len(child_positions.legal)
+            self.child_group_names = ["all", *child_positions.groups]
+            self.child_groups = jnp.asarray(
+                np.stack([np.ones(k, bool), *child_positions.groups.values()])
+            )
+
+            @jax.jit
+            def evaluate_children(
+                params,
+                c_observations,
+                pos_index,
+                act_index,
+                sign,
+                c_legal,
+                c_scores,
+                c_groups,
+            ):
+                nn_params, nn_state = params
+                nn_params = jax.tree.unflatten(structure, jax.tree.leaves(nn_params))
+                net = eqx.nn.inference_mode(eqx.combine(nn_params, static))
+                c_batches = c_observations.reshape(
+                    -1, batch_size, *c_observations.shape[1:]
+                )
+                _, _, c_outputs = jax.lax.map(
+                    lambda x: apply_nn_with_outputs(net, nn_state, x)[0], c_batches
+                )
+                sc = c_outputs["score"].reshape(-1, c_outputs["score"].shape[-1])[:m]
+                probs = jax.nn.softmax(sc.astype(jnp.float32), axis=-1)
+                c_margin = (probs @ jnp.asarray(score_bins, jnp.float32)) * sign
+                return child_margin_metrics(
+                    c_margin, pos_index, act_index, c_legal, c_scores, c_groups
+                )
+
+            self._evaluate_children = evaluate_children
 
     def get_config(self) -> dict:
         return {
@@ -368,7 +611,14 @@ class ScoredPositionsValidator:
 
     def __call__(self, params: Any) -> dict[str, jax.Array]:
         """The metrics of the network with `params`, its (parameters, network state)."""
-        table, calibration, margin_mae = self._evaluate(
+        (
+            table,
+            margin_table,
+            calibration,
+            margin_mae,
+            margin_r,
+            margin_slope,
+        ) = self._evaluate(
             params,
             self.observations,
             self.legal,
@@ -383,11 +633,34 @@ class ScoredPositionsValidator:
             ]
             for g, group in enumerate(self.group_names)
             for m, metric in enumerate(METRICS)
+            if self.has_value_head or metric not in ("value_mse", "value_sign")
         }
         if margin_mae is not None:
             for g, group in enumerate(self.group_names):
                 suffix = "" if group == "all" else f"_{group}"
                 out[f"{self.name}_margin_mae{suffix}"] = margin_mae[g]
+                out[f"{self.name}_margin_r{suffix}"] = margin_r[g]
+                out[f"{self.name}_margin_slope{suffix}"] = margin_slope[g]
+        if margin_table is not None:
+            for g, group in enumerate(self.group_names):
+                suffix = "" if group == "all" else f"_{group}"
+                for m, metric in enumerate(SCORE_HEAD_METRICS):
+                    out[f"{self.name}_{metric}{suffix}"] = margin_table[g, m]
+        if self._evaluate_children is not None:
+            child_table = self._evaluate_children(
+                params,
+                self.child_observations,
+                self.child_pos_index,
+                self.child_act_index,
+                self.child_sign,
+                self.child_legal,
+                self.child_scores,
+                self.child_groups,
+            )
+            for g, group in enumerate(self.child_group_names):
+                suffix = "" if group == "all" else f"_{group}"
+                for m, metric in enumerate(CHILD_MARGIN_METRICS):
+                    out[f"{self.name}_{metric}{suffix}"] = child_table[g, m]
         for group, metrics in calibration.items():
             suffix = "" if group == "all" else f"_{group}"
             out.update(
