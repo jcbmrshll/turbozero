@@ -106,6 +106,7 @@ def main():
         else:
             network, params = load_checkpoint(path, args.net, args.dtype)
         if validators is None:
+            has_score = getattr(network, "score_bins", None) is not None
             validators = [
                 ScoredPositionsValidator(
                     engine_set.scored_positions(args.by_source, filtered),
@@ -113,6 +114,11 @@ def main():
                     name=name,
                     prior_temperature=PLAY_PRIOR_TEMPERATURE,
                     score_thresholds=SCORE_THRESHOLDS,
+                    child_positions=(
+                        engine_set.child_positions(args.by_source, filtered)
+                        if has_score
+                        else None
+                    ),
                 )
                 for name, filtered in (("engine", False), ("filtered_engine", True))
             ]

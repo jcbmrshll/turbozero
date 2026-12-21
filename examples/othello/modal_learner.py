@@ -461,9 +461,10 @@ def learn(argv: list[str]) -> None:
     validators: list[Validator] = []
     engine_validator = None
     if engine_set is not None:
+        val_net = make_network(args.net, inference_dtype="float32")[0]
         engine_validator = ScoredPositionsValidator(
             engine_set.scored_positions(),
-            make_network(args.net, inference_dtype="float32")[0],
+            val_net,
             name="engine",
             config={
                 "path": str(args.engine_set or DEFAULT_ENGINE_SET),
@@ -471,6 +472,11 @@ def learn(argv: list[str]) -> None:
             },
             prior_temperature=PLAY_PRIOR_TEMPERATURE,
             score_thresholds=SCORE_THRESHOLDS,
+            child_positions=(
+                engine_set.child_positions()
+                if getattr(val_net, "score_bins", None) is not None
+                else None
+            ),
         )
         validators.append(engine_validator)
     monitor = (
