@@ -112,6 +112,8 @@ def declared(key, field):
         ("engine_v1_pair", "pairwise concordance"),
         ("engine_margin_r", "Pearson correlation"),
         ("engine_margin_slope", "Regression slope"),
+        ("engine_bucket_mae_loss_17p", "signed position-lopsidedness bucket"),
+        ("engine_bucket_top1_win_3_6", "signed position-lopsidedness bucket"),
         ("engine_value_sign", "the sign of the outcome"),
         ("engine_result_change_midgame", "worsens the outcome the engine predicts"),
         ("edax_level4_sims1000", "score against the engine"),

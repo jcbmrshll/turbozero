@@ -46,7 +46,7 @@ from typing import Any, cast
 import jax
 import numpy as np
 from engine_set import DEFAULT_PATH as DEFAULT_ENGINE_SET
-from engine_set import EngineSet
+from engine_set import MARGIN_BUCKETS, EngineSet
 from exact_labels import (
     SOLVERS,
     default_threads,
@@ -647,6 +647,14 @@ def make_parser() -> argparse.ArgumentParser:
         help="with score_head=margin in --net, the weight of the final margin head's "
         "cross-entropy (default 0.02, KataGo's score belief's)",
     )
+    parser.add_argument(
+        "--tail-weight",
+        type=float,
+        default=1.0,
+        help="per-position loss weight for extreme-margin tails (ramping linearly from 1.0 "
+        "at |score| <= 10 to W at |score| >= 20, mean-normalized per batch to 1.0; default "
+        "1.0 disables weighting; requires score_head=margin)",
+    )
     # the weight average
     parser.add_argument(
         "--average-epochs",
@@ -1023,6 +1031,8 @@ def check_training_args(
         parser.error("--value-weight can't be negative")
     if args.value_weight == 0 and args.score_weight <= 0:
         parser.error("--value-weight 0 requires a positive --score-weight")
+    if args.tail_weight <= 0:
+        parser.error("--tail-weight must be positive")
 
 
 def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -1160,6 +1170,7 @@ def make_trainer(
             az_default_loss_fn,
             value_weight=args.value_weight,
             score_weight=args.score_weight,
+            tail_weight=args.tail_weight,
         ),
         optimizer=make_optimizer(
             args.lr,
@@ -1262,6 +1273,8 @@ def main():
         parser.error(
             "--value-weight 0 requires a network with score_head=margin in --net"
         )
+    if args.tail_weight != 1.0 and getattr(network, "score_bins", None) is None:
+        parser.error("--tail-weight requires a network with score_head=margin in --net")
     if getattr(network, "value_head", None) == "none" and args.value_weight > 0:
         parser.error("value_head=none has no value head; pass --value-weight 0")
     evaluator = make_evaluator(args, network)
@@ -1289,6 +1302,7 @@ def main():
                     if getattr(val_net, "score_bins", None) is not None
                     else None
                 ),
+                margin_buckets=MARGIN_BUCKETS,
             )
         )
     if engine_set is not None and args.headroom_every:

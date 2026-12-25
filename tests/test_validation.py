@@ -661,3 +661,64 @@ def test_validator_computes_1ply_child_margin_metrics_with_sign_flip():
     np.testing.assert_allclose(metrics["engine_v1_regret_g1"], 4.0, atol=1e-4)
     np.testing.assert_allclose(metrics["engine_v1_pair_g1"], 0.0, atol=1e-4)
     np.testing.assert_allclose(metrics["engine_v1_dmae_g1"], 4.0, atol=1e-3)
+
+
+def test_validator_computes_signed_margin_bucket_mae_and_top1():
+    rng = np.random.default_rng(7)
+    n = 6
+    legal = np.ones((n, 3), bool)
+    best = np.array([-18.0, -10.0, 0.0, 2.0, 12.0, 20.0], np.float32)
+    # action 0 is always best; action 1 loses 2 discs; action 2 loses 4 discs
+    scores = np.stack([best, best - 2, best - 4], -1)
+    observations = rng.normal(size=(n, 10)).astype(np.float32)
+    # force deterministic policy top-1: pos 0, 2, 4 pick action 0 (hit); pos 1, 3, 5 pick action 1 (miss)
+    observations[:, :3] = np.array(
+        [
+            [5.0, 0.0, -1.0],
+            [0.0, 5.0, -1.0],
+            [5.0, 0.0, -1.0],
+            [0.0, 5.0, -1.0],
+            [5.0, 0.0, -1.0],
+            [0.0, 5.0, -1.0],
+        ],
+        np.float32,
+    )
+    positions = ScoredPositions(observations, legal, scores, {})
+    buckets = {
+        "loss": (-64, -3),
+        "even": (-2, 2),
+        "win": (3, 64),
+        "empty": (65, 100),
+    }
+    net, state = eqx.nn.make_with_state(OutcomeEcho)()
+    validator = ScoredPositionsValidator(
+        positions, net, batch_size=4, margin_buckets=buckets
+    )
+    metrics = validator((eqx.filter(net, eqx.is_inexact_array), state))
+
+    assert validator.get_config()["margin_buckets"] == ["loss", "even", "win"]
+    assert "engine_bucket_top1_empty" not in metrics
+    assert "engine_bucket_mae_empty" not in metrics
+
+    margin = np.asarray(jax.nn.softmax(observations[:, 7:10])) @ np.array([-2.0, 0, 2])
+    err = np.abs(margin - best)
+    np.testing.assert_allclose(metrics["engine_bucket_top1_loss"], 0.5, atol=1e-5)
+    np.testing.assert_allclose(metrics["engine_bucket_top1_even"], 0.5, atol=1e-5)
+    np.testing.assert_allclose(metrics["engine_bucket_top1_win"], 0.5, atol=1e-5)
+    np.testing.assert_allclose(
+        metrics["engine_bucket_mae_loss"], err[0:2].mean(), rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        metrics["engine_bucket_mae_even"], err[2:4].mean(), rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        metrics["engine_bucket_mae_win"], err[4:6].mean(), rtol=1e-5
+    )
+
+    # network without score head still logs bucket_top1, omits bucket_mae
+    echo, echo_state = eqx.nn.make_with_state(Echo)()
+    plain = ScoredPositionsValidator(
+        positions, echo, batch_size=4, margin_buckets=buckets
+    )((eqx.filter(echo, eqx.is_inexact_array), echo_state))
+    assert "engine_bucket_top1_even" in plain
+    assert not any("bucket_mae" in k for k in plain)

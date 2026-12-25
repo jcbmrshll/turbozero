@@ -834,7 +834,11 @@ def test_a_score_head_trains_on_the_games_margins(monkeypatch):
     kwargs = built.value.kwargs
     assert kwargs["score_targets"] is True
     assert kwargs["score_thresholds"] == train.SCORE_THRESHOLDS
-    assert kwargs["loss_fn"].keywords == {"value_weight": 0.5, "score_weight": 0.05}
+    assert kwargs["loss_fn"].keywords == {
+        "value_weight": 0.5,
+        "score_weight": 0.05,
+        "tail_weight": 1.0,
+    }
     assert kwargs["nn"].value_head == "wdl"
     assert kwargs["nn"].score_bins == tuple(float(m) for m in range(-64, 65, 2))
 
@@ -859,6 +863,7 @@ def test_zero_value_weight_allowed_with_score_head_and_rejected_without(monkeypa
     assert built.value.kwargs["loss_fn"].keywords == {
         "value_weight": 0.0,
         "score_weight": 0.5,
+        "tail_weight": 1.0,
     }
     with pytest.raises(SystemExit):
         run_main(monkeypatch, "--value-weight", "0")
@@ -893,6 +898,34 @@ def test_zero_value_weight_allowed_with_score_head_and_rejected_without(monkeypa
             "0.25",
             "--score-weight",
             "0.5",
+        )
+
+
+def test_tail_weight_requires_score_head_and_passes_to_loss(monkeypatch):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=wdl,score_head=margin",
+            "--score-weight",
+            "0.5",
+            "--tail-weight",
+            "3.0",
+        )
+    assert built.value.kwargs["loss_fn"].keywords == {
+        "value_weight": 0.5,
+        "score_weight": 0.5,
+        "tail_weight": 3.0,
+    }
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, "--tail-weight", "3.0")
+    with pytest.raises(SystemExit):
+        run_main(
+            monkeypatch,
+            "--net",
+            "resnet:1x4,heads=pooled,value_head=wdl,score_head=margin",
+            "--tail-weight",
+            "0",
         )
 
 
