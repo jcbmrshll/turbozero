@@ -1371,9 +1371,20 @@ def test_cli_set_writes_cumulative_hot_override_and_scales_pcr(scene, tmp_path):
     assert state.spec.rerolls == 0 and state.spec.max_workers == 16
     assert any("live override rev 1 written" in line for line in err)
 
-    # Second set merges cumulatively without losing rev 1 fields.
+    # Second set merges cumulatively without losing rev 1 fields, and --save-state bumps save_state_seq.
     modal_dist.main(
-        ["set", "--run-id", RUN, "--playout-cap", "off", "--move-temperature", "off"],
+        [
+            "set",
+            "--run-id",
+            RUN,
+            "--playout-cap",
+            "off",
+            "--move-temperature",
+            "off",
+            "--save-state",
+            "--save-state-every",
+            "25",
+        ],
         cli,
     )
     ov2 = scene.volumes.get_override()
@@ -1384,12 +1395,16 @@ def test_cli_set_writes_cumulative_hot_override_and_scales_pcr(scene, tmp_path):
         ov2.pcr_prob,
         ov2.pcr_fast_sims,
         ov2.move_temperature,
+        ov2.save_state_seq,
+        ov2.save_state_every,
     ) == (
         5e-4,
         256,
         1.0,
         0,
         "",
+        1,
+        25,
     )
     line = modal_dist.format_status(
         modal_dist.read_status(scene.volumes, 1000.0, state)

@@ -2147,6 +2147,10 @@ class Cli:
                 except ControlUnreadable:
                     pass
                 merged_changes = dict(override_changes)
+                if merged_changes.pop("save_state", False):
+                    merged_changes["save_state_seq"] = (
+                        (prev.save_state_seq or 0) if prev is not None else 0
+                    ) + 1
                 # If --sims was given without --playout-cap, resolve proportional PCR
                 # against the live search config so cumulative override.json stays explicit.
                 if (
@@ -2352,6 +2356,17 @@ def parser() -> argparse.ArgumentParser:
         "--epochs", type=int, default=None, help="hot-change total target epochs"
     )
     set_.add_argument(
+        "--save-state",
+        action="store_true",
+        help="trigger a kept state-<epoch>.npz snapshot at the end of the current epoch",
+    )
+    set_.add_argument(
+        "--save-state-every",
+        type=int,
+        default=None,
+        help="hot-change periodic state save interval (epochs)",
+    )
+    set_.add_argument(
         "--sims", type=int, default=None, help="hot-change actor MCTS iterations"
     )
     set_.add_argument(
@@ -2476,6 +2491,7 @@ def main(argv: list[str] | None = None, cli: Cli | None = None) -> None:
                 "long_average_epochs": args.long_average_epochs,
                 "passes_per_position": args.passes_per_position,
                 "num_epochs": args.epochs,
+                "save_state_every": args.save_state_every,
                 "sims": args.sims,
                 "sampling_moves": args.sampling_moves,
                 "margin_tau": args.margin_tau,
@@ -2485,6 +2501,8 @@ def main(argv: list[str] | None = None, cli: Cli | None = None) -> None:
             }.items()
             if v is not None
         }
+        if args.save_state:
+            override_changes["save_state"] = True
         if args.playout_cap is not None:
             if args.playout_cap.strip().lower() == "off":
                 override_changes["pcr_prob"] = 1.0
