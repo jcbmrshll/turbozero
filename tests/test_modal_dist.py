@@ -1309,3 +1309,89 @@ def test_openings_file_uploads_to_inputs_and_rewrites_learner_argv(tmp_path):
     )
     scene.orch.launch()
     assert scene.volumes.read_weights_file("inputs/lopsided.npz") == b"npz-openings"
+
+
+def test_rerolls_zero_keeps_rerolling_forever(tmp_path):
+    scene = Scene(tmp_path, workers=1, rerolls=0)
+    scene.start()
+    for _ in range(15):
+        scene.backend.end(scene.backend.spawned[-1], wrong())
+        scene.orch.tick()
+    assert len(scene.backend.cpu_reqs) == 16
+    assert all(req == "avx512-vnni" for req in scene.backend.cpu_reqs)
+    status = scene.orch.status()
+    assert status.settled_slots == 0 and status.wrong_cpu == 15
+    assert modal_dist.vnni_share(scene.state.spec) == 1.0
+
+
+def test_cli_set_writes_cumulative_hot_override_and_scales_pcr(scene, tmp_path):
+    from core.distributed.contract import SearchConfig
+
+    scene.volumes.put_control(
+        Control(
+            run_id=RUN,
+            version=1,
+            weights_path="weights/v000001-native.npz",
+            search=SearchConfig(sims=128, pcr_prob=0.25, pcr_fast_sims=32),
+        )
+    )
+    cli, _out, err = cli_for(tmp_path, scene)
+    modal_dist.main(
+        [
+            "set",
+            "--run-id",
+            RUN,
+            "--lr",
+            "5e-4",
+            "--weight-decay",
+            "0.25",
+            "--average-epochs",
+            "8",
+            "--sims",
+            "256",
+            "--micro-solve-empties",
+            "11",
+            "--rerolls",
+            "0",
+            "--max-workers",
+            "16",
+        ],
+        cli,
+    )
+    ov = scene.volumes.get_override()
+    assert ov is not None and ov.rev == 1
+    assert (ov.lr, ov.weight_decay, ov.average_epochs) == (5e-4, 0.25, 8.0)
+    assert (ov.sims, ov.pcr_prob, ov.pcr_fast_sims, ov.micro_solve_empties) == (
+        256,
+        0.25,
+        64,
+        11,
+    )
+    state = modal_dist.load_state(RUN, tmp_path / "state")
+    assert state.spec.rerolls == 0 and state.spec.max_workers == 16
+    assert any("live override rev 1 written" in line for line in err)
+
+    # Second set merges cumulatively without losing rev 1 fields.
+    modal_dist.main(
+        ["set", "--run-id", RUN, "--playout-cap", "off", "--move-temperature", "off"],
+        cli,
+    )
+    ov2 = scene.volumes.get_override()
+    assert ov2 is not None and ov2.rev == 2
+    assert (
+        ov2.lr,
+        ov2.sims,
+        ov2.pcr_prob,
+        ov2.pcr_fast_sims,
+        ov2.move_temperature,
+    ) == (
+        5e-4,
+        256,
+        1.0,
+        0,
+        "",
+    )
+    line = modal_dist.format_status(
+        modal_dist.read_status(scene.volumes, 1000.0, state)
+    )
+    assert "128/32s ov2" in line

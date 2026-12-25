@@ -77,7 +77,15 @@ import modal_learner
 from modal_jobs import resolve_commit
 from modal_spec import CORE_PER_SECOND, GIB_PER_SECOND, GPU_PER_SECOND
 
-from core.distributed.contract import Control, ControlUnreadable, WorkerStatus
+from core.distributed.contract import (
+    Control,
+    ControlUnreadable,
+    LiveOverride,
+    SearchConfig,
+    WorkerStatus,
+    apply_search_override,
+    merge_override,
+)
 from core.distributed.transport import LocalDirTransport
 
 STATE_DIR = Path.home() / ".local" / "state" / "turbozero-dist"
@@ -164,6 +172,7 @@ class RunSpec:
     epoch_positions: float | None = None
     autoscale: bool = False
     # containers on the wrong CPU a slot starts in a row before it takes any CPU
+    # (0 = unlimited: keep rerolling forever while cpu_req is set)
     rerolls: int = 10
     # actors a slot may lose (died, preempted) before it's given up
     restarts: int = 10
@@ -339,6 +348,8 @@ class RunVolumes(Protocol):
         ...
 
     def put_control(self, control: Control) -> None: ...
+    def put_override(self, override: LiveOverride) -> None: ...
+    def get_override(self) -> LiveOverride | None: ...
     def list_worker_statuses(self) -> list[WorkerStatus]: ...
     def list_shards(self) -> list[str]: ...
     # files of the run's directory on the weights volume, under `prefix`: {relpath: size}
@@ -507,6 +518,21 @@ class ModalVolumes:
         if control.stop:
             with self.shards.batch_upload(force=True) as batch:
                 batch.put_file(io.BytesIO(b"stop\n"), f"{self.run_id}/stop")
+
+    def put_override(self, override: LiveOverride) -> None:
+        with self.shards.batch_upload(force=True) as batch:
+            batch.put_file(
+                io.BytesIO(override.to_bytes()), f"{self.run_id}/override.json"
+            )
+
+    def get_override(self) -> LiveOverride | None:
+        raw = self._read(self.shards, f"{self.run_id}/override.json")
+        if raw is None or not raw.strip() or b"\0" in raw:
+            return None
+        try:
+            return LiveOverride.from_bytes(raw)
+        except (ValueError, KeyError, TypeError):
+            return None
 
     def list_worker_statuses(self) -> list[WorkerStatus]:
         out = []
@@ -785,6 +811,10 @@ class RunStatus:
     version: int | None = None
     paused: bool | None = None
     stop: bool | None = None
+    sims: int | None = None
+    pcr_prob: float | None = None
+    pcr_fast_sims: int | None = None
+    override_rev: int = 0
     learner: str = "?"
     target_workers: int | None = None
     live_workers: int | None = None
@@ -816,6 +846,7 @@ def aggregate_status(
     shards: int,
     state: RunState | None = None,
     stale_s: float = 120.0,
+    override: LiveOverride | None = None,
 ) -> RunStatus:
     """Sums the heartbeats of the workers that are there: those with a live call, given the
     run's state, else those heard from in the last `stale_s` seconds."""
@@ -833,6 +864,10 @@ def aggregate_status(
         version=control.version if control else None,
         paused=control.paused if control else None,
         stop=control.stop if control else None,
+        sims=control.search.sims if control else None,
+        pcr_prob=control.search.pcr_prob if control else None,
+        pcr_fast_sims=control.search.pcr_fast_sims if control else None,
+        override_rev=override.rev if override else 0,
         reporting=len(current),
         workers_by_cpu=dict(sorted(by_cpu.items(), key=lambda kv: (-kv[1], kv[0]))),
         paused_workers=sum(hb.paused for hb in current),
@@ -856,7 +891,8 @@ def aggregate_status(
         status.landed_workers = sum(rec.landed for rec in actors)
         status.retired_slots = sum(slot.retired is not None for slot in state.slots)
         status.settled_slots = sum(
-            slot.rerolls >= state.spec.rerolls for slot in state.slots
+            state.spec.rerolls > 0 and slot.rerolls >= state.spec.rerolls
+            for slot in state.slots
         )
         outcomes = [rec.outcome for rec in state.calls.values()]
         status.wrong_cpu = outcomes.count("wrong_cpu")
@@ -880,7 +916,17 @@ def format_status(status: RunStatus) -> str:
     """One line: what `watch` prints each poll."""
     parts = [time.strftime("%H:%M:%S", time.localtime(status.at)), status.run_id]
     if status.version is not None:
-        parts.append(f"v{status.version}" + (" paused" if status.paused else ""))
+        v = f"v{status.version}" + (" paused" if status.paused else "")
+        if status.sims is not None:
+            pcr = (
+                f"/{status.pcr_fast_sims}"
+                if status.pcr_prob is not None and status.pcr_prob < 1.0
+                else ""
+            )
+            v += f" {status.sims}{pcr}s"
+        if status.override_rev:
+            v += f" ov{status.override_rev}"
+        parts.append(v)
     else:
         parts.append("no weights yet")
     if status.hours is not None:
@@ -1027,7 +1073,8 @@ class Orchestrator:
     def _spawn(self, slot: Slot) -> bool:
         s = self.state
         worker_id = f"w{s.next_worker:04d}"
-        cpu_req = self.spec.cpu_req if slot.rerolls < self.spec.rerolls else None
+        keep_req = self.spec.rerolls == 0 or slot.rerolls < self.spec.rerolls
+        cpu_req = self.spec.cpu_req if keep_req else None
         try:
             call_id = self.backend.spawn_actor(self.spec, worker_id, cpu_req)
         except Exception as error:  # noqa: BLE001 - Modal's: the next tick tries again
@@ -1176,7 +1223,7 @@ class Orchestrator:
         slot.call_id = None
         if rec.outcome == "wrong_cpu":
             slot.rerolls += 1
-            if slot.rerolls == spec.rerolls:
+            if spec.rerolls > 0 and slot.rerolls == spec.rerolls:
                 self.log(
                     f"slot {slot.index}: {slot.rerolls} containers in a row on the wrong "
                     "CPU, now taking any CPU"
@@ -1317,6 +1364,7 @@ class Orchestrator:
             self.heartbeats,
             len(self.volumes.list_shards()),
             self.state,
+            override=self.volumes.get_override(),
         )
 
 
@@ -1336,6 +1384,7 @@ def read_status(
         volumes.list_worker_statuses(),
         len(volumes.list_shards()),
         state,
+        override=volumes.get_override(),
     )
 
 
@@ -1369,9 +1418,11 @@ def evals_per_sample(sims: int, full_probability: float, fast: int) -> float:
 
 def vnni_share(spec: RunSpec, hit_rate: float = VNNI_HIT_RATE) -> float:
     """The actors expected on a VNNI host: a slot tries --rerolls containers for one, then
-    takes any CPU."""
+    takes any CPU (--rerolls 0 retries forever)."""
     if not spec.cpu_req:
         return hit_rate
+    if spec.rerolls == 0:
+        return 1.0
     return 1 - (1 - hit_rate) ** spec.rerolls
 
 
@@ -1528,15 +1579,25 @@ def autoscale(
         if all(k in r for k in MEASURED)
         and r["fleet_actors"] > r.get("fleet_paused_actors", 0)
     ]
-    # after an in-run --sim-schedule switch, measure only the contiguous tail at the new sim count
-    latest_sims = recent[-1].get("selfplay_sims") if recent else None
-    if latest_sims is not None:
-        tail: list[dict[str, Any]] = []
-        for row in reversed(recent):
-            if row.get("selfplay_sims") != latest_sims:
-                break
-            tail.append(row)
-        recent = list(reversed(tail))
+    # after an in-run --sim-schedule or live override switch, measure only the contiguous tail
+    # at the current search/override settings
+    if recent:
+
+        def _tail_key(r: dict[str, Any]) -> tuple[Any, Any, Any]:
+            return (
+                r.get("selfplay_sims"),
+                r.get("selfplay_pcr_fast_sims"),
+                r.get("override_rev"),
+            )
+
+        latest_key = _tail_key(recent[-1])
+        if any(v is not None for v in latest_key):
+            tail: list[dict[str, Any]] = []
+            for row in reversed(recent):
+                if _tail_key(row) != latest_key:
+                    break
+                tail.append(row)
+            recent = list(reversed(tail))
     recent = recent[-settings.epochs :]
     if since < settings.cooldown_s or len(recent) < settings.min_epochs:
         return None
@@ -2060,8 +2121,16 @@ class Cli:
                 return learner is not None and learner.outcome == "returned"
             self.sleep(poll)
 
-    def set(self, run_id: str, changes: dict[str, Any], respawn: bool) -> None:
-        """Changes a live run's limits and sizes; `watch` takes them up at its next pass."""
+    def set(
+        self,
+        run_id: str,
+        changes: dict[str, Any],
+        respawn: bool,
+        override_changes: dict[str, Any] | None = None,
+    ) -> None:
+        """Changes a live run's limits, sizes, and/or learner+search hot config; `watch`
+        takes orchestrator changes at its next pass and the learner applies `override.json`
+        at its next epoch boundary (zero restart)."""
         with self.run(run_id) as orch:
             spec = orch.state.spec
             fields = {k: v for k, v in changes.items() if k != "workers"}
@@ -2070,13 +2139,56 @@ class Cli:
             orch.state.spec = replace(spec, **fields)
             if changes.get("workers") is not None:
                 orch.scale(changes["workers"])
+            if override_changes:
+                prev = orch.volumes.get_override()
+                control = None
+                try:
+                    control = orch.volumes.get_control()
+                except ControlUnreadable:
+                    pass
+                merged_changes = dict(override_changes)
+                # If --sims was given without --playout-cap, resolve proportional PCR
+                # against the live search config so cumulative override.json stays explicit.
+                if (
+                    merged_changes.get("sims") is not None
+                    and merged_changes.get("pcr_prob") is None
+                    and merged_changes.get("pcr_fast_sims") is None
+                ):
+                    base_search = (
+                        control.search if control is not None else SearchConfig()
+                    )
+                    probe = LiveOverride(rev=1, sims=merged_changes["sims"])
+                    resolved = apply_search_override(base_search, probe)
+                    merged_changes["pcr_prob"] = resolved.pcr_prob
+                    merged_changes["pcr_fast_sims"] = resolved.pcr_fast_sims
+                override = merge_override(prev, **merged_changes)
+                # Validate against current search before uploading so bad flags fail fast.
+                if control is not None:
+                    apply_search_override(control.search, override)
+                orch.volumes.put_override(override)
+                if merged_changes.get("passes_per_position") is not None:
+                    # Keep autoscale's epoch_positions aligned with hot passes_per_position.
+                    learn = modal_learner.parse_learn_args(
+                        learner_argv(orch.state.spec),
+                        branch_state=orch.state.spec.branch_from,
+                    )
+                    orch.state.spec = replace(
+                        orch.state.spec,
+                        epoch_positions=learn.train_steps
+                        * learn.train_batch
+                        / float(merged_changes["passes_per_position"]),
+                    )
+                summary = ", ".join(
+                    f"{k}={v!r}" for k, v in sorted(merged_changes.items())
+                )
+                orch.log(f"live override rev {override.rev} written: {summary}")
             if respawn:
                 for rec in orch.state.live_actors():
                     orch._cancel(rec, terminate=False)
                 orch.log("live actors cancelled, to be replaced with the new settings")
-            elif "worker_threads" in fields:
+            elif "worker_threads" in fields or "cpu_req" in fields:
                 orch.log(
-                    "new threads apply to actors spawned from now (--respawn: all)"
+                    "new actor settings apply to actors spawned from now (--respawn: all)"
                 )
 
     def status(self, run_id: str, as_json: bool) -> None:
@@ -2195,16 +2307,85 @@ def parser() -> argparse.ArgumentParser:
     watch = commands.add_parser(
         "watch", help="keep a run going: replace actors, limits, its files here"
     )
-    set_ = commands.add_parser("set", help="change a live run's limits and sizes")
+    set_ = commands.add_parser(
+        "set", help="change a live run's limits, sizes, or hot learner/search config"
+    )
     set_.add_argument("--workers", type=int, default=None)
     set_.add_argument("--max-workers", type=int, default=None)
     set_.add_argument("--max-dollars", type=float, default=None)
     set_.add_argument("--hours", type=float, default=None)
     set_.add_argument("--worker-threads", type=int, default=None)
-    set_.add_argument("--rerolls", type=int, default=None)
+    set_.add_argument(
+        "--rerolls",
+        type=int,
+        default=None,
+        help="wrong-CPU retries per slot (0: forever)",
+    )
+    set_.add_argument(
+        "--cpu-req", type=str, default=None, help="hardware.fits'; '' for any"
+    )
     set_.add_argument("--autoscale", choices=["on", "off"], default=None)
     set_.add_argument(
         "--respawn", action="store_true", help="replace the live actors too"
+    )
+    # Hot learner & self-play overrides (written to shards_vol/override.json; zero restart)
+    set_.add_argument("--lr", type=float, default=None, help="hot-change optimizer LR")
+    set_.add_argument(
+        "--weight-decay", type=float, default=None, help="hot-change trunk weight decay"
+    )
+    set_.add_argument(
+        "--average-epochs", type=float, default=None, help="hot-change EMA window"
+    )
+    set_.add_argument(
+        "--long-average-epochs",
+        type=float,
+        default=None,
+        help="hot-change shadow long EMA window (0 disables)",
+    )
+    set_.add_argument(
+        "--passes-per-position",
+        type=float,
+        default=None,
+        help="hot-change passes per position ratio",
+    )
+    set_.add_argument(
+        "--epochs", type=int, default=None, help="hot-change total target epochs"
+    )
+    set_.add_argument(
+        "--sims", type=int, default=None, help="hot-change actor MCTS iterations"
+    )
+    set_.add_argument(
+        "--playout-cap",
+        type=str,
+        default=None,
+        help="hot-change PCR PROB:FAST or 'off'",
+    )
+    set_.add_argument(
+        "--move-temperature",
+        type=str,
+        default=None,
+        help="hot-change EARLY:LATE:HALFLIFE:START or 'off'",
+    )
+    set_.add_argument(
+        "--sampling-moves", type=int, default=None, help="hot-change sampling moves"
+    )
+    set_.add_argument(
+        "--margin-tau", type=float, default=None, help="hot-change margin PUCT tau"
+    )
+    set_.add_argument(
+        "--s8r12-starts", type=float, default=None, help="hot-change s8r12 start share"
+    )
+    set_.add_argument(
+        "--dirichlet-epsilon",
+        type=float,
+        default=None,
+        help="hot-change root Dirichlet noise epsilon",
+    )
+    set_.add_argument(
+        "--micro-solve-empties",
+        type=int,
+        default=None,
+        help="hot-change actor MCTS leaf micro-solve empties (0..12)",
     )
     status = commands.add_parser("status", help="what a run is doing (changes nothing)")
     status.add_argument("--json", action="store_true")
@@ -2282,9 +2463,47 @@ def main(argv: list[str] | None = None, cli: Cli | None = None) -> None:
             }.items()
             if v is not None
         }
+        if args.cpu_req is not None:
+            changes["cpu_req"] = args.cpu_req or None
         if args.autoscale is not None:
             changes["autoscale"] = args.autoscale == "on"
-        cli.set(args.run_id, changes, args.respawn)
+        override_changes = {
+            k: v
+            for k, v in {
+                "lr": args.lr,
+                "weight_decay": args.weight_decay,
+                "average_epochs": args.average_epochs,
+                "long_average_epochs": args.long_average_epochs,
+                "passes_per_position": args.passes_per_position,
+                "num_epochs": args.epochs,
+                "sims": args.sims,
+                "sampling_moves": args.sampling_moves,
+                "margin_tau": args.margin_tau,
+                "s8r12_starts": args.s8r12_starts,
+                "dirichlet_epsilon": args.dirichlet_epsilon,
+                "micro_solve_empties": args.micro_solve_empties,
+            }.items()
+            if v is not None
+        }
+        if args.playout_cap is not None:
+            if args.playout_cap.strip().lower() == "off":
+                override_changes["pcr_prob"] = 1.0
+                override_changes["pcr_fast_sims"] = 0
+            else:
+                prob_s, sep, fast_s = args.playout_cap.partition(":")
+                if not sep:
+                    raise SystemExit(
+                        f"--playout-cap {args.playout_cap!r}: expected PROB:FAST or 'off'"
+                    )
+                override_changes["pcr_prob"] = float(prob_s)
+                override_changes["pcr_fast_sims"] = int(fast_s)
+        if args.move_temperature is not None:
+            override_changes["move_temperature"] = (
+                ""
+                if args.move_temperature.strip().lower() == "off"
+                else args.move_temperature.strip()
+            )
+        cli.set(args.run_id, changes, args.respawn, override_changes or None)
     elif args.command == "status":
         cli.status(args.run_id, args.json)
     elif args.command == "sync":

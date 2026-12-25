@@ -22,6 +22,7 @@ from typing import Any, Protocol
 from core.distributed.contract import (
     Control,
     ControlUnreadable,
+    LiveOverride,
     WorkerStatus,
     weights_relpath,
 )
@@ -79,6 +80,8 @@ class Transport(Protocol):
     def list_worker_statuses(self) -> list[WorkerStatus]: ...
     def put_stop_signal(self) -> None: ...
     def has_stop_signal(self) -> bool: ...
+    def put_override(self, override: LiveOverride) -> None: ...
+    def get_override(self) -> LiveOverride | None: ...
 
 
 class LocalDirTransport:
@@ -240,6 +243,22 @@ class LocalDirTransport:
 
     def has_stop_signal(self) -> bool:
         return (self.shards_dir / "stop").is_file()
+
+    def put_override(self, override: LiveOverride) -> None:
+        _atomic_write(self.shards_dir / "override.json", override.to_bytes())
+
+    def get_override(self) -> LiveOverride | None:
+        path = self.shards_dir / "override.json"
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        if not raw or b"\0" in raw:
+            return None
+        try:
+            return LiveOverride.from_bytes(raw)
+        except (ValueError, KeyError, TypeError):
+            return None
 
 
 class ModalVolumeTransport(LocalDirTransport):

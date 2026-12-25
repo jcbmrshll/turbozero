@@ -72,7 +72,7 @@ LOAD_ERRORS = {
     1: "no handle or path",
     2: "unreadable",
     3: "not a well-formed .npz or it evaluates to NaN or an infinity",
-    4: "a network of another architecture (donnager runs width 64, heads 32, pre-activation, and margin search requires a margin head)",
+    4: "a network of another architecture (donnager runs width 64 or 128, heads 32, pre-activation, and margin search requires a margin head)",
 }
 
 
