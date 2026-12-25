@@ -28,9 +28,21 @@ APP_NAME = "tz-selfplay-actor"
 DONNAGER_DIR = "/opt/donnager"
 # the Rust donnager is built and tested with
 RUST_TOOLCHAIN = "1.96.1"
-# what `make LEVEL=<level> selfplay` builds, best first: v4 needs AVX-512 with VNNI
-LEVELS = ("v4", "v3")
+# Target-only RUSTFLAGS per level: passing `--target` with target-scoped flags compiles
+# host build scripts (e.g. `ring`) for baseline x86-64 so Modal's image builder doesn't
+# SIGILL when building `v4` on a non-AVX-512 host.
+TARGET_TRIPLE = "x86_64-unknown-linux-gnu"
+LEVEL_RUSTFLAGS = (
+    ("v4", "-C target-cpu=x86-64-v4 -C target-feature=+avx512vnni"),
+    ("v3", "-C target-cpu=x86-64-v3"),
+)
+# best first: v4 needs AVX-512 with VNNI
+LEVELS = tuple(level for level, _ in LEVEL_RUSTFLAGS)
 LIBRARY = "libdonnager_selfplay.so"
+_TARGET_SPECS = {
+    "selfplay": ("-p donnager-selfplay", LIBRARY),
+    "selfplay-bench": ("--bin selfplay_bench", "selfplay_bench"),
+}
 
 WEIGHTS_VOLUME = "tz-al-weights"
 SHARDS_VOLUME = "tz-al-shards"
@@ -48,6 +60,33 @@ XOT_PATH = HERE / "xot-openings.txt"
 IN_IMAGE = Path("/root")
 
 
+def _build_command(targets: tuple[str, ...]) -> str:
+    """Shell command building `targets` at every `LEVEL_RUSTFLAGS` level inside `DONNAGER_DIR`.
+    Uses `--target` + target-scoped `CARGO_TARGET_*_RUSTFLAGS` so host build scripts (e.g. `ring`)
+    never inherit `x86-64-v4` instructions and SIGILL on non-AVX-512 Modal image builders."""
+    unknown = [t for t in targets if t not in _TARGET_SPECS]
+    if unknown:
+        raise ValueError(f"unknown donnager build target(s): {', '.join(unknown)}")
+    env_key = f"CARGO_TARGET_{TARGET_TRIPLE.upper().replace('-', '_')}_RUSTFLAGS"
+    steps = [
+        'export PATH="$HOME/.cargo/bin:$PATH"',
+        f"cd {DONNAGER_DIR}",
+        "sh scripts/weights.sh",
+    ]
+    for level, rustflags in LEVEL_RUSTFLAGS:
+        steps.append(f"mkdir -p build/{level}")
+        for target in targets:
+            cargo_args, artifact = _TARGET_SPECS[target]
+            steps.append(
+                f'{env_key}="{rustflags}" '
+                f'DONNAGER_VERSION="dev" DONNAGER_COMMIT="" DONNAGER_LEVEL="{level}" '
+                f'WEIGHTS_DIR="{DONNAGER_DIR}/weights/" PROFILES_DIR="{DONNAGER_DIR}/profiles/" '
+                f"cargo build --release --target {TARGET_TRIPLE} --target-dir target/{level} {cargo_args} "
+                f"&& cp target/{level}/{TARGET_TRIPLE}/release/{artifact} build/{level}/{artifact}"
+            )
+    return " && ".join(steps)
+
+
 def image(source: str | Path, targets: tuple[str, ...] = ("selfplay",)) -> modal.Image:
     """Ubuntu 24.04 with Rust `RUST_TOOLCHAIN` and donnager's `targets` (its self-play library;
     `selfplay-bench` too for a benchmark) built from `source` (see `modal_dist.donnager_source`; read when
@@ -55,7 +94,6 @@ def image(source: str | Path, targets: tuple[str, ...] = ("selfplay",)) -> modal
     `core.distributed`, `core.evals.hardware`, this module, and the XOT openings (as text:
     `xot.py` needs JAX)."""
     repo = HERE.parents[1]
-    builds = " && ".join(f"make LEVEL={level} {' '.join(targets)}" for level in LEVELS)
     img = (
         modal.Image.from_registry("ubuntu:24.04", add_python="3.12")
         .apt_install("curl", "g++", "make")
@@ -65,7 +103,7 @@ def image(source: str | Path, targets: tuple[str, ...] = ("selfplay",)) -> modal
         )
         .pip_install("numpy", "zstandard")
         .add_local_dir(source, DONNAGER_DIR, copy=True)
-        .run_commands(f"cd {DONNAGER_DIR} && {builds}")
+        .run_commands(_build_command(targets))
     )
     for module in (
         "core/__init__",

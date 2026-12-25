@@ -649,3 +649,15 @@ def test_library_path_prefers_v4_where_it_runs(tmp_path, monkeypatch):
     assert modal_actor.library_path(tmp_path).parent.name == "v3"
     monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", {"avx2"}))
     assert modal_actor.library_path(tmp_path).parent.name == "v3"
+
+
+def test_build_command_scopes_rustflags_to_target():
+    cmd = modal_actor._build_command(("selfplay",))
+    # Never bare RUSTFLAGS= (which would compile host build scripts with AVX-512)
+    assert " RUSTFLAGS=" not in cmd
+    assert "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=" in cmd
+    assert "--target x86_64-unknown-linux-gnu" in cmd
+    assert "build/v4/libdonnager_selfplay.so" in cmd
+    assert "build/v3/libdonnager_selfplay.so" in cmd
+    with pytest.raises(ValueError, match="unknown donnager build target"):
+        modal_actor._build_command(("nope",))
