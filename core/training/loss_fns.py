@@ -32,16 +32,17 @@ def score_target(bins: Sequence[float], target: jax.Array) -> jax.Array:
 
 
 def tail_sample_weights(
-    target_score: jax.Array,
+    margin: jax.Array,
     tail_weight: float,
     lo: float = 10.0,
     hi: float = 20.0,
 ) -> jax.Array:
-    """Per-position sample weights ramping linearly from 1.0 at |score| <= lo to
-    `tail_weight` at |score| >= hi, normalized to mean 1.0 over the batch. Unknown (NaN)
-    scores take weight 1.0 before normalization."""
-    abs_score = jnp.where(jnp.isnan(target_score), 0.0, jnp.abs(target_score))
-    frac = jnp.clip((abs_score - lo) / (hi - lo), 0.0, 1.0)
+    """Per-position sample weights ramping linearly from 1.0 at |margin| <= lo to
+    `tail_weight` at |margin| >= hi, normalized to mean 1.0 over the batch. Pass a
+    state-only estimate (e.g. `stop_gradient(pred_margin)`) rather than the noisy outcome
+    label so weighting does not bias the conditional target distribution p(y|x)."""
+    abs_margin = jnp.where(jnp.isnan(margin), 0.0, jnp.abs(margin))
+    frac = jnp.clip((abs_margin - lo) / (hi - lo), 0.0, 1.0)
     raw = 1.0 + (tail_weight - 1.0) * frac
     return raw / jnp.maximum(raw.mean(), 1e-8)
 
@@ -118,14 +119,24 @@ def az_default_loss_fn(
     per_pos_value = optax.l2_loss(pred_value.reshape(target_value.shape), target_value)
     value_loss = per_pos_value.mean()
 
+    score_logits: jax.Array | None = None
+    expected_score: jax.Array | None = None
+    if "score" in outputs:
+        score_logits = outputs["score"].astype(jnp.float32)
+        expected_score = jax.nn.softmax(score_logits, axis=-1) @ jnp.asarray(
+            nn.score_bins, jnp.float32
+        )
+
     sample_weights: jax.Array | None = None
     if tail_weight != 1.0:
-        if experience.score is None:
+        if expected_score is None:
             raise ValueError(
-                "tail_weight != 1.0 requires experiences with scores (score_targets)"
+                "tail_weight != 1.0 requires a network with a score head (score_bins)"
             )
+        # weight by stop_gradient(|pred_margin(x)|) rather than |target_score| (y): a
+        # state-only weight preserves p(y|x) without biasing predicted margins outward
         sample_weights = tail_sample_weights(
-            experience.score[rows, current_player], tail_weight
+            jax.lax.stop_gradient(expected_score), tail_weight
         )
 
     # the policy loss is the targets' entropy, which no network can lower, plus the KL divergence
@@ -187,12 +198,12 @@ def az_default_loss_fn(
                 "a score head trains on the experiences' scores: a replay buffer of "
                 "score_targets (see Trainer)"
             )
+        assert score_logits is not None and expected_score is not None
         bins = nn.score_bins
         target_score = experience.score[rows, current_player]
         known = ~jnp.isnan(target_score)
-        logits = outputs["score"].astype(jnp.float32)
         per_position = optax.softmax_cross_entropy(
-            logits, jnp.nan_to_num(score_target(bins, target_score))
+            score_logits, jnp.nan_to_num(score_target(bins, target_score))
         )
         count = jnp.maximum(known.sum(), 1)
         score_loss = jnp.where(known, per_position, 0.0).sum() / count
@@ -203,11 +214,10 @@ def az_default_loss_fn(
             weighted_score_loss = jnp.where(
                 known, sample_weights * per_position, 0.0
             ).sum() / jnp.maximum(known_w.sum(), 1e-8)
-        expected = jax.nn.softmax(logits, axis=-1) @ jnp.asarray(bins, jnp.float32)
         reachable = jnp.clip(target_score, bins[0], bins[-1])
         aux_metrics["score_loss"] = score_loss
         aux_metrics["score_error"] = (
-            jnp.where(known, jnp.abs(expected - reachable), 0.0).sum() / count
+            jnp.where(known, jnp.abs(expected_score - reachable), 0.0).sum() / count
         )
         aux_metrics["score_known"] = known.mean()
         loss = loss + score_weight * weighted_score_loss

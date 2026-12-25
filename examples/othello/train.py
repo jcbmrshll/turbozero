@@ -651,9 +651,10 @@ def make_parser() -> argparse.ArgumentParser:
         "--tail-weight",
         type=float,
         default=1.0,
-        help="per-position loss weight for extreme-margin tails (ramping linearly from 1.0 "
-        "at |score| <= 10 to W at |score| >= 20, mean-normalized per batch to 1.0; default "
-        "1.0 disables weighting; requires score_head=margin)",
+        help="per-position loss weight for extreme-margin tails, ramping linearly from 1.0 "
+        "at |pred_margin| <= 10 to W at |pred_margin| >= 20 via stop_gradient (state-only "
+        "so p(y|x) stays unbiased, mean-normalized per batch to 1.0; default 1.0 disables "
+        "weighting; requires score_head=margin)",
     )
     # the weight average
     parser.add_argument(
