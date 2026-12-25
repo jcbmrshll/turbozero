@@ -1083,3 +1083,91 @@ def test_learner_advances_search_schedule_and_restores_on_resume(tmp_path):
     assert by_epoch2[4]["selfplay_pcr_fast_sims"] == 128
     ctrl2 = transport.get_control()
     assert ctrl2 is not None and ctrl2.search == s3
+
+
+def test_learner_applies_live_hot_config_override_without_recompile(tmp_path):
+    """Writing `override.json` on `shards_vol` hot-updates optimizer lr/weight_decay in place
+    (zero XLA recompile), average_epochs, passes_per_position, num_epochs, and actor search
+    config (publishing control.json immediately) — and persists across resume."""
+    import equinox as eqx
+    import optax
+
+    from core.distributed.contract import SearchConfig, merge_override
+    from core.training.train import injected_hyperparams
+
+    transport = LocalDirTransport("hot", tmp_path / "weights", tmp_path / "shards")
+    monitor = FakeMonitor()
+    learner, _ = make_learner(transport, 3, monitor, FakeValidator())
+    # Give trainer an optax.inject_hyperparams optimizer (like train.py's make_optimizer).
+    learner.trainer.optimizer = optax.inject_hyperparams(optax.adamw)(
+        learning_rate=1e-3, weight_decay=0.5
+    )
+    init_opt = learner.trainer.optimizer.init(
+        eqx.filter(learner.trainer.nn, eqx.is_inexact_array)
+    )
+    learner.trainer.hyperparams = injected_hyperparams(init_opt)
+    learner.settings = replace(
+        learner.settings,
+        publish_early_epochs=0,
+        publish_every_epochs=10,
+        ingest_poll_seconds=0.05,
+    )
+    learner._base_search = SearchConfig(sims=128, pcr_prob=0.25, pcr_fast_sims=32)
+    learner.search = learner._base_search
+
+    compiled_seen: list[object] = []
+    orig_log = learner.trainer.log_metrics
+
+    def on_log(metrics, epoch):
+        orig_log(metrics, epoch)
+        compiled_seen.append(learner._compiled_train_epoch)
+        if epoch == 0:
+            # Hot-drop LR/WD, widen average_epochs, bump sims -> 256/64 + micro_solve=11,
+            # and extend num_epochs from 3 -> 4 mid-run.
+            ov = merge_override(
+                None,
+                lr=5e-4,
+                weight_decay=0.25,
+                average_epochs=8.0,
+                passes_per_position=8.0,
+                num_epochs=4,
+                sims=256,
+                micro_solve_empties=11,
+            )
+            transport.put_override(ov)
+            learner._poll_override()
+
+    learner.trainer.log_metrics = on_log  # type: ignore[method-assign]
+    actor = FakeActor(transport, seed=0)
+    actor.start()
+    try:
+        learner.run()
+    finally:
+        actor.done.set()
+        actor.join()
+
+    by_epoch = monitor.metrics()
+    assert sorted(by_epoch) == [0, 1, 2, 3]
+    assert by_epoch[0]["lr"] == pytest.approx(1e-3)
+    assert by_epoch[0]["weight_decay"] == pytest.approx(0.5)
+    assert by_epoch[0]["selfplay_sims"] == 128
+    assert by_epoch[0]["override_rev"] == 0
+    # Applied cleanly before epoch 1 with the exact same compiled train_epoch object.
+    assert by_epoch[1]["lr"] == pytest.approx(5e-4)
+    assert by_epoch[1]["weight_decay"] == pytest.approx(0.25)
+    assert by_epoch[1]["average_epochs"] == pytest.approx(8.0)
+    assert by_epoch[1]["selfplay_sims"] == 256
+    assert by_epoch[1]["selfplay_pcr_fast_sims"] == 64
+    assert by_epoch[1]["override_rev"] == 1
+    assert len({id(c) for c in compiled_seen}) == 1
+    ctrl = transport.get_control()
+    assert ctrl is not None
+    assert (
+        ctrl.search.sims,
+        ctrl.search.pcr_fast_sims,
+        ctrl.search.micro_solve_empties,
+    ) == (
+        256,
+        64,
+        11,
+    )

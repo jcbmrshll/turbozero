@@ -19,6 +19,7 @@ import zstandard
 SHARD_MAGIC = b"TZS1"
 SHARD_SCHEMA = 1
 CONTROL_SCHEMA = 1
+OVERRIDE_SCHEMA = 1
 SAMPLE_BYTES = 304
 # Sentinel in SelfplaySample.margin when only WDL outcome is known (WDL-only solve).
 MARGIN_UNKNOWN = -128
@@ -273,6 +274,253 @@ class Control:
     @classmethod
     def from_bytes(cls, raw: bytes) -> Control:
         return cls.from_dict(json.loads(raw.decode("utf-8")))
+
+
+@dataclass(frozen=True)
+class LiveOverride:
+    """External hot-config override written to `override.json` on `shards_vol` by
+    `modal_dist.py set` and applied by the learner at the next epoch boundary.
+
+    `override.json` is cumulative: `rev` increases monotonically on every edit and every
+    non-None field carries the latest requested value (so rapid edits before the next epoch
+    never clobber earlier fields, and a resumed learner always catches up).
+    """
+
+    rev: int
+    updated_at: float = field(default_factory=time.time)
+    # Learner / optimizer hyperparams (zero XLA recompile)
+    lr: float | None = None
+    weight_decay: float | None = None
+    average_epochs: float | None = None
+    # 0.0 disables the shadow longer average; >= 1.0 sets it explicitly; None auto-scales
+    # 4 * average_epochs when average_epochs changes and a long average is already active
+    long_average_epochs: float | None = None
+    passes_per_position: float | None = None
+    num_epochs: int | None = None
+    # Self-play search overrides (applied onto current SearchConfig; triggers immediate
+    # control.json update + zero-restart actor engine swap)
+    sims: int | None = None
+    pcr_prob: float | None = None
+    pcr_fast_sims: int | None = None
+    # "" clears move_temperature to None; a valid "EARLY:LATE:HALFLIFE:START" sets it
+    move_temperature: str | None = None
+    sampling_moves: int | None = None
+    margin_tau: float | None = None
+    s8r12_starts: float | None = None
+    dirichlet_epsilon: float | None = None
+    micro_solve_empties: int | None = None
+    schema: int = OVERRIDE_SCHEMA
+
+    def __post_init__(self) -> None:
+        if self.rev < 1:
+            raise ValueError(f"override rev must be >= 1, got {self.rev}")
+        if self.lr is not None and not (self.lr > 0.0 and math.isfinite(self.lr)):
+            raise ValueError(f"override lr must be positive finite, got {self.lr}")
+        if self.weight_decay is not None and not (
+            self.weight_decay >= 0.0 and math.isfinite(self.weight_decay)
+        ):
+            raise ValueError(
+                f"override weight_decay must be >= 0 finite, got {self.weight_decay}"
+            )
+        if self.average_epochs is not None and not (
+            self.average_epochs >= 1.0 and math.isfinite(self.average_epochs)
+        ):
+            raise ValueError(
+                f"override average_epochs must be >= 1, got {self.average_epochs}"
+            )
+        if self.long_average_epochs is not None and not (
+            math.isfinite(self.long_average_epochs)
+            and (self.long_average_epochs == 0.0 or self.long_average_epochs >= 1.0)
+        ):
+            raise ValueError(
+                "override long_average_epochs must be 0 or >= 1, "
+                f"got {self.long_average_epochs}"
+            )
+        if self.passes_per_position is not None and not (
+            self.passes_per_position > 0.0 and math.isfinite(self.passes_per_position)
+        ):
+            raise ValueError(
+                "override passes_per_position must be positive finite, "
+                f"got {self.passes_per_position}"
+            )
+        if self.num_epochs is not None and self.num_epochs < 1:
+            raise ValueError(f"override num_epochs must be >= 1, got {self.num_epochs}")
+        if self.sims is not None and self.sims < 1:
+            raise ValueError(f"override sims must be >= 1, got {self.sims}")
+        if self.pcr_prob is not None and not (
+            0.0 < self.pcr_prob <= 1.0 and math.isfinite(self.pcr_prob)
+        ):
+            raise ValueError(
+                f"override pcr_prob must be in (0, 1], got {self.pcr_prob}"
+            )
+        if self.pcr_fast_sims is not None and self.pcr_fast_sims < 0:
+            raise ValueError(
+                f"override pcr_fast_sims must be >= 0, got {self.pcr_fast_sims}"
+            )
+        if self.move_temperature is not None and self.move_temperature != "":
+            _validate_move_temperature(self.move_temperature)
+        if self.sampling_moves is not None and self.sampling_moves < 0:
+            raise ValueError(
+                f"override sampling_moves must be >= 0, got {self.sampling_moves}"
+            )
+        if self.margin_tau is not None and not (
+            self.margin_tau > 0.0 and math.isfinite(self.margin_tau)
+        ):
+            raise ValueError(
+                f"override margin_tau must be positive finite, got {self.margin_tau}"
+            )
+        if self.s8r12_starts is not None and not (
+            0.0 <= self.s8r12_starts <= 1.0 and math.isfinite(self.s8r12_starts)
+        ):
+            raise ValueError(
+                f"override s8r12_starts must be in [0, 1], got {self.s8r12_starts}"
+            )
+        if self.dirichlet_epsilon is not None and not (
+            0.0 <= self.dirichlet_epsilon <= 1.0
+            and math.isfinite(self.dirichlet_epsilon)
+        ):
+            raise ValueError(
+                "override dirichlet_epsilon must be in [0, 1], "
+                f"got {self.dirichlet_epsilon}"
+            )
+        if self.micro_solve_empties is not None and not (
+            0 <= self.micro_solve_empties <= 12
+        ):
+            raise ValueError(
+                "override micro_solve_empties must be in 0..12, "
+                f"got {self.micro_solve_empties}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def to_bytes(self) -> bytes:
+        return json.dumps(self.to_dict(), sort_keys=True, indent=2).encode("utf-8")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LiveOverride:
+        schema = int(data.get("schema", 1))
+        if schema != OVERRIDE_SCHEMA:
+            raise ValueError(
+                f"unsupported override schema {schema} != {OVERRIDE_SCHEMA}"
+            )
+        return cls(**{k: data[k] for k in cls.__dataclass_fields__ if k in data})
+
+    @classmethod
+    def from_bytes(cls, raw: bytes) -> LiveOverride:
+        return cls.from_dict(json.loads(raw.decode("utf-8")))
+
+
+def _validate_move_temperature(spec: str) -> None:
+    parts = spec.split(":")
+    if len(parts) != 4:
+        raise ValueError(
+            f"move_temperature {spec!r}: expected EARLY:LATE:HALFLIFE:START"
+        )
+    early, late, halflife, start = (
+        float(parts[0]),
+        float(parts[1]),
+        float(parts[2]),
+        int(parts[3]),
+    )
+    if not (
+        math.isfinite(early)
+        and math.isfinite(late)
+        and math.isfinite(halflife)
+        and early >= 0.0
+        and late >= 0.0
+        and halflife > 0.0
+        and start >= 0
+    ):
+        raise ValueError(f"invalid move_temperature {spec!r}")
+
+
+def apply_search_override(base: SearchConfig, override: LiveOverride) -> SearchConfig:
+    """Applies `override`'s self-play search fields onto `base`, validating the result.
+
+    If `override.sims` changes while `override.pcr_prob` and `override.pcr_fast_sims` are
+    both None and `base` uses PCR (`pcr_prob < 1` and `pcr_fast_sims > 0`), `pcr_fast_sims`
+    scales proportionally to `sims / base.sims` (matching `resolve_sim_schedule`).
+    """
+    sims = base.sims if override.sims is None else override.sims
+    if override.pcr_prob is None and override.pcr_fast_sims is None:
+        pcr_prob = base.pcr_prob
+        if (
+            override.sims is not None
+            and override.sims != base.sims
+            and base.pcr_prob < 1.0
+            and base.pcr_fast_sims > 0
+        ):
+            if sims < 2:
+                raise ValueError(
+                    f"sims={sims} too small for active PCR (pass pcr_prob=1.0, pcr_fast_sims=0)"
+                )
+            scaled = round(sims * base.pcr_fast_sims / max(base.sims, 1))
+            pcr_fast_sims = min(sims - 1, max(1, scaled))
+        else:
+            pcr_fast_sims = base.pcr_fast_sims
+    else:
+        pcr_prob = base.pcr_prob if override.pcr_prob is None else override.pcr_prob
+        pcr_fast_sims = (
+            base.pcr_fast_sims
+            if override.pcr_fast_sims is None
+            else override.pcr_fast_sims
+        )
+    if pcr_prob == 1.0 and pcr_fast_sims > 0:
+        raise ValueError("pcr_prob=1.0 requires pcr_fast_sims=0")
+    if pcr_prob < 1.0 and pcr_fast_sims <= 0:
+        raise ValueError("pcr_prob<1.0 requires pcr_fast_sims>=1")
+    if pcr_fast_sims >= sims:
+        raise ValueError(f"pcr_fast_sims ({pcr_fast_sims}) must be < sims ({sims})")
+
+    move_temp = base.move_temperature
+    if override.move_temperature is not None:
+        move_temp = (
+            None if override.move_temperature == "" else override.move_temperature
+        )
+
+    return replace(
+        base,
+        sims=sims,
+        pcr_prob=pcr_prob,
+        pcr_fast_sims=pcr_fast_sims,
+        move_temperature=move_temp,
+        sampling_moves=(
+            base.sampling_moves
+            if override.sampling_moves is None
+            else override.sampling_moves
+        ),
+        margin_tau=(
+            base.margin_tau if override.margin_tau is None else override.margin_tau
+        ),
+        s8r12_starts=(
+            base.s8r12_starts
+            if override.s8r12_starts is None
+            else override.s8r12_starts
+        ),
+        dirichlet_epsilon=(
+            base.dirichlet_epsilon
+            if override.dirichlet_epsilon is None
+            else override.dirichlet_epsilon
+        ),
+        micro_solve_empties=(
+            base.micro_solve_empties
+            if override.micro_solve_empties is None
+            else override.micro_solve_empties
+        ),
+    )
+
+
+def merge_override(prev: LiveOverride | None, **changes: Any) -> LiveOverride:
+    """Merges non-None `changes` onto `prev` (if any) and increments `rev`."""
+    base = prev.to_dict() if prev is not None else {}
+    base.pop("schema", None)
+    base["rev"] = (prev.rev if prev is not None else 0) + 1
+    base["updated_at"] = time.time()
+    for k, v in changes.items():
+        if v is not None:
+            base[k] = v
+    return LiveOverride(**base)
 
 
 @dataclass(frozen=True)

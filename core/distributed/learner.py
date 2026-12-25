@@ -51,9 +51,11 @@ from core.distributed.contract import (
     SHARD_MAGIC,
     Control,
     ControlUnreadable,
+    LiveOverride,
     SearchConfig,
     ShardMeta,
     UnpackedSamples,
+    apply_search_override,
     decode_shard,
     unpack_samples,
 )
@@ -76,6 +78,7 @@ from core.training.train import (
     _describe,
     _to_device,
     _to_host,
+    injected_hyperparams,
     latest_state_path,
     write_state_arrays,
 )
@@ -613,6 +616,9 @@ class Learner:
         self._weights_lock = threading.Lock()
         self._shards_lock = threading.Lock()
         self._pause_lock = threading.Lock()
+        self._override_lock = threading.Lock()
+        self._applied_override_rev: int = 0
+        self._pending_override: LiveOverride | None = None
         if isinstance(trainer.monitor, RunDirMonitor):
             weights_root = Path(transport.weights_local_path("")).resolve()
             if trainer.monitor.path.resolve().is_relative_to(weights_root):
@@ -830,10 +836,168 @@ class Learner:
             # the main thread may be saving to weights_vol: try again next poll
             self._control_stale = not self._write_control(wait=False)
 
+    def _poll_override(self) -> None:
+        """Reads `override.json` from `shards_vol` (reloaded by `ingestor.poll`) and stashes
+        any revision newer than `_applied_override_rev` for the main thread."""
+        with self._shards_lock:
+            override = self.transport.get_override()
+        if override is None:
+            return
+        with self._override_lock:
+            if override.rev > self._applied_override_rev and (
+                self._pending_override is None
+                or override.rev > self._pending_override.rev
+            ):
+                self._pending_override = override
+
+    def apply_pending_override(self) -> bool:
+        """Applies any pending `LiveOverride` from `override.json` on the main thread.
+
+        Optimizer hyperparameters (`lr`, `weight_decay`) update the injected scalars inside
+        `train_state.opt_state` in place (zero XLA recompilation). Averaging windows,
+        `passes_per_position`, `num_epochs`, and `SearchConfig` update cleanly too. Returns
+        True if `self.search` changed (caller should publish updated `control.json`).
+        """
+        with self._override_lock:
+            ov = self._pending_override
+            if ov is None or ov.rev <= self._applied_override_rev:
+                self._pending_override = None
+                return False
+            self._pending_override = None
+
+        search_changed = False
+        changes: list[str] = []
+        try:
+            # Validate search override first so a bad search edit leaves everything atomic.
+            new_search = apply_search_override(self.search, ov)
+
+            hp_updates: dict[str, Any] = {}
+            if ov.lr is not None and "learning_rate" in self.trainer.hyperparams:
+                old = float(self.trainer.hyperparams["learning_rate"])
+                if ov.lr != old:
+                    hp_updates["learning_rate"] = jnp.asarray(
+                        ov.lr,
+                        dtype=jnp.asarray(
+                            self.trainer.hyperparams["learning_rate"]
+                        ).dtype,
+                    )
+                    changes.append(f"lr {old:g} -> {ov.lr:g}")
+            if (
+                ov.weight_decay is not None
+                and "weight_decay" in self.trainer.hyperparams
+            ):
+                old = float(self.trainer.hyperparams["weight_decay"])
+                if ov.weight_decay != old:
+                    hp_updates["weight_decay"] = jnp.asarray(
+                        ov.weight_decay,
+                        dtype=jnp.asarray(
+                            self.trainer.hyperparams["weight_decay"]
+                        ).dtype,
+                    )
+                    changes.append(f"weight_decay {old:g} -> {ov.weight_decay:g}")
+            if hp_updates:
+                self.trainer.hyperparams = {**self.trainer.hyperparams, **hp_updates}
+                self.train_state = self.trainer.with_fixed_hyperparams(self.train_state)
+
+            if (
+                ov.average_epochs is not None
+                and ov.average_epochs != self.trainer.average_epochs
+            ):
+                old = self.trainer.average_epochs
+                self.trainer.average_epochs = float(ov.average_epochs)
+                os.makedirs(self.trainer.weights_dir, exist_ok=True)
+                changes.append(
+                    f"average_epochs {old:g} -> {self.trainer.average_epochs:g}"
+                )
+                if (
+                    ov.long_average_epochs is None
+                    and self.trainer.long_average_epochs is not None
+                ):
+                    self.trainer.long_average_epochs = 4.0 * self.trainer.average_epochs
+                    changes.append(
+                        f"long_average_epochs -> {self.trainer.long_average_epochs:g}"
+                    )
+            if ov.long_average_epochs is not None:
+                if ov.long_average_epochs == 0.0:
+                    if self.trainer.long_average_epochs is not None:
+                        self.trainer.long_average_epochs = None
+                        self.long_average = None
+                        changes.append("long_average_epochs -> off")
+                else:
+                    target_long = float(ov.long_average_epochs)
+                    if self.trainer.long_average_epochs != target_long:
+                        self.trainer.long_average_epochs = target_long
+                        if self.long_average is None:
+                            self.long_average = jax.tree.map(jnp.copy, self.average)
+                        changes.append(f"long_average_epochs -> {target_long:g}")
+
+            if (
+                ov.passes_per_position is not None
+                and ov.passes_per_position != self.settings.passes_per_position
+            ):
+                old = self.settings.passes_per_position
+                self.settings = replace(
+                    self.settings, passes_per_position=float(ov.passes_per_position)
+                )
+                self.ratio.passes_per_position = float(ov.passes_per_position)
+                self.ratio.max_credit_positions = self.epoch_positions
+                self.ratio.credit_positions = min(
+                    self.ratio.credit_positions, self.epoch_positions
+                )
+                changes.append(
+                    f"passes_per_position {old:g} -> {ov.passes_per_position:g}"
+                )
+
+            if ov.num_epochs is not None and ov.num_epochs != self.settings.num_epochs:
+                old = self.settings.num_epochs
+                self.settings = replace(self.settings, num_epochs=int(ov.num_epochs))
+                changes.append(f"num_epochs {old} -> {self.settings.num_epochs}")
+
+            if new_search != self.search:
+                old_s = self.search
+                self.search = new_search
+                search_changed = True
+                if new_search.sims != old_s.sims or (
+                    new_search.pcr_prob,
+                    new_search.pcr_fast_sims,
+                ) != (old_s.pcr_prob, old_s.pcr_fast_sims):
+                    changes.append(
+                        f"sims {old_s.sims} ({old_s.pcr_prob}:{old_s.pcr_fast_sims}) -> "
+                        f"{new_search.sims} ({new_search.pcr_prob}:{new_search.pcr_fast_sims})"
+                    )
+                for fname in (
+                    "move_temperature",
+                    "sampling_moves",
+                    "margin_tau",
+                    "s8r12_starts",
+                    "dirichlet_epsilon",
+                    "micro_solve_empties",
+                ):
+                    if getattr(new_search, fname) != getattr(old_s, fname):
+                        changes.append(
+                            f"{fname} {getattr(old_s, fname)!r} -> {getattr(new_search, fname)!r}"
+                        )
+        except ValueError as err:
+            print(
+                f"epoch {self.epoch}: ignoring invalid live override rev={ov.rev}: {err}",
+                flush=True,
+            )
+        finally:
+            self._applied_override_rev = ov.rev
+
+        if changes:
+            print(
+                f"epoch {self.epoch}: applied live override rev={ov.rev}: "
+                + ", ".join(changes),
+                flush=True,
+            )
+        return search_changed
+
     def _ingest_loop(self) -> None:
         while not self._stop.is_set():
             try:
                 self.ingestor.poll()
+                self._poll_override()
                 if self.transport.has_stop_signal():
                     self.request_stop("external stop")
                 self._update_pause()
@@ -919,6 +1083,10 @@ class Learner:
         started = time.monotonic()
         try:
             while True:
+                if self.apply_pending_override():
+                    self._write_control()
+                if self.epoch >= self.settings.num_epochs:
+                    return False
                 self.splice(self.ingestor.take_all(), data)
                 needed = max(
                     self.ratio.positions_needed(steps),
@@ -994,6 +1162,12 @@ class Learner:
             "epoch": self.epoch,
             "averaged": self.averaged,
             "version": self.version,
+            "override_rev": self._applied_override_rev,
+            "search": self.search.to_dict(),
+            "average_epochs": self.trainer.average_epochs,
+            "long_average_epochs": self.trainer.long_average_epochs,
+            "passes_per_position": self.settings.passes_per_position,
+            "num_epochs": self.settings.num_epochs,
             "ratio": self.ratio.counters(),
             # deleted after the save, and again by a learner resuming from it, in case
             "covered": self.uncovered,
@@ -1101,6 +1275,24 @@ class Learner:
         self.epoch = meta["epoch"]
         self.averaged = meta["averaged"]
         self.version = meta["version"]
+        self._applied_override_rev = int(meta.get("override_rev", 0))
+        if "search" in meta:
+            self.search = SearchConfig.from_dict(meta["search"])
+        if "average_epochs" in meta:
+            self.trainer.average_epochs = float(meta["average_epochs"])
+            os.makedirs(self.trainer.weights_dir, exist_ok=True)
+        if "long_average_epochs" in meta:
+            self.trainer.long_average_epochs = (
+                float(meta["long_average_epochs"])
+                if meta["long_average_epochs"] is not None
+                else None
+            )
+        if "passes_per_position" in meta:
+            self.settings = replace(
+                self.settings, passes_per_position=float(meta["passes_per_position"])
+            )
+            self.ratio.passes_per_position = self.settings.passes_per_position
+            self.ratio.max_credit_positions = self.epoch_positions
         self.ratio.restore(meta["ratio"])
         self.trainer.parent = meta["config"].get("parent")
         return meta
@@ -1238,7 +1430,13 @@ class Learner:
         self.buffered = int(
             jnp.sum(self.buffer_state.populated & self.buffer_state.has_reward)
         )
-        self.search = self.search_for_epoch(self.epoch)
+        if not epochs:
+            self.search = self.search_for_epoch(self.epoch)
+        # pick up any live override already present on shards_vol (e.g. after a resume)
+        with self._shards_lock:
+            self.transport.reload_shards()
+        self._poll_override()
+        self.apply_pending_override()
         # no reload: the learner is weights_vol's only writer, so its mount is already current.
         # A learner restarted in another container may find control.json's bytes not yet
         # arrived: the weights files on the volume give the versions published too
@@ -1364,18 +1562,23 @@ class Learner:
                 metrics = {**intake, **self.train_epoch()}
                 epoch = self.epoch
                 epoch_search = self.search
+                epoch_hp = injected_hyperparams(self.train_state.opt_state)
+                epoch_avg = self.trainer.average_epochs
+                epoch_ov_rev = self._applied_override_rev
                 self.epoch += 1
                 search_changed = False
                 if self.epoch < self.settings.num_epochs:
-                    next_search = self.search_for_epoch(self.epoch)
-                    if next_search != self.search:
-                        self.search = next_search
-                        search_changed = True
-                        print(
-                            f"epoch {self.epoch}: search schedule -> sims={next_search.sims}, "
-                            f"pcr={next_search.pcr_prob}:{next_search.pcr_fast_sims}",
-                            flush=True,
-                        )
+                    for step_epoch, cfg in self._search_schedule:
+                        if step_epoch == self.epoch and cfg != self.search:
+                            self.search = cfg
+                            search_changed = True
+                            print(
+                                f"epoch {self.epoch}: search schedule -> sims={cfg.sims}, "
+                                f"pcr={cfg.pcr_prob}:{cfg.pcr_fast_sims}",
+                                flush=True,
+                            )
+                if self.apply_pending_override():
+                    search_changed = True
                 if self.publish_due() or search_changed:
                     trainer.set_activity(f"epoch {epoch}: publishing")
                     metrics["publish_seconds"] = self.publish()
@@ -1410,6 +1613,18 @@ class Learner:
                     "active_version": self.version,
                     "selfplay_sims": epoch_search.sims,
                     "selfplay_pcr_fast_sims": epoch_search.pcr_fast_sims,
+                    "average_epochs": epoch_avg,
+                    "override_rev": epoch_ov_rev,
+                    **(
+                        {"lr": float(epoch_hp["learning_rate"])}
+                        if "learning_rate" in epoch_hp
+                        else {}
+                    ),
+                    **(
+                        {"weight_decay": float(epoch_hp["weight_decay"])}
+                        if "weight_decay" in epoch_hp
+                        else {}
+                    ),
                     "paused": int(self.ratio.paused),
                     "actors_seen": len(data.workers),
                     "learner_wait_seconds": data.wait_seconds,

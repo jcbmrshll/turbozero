@@ -34,9 +34,12 @@ Both repos test independently against mocked local directories using `LocalDirTr
       000002.tzs.zst
   workers/
     <worker_id>.json            # latest heartbeat/metrics written alongside each shard commit
+  stop                          # optional external stop signal written by modal_dist.py stop
+  override.json                 # optional cumulative LiveOverride written by modal_dist.py set
 ```
 - Actors buffer completed games in local `/tmp` for ~10–20 s, write one immutable `.tzs.zst` file under `shards/<worker_id>/` + update `workers/<worker_id>.json`, close all handles, and call `shards_vol.commit()`.
 - Learner's ingestion thread loops every ~3–5 s: ensures **zero open file handles** on `shards_vol`, calls `shards_vol.reload()`, reads unseen shard files into host RAM, closes handles, and bulk-splices into the GPU replay buffer. After saving a training state, learner deletes covered shards and calls `shards_vol.commit()`.
+- `override.json` (v1) carries external hot-config overrides (`rev`, `lr`, `weight_decay`, `average_epochs`, `long_average_epochs`, `passes_per_position`, `num_epochs`, and self-play `SearchConfig` overrides like `sims`, `pcr_prob`, `pcr_fast_sims`, `move_temperature`, `sampling_moves`, `margin_tau`, `s8r12_starts`, `dirichlet_epsilon`, `micro_solve_empties`). The learner reads it during `shards_vol` polls, applies it cleanly at the next epoch boundary (zero XLA recompilation for optimizer/averager changes; immediate `control.json` publish + zero-restart actor engine swap for search changes), and persists the applied `rev` in `state-<epoch>.npz`.
 
 ---
 
