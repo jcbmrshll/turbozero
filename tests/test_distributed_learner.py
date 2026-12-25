@@ -1131,6 +1131,8 @@ def test_learner_applies_live_hot_config_override_without_recompile(tmp_path):
                 average_epochs=8.0,
                 passes_per_position=8.0,
                 num_epochs=4,
+                save_state_every=50,
+                save_state_seq=1,
                 sims=256,
                 micro_solve_empties=11,
             )
@@ -1171,3 +1173,7 @@ def test_learner_applies_live_hot_config_override_without_recompile(tmp_path):
         64,
         11,
     )
+    # On-demand remote save_state_seq=1 saved and kept state-2.npz (after epoch 1).
+    assert (tmp_path / "weights" / "hot" / "checkpoints" / "state-2.npz").is_file()
+    assert 2 in learner.settings.save_state_at
+    assert learner.settings.save_state_every == 50

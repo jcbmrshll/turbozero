@@ -297,6 +297,10 @@ class LiveOverride:
     long_average_epochs: float | None = None
     passes_per_position: float | None = None
     num_epochs: int | None = None
+    save_state_every: int | None = None
+    # Monotonic counter bumped by `modal_dist.py set --save-state`: triggers a kept
+    # `state-<epoch>.npz` snapshot at the end of the current epoch (never pruned).
+    save_state_seq: int | None = None
     # Self-play search overrides (applied onto current SearchConfig; triggers immediate
     # control.json update + zero-restart actor engine swap)
     sims: int | None = None
@@ -345,6 +349,14 @@ class LiveOverride:
             )
         if self.num_epochs is not None and self.num_epochs < 1:
             raise ValueError(f"override num_epochs must be >= 1, got {self.num_epochs}")
+        if self.save_state_every is not None and self.save_state_every < 1:
+            raise ValueError(
+                f"override save_state_every must be >= 1, got {self.save_state_every}"
+            )
+        if self.save_state_seq is not None and self.save_state_seq < 1:
+            raise ValueError(
+                f"override save_state_seq must be >= 1, got {self.save_state_seq}"
+            )
         if self.sims is not None and self.sims < 1:
             raise ValueError(f"override sims must be >= 1, got {self.sims}")
         if self.pcr_prob is not None and not (

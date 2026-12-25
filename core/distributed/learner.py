@@ -619,6 +619,8 @@ class Learner:
         self._override_lock = threading.Lock()
         self._applied_override_rev: int = 0
         self._pending_override: LiveOverride | None = None
+        self._last_save_state_seq: int = 0
+        self._save_state_requested: bool = False
         if isinstance(trainer.monitor, RunDirMonitor):
             weights_root = Path(transport.weights_local_path("")).resolve()
             if trainer.monitor.path.resolve().is_relative_to(weights_root):
@@ -953,6 +955,26 @@ class Learner:
                 self.settings = replace(self.settings, num_epochs=int(ov.num_epochs))
                 changes.append(f"num_epochs {old} -> {self.settings.num_epochs}")
 
+            if (
+                ov.save_state_every is not None
+                and ov.save_state_every != self.settings.save_state_every
+            ):
+                old = self.settings.save_state_every
+                self.settings = replace(
+                    self.settings, save_state_every=int(ov.save_state_every)
+                )
+                changes.append(
+                    f"save_state_every {old} -> {self.settings.save_state_every}"
+                )
+
+            if (
+                ov.save_state_seq is not None
+                and ov.save_state_seq > self._last_save_state_seq
+            ):
+                self._last_save_state_seq = ov.save_state_seq
+                self._save_state_requested = True
+                changes.append(f"save_state requested (#{ov.save_state_seq})")
+
             if new_search != self.search:
                 old_s = self.search
                 self.search = new_search
@@ -1163,6 +1185,7 @@ class Learner:
             "averaged": self.averaged,
             "version": self.version,
             "override_rev": self._applied_override_rev,
+            "save_state_seq": self._last_save_state_seq,
             "search": self.search.to_dict(),
             "average_epochs": self.trainer.average_epochs,
             "long_average_epochs": self.trainer.long_average_epochs,
@@ -1276,6 +1299,7 @@ class Learner:
         self.averaged = meta["averaged"]
         self.version = meta["version"]
         self._applied_override_rev = int(meta.get("override_rev", 0))
+        self._last_save_state_seq = int(meta.get("save_state_seq", 0))
         if "search" in meta:
             self.search = SearchConfig.from_dict(meta["search"])
         if "average_epochs" in meta:
@@ -1593,7 +1617,13 @@ class Learner:
                 ):
                     raw = (self.train_state.params, self.train_state.nn_state)
                     self.save_weights(raw, epoch, trainer.raw_dir)
-                if self.save_state_due():
+                if self._save_state_requested or self.save_state_due():
+                    if self._save_state_requested:
+                        self._save_state_requested = False
+                        self.settings = replace(
+                            self.settings,
+                            save_state_at=self.settings.save_state_at | {self.epoch},
+                        )
                     trainer.set_activity(f"epoch {epoch}: saving the state")
                     self.save_state()
                 now = time.monotonic()
