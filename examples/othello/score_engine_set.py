@@ -20,7 +20,7 @@ from pathlib import Path
 
 import equinox as eqx
 import numpy as np
-from engine_set import DEFAULT_PATH, EngineSet
+from engine_set import DEFAULT_PATH, MARGIN_BUCKETS, EngineSet
 from export_native import file_shape, native_outputs
 from game import (
     DEFAULT_NET,
@@ -119,6 +119,7 @@ def main():
                         if has_score
                         else None
                     ),
+                    margin_buckets=MARGIN_BUCKETS,
                 )
                 for name, filtered in (("engine", False), ("filtered_engine", True))
             ]

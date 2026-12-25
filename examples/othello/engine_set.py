@@ -54,6 +54,20 @@ PHASES = {"opening": (40, 52), "midgame": (25, 39), "endgame": (1, 24)}
 FILTERED_PHASES = {"opening": (36, 52), "midgame": (21, 35)}
 # groups by how lopsided a position is, |the engine's best score|: (least, most)
 BALANCE = {"even": (0, 2), "moderate": (3, 8), "lopsided": (9, 64)}
+# signed lopsidedness buckets by the engine's best score (losing -> even -> winning, inclusive),
+# used by ScoredPositionsValidator to log per-bucket Margin MAE and Top-1 without multiplying
+# the full metric suite
+MARGIN_BUCKETS: dict[str, tuple[int, int]] = {
+    "loss_17p": (-64, -17),
+    "loss_11_16": (-16, -11),
+    "loss_7_10": (-10, -7),
+    "loss_3_6": (-6, -3),
+    "even_2": (-2, 2),
+    "win_3_6": (3, 6),
+    "win_7_10": (7, 10),
+    "win_11_16": (11, 16),
+    "win_17p": (17, 64),
+}
 # the board's 8 symmetries as (quarter turns, transpose), as game.make_symmetry_transform_fn
 # takes them, by index: the identity first
 SYMMETRIES = [(turns, transpose) for transpose in (False, True) for turns in range(4)]

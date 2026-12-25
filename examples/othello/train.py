@@ -46,7 +46,7 @@ from typing import Any, cast
 import jax
 import numpy as np
 from engine_set import DEFAULT_PATH as DEFAULT_ENGINE_SET
-from engine_set import EngineSet
+from engine_set import MARGIN_BUCKETS, EngineSet
 from exact_labels import (
     SOLVERS,
     default_threads,
@@ -350,6 +350,14 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
         help="fraction of non-standard self-play starts drawn on the fly from GGS s8r12 "
         "random 12-disc starts (0.0 keeps pure XOT, 1.0 uses pure s8r12)",
     )
+    parser.add_argument(
+        "--openings-file",
+        default=None,
+        metavar="PATH",
+        help="optional .npz bitboard opening pool (me: uint64, opp: uint64, ply: uint8) "
+        "used in place of XOT for the (1 - --s8r12-starts) non-standard share in distributed "
+        "self-play",
+    )
     # exact endgame labels
     parser.add_argument(
         "--solve-empties",
@@ -646,6 +654,15 @@ def make_parser() -> argparse.ArgumentParser:
         default=0.02,
         help="with score_head=margin in --net, the weight of the final margin head's "
         "cross-entropy (default 0.02, KataGo's score belief's)",
+    )
+    parser.add_argument(
+        "--tail-weight",
+        type=float,
+        default=1.0,
+        help="per-position loss weight for extreme-margin tails, ramping linearly from 1.0 "
+        "at |pred_margin| <= 10 to W at |pred_margin| >= 20 via stop_gradient (state-only "
+        "so p(y|x) stays unbiased, mean-normalized per batch to 1.0; default 1.0 disables "
+        "weighting; requires score_head=margin)",
     )
     # the weight average
     parser.add_argument(
@@ -1023,6 +1040,8 @@ def check_training_args(
         parser.error("--value-weight can't be negative")
     if args.value_weight == 0 and args.score_weight <= 0:
         parser.error("--value-weight 0 requires a positive --score-weight")
+    if args.tail_weight <= 0:
+        parser.error("--tail-weight must be positive")
 
 
 def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -1160,6 +1179,7 @@ def make_trainer(
             az_default_loss_fn,
             value_weight=args.value_weight,
             score_weight=args.score_weight,
+            tail_weight=args.tail_weight,
         ),
         optimizer=make_optimizer(
             args.lr,
@@ -1262,6 +1282,12 @@ def main():
         parser.error(
             "--value-weight 0 requires a network with score_head=margin in --net"
         )
+    if args.tail_weight != 1.0 and getattr(network, "score_bins", None) is None:
+        parser.error("--tail-weight requires a network with score_head=margin in --net")
+    if args.openings_file is not None:
+        parser.error(
+            "--openings-file is supported only by the distributed learner (modal_learner.py)"
+        )
     if getattr(network, "value_head", None) == "none" and args.value_weight > 0:
         parser.error("value_head=none has no value head; pass --value-weight 0")
     evaluator = make_evaluator(args, network)
@@ -1289,6 +1315,7 @@ def main():
                     if getattr(val_net, "score_bins", None) is not None
                     else None
                 ),
+                margin_buckets=MARGIN_BUCKETS,
             )
         )
     if engine_set is not None and args.headroom_every:

@@ -194,6 +194,7 @@ def learn_parser() -> argparse.ArgumentParser:
     net.add_argument("--revive-dead-every", type=int, default=5, metavar="N")
     net.add_argument("--value-weight", type=float, default=0.5)
     net.add_argument("--score-weight", type=float, default=0.02)
+    net.add_argument("--tail-weight", type=float, default=1.0)
     net.add_argument("--average-epochs", type=float, default=4.0)
     net.add_argument("--average-norm-batches", type=int, default=32)
     net.add_argument(
@@ -292,6 +293,7 @@ NOT_INHERITED = (
     "save_state_at",
     "save_state_every",
     "sim_schedule",
+    "openings_file",
     "weights_volume",
     "shards_volume",
     "weights_root",
@@ -393,6 +395,7 @@ def search_config(args: argparse.Namespace):
         root_fpu=None if args.root_fpu is None else str(args.root_fpu),
         standard_starts=args.standard_starts,
         s8r12_starts=args.s8r12_starts,
+        openings_file=args.openings_file,
         solve_empties=0 if args.solve_empties is None else args.solve_empties,
         solve_stop_high=args.solve_stop_empties[0],
         solve_stop_low=args.solve_stop_empties[1],
@@ -423,6 +426,7 @@ def make_transport(args: argparse.Namespace):
 def learn(argv: list[str]) -> None:
     args = parse_learn_args(argv)
     from engine_set import DEFAULT_PATH as DEFAULT_ENGINE_SET
+    from engine_set import MARGIN_BUCKETS
     from game import (
         PLAY_PRIOR_TEMPERATURE,
         SCORE_THRESHOLDS,
@@ -453,6 +457,10 @@ def learn(argv: list[str]) -> None:
         learn_parser().error(
             "--value-weight 0 requires a network with score_head=margin in --net"
         )
+    if args.tail_weight != 1.0 and getattr(network, "score_bins", None) is None:
+        learn_parser().error(
+            "--tail-weight requires a network with score_head=margin in --net"
+        )
     if getattr(network, "value_head", None) == "none" and args.value_weight > 0:
         learn_parser().error("value_head=none has no value head; pass --value-weight 0")
     engine_set = load_engine_set(learn_parser(), args)
@@ -477,6 +485,7 @@ def learn(argv: list[str]) -> None:
                 if getattr(val_net, "score_bins", None) is not None
                 else None
             ),
+            margin_buckets=MARGIN_BUCKETS,
         )
         validators.append(engine_validator)
     monitor = (
@@ -498,6 +507,7 @@ def learn(argv: list[str]) -> None:
             az_default_loss_fn,
             value_weight=args.value_weight,
             score_weight=args.score_weight,
+            tail_weight=args.tail_weight,
         ),
         make_optimizer(
             args.lr,

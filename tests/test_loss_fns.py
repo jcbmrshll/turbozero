@@ -374,3 +374,77 @@ def test_zero_value_weight_disables_wdl_gradient_while_keeping_score_and_metrics
     assert "wdl_loss" in metrics
     np.testing.assert_array_equal(grad_wdl, jnp.zeros_like(wdl))
     assert float(jnp.linalg.norm(grad_score)) > 0.0
+
+
+def test_tail_weight_upweights_extreme_predicted_margin_gradients_without_outcome_bias():
+    bins = (-24.0, 0.0, 24.0)
+    # pos 0 predicts ~0 (raw weight 1), pos 1 predicts ~+24 (raw weight 3)
+    batch = with_scores(
+        experience(
+            rewards=[[0, 0], [1, -1]],
+            cur_player_id=[0, 0],
+            policy_weights=[[1.0, 0.0]] * 2,
+            policy_mask=[[True, True]] * 2,
+        ),
+        [[0.0, 0.0], [0.0, 0.0]],
+    )
+    policy = jnp.zeros((2, 2))
+    wdl = jnp.zeros((2, 3))
+    score = jnp.array([[0.0, 20.0, 0.0], [0.0, 0.0, 20.0]])
+
+    def total(pol_logits, score_logits, tw):
+        net = OutcomeOutputs(pol_logits, wdl, score_logits, bins)
+        return az_default_loss_fn(
+            net, None, batch, value_weight=0.0, score_weight=0.5, tail_weight=tw
+        )[0]
+
+    _, (m_1, _) = az_default_loss_fn(
+        OutcomeOutputs(policy, wdl, score, bins),
+        None,
+        batch,
+        value_weight=0.0,
+        score_weight=0.5,
+        tail_weight=1.0,
+    )
+    _, (m_3, _) = az_default_loss_fn(
+        OutcomeOutputs(policy, wdl, score, bins),
+        None,
+        batch,
+        value_weight=0.0,
+        score_weight=0.5,
+        tail_weight=3.0,
+    )
+    # unweighted logged metrics stay identical
+    np.testing.assert_allclose(m_3["policy_loss"], m_1["policy_loss"], rtol=1e-6)
+    np.testing.assert_allclose(m_3["score_loss"], m_1["score_loss"], rtol=1e-6)
+
+    g_pol_1, g_sc_1 = jax.grad(total, argnums=(0, 1))(policy, score, 1.0)
+    g_pol_3, g_sc_3 = jax.grad(total, argnums=(0, 1))(policy, score, 3.0)
+    # stop_gradient prevents gradients through weights; tail row gets 1.5x, even row 0.5x
+    np.testing.assert_allclose(g_pol_3[0], 0.5 * g_pol_1[0], rtol=1e-5)
+    np.testing.assert_allclose(g_pol_3[1], 1.5 * g_pol_1[1], rtol=1e-5)
+    np.testing.assert_allclose(g_sc_3[0], 0.5 * g_sc_1[0], rtol=1e-5)
+    np.testing.assert_allclose(g_sc_3[1], 1.5 * g_sc_1[1], rtol=1e-5)
+
+    # unbiasedness: identical predicted state with symmetric noisy outcomes (+10 vs +20)
+    # must have the exact same summed gradient as unweighted (no outward pull toward +20)
+    noisy_batch = with_scores(
+        experience(
+            rewards=[[1, -1], [1, -1]],
+            cur_player_id=[0, 0],
+            policy_weights=[[1.0, 0.0]] * 2,
+            policy_mask=[[True, True]] * 2,
+        ),
+        [[10.0, -10.0], [20.0, -20.0]],
+    )
+    same_score = jnp.array([[0.0, 0.5, 1.5], [0.0, 0.5, 1.5]])
+
+    def noisy_total(score_logits, tw):
+        net = OutcomeOutputs(policy, wdl, score_logits, bins)
+        return az_default_loss_fn(
+            net, None, noisy_batch, value_weight=0.0, score_weight=0.5, tail_weight=tw
+        )[0]
+
+    g_noisy_1 = jax.grad(noisy_total)(same_score, 1.0)
+    g_noisy_3 = jax.grad(noisy_total)(same_score, 3.0)
+    np.testing.assert_allclose(g_noisy_3, g_noisy_1, rtol=1e-6)

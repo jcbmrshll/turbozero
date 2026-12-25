@@ -432,6 +432,7 @@ class ScoredPositionsValidator:
         prior_temperature: float = 1.0,
         score_thresholds: Sequence[float] = (),
         child_positions: ChildPositions | None = None,
+        margin_buckets: Mapping[str, tuple[float, float]] | None = None,
     ):
         """
         Args:
@@ -481,10 +482,22 @@ class ScoredPositionsValidator:
         ]
         self.exact = jnp.asarray(np.concatenate([exact, np.zeros(padded - n, bool)]))
         # the final score of perfect play from each position: its best action's
-        self.best = jnp.asarray(
-            np.where(positions.legal, positions.scores, -np.inf).max(-1), jnp.float32
+        best_raw = np.where(positions.legal, positions.scores, -np.inf).max(-1)
+        self.best = jnp.concatenate(
+            [jnp.asarray(best_raw, jnp.float32), jnp.zeros(padded - n, jnp.float32)]
         )
-        self.best = jnp.concatenate([self.best, jnp.zeros(padded - n, jnp.float32)])
+        bucket_names: list[str] = []
+        bucket_rows: list[np.ndarray] = []
+        if margin_buckets:
+            for b_name, (lo, hi) in margin_buckets.items():
+                mask = (best_raw >= lo) & (best_raw <= hi)
+                if mask.any():
+                    bucket_names.append(b_name)
+                    bucket_rows.append(
+                        np.concatenate([mask, np.zeros(padded - n, bool)])
+                    )
+        self.bucket_names = bucket_names
+        self.bucket_masks = jnp.asarray(np.stack(bucket_rows)) if bucket_rows else None
         self.score_thresholds = tuple(score_thresholds)
         score_bins = getattr(nn, "score_bins", None)
         self.has_value_head = getattr(nn, "value_head", None) != "none"
@@ -493,7 +506,9 @@ class ScoredPositionsValidator:
         structure = jax.tree.structure(eqx.filter(nn, eqx.is_inexact_array))
 
         @jax.jit
-        def evaluate(params, observations, legal, scores, groups, exact, best):
+        def evaluate(
+            params, observations, legal, scores, groups, exact, best, bucket_masks
+        ):
             nn_params, nn_state = params
             nn_params = jax.tree.unflatten(structure, jax.tree.leaves(nn_params))
             net = eqx.nn.inference_mode(eqx.combine(nn_params, static))
@@ -519,6 +534,7 @@ class ScoredPositionsValidator:
             margin_mae = None
             margin_r = None
             margin_slope = None
+            bucket_mae = None
             if "score" in outputs and score_bins is not None:
                 margin_table = score_head_value_metrics(
                     outputs["score"], score_bins, best, groups
@@ -526,21 +542,32 @@ class ScoredPositionsValidator:
                 probs = jax.nn.softmax(outputs["score"].astype(jnp.float32), axis=-1)
                 margin = probs @ jnp.asarray(score_bins, jnp.float32)
                 w = groups.astype(jnp.float32)
-                margin_mae = (w * jnp.abs(margin - best)).sum(1) / jnp.maximum(
-                    w.sum(1), 1
-                )
+                abs_err = jnp.abs(margin - best)
+                margin_mae = (w * abs_err).sum(1) / jnp.maximum(w.sum(1), 1)
                 margin_r, margin_slope = margin_correlation_and_slope(
                     margin, best, groups
                 )
+                if bucket_masks is not None:
+                    bw = bucket_masks.astype(jnp.float32)
+                    bucket_mae = (bw * abs_err).sum(1) / jnp.maximum(bw.sum(1), 1)
+            values, weights = scored_position_columns(
+                logits, value, legal, scores, prior_temperature
+            )
+            gw = groups.astype(jnp.float32)[:, :, None] * weights
+            table = (gw * values).sum(1) / jnp.maximum(gw.sum(1), 1)
+            bucket_top1 = None
+            if bucket_masks is not None:
+                bw = bucket_masks.astype(jnp.float32)
+                bucket_top1 = (bw * values[:, 0]).sum(1) / jnp.maximum(bw.sum(1), 1)
             return (
-                scored_position_metrics(
-                    logits, value, legal, scores, groups, prior_temperature
-                ),
+                table,
                 margin_table,
                 calibration,
                 margin_mae,
                 margin_r,
                 margin_slope,
+                bucket_top1,
+                bucket_mae,
             )
 
         self._evaluate = evaluate
@@ -601,13 +628,16 @@ class ScoredPositionsValidator:
             self._evaluate_children = evaluate_children
 
     def get_config(self) -> dict:
-        return {
+        cfg = {
             "name": self.name,
             "positions": self.num_positions,
             "groups": self.group_names[1:],
             "prior_temperature": self.prior_temperature,
             **self.extra_config,
         }
+        if self.bucket_names:
+            cfg["margin_buckets"] = self.bucket_names
+        return cfg
 
     def __call__(self, params: Any) -> dict[str, jax.Array]:
         """The metrics of the network with `params`, its (parameters, network state)."""
@@ -618,6 +648,8 @@ class ScoredPositionsValidator:
             margin_mae,
             margin_r,
             margin_slope,
+            bucket_top1,
+            bucket_mae,
         ) = self._evaluate(
             params,
             self.observations,
@@ -626,6 +658,7 @@ class ScoredPositionsValidator:
             self.groups,
             self.exact,
             self.best,
+            self.bucket_masks,
         )
         out = {
             f"{self.name}_{metric}" + ("" if group == "all" else f"_{group}"): table[
@@ -635,6 +668,12 @@ class ScoredPositionsValidator:
             for m, metric in enumerate(METRICS)
             if self.has_value_head or metric not in ("value_mse", "value_sign")
         }
+        if bucket_top1 is not None:
+            for b, b_name in enumerate(self.bucket_names):
+                out[f"{self.name}_bucket_top1_{b_name}"] = bucket_top1[b]
+        if bucket_mae is not None:
+            for b, b_name in enumerate(self.bucket_names):
+                out[f"{self.name}_bucket_mae_{b_name}"] = bucket_mae[b]
         if margin_mae is not None:
             for g, group in enumerate(self.group_names):
                 suffix = "" if group == "all" else f"_{group}"

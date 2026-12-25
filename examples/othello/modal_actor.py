@@ -181,6 +181,18 @@ def xot_openings(path: str | Path = XOT_PATH) -> Any:
     )
 
 
+def load_openings_npz(path: str | Path) -> Any:
+    """Bitboard openings saved as `me` (uint64), `opp` (uint64), `ply` (uint8) in an `.npz`."""
+    from core.distributed.actor import Openings
+
+    with np.load(path) as data:
+        return Openings(
+            np.ascontiguousarray(data["me"], dtype=np.uint64),
+            np.ascontiguousarray(data["opp"], dtype=np.uint64),
+            np.ascontiguousarray(data["ply"], dtype=np.uint8),
+        )
+
+
 # --- the Modal function ---
 
 app = modal.App(APP_NAME)
@@ -248,7 +260,14 @@ def actor(
         # Decorrelate the RNG stream on in-place engine restarts (e.g. --sim-schedule)
         engine_seed = (seed + engine_index * 0x9E3779B97F4A7C15) & ((1 << 63) - 1)
         engine_index += 1
-        openings = None if search.s8r12_starts >= 1.0 else xot_openings()
+        if search.s8r12_starts >= 1.0:
+            openings = None
+        elif search.openings_file:
+            openings = load_openings_npz(
+                Path(WEIGHTS_MOUNT) / run_id / search.openings_file
+            )
+        else:
+            openings = xot_openings()
         return CtypesSelfplayEngine(lib, search, openings, seed=engine_seed)
 
     settings = ActorSettings(
