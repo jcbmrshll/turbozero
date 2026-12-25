@@ -1281,3 +1281,31 @@ def test_a_branched_run_puts_its_state_on_the_weights_volume_once(tmp_path):
     scene.volumes.upload_weights_file = refuse
     scene.orch.launch()
     assert any("already" in line for line in scene.lines)
+
+
+def test_openings_file_uploads_to_inputs_and_rewrites_learner_argv(tmp_path):
+    openings = tmp_path / "lopsided.npz"
+    openings.write_bytes(b"npz-openings")
+    args = up_args(tmp_path)
+    spec = modal_dist.spec_from_args(
+        args,
+        [
+            "--net",
+            "resnet:2x32",
+            "--s8r12-starts",
+            "0.7",
+            "--openings-file",
+            str(openings),
+        ],
+    )
+    assert spec.openings_file == str(openings.resolve())
+    assert "--openings-file" not in spec.learner_args
+    argv = modal_dist.learner_argv(spec)
+    assert argv[argv.index("--openings-file") + 1] == "inputs/lopsided.npz"
+    scene = Scene(
+        tmp_path,
+        openings_file=spec.openings_file,
+        learner_args=spec.learner_args,
+    )
+    scene.orch.launch()
+    assert scene.volumes.read_weights_file("inputs/lopsided.npz") == b"npz-openings"

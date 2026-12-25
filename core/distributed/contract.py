@@ -85,6 +85,9 @@ class SearchConfig:
     root_fpu: str | None = None
     standard_starts: float = 0.0
     s8r12_starts: float = 0.0
+    # Optional custom bitboard openings .npz (me: uint64, opp: uint64, ply: uint8) inside the
+    # run's weights directory, used in place of XOT for the (1 - s8r12_starts) non-standard share
+    openings_file: str | None = None
     # Actor-side exact endgame solving (solve_empties == 0 disables)
     solve_empties: int = 0
     solve_stop_high: int = 12

@@ -350,6 +350,14 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
         help="fraction of non-standard self-play starts drawn on the fly from GGS s8r12 "
         "random 12-disc starts (0.0 keeps pure XOT, 1.0 uses pure s8r12)",
     )
+    parser.add_argument(
+        "--openings-file",
+        default=None,
+        metavar="PATH",
+        help="optional .npz bitboard opening pool (me: uint64, opp: uint64, ply: uint8) "
+        "used in place of XOT for the (1 - --s8r12-starts) non-standard share in distributed "
+        "self-play",
+    )
     # exact endgame labels
     parser.add_argument(
         "--solve-empties",
@@ -1276,6 +1284,10 @@ def main():
         )
     if args.tail_weight != 1.0 and getattr(network, "score_bins", None) is None:
         parser.error("--tail-weight requires a network with score_head=margin in --net")
+    if args.openings_file is not None:
+        parser.error(
+            "--openings-file is supported only by the distributed learner (modal_learner.py)"
+        )
     if getattr(network, "value_head", None) == "none" and args.value_weight > 0:
         parser.error("value_head=none has no value head; pass --value-weight 0")
     evaluator = make_evaluator(args, network)

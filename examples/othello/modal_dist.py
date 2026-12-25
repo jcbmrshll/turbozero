@@ -178,6 +178,8 @@ class RunSpec:
     branch_from: str | None = None
     # the local engine-labelled set the learner validates on; None for no validation
     engine_set: str | None = None
+    # optional local .npz bitboard openings pool uploaded to inputs/ for actors
+    openings_file: str | None = None
     weights_volume: str = WEIGHTS_VOLUME
     shards_volume: str = SHARDS_VOLUME
     cache_volume: str = CACHE_VOLUME
@@ -737,6 +739,11 @@ def learner_argv(spec: RunSpec) -> list[str]:
         if spec.branch_from is not None
         else []
     )
+    openings = (
+        ["--openings-file", input_relpath(spec.openings_file)]
+        if spec.openings_file is not None
+        else []
+    )
     cache = ["--compile-cache", f"{CACHE_MOUNT}/jax"] if spec.gpu != "CPU" else []
     return [
         "--run-id",
@@ -744,6 +751,7 @@ def learner_argv(spec: RunSpec) -> list[str]:
         *spec.learner_args,
         *validation,
         *branch,
+        *openings,
         "--log-dir",
         f"{run_dir}/{RUN_FILES}",
         *cache,
@@ -991,6 +999,8 @@ class Orchestrator:
             )
         if spec.engine_set is not None:
             self.put_input(spec.engine_set, input_relpath(spec.engine_set))
+        if spec.openings_file is not None:
+            self.put_input(spec.openings_file, input_relpath(spec.openings_file))
         s.actors_app_id = self.backend.deploy_actors(spec)
         self.log(f"actors' app {s.actors_app_id}")
         try:
@@ -1773,6 +1783,28 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
                 "after -- to run without"
             )
         engine_set = str(engine_set.resolve())
+    openings_file = None
+    cleaned_learner_args: list[str] = []
+    i = 0
+    while i < len(learner_args):
+        tok = learner_args[i]
+        if tok == "--openings-file":
+            if i + 1 >= len(learner_args):
+                raise SystemExit("--openings-file requires a path")
+            raw_openings = learner_args[i + 1]
+            i += 2
+        elif tok.startswith("--openings-file="):
+            raw_openings = tok.split("=", 1)[1]
+            i += 1
+        else:
+            cleaned_learner_args.append(tok)
+            i += 1
+            continue
+        p = Path(raw_openings).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"--openings-file {raw_openings}: no such file")
+        openings_file = str(p.resolve())
+    learner_args = cleaned_learner_args
     donnager_dir = Path(args.donnager_dir).expanduser().resolve()
     if not (donnager_dir / "Makefile").exists():
         raise SystemExit(f"{donnager_dir} isn't a donnager checkout (--donnager-dir)")
@@ -1799,6 +1831,7 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
         learner_args=learner_args,
         branch_from=branch_from,
         engine_set=engine_set,
+        openings_file=openings_file,
         weights_volume=args.weights_volume,
         shards_volume=args.shards_volume,
         cache_volume=args.cache_volume,
