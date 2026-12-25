@@ -161,7 +161,7 @@ typedef struct {
     int32_t  search_value;              // 0 = WDL [-1, 1], 1 = expected disc margin [-64, 64]
     float    margin_tau;                // parent-centred margin PUCT scale in discs (> 0; 0 -> 8)
     float    s8r12_starts;              // share of non-standard games drawn on the fly from GGS s8r12 [0, 1]
-    int32_t  _pad_starts;
+    int32_t  micro_solve_empties;       // exact bitboard leaf solves in self-play MCTS at <= N empties (0..12; 0 disables)
 } SelfplayConfig;  // 168 bytes; a new setting appends fields here
 
 typedef struct {

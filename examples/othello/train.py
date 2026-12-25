@@ -409,6 +409,14 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
         "a score head's targets (score_head=margin in --net) for solved positions, unknown "
         "otherwise. Several times slower at 20 empties",
     )
+    parser.add_argument(
+        "--micro-solve-empties",
+        type=int,
+        default=0,
+        metavar="N",
+        help="in distributed native self-play MCTS, exact-solve non-root leaves at <= N empties "
+        "with the bitboard solver instead of evaluating the network (0..12, default 0: off)",
+    )
 
 
 def add_validation_args(parser: argparse.ArgumentParser) -> None:
@@ -992,6 +1000,8 @@ def check_selfplay_args(
         parser.error("--margin-tau must be positive")
     if not 0 <= args.s8r12_starts <= 1:
         parser.error("--s8r12-starts must be between 0 and 1")
+    if not 0 <= args.micro_solve_empties <= 12:
+        parser.error("--micro-solve-empties must be between 0 and 12")
     if (
         args.search_value == "margin"
         and args.solve_empties is not None
@@ -1287,6 +1297,10 @@ def main():
     if args.openings_file is not None:
         parser.error(
             "--openings-file is supported only by the distributed learner (modal_learner.py)"
+        )
+    if args.micro_solve_empties > 0:
+        parser.error(
+            "--micro-solve-empties is supported only by the distributed learner (modal_learner.py)"
         )
     if getattr(network, "value_head", None) == "none" and args.value_weight > 0:
         parser.error("value_head=none has no value head; pass --value-weight 0")

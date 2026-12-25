@@ -95,6 +95,8 @@ class SearchConfig:
     solve_balance_parity: bool = True
     solve_past_labels: str = "outcome"
     solve_exact: bool = False
+    # Exact bitboard leaf micro-solving inside native self-play MCTS (0..=12; 0 disables)
+    micro_solve_empties: int = 0
     # What MCTS backs up: "wdl" (value head on [-1, 1]) or "margin" (expected final disc margin
     # on [-64, 64] with parent-centred PUCT scaled by margin_tau discs)
     search_value: str = "wdl"

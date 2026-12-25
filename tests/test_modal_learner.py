@@ -364,3 +364,25 @@ def test_sim_schedule_flag_validation_and_not_inherited(tmp_path):
     )
     assert mt_child.sampling_moves is None
     assert modal_learner.search_config(mt_child).move_temperature == "0.5:0.05:8.0:8"
+
+
+def test_micro_solve_empties_flag_and_inheritance(tmp_path):
+    args = modal_learner.parse_learn_args(
+        ["--run-id", "ms-parent", "--micro-solve-empties", "11"]
+    )
+    assert args.micro_solve_empties == 11
+    assert modal_learner.search_config(args).micro_solve_empties == 11
+
+    for bad in ("-1", "13"):
+        with pytest.raises(SystemExit):
+            modal_learner.parse_learn_args(
+                ["--run-id", "ms-bad", "--micro-solve-empties", bad]
+            )
+
+    state_path = tmp_path / "state-ms.npz"
+    meta = {"config": {"args": train.record_args(args, skip=("branch_from",))}}
+    write_state_arrays(str(state_path), {"meta": np.array(json.dumps(meta))})
+    child = modal_learner.parse_learn_args(
+        ["--run-id", "ms-child", "--branch-from", str(state_path)]
+    )
+    assert modal_learner.search_config(child).micro_solve_empties == 11
