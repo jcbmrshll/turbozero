@@ -140,7 +140,7 @@ class CSelfplayConfig(ctypes.Structure):
         ("search_value", ctypes.c_int32),
         ("margin_tau", ctypes.c_float),
         ("s8r12_starts", ctypes.c_float),
-        ("_pad_starts", ctypes.c_int32),
+        ("micro_solve_empties", ctypes.c_int32),
     ]
 
 
@@ -238,6 +238,10 @@ def c_config(
         raise ValueError(
             f"margin_tau must be positive and finite, got {search.margin_tau!r}"
         )
+    if not (0 <= search.micro_solve_empties <= 12):
+        raise ValueError(
+            f"micro_solve_empties must be in 0..12, got {search.micro_solve_empties!r}"
+        )
     temperature = (
         parse_move_temperature(search.move_temperature)
         if search.move_temperature is not None
@@ -275,6 +279,7 @@ def c_config(
         search_value=SEARCH_VALUES[search.search_value],
         margin_tau=search.margin_tau,
         s8r12_starts=search.s8r12_starts,
+        micro_solve_empties=search.micro_solve_empties,
     )
     if openings is not None and len(openings.me):
         cfg.xot_me = openings.me.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))

@@ -402,6 +402,7 @@ def search_config(args: argparse.Namespace):
         solve_balance_parity=args.solve_balance_parity,
         solve_past_labels=args.solve_past_labels,
         solve_exact=args.solve_exact,
+        micro_solve_empties=args.micro_solve_empties,
         search_value=args.search_value,
         margin_tau=args.margin_tau,
     )
