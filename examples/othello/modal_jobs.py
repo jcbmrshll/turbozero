@@ -26,6 +26,7 @@ import fcntl
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -108,7 +109,10 @@ def inputs_to_upload(job: Job) -> list[str]:
     out = [engine_set_path(job.home)]
     made = {step.ckpt_dir for step in job.steps}
     for step in job.steps:
-        paths = [flag(step.argv, "--engine-set")]
+        paths = [
+            flag(step.argv, "--engine-set"),
+            flag(step.argv, "--openings-file"),
+        ]
         for path in [*paths, *(path for _, path in start_states(step.argv))]:
             if path is not None and os.path.dirname(path) not in made:
                 out.append(path)
@@ -255,6 +259,100 @@ def launch_job(store: Store, job: Job, start=None) -> None:
     upload_inputs(store, job)
     put_json(store, job_key(job.name, "job.json"), job.to_dict())
     (start or spawn)(job, store)
+
+
+def _pull_arm_run(store: Store, name: str, log_dir: Path) -> None:
+    """Copies the job's armada run files from the bucket into `log_dir`, atomically."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    for filename in ("config.json", "status", "metrics.jsonl"):
+        data = store.get_bytes(job_key(name, "arm-run", filename))
+        if data is None:
+            continue
+        if filename == "metrics.jsonl":
+            data = data[: data.rfind(b"\n") + 1]
+        tmp = log_dir / f".{filename}.tmp"
+        tmp.write_bytes(data)
+        os.replace(tmp, log_dir / filename)
+
+
+def _sync_job_files(store: Store, job: Job) -> None:
+    """Downloads checkpoints and logs recorded in the job's manifest to this machine."""
+    manifest = get_json(store, job_key(job.name, "manifest.json")) or {}
+    for key in manifest:
+        if not key.startswith("files/"):
+            continue
+        dest = Path(job.home) / key.removeprefix("files/")
+        if dest.exists() and dest.stat().st_size == manifest[key][0]:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        store.get_file(key, str(dest))
+
+
+def run_arm_job(
+    store: Store,
+    job: Job,
+    log_dir: Path,
+    *,
+    start=None,
+    poll_seconds: float = 15.0,
+) -> int:
+    """Launches `job` on Modal with `arm_run=True`, streams its run files into `log_dir`
+    until it finishes, and stops the Modal job if interrupted. Returns 0 on success."""
+    job = replace(job, arm_run=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    status_file = log_dir / "status"
+    status_file.write_text(f"modal: launching on {job.gpu}")
+
+    stopped = False
+
+    def handle_signal(_signum, _frame) -> None:
+        nonlocal stopped
+        stopped = True
+        try:
+            put_json(store, job_key(job.name, "stop.json"), {"stop": True})
+            app = get_json(store, job_key(job.name, "app.json"))
+            if app:
+                subprocess.run(
+                    ["modal", "app", "stop", "--yes", app["app_id"]], check=False
+                )
+        except Exception as e:  # noqa: BLE001
+            print(f"modal-jobs run: stop failed: {e!r}", file=sys.stderr, flush=True)
+
+    prev_term = signal.signal(signal.SIGTERM, handle_signal)
+    prev_hup = signal.signal(signal.SIGHUP, handle_signal)
+    prev_int = signal.signal(signal.SIGINT, handle_signal)
+    try:
+        launch_job(store, job, start=start)
+        status_file.write_text(f"modal: starting on {job.gpu}")
+        while not stopped:
+            try:
+                _pull_arm_run(store, job.name, log_dir)
+                status = get_json(store, job_key(job.name, "status.json")) or {}
+                state = status.get("state")
+                if state in TERMINAL:
+                    _pull_arm_run(store, job.name, log_dir)
+                    _sync_job_files(store, job)
+                    return 0 if state == "done" else 1
+            except Exception as e:  # noqa: BLE001
+                print(f"modal-jobs run: poll error: {e!r}", file=sys.stderr, flush=True)
+            time.sleep(poll_seconds)
+        status_file.write_text("stopped")
+        return 1
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGHUP, prev_hup)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def run_cmd(args: argparse.Namespace) -> None:
+    log_dir = args.log_dir or os.environ.get("ARM_RUN_DIR")
+    if not log_dir:
+        raise SystemExit("no --log-dir and no $ARM_RUN_DIR")
+    job = build_job(args)
+    store, _ = open_store()
+    code = run_arm_job(store, job, Path(log_dir), poll_seconds=args.poll)
+    if code:
+        raise SystemExit(code)
 
 
 def launch(args: argparse.Namespace) -> None:
@@ -478,6 +576,42 @@ def main() -> None:
         help="saved states stay in the bucket, for later steps and jobs, not synced here",
     )
     p.set_defaults(fn=launch)
+
+    p = commands.add_parser("run", help="launch a job and follow its armada run files")
+    p.add_argument("--name", required=True, help="the job's name, unique")
+    p.add_argument(
+        "--gpu", required=True, help=f"Modal's GPU: {', '.join(GPU_PER_SECOND)}"
+    )
+    p.add_argument(
+        "--hours", type=float, required=True, help="the job's limit, over all attempts"
+    )
+    p.add_argument(
+        "--step",
+        action="append",
+        required=True,
+        help="a train.py command, with `> LOG`; repeat for steps to run in order",
+    )
+    p.add_argument("--commit", default="HEAD", help="what to run, on GitHub (HEAD)")
+    p.add_argument("--cpu", type=float, default=Job.cpu, help="physical cores")
+    p.add_argument("--memory", type=int, default=Job.memory_gb, help="GiB")
+    p.add_argument(
+        "--resume-every",
+        type=int,
+        default=Job.resume_every,
+        help="epochs between saved states to continue from",
+    )
+    p.add_argument("--tags", default=None, help="unused with --log-dir")
+    p.add_argument("--follow", type=float, default=0.0)
+    p.add_argument("--states-in-bucket", action="store_true")
+    p.add_argument(
+        "--log-dir",
+        default=None,
+        help="directory for metrics.jsonl, status, config.json (default $ARM_RUN_DIR)",
+    )
+    p.add_argument(
+        "--poll", type=float, default=15.0, help="seconds between bucket polls"
+    )
+    p.set_defaults(fn=run_cmd)
 
     p = commands.add_parser("extend", help="add steps to a job, after its others")
     p.add_argument("name")

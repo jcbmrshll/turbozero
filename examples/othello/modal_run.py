@@ -51,6 +51,7 @@ class Place:
     repo: str = "/src"
     python: str = "/src/.venv/bin/python"
     seaglass_root: str = "/tmp/seaglass"
+    arm_run_root: str = "/tmp/arm-run"
     seaglass_port: int = SEAGLASS_PORT
     mirror_seconds: float = MIRROR_SECONDS
     poll_seconds: float = POLL_SECONDS
@@ -222,11 +223,26 @@ class Mirror:
         next one runs)."""
         return [] if step is None else list(enumerate(self.job.steps[: step[0] + 1]))
 
+    def _send_arm_run(self) -> None:
+        root = Path(self.place.arm_run_root)
+        if not root.exists():
+            return
+        for name in ("config.json", "status", "metrics.jsonl"):
+            path = root / name
+            if not path.is_file():
+                continue
+            stat = path.stat()
+            key = job_key(self.name, "arm-run", name)
+            self._send(key, str(path), (stat.st_size, stat.st_mtime_ns))
+
     def tick_rest(self, step: tuple[int, Step] | None) -> None:
         """Sends what changed but saved states, then the manifest. One at a time, so a later
         tick picks up what this one missed."""
         with self.lock:
-            self._send_seaglass()
+            if self.job.arm_run:
+                self._send_arm_run()
+            else:
+                self._send_seaglass()
             for index, earlier in self._steps(step):
                 self._send_step(index, earlier)
             self._put_manifest()
@@ -245,6 +261,19 @@ class Mirror:
         """Sends all that changed."""
         self.tick_rest(step)
         self.tick_states(step)
+
+
+def restore_arm_run(mirror: Mirror, root: str) -> None:
+    """The job's armada run files as they are in the bucket, for a resumed attempt."""
+    os.makedirs(root, exist_ok=True)
+    prefix = job_key(mirror.name, "arm-run") + "/"
+    for key in mirror.store.sizes(prefix):
+        path = os.path.join(root, key.removeprefix(prefix))
+        mirror.fetch(key, path)
+    metrics = Path(root) / "metrics.jsonl"
+    if metrics.is_file():
+        data = metrics.read_bytes()
+        metrics.write_bytes(data[: data.rfind(b"\n") + 1])
 
 
 def restore_seaglass(mirror: Mirror, root: str) -> None:
@@ -433,7 +462,12 @@ class Runner:
                 print(f"modal-jobs: can't close run {run}: {e!r}", flush=True)
 
     def _command(self, step: Step, resume: bool) -> list[str]:
-        argv = with_monitor(step.argv, self.seaglass_url)
+        if self.job.arm_run:
+            argv = without_flag(step.argv, "--monitor", takes_value=True)
+            argv = without_flag(argv, "--log-dir", takes_value=True)
+            argv = [*argv, "--log-dir", self.place.arm_run_root]
+        else:
+            argv = with_monitor(step.argv, self.seaglass_url)
         if resume:
             # how the run started: its state has all that now
             argv = without_flag(argv, "--init-from", takes_value=True)
@@ -465,20 +499,24 @@ class Runner:
         os.makedirs(step.ckpt_dir, exist_ok=True)
         os.makedirs(os.path.dirname(step.log), exist_ok=True)
         ensure_input(self.mirror, flag(step.argv, "--engine-set"))
+        ensure_input(self.mirror, flag(step.argv, "--openings-file"))
         for _, path in start_states(step.argv):
             ensure_input(self.mirror, path)
         resume = restore_step(self.mirror, index, step)
         self.mirror.ran.add(index)
-        if not resume:
+        if not resume and not job.arm_run:
             self._crash_runs(done.get("runs", []))
             done["runs"] = []
-        before = self._runs() - set(done.get("runs", []))
+        before = set() if job.arm_run else (self._runs() - set(done.get("runs", [])))
         env = {
             **os.environ,
             "HOME": job.home,
             "PYTHONUNBUFFERED": "1",
-            "SEAGLASS_TAGS": job.tags,
-            "SEAGLASS_URL": self.seaglass_url,
+            **(
+                {}
+                if job.arm_run
+                else {"SEAGLASS_TAGS": job.tags, "SEAGLASS_URL": self.seaglass_url}
+            ),
             # the image's jax is the CUDA build, whose plugin fails to start without a GPU
             **({"JAX_PLATFORMS": "cpu"} if job.gpu == "CPU" else {}),
         }
@@ -501,8 +539,9 @@ class Runner:
                 start_new_session=True,
             )
             outcome = self._wait(child)
-        new = sorted(self._runs() - before)
-        done["runs"] = sorted({*done.get("runs", []), *new})
+        if not job.arm_run:
+            new = sorted(self._runs() - before)
+            done["runs"] = sorted({*done.get("runs", []), *new})
         if outcome == "done":
             done["seconds"] = done.get("seconds_before", 0.0) + time.time() - started
         else:
@@ -612,7 +651,11 @@ class Runner:
         job = self.job
         Path(engine_set_path(job.home)).parent.mkdir(parents=True, exist_ok=True)
         ensure_input(self.mirror, engine_set_path(job.home))
-        server = self._start_seaglass()
+        server = None
+        if job.arm_run:
+            restore_arm_run(self.mirror, self.place.arm_run_root)
+        else:
+            server = self._start_seaglass()
         thread = threading.Thread(target=self._mirror_loop, daemon=True)
         thread.start()
         beat = threading.Thread(target=self._heartbeat_loop, daemon=True)
@@ -664,7 +707,8 @@ class Runner:
                 print(f"modal-jobs: upload failed, will retry: {e!r}", flush=True)
             states.join()
             self._flush()
-            server.terminate()
+            if server is not None:
+                server.terminate()
         print(f"modal-jobs: {self.name}: {outcome}", flush=True)
         if outcome == "lost":
             raise RuntimeError(f"step {self.status['step']} lost: try again")

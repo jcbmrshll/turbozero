@@ -110,6 +110,8 @@ def architecture(network: AZResnet) -> Shape:
     need(network.final_norm is not None, "the pre-activation layout")
     need(batch_norm(network.final_norm), "BatchNorm")
     need(batch_norm(network.stem_norm), "a normalized stem")
+    need(network.stem_extra is None, "no stem_extra module")
+    need(network.global_branch is None, "no global_branch module")
     need(len(network.blocks) >= 1, "a block at least")
     channels = network.stem_conv.out_channels
     need(channels % 16 == 0, "channels in multiples of 16")

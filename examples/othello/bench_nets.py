@@ -54,6 +54,9 @@ def random_batch(rng: np.random.Generator, size: int) -> BaseExperience:
         observation_nn=jnp.asarray(observation),
         cur_player_id=jnp.asarray(rng.integers(0, 2, size=size), jnp.int32),
         search_value=jnp.zeros(size, jnp.float32),
+        score=jnp.asarray(
+            rng.choice(np.arange(-64, 65, 2), size=(size, 2)), jnp.float32
+        ),
     )
 
 
