@@ -331,14 +331,28 @@ def pattern_features(p: Arrays, observations: jax.Array) -> jax.Array:
             if "pat.lut.table" in p:
                 state = jnp.sum(cells[:, squares] * g.pow3, -1)
                 rows = p["pat.lut.table"][TABLE_STARTS[f] + state]
-                out = rows @ p["pat.lut.proj"][f, :, : g.length * 16]
+                out = jnp.dot(
+                    rows,
+                    p["pat.lut.proj"][f, :, : g.length * 16],
+                    precision=HIGHEST,
+                )
             else:
                 x = planes[:, squares].reshape(n, len(squares), -1)
-                h = x @ p[f"pat.mlp.{f}.w1"] + p[f"pat.mlp.{f}.b1"]
-                out = jnp.maximum(h, 0) @ p[f"pat.mlp.{f}.w2"] + p[f"pat.mlp.{f}.b2"]
+                h = (
+                    jnp.dot(x, p[f"pat.mlp.{f}.w1"], precision=HIGHEST)
+                    + p[f"pat.mlp.{f}.b1"]
+                )
+                out = (
+                    jnp.dot(jnp.maximum(h, 0), p[f"pat.mlp.{f}.w2"], precision=HIGHEST)
+                    + p[f"pat.mlp.{f}.b2"]
+                )
             slots.append(out.reshape(n, -1, 16))
-    grid = jnp.einsum("nsd,sp->npd", jnp.concatenate(slots, 1), layout.scatter_t)
-    return (grid @ p["pat.out.w"].T + p["pat.out.b"]).reshape(n, 8, 8, -1)
+    grid = jnp.einsum(
+        "nsd,sp->npd", jnp.concatenate(slots, 1), layout.scatter_t, precision=HIGHEST
+    )
+    return (
+        jnp.dot(grid, p["pat.out.w"].T, precision=HIGHEST) + p["pat.out.b"]
+    ).reshape(n, 8, 8, -1)
 
 
 # features are (n, 8, 8, channels)
