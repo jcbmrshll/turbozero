@@ -7,7 +7,8 @@ few minutes (a NumPy export of a 9x64 took 78 s, and its calibration 119 s more)
 
 Only donnager's architecture: pre-activation ConvNeXt blocks of gated scans along the rays (see
 `gated_scan.GatedScan`), each with global pooling and FiLM, BatchNorm throughout, the stem's
-parity and orbit biases, and pooled heads with the pooled value features' norm, a tanh or
+parity and orbit biases, optionally a board-pattern stem (`patterns.PatternStemMLP` or
+`PatternStemLUT`, exported in float: donnager quantizes it as it loads it), and pooled heads with the pooled value features' norm, a tanh or
 win/draw/loss value and optionally a margin head. Any depth, and any width of a multiple of 16
 (weights.h itself takes 64).
 
@@ -22,6 +23,7 @@ computes a file's network as weights.h does, its gated scans in float.
 
 import argparse
 import io
+import itertools
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -31,6 +33,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from gated_scan import GatedScan
+from patterns import (
+    PAT32_FAMILIES,
+    PatternStemLUT,
+    PatternStemMLP,
+    _ternary_cells,
+    pattern_layout,
+)
 
 from core.networks.azresnet import (
     AZResnet,
@@ -110,7 +119,17 @@ def architecture(network: AZResnet) -> Shape:
     need(network.final_norm is not None, "the pre-activation layout")
     need(batch_norm(network.final_norm), "BatchNorm")
     need(batch_norm(network.stem_norm), "a normalized stem")
-    need(network.stem_extra is None, "no stem_extra module")
+    extra = network.stem_extra
+    need(
+        extra is None
+        or (isinstance(extra, PatternStemMLP) and extra.hidden_dim == 32)
+        or (isinstance(extra, PatternStemLUT) and extra.embed_dim == 16),
+        "no stem_extra module but a pattern stem of 32 hidden units or 16 embedding values",
+    )
+    if extra is not None:
+        assert isinstance(extra, PatternStemMLP | PatternStemLUT)
+        need(extra.pattern_set == "p32" and extra.slot_dim == 16, "p32 patterns of 16")
+        need(batch_norm(extra.out_norm), "BatchNorm")
     need(network.global_branch is None, "no global_branch module")
     need(len(network.blocks) >= 1, "a block at least")
     channels = network.stem_conv.out_channels
@@ -202,6 +221,9 @@ def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
     if shape.orbit:
         board = network.orbit_map(8, 8).reshape(shape.channels, 64).T
         p["orbit_bias"] = board[ORBIT_SQUARES]
+    if network.stem_extra is not None:
+        assert isinstance(network.stem_extra, PatternStemMLP | PatternStemLUT)
+        p |= pattern_arrays(network.stem_extra, state)
     n = shape.scan_length
     taps = [0] + [1 + d * n + k for d in shape.scan_order for k in range(n)]
     for i, block in enumerate(network.blocks):
@@ -254,6 +276,69 @@ def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
         linear("score_out", heads.score_linear)
     p["square_w"] = heads.policy_square_conv.weight.reshape(-1)
     return {k: v.astype(jnp.float32) for k, v in p.items()}
+
+
+# the lookup tables' rows a family, one family after another in `PAT32_FAMILIES`' order
+FAMILY_NAMES = tuple(name for name, _ in PAT32_FAMILIES)
+TABLE_ROWS = tuple(3 ** len(squares) for _, squares in PAT32_FAMILIES)
+TABLE_STARTS = tuple(int(n) for n in np.cumsum((0, *TABLE_ROWS)))
+
+
+def pattern_arrays(
+    stem: PatternStemMLP | PatternStemLUT, state: eqx.nn.State
+) -> Arrays:
+    """A pattern stem's arrays, families in `PAT32_FAMILIES`' order: of the MLP stem, family f's
+    "pat.mlp.{f}.w1" (2 k, 32), whose rows 2 j and 2 j + 1 are the mover's and the opponent's
+    disc on its square j, "b1" (32), "w2" (32, 16 k), whose columns from 16 j are square j's, and
+    "b2" (16 k); of the lookup stem, "pat.lut.table" (74358, 16), the families' 3^k rows in turn,
+    and "pat.lut.proj" (8, 16, 144), padded with zeros; of both, the projection "pat.out.w"
+    (channels, 16) and "pat.out.b" (channels), its norm folded in."""
+    p: Arrays = {}
+    layout = pattern_layout(stem.pattern_set)
+    if isinstance(stem, PatternStemMLP):
+        layers = zip(layout.groups, stem.w1, stem.b1, stem.w2, stem.b2, strict=True)
+        for g, *arrays in layers:
+            for i, name in enumerate(g.family_names):
+                f = FAMILY_NAMES.index(name)
+                for part, a in zip(("w1", "b1", "w2", "b2"), arrays, strict=True):
+                    p[f"pat.mlp.{f}.{part}"] = a[i]
+    else:
+        tables, projs = {}, {}
+        for g, table, proj in zip(layout.groups, stem.tables, stem.proj, strict=True):
+            rows = table.reshape(g.num_families, g.states_per_family, -1)
+            pad = ((0, 0), (0, 144 - proj.shape[-1]))
+            for i, name in enumerate(g.family_names):
+                tables[name], projs[name] = rows[i], jnp.pad(proj[i], pad)
+        p["pat.lut.table"] = jnp.concatenate([tables[n] for n in FAMILY_NAMES])
+        p["pat.lut.proj"] = jnp.stack([projs[n] for n in FAMILY_NAMES])
+    scale, offset = inference_affine(stem.out_norm, state)  # type: ignore[arg-type]
+    p["pat.out.w"] = stem.out_conv.weight[:, :, 0, 0] * scale[:, None]
+    p["pat.out.b"] = offset
+    return p
+
+
+def pattern_features(p: Arrays, observations: jax.Array) -> jax.Array:
+    """What the pattern stem of program `p` adds to the stem's output, in float."""
+    n = len(observations)
+    planes = observations.reshape(n, 64, 2).astype(jnp.float32)
+    cells = jax.vmap(_ternary_cells)(observations)
+    layout = pattern_layout()
+    slots = []
+    for g in layout.groups:
+        for i, name in enumerate(g.family_names):
+            f = FAMILY_NAMES.index(name)
+            squares = g.squares[g.family_ids == i]
+            if "pat.lut.table" in p:
+                state = jnp.sum(cells[:, squares] * g.pow3, -1)
+                rows = p["pat.lut.table"][TABLE_STARTS[f] + state]
+                out = rows @ p["pat.lut.proj"][f, :, : g.length * 16]
+            else:
+                x = planes[:, squares].reshape(n, len(squares), -1)
+                h = x @ p[f"pat.mlp.{f}.w1"] + p[f"pat.mlp.{f}.b1"]
+                out = jnp.maximum(h, 0) @ p[f"pat.mlp.{f}.w2"] + p[f"pat.mlp.{f}.b2"]
+            slots.append(out.reshape(n, -1, 16))
+    grid = jnp.einsum("nsd,sp->npd", jnp.concatenate(slots, 1), layout.scatter_t)
+    return (grid @ p["pat.out.w"].T + p["pat.out.b"]).reshape(n, 8, 8, -1)
 
 
 # features are (n, 8, 8, channels)
@@ -465,6 +550,8 @@ def forward(
         x = x + (2.0 * odd - 1.0)[:, None, None, None] * p["parity_bias"]
     if shape.orbit:
         x = x + p["orbit_bias"][BOARD_ORBITS].reshape(8, 8, -1)
+    if "pat.out.w" in p:
+        x = x + pattern_features(p, observations)
     for i in range(shape.blocks):
         record(f"trunk.{i}", x)
         y = gated_scan(p, i, x, shape) if scan is None else scan(i, x)
@@ -648,6 +735,18 @@ def to_npz(p: dict[str, np.ndarray], shape: Shape) -> dict[str, np.ndarray]:
     for name in ("parity_bias", "orbit_bias"):
         if name in p:
             out[name] = f32(name)
+    for name in p:
+        if name.startswith("pat."):
+            out[name] = f32(name)
+    if "pat.lut.table" in out:
+        # in 16 bits, a step for each family's each value
+        table = out["pat.lut.table"]
+        families = [table[a:b] for a, b in itertools.pairwise(TABLE_STARTS)]
+        largest = np.stack([np.abs(t).max(0) for t in families])
+        steps = np.where(largest > 0, largest / 32767, 1).astype(np.float32)
+        steps_of_rows = np.repeat(steps, TABLE_ROWS, axis=0)
+        out["pat.lut.table"] = np.rint(table / steps_of_rows).astype(np.int16)
+        out["pat.lut.scale"] = steps
     out["x_absmax"], out["scan_absmax"] = f32("x_absmax"), f32("scan_absmax")
     if shape.value_outputs == 3:
         out["draw_value"] = np.array(shape.draw_value, np.float32)
@@ -820,6 +919,9 @@ def native_outputs(
     and "score", the score head's, with one."""
     shape = file_shape(arrays)
     p = {name: jnp.asarray(a, jnp.float32) for name, a in arrays.items()}
+    if "pat.lut.scale" in p:
+        steps = jnp.repeat(p["pat.lut.scale"], np.array(TABLE_ROWS), axis=0)
+        p["pat.lut.table"] = p["pat.lut.table"] * steps
 
     def conv(name, x):
         if quantized:

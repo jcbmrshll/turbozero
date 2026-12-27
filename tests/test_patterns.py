@@ -1,5 +1,6 @@
 """Tests for explicit Othello board pattern modules (`examples/othello/patterns.py`)."""
 
+import io
 import sys
 from pathlib import Path
 
@@ -23,6 +24,10 @@ from core.training.loss_fns import az_default_loss_fn
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
+from export_native import (
+    NativeExporter,
+    native_outputs,
+)
 from export_native import architecture as native_architecture
 from game import env, make_network, make_optimizer
 from patterns import PAT32_FAMILIES, PatternBranch, PatternStemLUT, pattern_layout
@@ -231,12 +236,74 @@ def test_invalid_pattern_spec_combinations_rejected():
         make_network("resnet:2x16,heads=alphazero,pat_branch=p32_mlp")
 
 
-def test_export_native_rejects_pattern_modules_until_supported():
-    net_stem, _ = make_network(f"{PICO_BASE},scan=rays,pat_stem=p32_lut")
-    assert isinstance(net_stem, AZResnet)
-    with pytest.raises(TypeError, match="stem_extra"):
-        native_architecture(net_stem)
+@pytest.mark.parametrize("stem_kind", ["p32_mlp", "p32_lut"])
+def test_export_native_pattern_stems_round_trip(stem_kind):
+    spec = f"{PICO_BASE},scan=rays,pat_stem={stem_kind}"
+    net, state = make_network(spec, seed=0)
+    assert isinstance(net, AZResnet)
+    boards = random_boards(seed=7, batch=32)
+    # Populate non-trivial BatchNorm running stats, then switch to inference with non-zero stem scale
+    _, state = apply_nn_with_outputs(net, state, boards)
+    net = eqx.nn.inference_mode(net)
+    assert net.stem_extra is not None
+    net = eqx.tree_at(
+        lambda m: m.stem_extra.out_norm.weight,
+        net,
+        jnp.ones_like(net.stem_extra.out_norm.weight),
+    )
+
+    exporter = NativeExporter(net)
+    params = eqx.filter(net, eqx.is_inexact_array)
+    raw = exporter.export_bytes(params, state, np.asarray(boards))
+    with np.load(io.BytesIO(raw)) as zf:
+        arrays = {k: zf[k] for k in zf.files}
+
+    assert arrays["pat.out.w"].shape == (32, 16)
+    assert arrays["pat.out.w"].dtype == np.float32
+    assert arrays["pat.out.b"].shape == (32,)
+    assert arrays["pat.out.b"].dtype == np.float32
+    if stem_kind == "p32_mlp":
+        for f, (_, sqs) in enumerate(PAT32_FAMILIES):
+            k = len(sqs)
+            assert arrays[f"pat.mlp.{f}.w1"].shape == (2 * k, 32)
+            assert arrays[f"pat.mlp.{f}.b1"].shape == (32,)
+            assert arrays[f"pat.mlp.{f}.w2"].shape == (32, 16 * k)
+            assert arrays[f"pat.mlp.{f}.b2"].shape == (16 * k,)
+    else:
+        assert arrays["pat.lut.table"].shape == (74358, 16)
+        assert arrays["pat.lut.table"].dtype == np.int16
+        assert arrays["pat.lut.scale"].shape == (8, 16)
+        assert arrays["pat.lut.scale"].dtype == np.float32
+        assert arrays["pat.lut.proj"].shape == (8, 16, 144)
+        assert arrays["pat.lut.proj"].dtype == np.float32
+
+    (ref_pol, ref_val, _), _ = apply_nn_with_outputs(net, state, boards)
+    nat = native_outputs(arrays, np.asarray(boards), quantized=False)
+    # `logits` matches the float network directly (up to int16 table rounding for p32_lut);
+    # `values` and `score` carry the exporter's small last-layer quantization bias correction.
+    logit_tol = 1e-5 if stem_kind == "p32_mlp" else 5e-3
+    np.testing.assert_allclose(
+        nat["logits"], np.asarray(ref_pol), atol=logit_tol, rtol=logit_tol
+    )
+    np.testing.assert_allclose(
+        nat["values"], np.asarray(ref_val).reshape(-1), atol=5e-3
+    )
+
+    q_nat = native_outputs(arrays, np.asarray(boards), quantized=True)
+    assert np.all(np.isfinite(q_nat["logits"]))
+    assert np.all(np.isfinite(q_nat["values"]))
+    np.testing.assert_allclose(q_nat["logits"], np.asarray(ref_pol), atol=0.15)
+    np.testing.assert_allclose(
+        q_nat["values"], np.asarray(ref_val).reshape(-1), atol=0.05
+    )
+
+
+def test_export_native_rejects_unsupported_pattern_modules():
     net_branch, _ = make_network(f"{PICO_BASE},scan=rays,pat_branch=p32_mlp")
     assert isinstance(net_branch, AZResnet)
     with pytest.raises(TypeError, match="global_branch"):
         native_architecture(net_branch)
+    net_bad_dim, _ = make_network(f"{PICO_BASE},scan=rays,pat_stem=p32_lut,pat_dim=8")
+    assert isinstance(net_bad_dim, AZResnet)
+    with pytest.raises(TypeError, match="stem_extra"):
+        native_architecture(net_bad_dim)
