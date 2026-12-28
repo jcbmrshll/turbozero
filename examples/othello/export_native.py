@@ -32,7 +32,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from gated_scan import GatedScan
+from gated_scan import AXIS2_OF_DIR, GatedScan
 from patterns import (
     PAT32_FAMILIES,
     PatternStemLUT,
@@ -42,9 +42,11 @@ from patterns import (
 )
 
 from core.networks.azresnet import (
+    VALUE_ATTN_MAX_LOG_SCALE,
     AZResnet,
     PooledHeads,
     PreActConvNeXt,
+    board_phase_basis,
     inference_affine,
 )
 from core.networks.utils import wdl_value
@@ -104,6 +106,10 @@ class Shape(eqx.Module):
     score: bool
     draw_value: float
     score_bins: tuple[float, ...] | None
+    axis_gates: int = 1
+    glu: bool = False
+    value_attn_queries: int = 0
+    value_phase: int = 0
 
 
 def architecture(network: AZResnet) -> Shape:
@@ -128,33 +134,41 @@ def architecture(network: AZResnet) -> Shape:
     )
     if extra is not None:
         assert isinstance(extra, PatternStemMLP | PatternStemLUT)
-        need(extra.pattern_set == "p32" and extra.slot_dim == 16, "p32 patterns of 16")
+        need(
+            extra.pattern_set == "p32" and extra.slot_dim == 16,
+            "p32 patterns of 16",
+        )
         need(batch_norm(extra.out_norm), "BatchNorm")
     need(network.global_branch is None, "no global_branch module")
     need(len(network.blocks) >= 1, "a block at least")
     channels = network.stem_conv.out_channels
     need(channels % 16 == 0, "channels in multiples of 16")
     first = network.blocks[0]
+    first_dw = first.dw if isinstance(first, PreActConvNeXt) else None
     for block in network.blocks:
         need(isinstance(block, PreActConvNeXt), "ConvNeXt blocks")
         assert isinstance(block, PreActConvNeXt)
-        need(isinstance(block.dw, GatedScan), "gated scans")
-        assert isinstance(block.dw, GatedScan)
-        need(sorted(block.dw.steps) == sorted(SCAN_DIRECTIONS), "scans along the rays")
+        dw = block.dw
+        need(isinstance(dw, GatedScan), "gated scans")
+        assert isinstance(dw, GatedScan)
+        need(sorted(dw.steps) == sorted(SCAN_DIRECTIONS), "scans along the rays")
         need(batch_norm(block.norm), "BatchNorm")
-        need(batch_norm(block.dw.gate_norm), "BatchNorm")
+        need(batch_norm(dw.gate_norm), "BatchNorm")
         for norm in (block.expand_norm, block.project_norm):
             need(norm is None or batch_norm(norm), "BatchNorm")
         need(block.pool_channels > 0, "pooling in every block (pool_every=1)")
-        assert isinstance(first, PreActConvNeXt) and isinstance(first.dw, GatedScan)
+        assert isinstance(first, PreActConvNeXt) and isinstance(first_dw, GatedScan)
         need(
             block.pool_channels == first.pool_channels
             and (block.pool_gamma is None) == (first.pool_gamma is None)
-            and block.dw.steps == first.dw.steps
-            and block.dw.length == first.dw.length
-            and block.dw.weight.shape == first.dw.weight.shape
-            and block.dw.gate_conv.out_channels == first.dw.gate_conv.out_channels
-            and block.expand.out_channels == first.expand.out_channels,
+            and block.glu == first.glu
+            and dw.steps == first_dw.steps
+            and dw.length == first_dw.length
+            and dw.axis_gates == first_dw.axis_gates
+            and dw.weight.shape == first_dw.weight.shape
+            and dw.gate_conv.out_channels == first_dw.gate_conv.out_channels
+            and block.expand.out_channels == first.expand.out_channels
+            and block.project.in_channels == first.project.in_channels,
             "blocks alike",
         )
     heads = network.heads
@@ -165,10 +179,15 @@ def architecture(network: AZResnet) -> Shape:
     need(
         heads.value_pool_norm is None or batch_norm(heads.value_pool_norm), "BatchNorm"
     )
-    assert isinstance(first, PreActConvNeXt) and isinstance(first.dw, GatedScan)
-    hidden = first.expand.out_channels
+    assert isinstance(first, PreActConvNeXt) and isinstance(first_dw, GatedScan)
+    hidden = first.project.in_channels
+    if first.glu:
+        need(hidden % 16 == 0, "GLU hidden width in multiples of 16")
     # the 1x1s' integer sums exact in float32
-    need(255 * 127 * max(channels, hidden) < 2**24, "1x1s of at most 517 inputs")
+    need(
+        255 * 127 * max(channels, first.expand.out_channels) < 2**24,
+        "1x1s of at most 517 inputs",
+    )
     return Shape(
         channels=channels,
         head_channels=heads.policy_conv.out_channels,
@@ -176,9 +195,9 @@ def architecture(network: AZResnet) -> Shape:
         hidden=hidden,
         pool_channels=first.pool_channels,
         film=first.pool_gamma is not None,
-        scan_length=first.dw.length,
-        gates=first.dw.gate_conv.out_channels,
-        scan_order=tuple(first.dw.steps.index(d) for d in SCAN_DIRECTIONS),
+        scan_length=first_dw.length,
+        gates=first_dw.gates_per_axis,
+        scan_order=tuple(first_dw.steps.index(d) for d in SCAN_DIRECTIONS),
         parity=network.parity_bias is not None,
         orbit=network.orbit_bias is not None,
         value_outputs=(
@@ -187,6 +206,10 @@ def architecture(network: AZResnet) -> Shape:
         score=heads.score_linear is not None,
         draw_value=float(network.draw_value),
         score_bins=network.score_bins,
+        axis_gates=first_dw.axis_gates,
+        glu=first.glu,
+        value_attn_queries=heads.value_attn_queries,
+        value_phase=heads.value_phase,
     )
 
 
@@ -227,12 +250,14 @@ def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
     n = shape.scan_length
     taps = [0] + [1 + d * n + k for d in shape.scan_order for k in range(n)]
     for i, block in enumerate(network.blocks):
-        assert isinstance(block, PreActConvNeXt) and isinstance(block.dw, GatedScan)
+        assert isinstance(block, PreActConvNeXt)
+        dw = block.dw
+        assert isinstance(dw, GatedScan)
         b = f"b{i}"
         scale, offset = inference_affine(block.norm, state)  # type: ignore[arg-type]
         p[f"{b}.dw_bias"] = offset
-        p[f"{b}.scan_w"] = block.dw.weight[:, np.array(taps)] * scale[:, None]
-        gate_w, p[f"{b}.scan_gate_b"] = folded(block.dw.gate_conv, block.dw.gate_norm)
+        p[f"{b}.scan_w"] = dw.weight[:, np.array(taps)] * scale[:, None]
+        gate_w, p[f"{b}.scan_gate_b"] = folded(dw.gate_conv, dw.gate_norm)
         p[f"{b}.scan_gate_w"] = gate_w[:, :, 0, 0]
         p[f"{b}.expand.w"], p[f"{b}.expand.b"] = folded(block.expand, block.expand_norm)
         p[f"{b}.project.w"], p[f"{b}.project.b"] = folded(
@@ -254,6 +279,20 @@ def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
     p["head.b"] = jnp.concatenate([b for _, b in parts])
     linear("pool_linear", heads.policy_pool_linear)
     linear("pass_linear", heads.pass_linear)
+    if heads.value_attn_q is not None and heads.value_attn_log_scale is not None:
+        q = heads.value_attn_q.astype(jnp.float32)
+        q_norm = q * jax.lax.rsqrt(
+            jnp.sum(jnp.square(q), axis=-1, keepdims=True) + 1e-6
+        )
+        scale = jnp.exp(
+            jnp.minimum(
+                heads.value_attn_log_scale.astype(jnp.float32), VALUE_ATTN_MAX_LOG_SCALE
+            )
+        )
+        p["value_attn.q"] = q_norm * scale[:, None]
+    if heads.value_phase_gamma is not None and heads.value_phase_bias is not None:
+        p["value_phase.gamma"] = heads.value_phase_gamma.astype(jnp.float32)
+        p["value_phase.bias"] = heads.value_phase_bias.astype(jnp.float32)
     linear("value_hidden", heads.value_hidden)
     if heads.value_pool_norm is not None:
         # an affine map of the pooled features, folded into the hidden layer after it
@@ -287,14 +326,9 @@ TABLE_STARTS = tuple(int(n) for n in np.cumsum((0, *TABLE_ROWS)))
 def pattern_arrays(
     stem: PatternStemMLP | PatternStemLUT, state: eqx.nn.State
 ) -> Arrays:
-    """A pattern stem's arrays, families in `PAT32_FAMILIES`' order: of the MLP stem, family f's
-    "pat.mlp.{f}.w1" (2 k, 32), whose rows 2 j and 2 j + 1 are the mover's and the opponent's
-    disc on its square j, "b1" (32), "w2" (32, 16 k), whose columns from 16 j are square j's, and
-    "b2" (16 k); of the lookup stem, "pat.lut.table" (74358, 16), the families' 3^k rows in turn,
-    and "pat.lut.proj" (8, 16, 144), padded with zeros; of both, the projection "pat.out.w"
-    (channels, 16) and "pat.out.b" (channels), its norm folded in."""
+    """A pattern stem's arrays, families in `PAT32_FAMILIES`' order."""
     p: Arrays = {}
-    layout = pattern_layout(stem.pattern_set)
+    layout = pattern_layout()
     if isinstance(stem, PatternStemMLP):
         layers = zip(layout.groups, stem.w1, stem.b1, stem.w2, stem.b2, strict=True)
         for g, *arrays in layers:
@@ -320,8 +354,8 @@ def pattern_arrays(
 def pattern_features(p: Arrays, observations: jax.Array) -> jax.Array:
     """What the pattern stem of program `p` adds to the stem's output, in float."""
     n = len(observations)
-    planes = observations.reshape(n, 64, 2).astype(jnp.float32)
     cells = jax.vmap(_ternary_cells)(observations)
+    planes = observations.reshape(n, 64, 2).astype(jnp.float32)
     layout = pattern_layout()
     slots = []
     for g in layout.groups:
@@ -485,9 +519,16 @@ def scan_inputs(p: Arrays, i: int, x: jax.Array, shape: Shape):
         jnp.einsum("nyxc,gc->nyxg", x, p[f"b{i}.scan_gate_w"], precision=HIGHEST)
         + p[f"b{i}.scan_gate_b"]
     )
-    gates = jnp.repeat(gates, shape.channels // shape.gates, axis=-1)
     pad = ((0, 0), (n, n), (n, n), (0, 0))
-    xp, gp = jnp.pad(x, pad), jnp.pad(gates, pad)
+    xp = jnp.pad(x, pad)
+    if shape.axis_gates > 1:
+        # (n, 8, 8, A, gates) -> repeat to (n, 8, 8, A, channels)
+        gates_a = gates.reshape(*gates.shape[:3], shape.axis_gates, shape.gates)
+        gates_a = jnp.repeat(gates_a, shape.channels // shape.gates, axis=-1)
+        gp = jnp.pad(gates_a, ((0, 0), (n, n), (n, n), (0, 0), (0, 0)))
+    else:
+        gates = jnp.repeat(gates, shape.channels // shape.gates, axis=-1)
+        gp = jnp.pad(gates, pad)
 
     def shifted(a, dy, dx):
         return a[:, n + dy : n + dy + 8, n + dx : n + dx + 8]
@@ -502,13 +543,14 @@ def gated_scan(p: Arrays, i: int, x: jax.Array, shape: Shape) -> jax.Array:
     n = shape.scan_length
     out = p[f"b{i}.dw_bias"] + w[:, 0] * x
     for d, (dy, dx) in enumerate(SCAN_DIRECTIONS):
+        gp_d = gp[:, :, :, AXIS2_OF_DIR[d], :] if shape.axis_gates == 2 else gp
         through = None
         for k in range(1, n + 1):
             tap = w[:, 1 + d * n + k - 1]
             if through is not None:
                 tap = tap * through
             out = out + tap * shifted(xp, k * dy, k * dx)
-            gate = shifted(gp, k * dy, k * dx)
+            gate = shifted(gp_d, k * dy, k * dx)
             through = gate if through is None else through * gate
     return out
 
@@ -530,9 +572,10 @@ def scan_partials(
     total = w[:, 0] * x
     largest = most(total)
     for d, (dy, dx) in enumerate(SCAN_DIRECTIONS):
+        gp_d = gp[:, :, :, AXIS2_OF_DIR[d], :] if shape.axis_gates == 2 else gp
         s = jnp.zeros_like(x)
         for k in range(n, 0, -1):
-            s = shifted(gp, k * dy, k * dx) * s + w[:, 1 + d * n + k - 1] * shifted(
+            s = shifted(gp_d, k * dy, k * dx) * s + w[:, 1 + d * n + k - 1] * shifted(
                 xp, k * dy, k * dx
             )
             largest = jnp.maximum(largest, most(s))
@@ -571,11 +614,21 @@ def forward(
         y = gated_scan(p, i, x, shape) if scan is None else scan(i, x)
         h = conv(f"{i}.expand", y)
         pooled = board_pool(y[..., -shape.pool_channels :])
-        if shape.film:
-            film = 1 + jnp.tanh(dense(p, f"b{i}.pool_gamma", pooled))
-            h = h * film[:, None, None, :]
-        h = h + dense(p, f"b{i}.pool", pooled)[:, None, None, :]
-        x = x + conv(f"{i}.project", jnp.maximum(h, 0))
+        if shape.glu:
+            mid = shape.hidden
+            u, v = h[..., :mid], h[..., mid:]
+            if shape.film:
+                film = 1 + jnp.tanh(dense(p, f"b{i}.pool_gamma", pooled))
+                u = u * film[:, None, None, :]
+            u = u + dense(p, f"b{i}.pool", pooled)[:, None, None, :]
+            act = jnp.maximum(u, 0) * v
+        else:
+            if shape.film:
+                film = 1 + jnp.tanh(dense(p, f"b{i}.pool_gamma", pooled))
+                h = h * film[:, None, None, :]
+            h = h + dense(p, f"b{i}.pool", pooled)[:, None, None, :]
+            act = jnp.maximum(h, 0)
+        x = x + conv(f"{i}.project", act)
     record("trunk.final", x)
     x = jnp.maximum(x * p["final_norm.a"] + p["final_norm.c"], 0)
     h = shape.head_channels
@@ -591,8 +644,30 @@ def forward(
             [squares.reshape(len(x), 64), dense(p, "pass_linear", pooled)], -1
         ),
     )
-    value = board_pool(jnp.maximum(heads[..., 2 * h :], 0))
-    hidden = jnp.maximum(dense(p, "value_hidden", value), 0)
+    val_act = jnp.maximum(heads[..., 2 * h :], 0)
+    value = board_pool(val_act)
+    if shape.value_attn_queries > 0:
+        v_flat = val_act.reshape(len(x), 64, h)
+        k_norm = v_flat * jax.lax.rsqrt(
+            jnp.sum(jnp.square(v_flat), axis=-1, keepdims=True) + 1e-6
+        )
+        attn_logits = jnp.einsum(
+            "qd,nsd->nqs", p["value_attn.q"], k_norm, precision=HIGHEST
+        )
+        attn_w = jax.nn.softmax(attn_logits, axis=-1)
+        attn_out = jnp.einsum("nqs,nsd->nqd", attn_w, v_flat, precision=HIGHEST)
+        value = jnp.concatenate([value, attn_out.reshape(len(x), -1)], -1)
+    hidden_pre = dense(p, "value_hidden", value)
+    if shape.value_phase > 0:
+        phi = jax.vmap(lambda obs: board_phase_basis(obs, shape.value_phase))(
+            observations
+        )
+        p_gamma = jnp.einsum(
+            "hp,np->nh", p["value_phase.gamma"], phi, precision=HIGHEST
+        )
+        p_bias = jnp.einsum("hp,np->nh", p["value_phase.bias"], phi, precision=HIGHEST)
+        hidden_pre = hidden_pre * (1.0 + jnp.tanh(p_gamma)) + p_bias
+    hidden = jnp.maximum(hidden_pre, 0)
     record("value", dense(p, "value_out", hidden))
     if shape.score:
         record("score", dense(p, "score_out", hidden))
@@ -690,7 +765,7 @@ def export_arrays(
     def conv(name, x):
         q = quantized[name]
         if name.endswith(".project"):
-            positive[int(name.split(".")[0])] = (x > 0).sum((0, 1, 2))
+            positive[int(name.split(".")[0])] = (x != 0).sum((0, 1, 2))
         out = int8_conv(q, x)
         delta = out.mean((0, 1, 2)) - means[name]
         corrected[name] = {**q, "bias": q["bias"] - delta}
@@ -716,19 +791,23 @@ def export_arrays(
     p["x_absmax"] = jnp.stack(x_absmax)
     p["scan_absmax"] = jnp.stack(scan_absmax)
 
-    # each block's hidden channels by how often they're positive, least first (a lossless
+    # each block's hidden channels by how often they're non-zero, least first (a lossless
     # permutation, for the sparse project kernel's groups of 4)
     for i in range(shape.blocks):
         order = jnp.argsort(positive[i], stable=True)
+        exp_order = (
+            jnp.concatenate([order, order + shape.hidden]) if shape.glu else order
+        )
         b = f"b{i}"
-        parts = ["expand", "pool"] + (["pool_gamma"] if shape.film else [])
-        for part in parts:
+        p[f"{b}.expand.w"] = p[f"{b}.expand.w"][exp_order]
+        p[f"{b}.expand.b"] = p[f"{b}.expand.b"][exp_order]
+        for part in ["pool"] + (["pool_gamma"] if shape.film else []):
             p[f"{b}.{part}.w"] = p[f"{b}.{part}.w"][order]
             p[f"{b}.{part}.b"] = p[f"{b}.{part}.b"][order]
         p[f"{b}.project.w"] = p[f"{b}.project.w"][:, order]
         expand, project = corrected[f"{i}.expand"], corrected[f"{i}.project"]
         for field in ("q", "scale", "bias"):
-            expand[field] = expand[field][order]
+            expand[field] = expand[field][exp_order]
         project["q"] = project["q"][:, order]
         project["inverse"] = project["inverse"][order]
     for name, q in corrected.items():
@@ -761,6 +840,11 @@ def to_npz(p: dict[str, np.ndarray], shape: Shape) -> dict[str, np.ndarray]:
         steps_of_rows = np.repeat(steps, TABLE_ROWS, axis=0)
         out["pat.lut.table"] = np.rint(table / steps_of_rows).astype(np.int16)
         out["pat.lut.scale"] = steps
+    if shape.value_attn_queries > 0:
+        out["value_attn.q"] = f32("value_attn.q")
+    if shape.value_phase > 0:
+        out["value_phase.gamma"] = f32("value_phase.gamma")
+        out["value_phase.bias"] = f32("value_phase.bias")
     out["x_absmax"], out["scan_absmax"] = f32("x_absmax"), f32("scan_absmax")
     if shape.value_outputs == 3:
         out["draw_value"] = np.array(shape.draw_value, np.float32)
@@ -784,6 +868,10 @@ def to_npz(p: dict[str, np.ndarray], shape: Shape) -> dict[str, np.ndarray]:
         out[f"{b}.dw"] = np.zeros((shape.channels, 0), np.float32)
         out[f"{b}.dw_bias"] = f32(f"{b}.dw_bias")
         out[f"{b}.scan_length"] = np.array(shape.scan_length)
+        if shape.axis_gates > 1:
+            out[f"{b}.scan_axis_gates"] = np.array(shape.axis_gates)
+        if shape.glu:
+            out[f"{b}.mlp_glu"] = np.array(1)
         for name in ("scan_w", "scan_gate_w", "scan_gate_b"):
             out[f"{b}.{name}"] = f32(f"{b}.{name}")
         parts = ["expand", "project", "pool"] + (["pool_gamma"] if shape.film else [])
@@ -903,15 +991,26 @@ def file_shape(arrays: Mapping[str, np.ndarray]) -> Shape:
     """The `Shape` of a -native.npz's network (its scans' taps already in `SCAN_DIRECTIONS`'
     order)."""
     channels, _, head_channels, blocks = (int(m) for m in arrays["meta"])
+    raw_axis_flag = (
+        int(arrays["b0.scan_axis_gates"]) if "b0.scan_axis_gates" in arrays else 0
+    )
+    if raw_axis_flag in (0, 1):
+        axis_gates = 1
+    elif raw_axis_flag == 2:
+        axis_gates = 2
+    else:
+        raise ValueError(f"unsupported b0.scan_axis_gates={raw_axis_flag}")
+    glu = "b0.mlp_glu" in arrays and int(arrays["b0.mlp_glu"]) != 0
+    raw_gates = arrays["b0.scan_gate_w"].shape[0]
     return Shape(
         channels=channels,
         head_channels=head_channels,
         blocks=blocks,
-        hidden=arrays["b0.expand.w"].shape[0],
+        hidden=arrays["b0.project.w"].shape[1],
         pool_channels=int(arrays["b0.pool_channels"]),
         film="b0.pool_gamma.w" in arrays,
         scan_length=int(arrays["b0.scan_length"]),
-        gates=arrays["b0.scan_gate_w"].shape[0],
+        gates=raw_gates // axis_gates,
         scan_order=tuple(range(len(SCAN_DIRECTIONS))),
         parity="parity_bias" in arrays,
         orbit="orbit_bias" in arrays,
@@ -919,6 +1018,14 @@ def file_shape(arrays: Mapping[str, np.ndarray]) -> Shape:
         score="score_out.w" in arrays,
         draw_value=float(arrays["draw_value"]) if "draw_value" in arrays else 0.0,
         score_bins=tuple(arrays["score_bins"]) if "score_bins" in arrays else None,
+        axis_gates=axis_gates,
+        glu=glu,
+        value_attn_queries=(
+            arrays["value_attn.q"].shape[0] if "value_attn.q" in arrays else 0
+        ),
+        value_phase=(
+            arrays["value_phase.gamma"].shape[1] if "value_phase.gamma" in arrays else 0
+        ),
     )
 
 

@@ -164,6 +164,8 @@ class AZResnetConfig:
     bottleneck_channels: int | None = None
     bottleneck_inner: int = 1
     expand: int = 4
+    mlp: Literal["relu", "relu_glu"] = "relu"
+    mlp_hidden: int | None = None
     expand_norm: bool | None = None
     project_norm: bool | None = None
     dw_kernel: int = 7
@@ -179,6 +181,8 @@ class AZResnetConfig:
     head_channels: int = 32
     value_pool_norm: bool = False
     value_pool_norm_eps: float = 1e-5
+    value_attn_queries: int = 0
+    value_phase: int = 0
     value_hidden_size: int = 256
     value_head: Literal["tanh", "wdl", "none"] = "tanh"
     draw_value: float = 0.0
@@ -904,15 +908,29 @@ class GlobalBranch(Protocol):
     ) -> tuple[jax.Array, eqx.nn.State]: ...
 
 
+def glu_hidden_dim(channels: int, expand: int) -> int:
+    """MAC-matched hidden width for a `ReLU-GLU` ConvNeXt MLP (`3 * C * H ~= 2 * C * expand * C`).
+
+    Rounds to a multiple of 16 for widths >= 16 so every SIMD lane width divides both `H` and
+    `2 * H` evenly (e.g. `80` at `C=64, expand=2`; `176` at `C=128, expand=2`).
+    """
+    raw = (2 * expand * channels) // 3
+    if channels < 16:
+        return max(1, raw)
+    return max(16, ((raw + 8) // 16) * 16)
+
+
 class PreActConvNeXt(eqx.Module):
     """ConvNeXt's block: x + project(relu(expand(norm(depthwise(x))))), a depthwise filter of the
     trunk itself (see `Depthwise`), one normalization, then a per-square MLP of 1x1 convolutions
-    through `hidden` channels. With global pooling, the last `pool_channels` of the normalized
-    features, pooled over the board, bias the hidden channels. project starts at zero (see
-    `zeroed`). Optionally normalized after expand and after project too, `expand_norm` and
-    `project_norm`: x + project_norm(project(relu(expand_norm(expand(y)) + pool bias))),
-    project_norm's scale then starting at zero instead (see `zero_scale`). An application's own
-    step between squares may stand in for the depthwise filter (`mixer`).
+    through `hidden` channels. With `glu=True`, uses a ReLU-gated linear unit (`relu(u) * v` with
+    `expand` producing `2 * hidden` channels and global pooling / FiLM applied to the gate branch
+    `u`). With global pooling, the last `pool_channels` of the normalized features, pooled over
+    the board, bias the hidden channels. project starts at zero (see `zeroed`). Optionally
+    normalized after expand and after project too, `expand_norm` and `project_norm`:
+    x + project_norm(project(relu(expand_norm(expand(y)) + pool bias))), project_norm's scale then
+    starting at zero instead (see `zero_scale`). An application's own step between squares may
+    stand in for the depthwise filter (`mixer`).
 
     With expand_norm, its offset is the hidden channels' only one: the pooling bias's linear map
     has none of its own, which would only double the learning rate of their sum. With a
@@ -932,6 +950,7 @@ class PreActConvNeXt(eqx.Module):
     project: eqx.nn.Conv2d
     project_norm: Norm | None
     pool_channels: int = eqx.field(static=True)
+    glu: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -947,11 +966,12 @@ class PreActConvNeXt(eqx.Module):
         project_norm: bool = False,
         mixer: Mixer | None = None,
         film: bool = False,
+        glu: bool = False,
     ):
         """
         Args:
             channels: number of channels
-            hidden: the MLP's hidden channels
+            hidden: the MLP's hidden channels (gate/value width each when `glu=True`)
             taps: the depthwise filters' offsets (see `Depthwise`)
             pool_channels: normalized channels pooled over the board to bias the hidden ones, 0
                 for no global pooling bias
@@ -962,6 +982,7 @@ class PreActConvNeXt(eqx.Module):
             project_norm: normalize the output, its scale starting at zero
             mixer: the step between squares, in place of a depthwise filter of `taps`
             film: the pooled channels scale the hidden ones too (needs `pool_channels`)
+            glu: use a ReLU-GLU (`relu(u) * v`) MLP instead of plain ReLU
         """
         if film and not pool_channels:
             raise ValueError(
@@ -970,8 +991,9 @@ class PreActConvNeXt(eqx.Module):
         keys = jax.random.split(key, 4)
         self.dw = Depthwise(channels, taps, key=keys[0]) if mixer is None else mixer
         self.norm = make_norm(channels, stats, self.dw.kernel_size)
-        self.expand = conv(channels, hidden, 1, keys[1])
-        self.expand_norm = make_norm(hidden, stats, 1) if expand_norm else None
+        expand_out = 2 * hidden if glu else hidden
+        self.expand = conv(channels, expand_out, 1, keys[1])
+        self.expand_norm = make_norm(expand_out, stats, 1) if expand_norm else None
         self.pool_linear = (
             eqx.nn.Linear(
                 2 * pool_channels, hidden, use_bias=not expand_norm, key=keys[2]
@@ -994,6 +1016,7 @@ class PreActConvNeXt(eqx.Module):
         else:
             self.project, self.project_norm = zeroed(self.project), None
         self.pool_channels = pool_channels
+        self.glu = glu
 
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
@@ -1011,14 +1034,19 @@ class PreActConvNeXt(eqx.Module):
             h = convolve(self.expand, y, dtype)
         else:
             h, state = conv_norm(self.expand, self.expand_norm, y, state, dtype)
+        if self.glu:
+            hidden = h.shape[0] // 2
+            u, v = h[:hidden], h[hidden:]
+        else:
+            u, v = h, None
         if self.pool_linear is not None:
             pooled = board_pool(y[-self.pool_channels :])
             if self.pool_gamma is not None:
                 scale = 1.0 + jnp.tanh(self.pool_gamma(pooled))
-                h = h * scale.reshape(-1, 1, 1).astype(h.dtype)
+                u = u * scale.reshape(-1, 1, 1).astype(u.dtype)
             bias = self.pool_linear(pooled)
-            h = h + bias.reshape(-1, 1, 1).astype(h.dtype)
-        h = jax.nn.relu(h)
+            u = u + bias.reshape(-1, 1, 1).astype(u.dtype)
+        h = jax.nn.relu(u) if v is None else jax.nn.relu(u) * v
         if self.project_norm is None:
             y = convolve(self.project, h, dtype)
         else:
@@ -1139,9 +1167,30 @@ class AlphaZeroHeads(eqx.Module):
         ), state
 
 
+VALUE_ATTN_MAX_LOG_SCALE = math.log(16.0)
+
+
+def board_phase_basis(raw_x: jax.Array, num_phases: int) -> jax.Array:
+    """Smooth triangular basis weights over board occupancy progress (4..54 occupied squares on an
+    8x8 board, clamped at the ends so all knots sit inside the non-solved training range), summing
+    to 1.0, shape (num_phases,) float32. Strictly D4-invariant."""
+    squares = raw_x.shape[0] * raw_x.shape[1]
+    discs = jnp.sum(jnp.any(raw_x != 0, axis=-1), dtype=jnp.int32)
+    span = (
+        max(1.0, float(squares - 14)) if squares >= 20 else max(1.0, float(squares - 4))
+    )
+    pos = jnp.clip((discs.astype(jnp.float32) - 4.0) / span, 0.0, 1.0) * (
+        num_phases - 1
+    )
+    centers = jnp.arange(num_phases, dtype=jnp.float32)
+    weights = jnp.maximum(0.0, 1.0 - jnp.abs(pos - centers))
+    return weights / jnp.maximum(jnp.sum(weights), 1e-6)
+
+
 class PooledHeads(eqx.Module):
     """KataGo's policy and value heads, on features pooled over the board (see
-    `AZResnetConfig.heads`)."""
+    `AZResnetConfig.heads`), with optional multi-query attention pooling (`value_attn_queries`)
+    and smooth game-phase FiLM/bias conditioning (`value_phase`) on the value/margin hidden layer."""
 
     policy_conv: eqx.nn.Conv2d
     policy_norm: Norm
@@ -1152,10 +1201,16 @@ class PooledHeads(eqx.Module):
     pass_linear: eqx.nn.Linear
     value_conv: eqx.nn.Conv2d
     value_norm: Norm
+    value_attn_q: jax.Array | None
+    value_attn_log_scale: jax.Array | None
     value_pool_norm: Norm | None
     value_hidden: eqx.nn.Linear
+    value_phase_gamma: jax.Array | None
+    value_phase_bias: jax.Array | None
     value_linear: eqx.nn.Linear | None
     score_linear: eqx.nn.Linear | None
+    value_attn_queries: int = eqx.field(static=True)
+    value_phase: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -1170,14 +1225,25 @@ class PooledHeads(eqx.Module):
         value_outputs: int = 1,
         score_bins: int = 0,
         extra_global_dim: int = 0,
+        value_attn_queries: int = 0,
+        value_phase: int = 0,
     ):
         """See `AZResnetConfig.heads`; `value_pool_norm` makes the normalization of the pooled
         value features (see `AZResnetConfig.value_pool_norm`), None for none; `value_outputs`
         the value head's outputs (see `AZResnetConfig.value_head`), `score_bins` the score
         head's (0 for none); `extra_global_dim` extra global features concatenated beside the
-        pooled trunk features."""
+        pooled trunk features; `value_attn_queries` learned queries for D4-invariant attention
+        pooling of the value feature map; `value_phase` smooth phase buckets for FiLM/bias
+        conditioning on `value_hidden`."""
+        if value_attn_queries < 0:
+            raise ValueError(
+                f"value_attn_queries must be >= 0, not {value_attn_queries}"
+            )
+        if value_phase < 0:
+            raise ValueError(f"value_phase must be >= 0, not {value_phase}")
         keys = jax.random.split(key, 8)
         global_in = 2 * head_channels + extra_global_dim
+        value_in = global_in + value_attn_queries * head_channels
         self.policy_conv = conv(channels, head_channels, 1, keys[0])
         self.policy_norm = make_norm(head_channels, stats, 1)
         self.policy_pool_conv = conv(channels, head_channels, 1, keys[1])
@@ -1191,16 +1257,43 @@ class PooledHeads(eqx.Module):
         self.pass_linear = eqx.nn.Linear(global_in, 1, key=keys[4])
         self.value_conv = conv(channels, head_channels, 1, keys[5])
         self.value_norm = make_norm(head_channels, stats, 1)
+        if value_attn_queries > 0:
+            q_key = jax.random.fold_in(key, 2 << 16)
+            self.value_attn_q = jax.random.normal(
+                q_key, (value_attn_queries, head_channels)
+            )
+            self.value_attn_log_scale = jnp.full(
+                (value_attn_queries,), math.log(4.0), dtype=jnp.float32
+            )
+        else:
+            self.value_attn_q = None
+            self.value_attn_log_scale = None
         self.value_pool_norm = (
-            None if value_pool_norm is None else value_pool_norm(global_in, stats, 1)
+            None if value_pool_norm is None else value_pool_norm(value_in, stats, 1)
         )
-        self.value_hidden = eqx.nn.Linear(global_in, value_hidden_size, key=keys[6])
+        self.value_hidden = eqx.nn.Linear(value_in, value_hidden_size, key=keys[6])
+        if value_phase > 0:
+            # Start at exact identity scale (1 + tanh(0) = 1) and zero bias.
+            self.value_phase_gamma = jnp.zeros(
+                (value_hidden_size, value_phase), dtype=jnp.float32
+            )
+            self.value_phase_bias = jnp.zeros(
+                (value_hidden_size, value_phase), dtype=jnp.float32
+            )
+        else:
+            self.value_phase_gamma = None
+            self.value_phase_bias = None
         self.value_linear = (
             None
             if not value_outputs
             else eqx.nn.Linear(value_hidden_size, value_outputs, key=keys[7])
         )
         self.score_linear = score_head(value_hidden_size, score_bins, key)
+        self.value_attn_queries = value_attn_queries
+        self.value_phase = value_phase
+
+    def no_decay_weights(self) -> list[jax.Array]:
+        return [self.value_attn_q] if self.value_attn_q is not None else []
 
     def __call__(
         self,
@@ -1208,8 +1301,10 @@ class PooledHeads(eqx.Module):
         state: eqx.nn.State,
         dtype: jnp.dtype,
         extra_global: jax.Array | None = None,
+        phase: jax.Array | None = None,
     ) -> tuple[HeadOutputs, eqx.nn.State]:
-        """As `AlphaZeroHeads.__call__`, optionally concatenating `extra_global` features."""
+        """As `AlphaZeroHeads.__call__`, optionally concatenating `extra_global` features and
+        conditioning the value hidden layer on `phase`."""
         # the three convolutions of the trunk's output as one
         (policy, pooled, value), state = conv_norms(
             [self.policy_conv, self.policy_pool_conv, self.value_conv],
@@ -1226,20 +1321,45 @@ class PooledHeads(eqx.Module):
         squares = self.policy_square_conv(policy.astype(jnp.float32)).reshape(-1)
         policy = jnp.concatenate([squares, self.pass_linear(pooled)])
 
-        value = board_pool(jax.nn.relu(value))
+        val_act = jax.nn.relu(value)
+        v_parts = [board_pool(val_act)]
+        if self.value_attn_q is not None and self.value_attn_log_scale is not None:
+            h_ch = val_act.shape[0]
+            v_flat = val_act.astype(jnp.float32).reshape(h_ch, -1).T  # (S, H)
+            k_norm = v_flat * jax.lax.rsqrt(
+                jnp.sum(jnp.square(v_flat), axis=-1, keepdims=True) + 1e-6
+            )
+            q_norm = self.value_attn_q * jax.lax.rsqrt(
+                jnp.sum(jnp.square(self.value_attn_q), axis=-1, keepdims=True) + 1e-6
+            )
+            scale = jnp.exp(
+                jnp.minimum(self.value_attn_log_scale, VALUE_ATTN_MAX_LOG_SCALE)
+            )
+            attn_logits = scale[:, None] * jnp.matmul(q_norm, k_norm.T)  # (Q, S)
+            attn_weights = jax.nn.softmax(attn_logits, axis=-1)
+            attn_pooled = jnp.matmul(attn_weights, v_flat).reshape(-1)  # (Q * H,)
+            v_parts.append(attn_pooled)
         if extra_global is not None:
-            value = jnp.concatenate([value, extra_global.astype(jnp.float32)])
+            v_parts.append(extra_global.astype(jnp.float32))
+        value_vec = v_parts[0] if len(v_parts) == 1 else jnp.concatenate(v_parts)
         if self.value_pool_norm is not None:
             # as a (features, 1, 1) map, normalized in float32 whatever the dtype
-            value, state = norm_act(
+            value_vec, state = norm_act(
                 self.value_pool_norm,
-                value.reshape(-1, 1, 1),
+                value_vec.reshape(-1, 1, 1),
                 state,
                 jnp.dtype(jnp.float32),
                 relu=False,
             )
-            value = value.reshape(-1)
-        hidden = jax.nn.relu(self.value_hidden(value))
+            value_vec = value_vec.reshape(-1)
+        h = self.value_hidden(value_vec)
+        if self.value_phase_gamma is not None and self.value_phase_bias is not None:
+            assert phase is not None
+            phi = phase.astype(jnp.float32)
+            p_gamma = jnp.matmul(self.value_phase_gamma, phi)
+            p_bias = jnp.matmul(self.value_phase_bias, phi)
+            h = h * (1.0 + jnp.tanh(p_gamma)) + p_bias
+        hidden = jax.nn.relu(h)
         return value_outputs(
             self.value_linear, self.score_linear, policy, hidden
         ), state
@@ -1330,6 +1450,8 @@ class AZResnet(eqx.Module):
             raise ValueError('mixer is block="convnext"\'s option')
         if config.pool_film and not (convnext and config.pool_every):
             raise ValueError('pool_film is block="convnext"\'s, with pool_every')
+        if config.mlp != "relu" and not convnext:
+            raise ValueError('mlp is block="convnext"\'s option')
         self.stem_conv = conv(in_channels, channels, 3, stem_key)
         self.stem_norm = (
             make_norm(channels, INPUT_STATS, 3) if stem_norm or not pre else None
@@ -1376,14 +1498,31 @@ class AZResnet(eqx.Module):
         basic, bottleneck = (
             (PreActBlock, PreActBottleneck) if pre else (ResidualBlock, BottleneckBlock)
         )
+        if config.mlp_hidden is not None:
+            if config.block != "convnext":
+                raise ValueError('mlp_hidden is block="convnext"\'s option')
+            if config.mlp_hidden <= 0:
+                raise ValueError(
+                    f"mlp_hidden must be positive, not {config.mlp_hidden}"
+                )
         if config.block == "convnext":
             if not pre:
                 raise ValueError('block="convnext" needs layout="pre"')
             taps = config.dw_taps or square_taps(config.dw_kernel)
+            is_glu = config.mlp == "relu_glu"
+            hidden = (
+                config.mlp_hidden
+                if config.mlp_hidden is not None
+                else (
+                    glu_hidden_dim(channels, config.expand)
+                    if is_glu
+                    else config.expand * channels
+                )
+            )
             self.blocks = [
                 PreActConvNeXt(
                     channels,
-                    config.expand * channels,
+                    hidden,
                     taps,
                     pool,
                     key=k,
@@ -1400,6 +1539,7 @@ class AZResnet(eqx.Module):
                         stats=block_stats,
                     ),
                     film=config.pool_film and bool(pool),
+                    glu=is_glu,
                 )
                 for pool, k, block_stats in zip(
                     pool_channels, block_keys, stats[:-1], strict=True
@@ -1428,6 +1568,12 @@ class AZResnet(eqx.Module):
         # the pre-activation trunk's end: normalized, and a ReLU, before the heads
         self.final_norm = make_norm(channels, stats[-1], 1) if pre else None
 
+        if (
+            config.value_attn_queries or config.value_phase
+        ) and config.heads == "alphazero":
+            raise ValueError(
+                'value_attn_queries and value_phase are heads="pooled"\'s options'
+            )
         if config.value_pool_norm and config.heads == "alphazero":
             raise ValueError('value_pool_norm is heads="pooled"\'s option')
         if config.value_pool_norm and config.norm in ("fixed", "ws"):
@@ -1500,6 +1646,8 @@ class AZResnet(eqx.Module):
                 extra_global_dim=(
                     0 if self.global_branch is None else self.global_branch.output_dim
                 ),
+                value_attn_queries=config.value_attn_queries,
+                value_phase=config.value_phase,
             )
         self.inference = False
         self.inference_dtype = config.inference_dtype
@@ -1580,8 +1728,13 @@ class AZResnet(eqx.Module):
             extra_global = None
             if self.global_branch is not None:
                 extra_global, state = self.global_branch(raw_x, state, dtype)
+            phase = (
+                board_phase_basis(raw_x, self.heads.value_phase)
+                if self.heads.value_phase > 0
+                else None
+            )
             (policy, value_out, score), state = self.heads(
-                x, state, dtype, extra_global=extra_global
+                x, state, dtype, extra_global=extra_global, phase=phase
             )
         else:
             (policy, value_out, score), state = self.heads(x, state, dtype)
@@ -1712,6 +1865,14 @@ def weight_roles(net: AZResnet) -> Any:
             fn = getattr(extra, "no_decay_weights", None)
             if fn is not None:
                 found.extend(fn())
+        for block in tree.blocks:
+            if isinstance(block, PreActConvNeXt):
+                fn = getattr(block.dw, "no_decay_weights", None)
+                if fn is not None:
+                    found.extend(fn())
+        fn = getattr(tree.heads, "no_decay_weights", None)
+        if fn is not None:
+            found.extend(fn())
         return found
 
     relabel(scales, OTHER, NORM_SCALE)
@@ -1743,6 +1904,13 @@ def dead_hidden_channels(block: PreActConvNeXt, threshold: float = 1e-3) -> jax.
     expand_rows = expand.reshape(expand.shape[0], -1)
     project_cols = jnp.moveaxis(block.project.weight, 1, 0)
     project_cols = project_cols.reshape(project_cols.shape[0], -1)
+    if block.glu:
+        hidden = project_cols.shape[0]
+        gate_dead = jnp.linalg.norm(expand_rows[:hidden], axis=1) < threshold
+        val_dead = jnp.linalg.norm(expand_rows[hidden:], axis=1) < threshold
+        return (
+            gate_dead | val_dead | (jnp.linalg.norm(project_cols, axis=1) < threshold)
+        )
     return (jnp.linalg.norm(expand_rows, axis=1) < threshold) | (
         jnp.linalg.norm(project_cols, axis=1) < threshold
     )
@@ -1785,30 +1953,31 @@ def _revive_block(
     fresh = jax.random.uniform(
         key, expand.shape, expand.dtype, minval=-bound, maxval=bound
     )
-    # (the array, its hidden channels' axis, what a revived channel's slice becomes)
-    slots: list[tuple[Callable[[Any], Any], int, Any]] = [
-        (lambda b: b.expand.weight, 0, fresh),
+    # (the array, its hidden channels' axis, what a revived channel's slice becomes, uses double mask for GLU)
+    dead_expand = jnp.concatenate([dead, dead]) if block.glu else dead
+    slots: list[tuple[Callable[[Any], Any], int, Any, jax.Array]] = [
+        (lambda b: b.expand.weight, 0, fresh, dead_expand),
         # contributes exactly 0 at first: the network's outputs don't change
-        (lambda b: b.project.weight, 1, 0.0),
+        (lambda b: b.project.weight, 1, 0.0, dead),
     ]
     norm = block.expand_norm
     if norm is not None:
         # the normalization as initialized: the channel fires on about half the squares
         if norm.weight is not None:
-            slots.append((lambda b: b.expand_norm.weight, 0, 1.0))
+            slots.append((lambda b: b.expand_norm.weight, 0, 1.0, dead_expand))
         if norm.bias is not None:
-            slots.append((lambda b: b.expand_norm.bias, 0, 0.0))
+            slots.append((lambda b: b.expand_norm.bias, 0, 0.0, dead_expand))
     if block.pool_linear is not None:
-        slots.append((lambda b: b.pool_linear.weight, 0, 0.0))
+        slots.append((lambda b: b.pool_linear.weight, 0, 0.0, dead))
         if block.pool_linear.bias is not None:
-            slots.append((lambda b: b.pool_linear.bias, 0, 0.0))
+            slots.append((lambda b: b.pool_linear.bias, 0, 0.0, dead))
     if block.pool_gamma is not None:
-        slots.append((lambda b: b.pool_gamma.weight, 0, 0.0))
+        slots.append((lambda b: b.pool_gamma.weight, 0, 0.0, dead))
 
     kept = jax.tree.map(lambda x: jnp.ones(jnp.shape(x), bool), block)
-    for get, axis, value in slots:
+    for get, axis, value, dmask in slots:
         old = get(block)
-        mask = _hidden_mask(dead, axis, old.ndim)
+        mask = _hidden_mask(dmask, axis, old.ndim)
         block = eqx.tree_at(get, block, jnp.where(mask, value, old))
         kept = eqx.tree_at(get, kept, get(kept) & ~mask)
 
@@ -1821,7 +1990,10 @@ def _revive_block(
         debias = jnp.where(steps == 0, 1, 1 - norm.momentum**steps).astype(var.dtype)
         nn_state = nn_state.set(
             norm.batch_state_index,
-            (jnp.where(dead, 0, mean), jnp.where(dead, debias, var)),
+            (
+                jnp.where(dead_expand, 0, mean),
+                jnp.where(dead_expand, debias, var),
+            ),
         )
     return block, kept, nn_state
 

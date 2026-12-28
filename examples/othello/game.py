@@ -262,10 +262,10 @@ SCORE_THRESHOLDS = (-8.0, 0.0, 2.0, 8.0, 16.0)
 def network_options(net: str) -> tuple[str, dict]:
     """`net` without its Othello settings, and those settings as configuration options: the
     depthwise filters' taps by name, dw_taps=rays (see DW_TAPS), and the gated scan along the rays
-    in their place, scan=rays, with its scan_length=STEPS (7) and scan_gates=CHANNELS (8) (see
-    `gated_scan.GatedScan`); explicit board pattern options (`pat_stem`, `pat_branch`,
-    `pat_mixer`, see `patterns.py`); and a score head by name, score_head=margin (see
-    SCORE_HEADS)."""
+    in their place, scan=rays, with scan_length=STEPS (7), scan_gates=CHANNELS (8), and
+    scan_axis_gates=1|2 (see `gated_scan.GatedScan`); explicit board pattern options
+    (`pat_stem`, `pat_branch`, `pat_mixer`, see `patterns.py`); and a score head by name,
+    score_head=margin (see SCORE_HEADS)."""
     kept, options, scan = [], {}, {}
     pat_stem_kind: str | None = None
     pat_stem_opts: dict[str, int] = {}
@@ -293,6 +293,10 @@ def network_options(net: str) -> tuple[str, dict]:
             scan["steps"] = DIRECTIONS
         elif name in ("scan_length", "scan_gates"):
             scan[name.removeprefix("scan_")] = int(value)
+        elif name == "scan_axis_gates":
+            if value not in ("1", "2"):
+                raise ValueError(f"scan_axis_gates is 1 or 2, not {value!r}")
+            scan["axis_gates"] = int(value)
         elif name == "pat_stem":
             pat_stem_kind = value
         elif name == "pat_dim":
@@ -313,7 +317,9 @@ def network_options(net: str) -> tuple[str, dict]:
         raise ValueError("scan and pat_mixer both set the block mixer: pick one")
     if scan:
         if "steps" not in scan:
-            raise ValueError("scan_length and scan_gates are scan=rays's options")
+            raise ValueError(
+                "scan_length, scan_gates and scan_axis_gates are scan=rays's options"
+            )
         options["mixer"] = scan_mixer(**scan)
     if pat_mixer_kind is not None:
         options["mixer"] = pattern_mixer(pat_mixer_kind, **pat_mixer_opts)
@@ -322,7 +328,7 @@ def network_options(net: str) -> tuple[str, dict]:
     if pat_stem_kind is not None:
         stem_kwargs: dict[str, int] = {}
         if "dim" in pat_stem_opts:
-            if pat_stem_kind == "p32_lut":
+            if pat_stem_kind.endswith("_lut"):
                 stem_kwargs["embed_dim"] = pat_stem_opts["dim"]
             else:
                 stem_kwargs["hidden_dim"] = pat_stem_opts["dim"]
