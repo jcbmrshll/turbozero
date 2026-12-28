@@ -14,22 +14,32 @@ from typing import Any
 
 SCRIPT = "examples/othello/train.py"
 STATE = r"state-(\d+)\.npz"
-# on-demand list prices, per second, read from modal.com/pricing on 2026-10-31
+# on-demand list prices, per second, read from modal.com/pricing on 2026-12-28
 GPU_PER_SECOND = {
     "CPU": 0.0,  # no GPU: for trying out the harness on a tiny net
-    "T4": 0.000164,
-    "L4": 0.000222,
-    "A10": 0.000306,
-    "L40S": 0.000542,
-    "A100-40GB": 0.000583,
-    "A100-80GB": 0.000694,
-    "RTX-PRO-6000": 0.000842,
-    "H100!": 0.001097,
-    "H100": 0.001097,
-    "H200": 0.001261,
+    "T4": 0.000150,
+    "L4": 0.000206,
+    "A10": 0.000275,
+    "L40S": 0.000553,
+    "A100-40GB": 0.000608,
+    "A100-80GB": 0.000747,
+    "RTX-PRO-6000": 0.000942,
+    "H100!": 0.001192,
+    "H100": 0.001192,
+    "H200": 0.001386,
 }
 CORE_PER_SECOND = 0.0000131
 GIB_PER_SECOND = 0.00000222
+# the cores a container may use above its request, unless it sets a limit of its own
+CORES_OVER_REQUEST = 16
+
+
+def billed_cores(requested: float, threads: int) -> float:
+    """The cores Modal bills a container that keeps `threads` threads busy: the larger of its
+    request and its use. A busy thread uses a whole core, though Modal's cores are said to be
+    physical ones of two hardware threads each: actors of 32 threads on 16 requested cores
+    were billed 32."""
+    return max(requested, min(threads, requested + CORES_OVER_REQUEST))
 
 
 def flag(argv: list[str], name: str) -> str | None:

@@ -490,9 +490,9 @@ def test_status_sums_the_live_workers_and_prices_the_run(tmp_path):
     assert (status.version, status.paused, status.paused_workers) == (5, True, 1)
     assert status.shards == 2
     assert (status.live_workers, status.landed_workers, status.reporting) == (3, 3, 3)
-    # L40S + 8 cores + 64 GiB, and three actors of 8 cores + 4 GiB
-    learner = 0.000542 + 8 * 0.0000131 + 64 * 0.00000222
-    worker = 8 * 0.0000131 + 4 * 0.00000222
+    # L40S + 8 cores + 64 GiB, and three actors of 16 threads on 8 cores + 4 GiB: billed 16
+    learner = 0.000553 + 8 * 0.0000131 + 64 * 0.00000222
+    worker = 16 * 0.0000131 + 4 * 0.00000222
     assert status.dollars_per_hour == pytest.approx(3600 * (learner + 3 * worker))
     assert status.dollars_spent == pytest.approx(100 * (learner + 3 * worker))
     assert learner == pytest.approx(
@@ -506,6 +506,22 @@ def test_status_sums_the_live_workers_and_prices_the_run(tmp_path):
     fleet = modal_dist.fleet_metrics(status)
     assert fleet["fleet_actors"] == 3 and fleet["fleet_samples_per_s"] == 300
     assert fleet["dollars_spent"] == pytest.approx(status.dollars_spent)
+
+
+@pytest.mark.parametrize(
+    ("cpus", "threads", "billed"),
+    [
+        (16, 32, 32),  # run arm-1709's actors, on Modal's bill
+        (8, 8, 8),  # a thread a core: the request
+        (16, 4, 16),  # never less than the request
+        (32, 64, 48),  # Modal holds a container to 16 cores over its request
+    ],
+)
+def test_an_actor_is_priced_by_the_cores_its_threads_use(cpus, threads, billed):
+    spec = modal_dist.RunSpec(RUN, worker_cpus=cpus, worker_threads=threads)
+    assert spec.worker_dollars_per_s() == pytest.approx(
+        billed * modal_spec.CORE_PER_SECOND + 8 * modal_spec.GIB_PER_SECOND
+    )
 
 
 def test_status_without_local_state_counts_fresh_heartbeats(tmp_path):
