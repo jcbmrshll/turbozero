@@ -26,7 +26,7 @@ from core.training.loss_fns import az_default_loss_fn
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
-from cheap_attn import SlotAttention
+from cheap_attn import MicroSlotAttention, ParallelMixer, SlotAttention
 from export_native import architecture as native_architecture
 from game import env, make_network, make_optimizer
 from gated_scan import GatedScan
@@ -45,6 +45,11 @@ ARM_0_SCAN = (
 ARM_PARALLEL = (
     f"{PICO_3X64_BASE},pat_stem=p32_lut,pat_stem_after=1,scan=rays,attn=slot,"
     "attn_blocks=1:,attn_slots=16,attn_heads=4,attn_qk_dim=8,attn_v_dim=8"
+)
+
+ARM_MICRO_SLOT = (
+    f"{PICO_3X64_BASE},pat_stem=p32_lut,scan=rays,attn=micro_slot,"
+    "attn_slice=16,attn_slots=8,attn_heads=2,attn_qk_dim=8,attn_v_dim=8"
 )
 
 
@@ -75,6 +80,14 @@ def test_experiment_arm_topologies():
     assert isinstance(net1.blocks[2], PreActConvNeXt) and isinstance(
         net1.blocks[2].dw, SlotAttention
     )
+
+    net2, _ = make_network(ARM_MICRO_SLOT, seed=0)
+    assert isinstance(net2, AZResnet)
+    assert net2.stem_extra_block == 0
+    for b in net2.blocks:
+        assert isinstance(b, PreActConvNeXt) and isinstance(b.dw, ParallelMixer)
+        assert isinstance(b.dw.primary, GatedScan)
+        assert isinstance(b.dw.side, MicroSlotAttention)
 
 
 def test_slot_attention_branch_is_d4_equivariant():
@@ -155,7 +168,50 @@ def test_parallel_stem_after_block0_runs_independently_of_block0():
         assert float(jnp.abs(g).max()) == 0.0
 
 
-@pytest.mark.parametrize("spec", [ARM_0_SCAN, ARM_PARALLEL])
+def test_micro_slot_zero_init_and_d4_equivariance():
+    """MicroSlotAttention starts at exact 0 (zero_scale) and is strictly D4-equivariant
+    once its scale is non-zero."""
+    net, state = make_network(ARM_MICRO_SLOT, seed=0)
+    assert isinstance(net, AZResnet)
+    boards = random_boards(seed=13, batch=4)
+    _, state = apply_nn_with_outputs(net, state, boards)
+    assert state is not None
+    net = eqx.nn.inference_mode(net)
+
+    block = net.blocks[0]
+    assert isinstance(block, PreActConvNeXt) and isinstance(block.dw, ParallelMixer)
+    side = block.dw.side
+    assert side.out_norm.weight is not None
+    rng = np.random.default_rng(23)
+    feat = jnp.asarray(rng.normal(size=(4, 64, 8, 8)), dtype=jnp.float32)
+
+    # Zero-initialized output norm scale produces exact zeros at init
+    zero_out, _ = jax.vmap(
+        lambda f: side(f, state, jnp.dtype(jnp.float32)), axis_name="batch"
+    )(feat)
+    np.testing.assert_allclose(zero_out, 0.0, atol=1e-6)
+
+    # With unit scale, MicroSlotAttention is strictly D4-equivariant
+    side_on = eqx.tree_at(
+        lambda s: s.out_norm.weight, side, jnp.ones_like(side.out_norm.weight)
+    )
+    base, _ = jax.vmap(
+        lambda f: side_on(f, state, jnp.dtype(jnp.float32)), axis_name="batch"
+    )(feat)
+    assert float(jnp.abs(base).max()) > 1e-3
+    for transpose in (False, True):
+        for k in range(4):
+            sym_f = jnp.swapaxes(feat, -2, -1) if transpose else feat
+            sym_f = jnp.rot90(sym_f, k, axes=(-2, -1))
+            sym_out, _ = jax.vmap(
+                lambda f: side_on(f, state, jnp.dtype(jnp.float32)), axis_name="batch"
+            )(sym_f)
+            expected = jnp.swapaxes(base, -2, -1) if transpose else base
+            expected = jnp.rot90(expected, k, axes=(-2, -1))
+            np.testing.assert_allclose(sym_out, expected, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("spec", [ARM_0_SCAN, ARM_PARALLEL, ARM_MICRO_SLOT])
 def test_cheap_attn_bfloat16_train_step_and_weight_roles(spec):
     net, state = make_network(
         spec, seed=2, inference_dtype="bfloat16", train_dtype="bfloat16"
@@ -175,6 +231,13 @@ def test_cheap_attn_bfloat16_train_step_and_weight_roles(spec):
             assert rblock.dw.q_norm.weight == NORM_SCALE
             assert rblock.dw.q_conv.weight == NORMALIZED
             assert rblock.dw.out_proj.weight == NORMALIZED
+        elif isinstance(block, PreActConvNeXt) and isinstance(block.dw, ParallelMixer):
+            assert rblock.dw.side.slot_q == OTHER
+            assert rblock.dw.side.log_scale_read == OTHER
+            assert rblock.dw.side.qk_norm.weight == NORM_SCALE
+            assert rblock.dw.side.out_norm.weight == NORM_SCALE
+            assert rblock.dw.side.qk_conv.weight == NORMALIZED
+            assert rblock.dw.side.out_proj.weight == NORMALIZED
 
     rng = np.random.default_rng(0)
     batch_size = 8
@@ -234,3 +297,7 @@ def test_invalid_attn_and_parallel_stem_specs():
         make_network(f"{PICO_3X64_BASE},scan=rays,attn=slot,attn_blocks=5")
     with pytest.raises(ValueError, match="stem_extra_block"):
         make_network(f"{PICO_3X64_BASE},scan=rays,pat_stem=p32_lut,pat_stem_after=4")
+    with pytest.raises(ValueError, match="requires scan=rays"):
+        make_network(f"{PICO_3X64_BASE},pat_stem=p32_lut,attn=micro_slot")
+    with pytest.raises(ValueError, match="attn_slice"):
+        make_network(f"{PICO_3X64_BASE},pat_stem=p32_lut,attn=slot,attn_slice=16")

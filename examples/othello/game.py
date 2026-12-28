@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
-from cheap_attn import slot_attention_mixer
+from cheap_attn import parallel_micro_slot_mixer, slot_attention_mixer
 from gated_scan import DIRECTIONS, scan_mixer
 from othello_env import Othello
 from patterns import pattern_branch, pattern_mixer, pattern_stem
@@ -325,8 +325,8 @@ def network_options(net: str) -> tuple[str, dict]:
         elif name in ("scan_length", "scan_gates"):
             scan[name.removeprefix("scan_")] = int(value)
         elif name == "attn":
-            if value != "slot":
-                raise ValueError(f"attn is 'slot', not {value!r}")
+            if value not in ("slot", "micro_slot"):
+                raise ValueError(f"attn is 'slot' or 'micro_slot', not {value!r}")
             attn_kind = value
         elif name == "attn_slots":
             attn_opts["num_slots"] = int(value)
@@ -336,6 +336,8 @@ def network_options(net: str) -> tuple[str, dict]:
             attn_opts["qk_dim"] = int(value)
         elif name == "attn_v_dim":
             attn_opts["v_dim"] = int(value)
+        elif name == "attn_slice":
+            attn_opts["slice_dim"] = int(value)
         elif name == "attn_blocks":
             attn_blocks_spec = value
         elif name == "pat_stem":
@@ -368,32 +370,51 @@ def network_options(net: str) -> tuple[str, dict]:
         raise ValueError("scan_length and scan_gates are scan=rays's options")
 
     scan_maker = scan_mixer(**scan) if scan else None
-    attn_maker = slot_attention_mixer(**attn_opts) if attn_kind is not None else None
-    if scan_maker is not None and attn_maker is not None:
-        if attn_blocks_spec is None:
-            raise ValueError(
-                "combining scan=rays and attn=slot requires attn_blocks (e.g. attn_blocks=1:)"
-            )
-        head = kept[0] if kept else ""
-        _, _, size = head.partition(":")
-        depth = int(size.split("x")[0])
-        attn_idx = _parse_block_indices(attn_blocks_spec, depth)
-        options["mixer"] = tuple(
-            attn_maker if i in attn_idx else scan_maker for i in range(depth)
-        )
-    elif attn_maker is not None:
+    if attn_kind == "micro_slot":
+        if scan_maker is None:
+            raise ValueError("attn=micro_slot requires scan=rays")
+        par_maker = parallel_micro_slot_mixer(scan_maker, **attn_opts)
         if attn_blocks_spec is None or attn_blocks_spec == "all":
-            options["mixer"] = attn_maker
+            options["mixer"] = par_maker
         else:
             head = kept[0] if kept else ""
             _, _, size = head.partition(":")
             depth = int(size.split("x")[0])
             attn_idx = _parse_block_indices(attn_blocks_spec, depth)
             options["mixer"] = tuple(
-                attn_maker if i in attn_idx else None for i in range(depth)
+                par_maker if i in attn_idx else scan_maker for i in range(depth)
             )
-    elif scan_maker is not None:
-        options["mixer"] = scan_maker
+    else:
+        if "slice_dim" in attn_opts:
+            raise ValueError("attn_slice is attn=micro_slot's option")
+        attn_maker = (
+            slot_attention_mixer(**attn_opts) if attn_kind is not None else None
+        )
+        if scan_maker is not None and attn_maker is not None:
+            if attn_blocks_spec is None:
+                raise ValueError(
+                    "combining scan=rays and attn=slot requires attn_blocks (e.g. attn_blocks=1:)"
+                )
+            head = kept[0] if kept else ""
+            _, _, size = head.partition(":")
+            depth = int(size.split("x")[0])
+            attn_idx = _parse_block_indices(attn_blocks_spec, depth)
+            options["mixer"] = tuple(
+                attn_maker if i in attn_idx else scan_maker for i in range(depth)
+            )
+        elif attn_maker is not None:
+            if attn_blocks_spec is None or attn_blocks_spec == "all":
+                options["mixer"] = attn_maker
+            else:
+                head = kept[0] if kept else ""
+                _, _, size = head.partition(":")
+                depth = int(size.split("x")[0])
+                attn_idx = _parse_block_indices(attn_blocks_spec, depth)
+                options["mixer"] = tuple(
+                    attn_maker if i in attn_idx else None for i in range(depth)
+                )
+        elif scan_maker is not None:
+            options["mixer"] = scan_maker
 
     if pat_mixer_kind is not None:
         options["mixer"] = pattern_mixer(pat_mixer_kind, **pat_mixer_opts)

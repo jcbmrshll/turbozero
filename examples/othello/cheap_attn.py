@@ -22,13 +22,16 @@ import jax.numpy as jnp
 
 from core.networks.azresnet import (
     Depthwise,
+    Mixer,
     Norm,
     NormMaker,
     Stats,
     conv,
+    conv_norm,
     conv_norms,
     convolve,
     square_taps,
+    zero_scale,
 )
 
 MAX_LOG_SCALE = math.log(50.0)
@@ -193,3 +196,199 @@ def slot_attention_mixer(
         qk_dim=qk_dim,
         v_dim=v_dim,
     )
+
+
+class MicroSlotAttention(eqx.Module):
+    """Lightweight parallel slot-attention side-branch operating on the last `slice_dim`
+    channels of the trunk (default 16), sharing Q = K and routing through `M = 8` latent slots.
+
+    Ends in a zero-initialized BatchNorm scale (`zero_scale`) so a `ScanPlusMicroSlot` block
+    starts bit-for-bit identical to plain `GatedScan`.
+    """
+
+    qk_conv: eqx.nn.Conv2d
+    qk_norm: Norm
+    v_conv: eqx.nn.Conv2d
+    v_norm: Norm
+    slot_q: jax.Array
+    slot_mix_qkv: eqx.nn.Linear
+    slot_write_kv: eqx.nn.Linear
+    out_proj: eqx.nn.Conv2d
+    out_norm: Norm
+    log_scale_read: jax.Array
+    log_scale_mix: jax.Array
+    log_scale_write: jax.Array
+    slice_dim: int = eqx.field(static=True)
+    num_slots: int = eqx.field(static=True)
+    num_heads: int = eqx.field(static=True)
+    qk_dim: int = eqx.field(static=True)
+    v_dim: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        channels: int,
+        *,
+        slice_dim: int = 16,
+        num_slots: int = 8,
+        num_heads: int = 2,
+        qk_dim: int = 8,
+        v_dim: int = 8,
+        key: jax.Array,
+        make_norm: NormMaker,
+        stats: Stats,
+    ):
+        if not (0 < slice_dim <= channels):
+            raise ValueError(
+                f"MicroSlotAttention slice_dim must be in 1..{channels}, got {slice_dim}"
+            )
+        if num_slots <= 0 or num_heads <= 0 or qk_dim <= 0 or v_dim <= 0:
+            raise ValueError(
+                f"MicroSlotAttention dims must be positive, got slots={num_slots}, "
+                f"heads={num_heads}, qk_dim={qk_dim}, v_dim={v_dim}"
+            )
+        qk_total = num_heads * qk_dim
+        v_total = num_heads * v_dim
+        keys = jax.random.split(key, 6)
+        self.qk_conv = conv(slice_dim, qk_total, 1, keys[0])
+        self.qk_norm = make_norm(qk_total, stats, 1)
+        self.v_conv = conv(slice_dim, v_total, 1, keys[1])
+        self.v_norm = make_norm(v_total, stats, 1)
+        self.slot_q = jax.random.normal(keys[2], (num_heads, num_slots, qk_dim))
+        self.slot_mix_qkv = eqx.nn.Linear(
+            v_total, 2 * qk_total + v_total, use_bias=False, key=keys[3]
+        )
+        self.slot_write_kv = eqx.nn.Linear(
+            v_total, qk_total + v_total, use_bias=False, key=keys[4]
+        )
+        self.out_proj = conv(v_total, slice_dim, 1, keys[5])
+        self.out_norm = zero_scale(make_norm(slice_dim, stats, 1))
+        init_log_scale = math.log(math.sqrt(qk_dim))
+        self.log_scale_read = jnp.full((num_heads,), init_log_scale, dtype=jnp.float32)
+        self.log_scale_mix = jnp.full((num_heads,), init_log_scale, dtype=jnp.float32)
+        self.log_scale_write = jnp.full((num_heads,), init_log_scale, dtype=jnp.float32)
+        self.slice_dim = slice_dim
+        self.num_slots = num_slots
+        self.num_heads = num_heads
+        self.qk_dim = qk_dim
+        self.v_dim = v_dim
+
+    def no_decay_weights(self) -> list[jax.Array]:
+        return [self.slot_q]
+
+    def __call__(
+        self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
+    ) -> tuple[jax.Array, eqx.nn.State]:
+        _, height, width = x.shape
+        squares = height * width
+        h = self.num_heads
+        m = self.num_slots
+        d = self.qk_dim
+        dv = self.v_dim
+        qk_total = h * d
+        v_total = h * dv
+
+        x_slice = x[-self.slice_dim :]
+        (qk_map, v_map), state = conv_norms(
+            [self.qk_conv, self.v_conv],
+            [self.qk_norm, self.v_norm],
+            x_slice,
+            state,
+            dtype,
+        )
+        # Share Q = K on the board squares to cut projection MACs
+        qk_b = _l2_norm(jnp.moveaxis(qk_map.reshape(h, d, squares), -1, -2))
+        v_b = jnp.moveaxis(v_map.reshape(h, dv, squares), -1, -2).astype(jnp.float32)
+
+        # 1. Gather (squares -> M slots)
+        slot_q = _l2_norm(self.slot_q)
+        scale_r = jnp.exp(jnp.minimum(self.log_scale_read, MAX_LOG_SCALE))
+        logits_r = scale_r[:, None, None] * jnp.einsum("hmd,hqd->hmq", slot_q, qk_b)
+        slots = jnp.einsum("hmq,hqv->hmv", jax.nn.softmax(logits_r, axis=-1), v_b)
+        slots_flat = jnp.moveaxis(slots, 0, 1).reshape(m, v_total)
+
+        # 2. Slot-to-slot mix (M -> M) with residual
+        mix_proj = jax.vmap(self.slot_mix_qkv)(slots_flat)
+        sq = _l2_norm(jnp.moveaxis(mix_proj[:, :qk_total].reshape(m, h, d), 0, 1))
+        sk = _l2_norm(
+            jnp.moveaxis(mix_proj[:, qk_total : 2 * qk_total].reshape(m, h, d), 0, 1)
+        )
+        sv = jnp.moveaxis(mix_proj[:, 2 * qk_total :].reshape(m, h, dv), 0, 1)
+        scale_m = jnp.exp(jnp.minimum(self.log_scale_mix, MAX_LOG_SCALE))
+        logits_m = scale_m[:, None, None] * jnp.einsum("hmd,hnd->hmn", sq, sk)
+        slots_delta = jnp.moveaxis(
+            jnp.einsum("hmn,hnv->hmv", jax.nn.softmax(logits_m, axis=-1), sv), 0, 1
+        ).reshape(m, v_total)
+        slots_flat = slots_flat + slots_delta
+
+        # 3. Broadcast (M slots -> squares)
+        write_proj = jax.vmap(self.slot_write_kv)(slots_flat)
+        kw = _l2_norm(jnp.moveaxis(write_proj[:, :qk_total].reshape(m, h, d), 0, 1))
+        vw = jnp.moveaxis(write_proj[:, qk_total:].reshape(m, h, dv), 0, 1)
+        scale_w = jnp.exp(jnp.minimum(self.log_scale_write, MAX_LOG_SCALE))
+        logits_w = scale_w[:, None, None] * jnp.einsum("hpd,hmd->hpm", qk_b, kw)
+        y_heads = jnp.einsum("hpm,hmv->hpv", jax.nn.softmax(logits_w, axis=-1), vw)
+        y_grid = jnp.moveaxis(y_heads, 1, 2).reshape(v_total, height, width)
+
+        return conv_norm(self.out_proj, self.out_norm, y_grid, state, dtype)
+
+
+class ParallelMixer(eqx.Module):
+    """Runs a primary mixer (e.g. `GatedScan`) in parallel with a `MicroSlotAttention`
+    side-branch that adds its zero-initialized output onto the last `slice_dim` channels."""
+
+    primary: Mixer
+    side: MicroSlotAttention
+
+    @property
+    def kernel_size(self) -> int:
+        return self.primary.kernel_size
+
+    def no_decay_weights(self) -> list[jax.Array]:
+        out = []
+        fn = getattr(self.primary, "no_decay_weights", None)
+        if fn is not None:
+            out.extend(fn())
+        out.extend(self.side.no_decay_weights())
+        return out
+
+    def __call__(
+        self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
+    ) -> tuple[jax.Array, eqx.nn.State]:
+        y, state = self.primary(x, state, dtype)
+        delta, state = self.side(x, state, dtype)
+        s = self.side.slice_dim
+        y = y.at[-s:].add(delta.astype(y.dtype))
+        return y, state
+
+
+def parallel_micro_slot_mixer(
+    primary_maker: functools.partial,
+    *,
+    slice_dim: int = 16,
+    num_slots: int = 8,
+    num_heads: int = 2,
+    qk_dim: int = 8,
+    v_dim: int = 8,
+) -> functools.partial:
+    """Factory for `AZResnetConfig.mixer` pairing `primary_maker` with `MicroSlotAttention`."""
+
+    def make(
+        channels: int, *, key: jax.Array, make_norm: NormMaker, stats: Stats
+    ) -> ParallelMixer:
+        k1, k2 = jax.random.split(key, 2)
+        return ParallelMixer(
+            primary=primary_maker(channels, key=k1, make_norm=make_norm, stats=stats),
+            side=MicroSlotAttention(
+                channels,
+                slice_dim=slice_dim,
+                num_slots=num_slots,
+                num_heads=num_heads,
+                qk_dim=qk_dim,
+                v_dim=v_dim,
+                key=k2,
+                make_norm=make_norm,
+                stats=stats,
+            ),
+        )
+
+    return functools.partial(make)
