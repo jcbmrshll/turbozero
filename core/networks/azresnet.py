@@ -169,6 +169,8 @@ class AZResnetConfig:
     dw_kernel: int = 7
     dw_taps: tuple[tuple[int, int], ...] | None = None
     mixer: Callable[..., "Mixer"] | None = None
+    stem_extra: Callable[..., "StemExtra"] | None = None
+    global_branch: Callable[..., "GlobalBranch"] | None = None
     pool_every: int = 0
     pool_channels: int = 32
     pool_film: bool = False
@@ -879,6 +881,29 @@ class Mixer(Protocol):
     ) -> tuple[jax.Array, eqx.nn.State]: ...
 
 
+class StemExtra(Protocol):
+    """An application-supplied spatial feature module added to the stem's output (see
+    `AZResnetConfig.stem_extra`). Takes the raw (height, width, in_channels) board input and
+    returns (channels, height, width) features and updated state."""
+
+    def __call__(
+        self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
+    ) -> tuple[jax.Array, eqx.nn.State]: ...
+
+
+class GlobalBranch(Protocol):
+    """An application-supplied global feature branch running alongside the trunk (see
+    `AZResnetConfig.global_branch`). Takes the raw (height, width, in_channels) board input and
+    returns a 1D (output_dim,) feature vector and updated state, fed into `PooledHeads`."""
+
+    @property
+    def output_dim(self) -> int: ...
+
+    def __call__(
+        self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
+    ) -> tuple[jax.Array, eqx.nn.State]: ...
+
+
 class PreActConvNeXt(eqx.Module):
     """ConvNeXt's block: x + project(relu(expand(norm(depthwise(x))))), a depthwise filter of the
     trunk itself (see `Depthwise`), one normalization, then a per-square MLP of 1x1 convolutions
@@ -1144,12 +1169,15 @@ class PooledHeads(eqx.Module):
         value_pool_norm: NormMaker | None = None,
         value_outputs: int = 1,
         score_bins: int = 0,
+        extra_global_dim: int = 0,
     ):
         """See `AZResnetConfig.heads`; `value_pool_norm` makes the normalization of the pooled
         value features (see `AZResnetConfig.value_pool_norm`), None for none; `value_outputs`
         the value head's outputs (see `AZResnetConfig.value_head`), `score_bins` the score
-        head's (0 for none)."""
+        head's (0 for none); `extra_global_dim` extra global features concatenated beside the
+        pooled trunk features."""
         keys = jax.random.split(key, 8)
+        global_in = 2 * head_channels + extra_global_dim
         self.policy_conv = conv(channels, head_channels, 1, keys[0])
         self.policy_norm = make_norm(head_channels, stats, 1)
         self.policy_pool_conv = conv(channels, head_channels, 1, keys[1])
@@ -1157,20 +1185,16 @@ class PooledHeads(eqx.Module):
         # no offset of its own: policy_norm's is the policy channels' (two would only double
         # the learning rate of their sum)
         self.policy_pool_linear = eqx.nn.Linear(
-            2 * head_channels, head_channels, use_bias=False, key=keys[2]
+            global_in, head_channels, use_bias=False, key=keys[2]
         )
         self.policy_square_conv = conv(head_channels, 1, 1, keys[3])
-        self.pass_linear = eqx.nn.Linear(2 * head_channels, 1, key=keys[4])
+        self.pass_linear = eqx.nn.Linear(global_in, 1, key=keys[4])
         self.value_conv = conv(channels, head_channels, 1, keys[5])
         self.value_norm = make_norm(head_channels, stats, 1)
         self.value_pool_norm = (
-            None
-            if value_pool_norm is None
-            else value_pool_norm(2 * head_channels, stats, 1)
+            None if value_pool_norm is None else value_pool_norm(global_in, stats, 1)
         )
-        self.value_hidden = eqx.nn.Linear(
-            2 * head_channels, value_hidden_size, key=keys[6]
-        )
+        self.value_hidden = eqx.nn.Linear(global_in, value_hidden_size, key=keys[6])
         self.value_linear = (
             None
             if not value_outputs
@@ -1179,9 +1203,13 @@ class PooledHeads(eqx.Module):
         self.score_linear = score_head(value_hidden_size, score_bins, key)
 
     def __call__(
-        self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
+        self,
+        x: jax.Array,
+        state: eqx.nn.State,
+        dtype: jnp.dtype,
+        extra_global: jax.Array | None = None,
     ) -> tuple[HeadOutputs, eqx.nn.State]:
-        """As `AlphaZeroHeads.__call__`."""
+        """As `AlphaZeroHeads.__call__`, optionally concatenating `extra_global` features."""
         # the three convolutions of the trunk's output as one
         (policy, pooled, value), state = conv_norms(
             [self.policy_conv, self.policy_pool_conv, self.value_conv],
@@ -1191,12 +1219,16 @@ class PooledHeads(eqx.Module):
             dtype,
         )
         pooled = board_pool(jax.nn.relu(pooled))
+        if extra_global is not None:
+            pooled = jnp.concatenate([pooled, extra_global.astype(jnp.float32)])
         bias = self.policy_pool_linear(pooled)
         policy = jax.nn.relu(policy + bias.reshape(-1, 1, 1).astype(policy.dtype))
         squares = self.policy_square_conv(policy.astype(jnp.float32)).reshape(-1)
         policy = jnp.concatenate([squares, self.pass_linear(pooled)])
 
         value = board_pool(jax.nn.relu(value))
+        if extra_global is not None:
+            value = jnp.concatenate([value, extra_global.astype(jnp.float32)])
         if self.value_pool_norm is not None:
             # as a (features, 1, 1) map, normalized in float32 whatever the dtype
             value, state = norm_act(
@@ -1239,6 +1271,8 @@ class AZResnet(eqx.Module):
 
     stem_conv: eqx.nn.Conv2d
     stem_norm: Norm | None
+    stem_extra: StemExtra | None
+    global_branch: GlobalBranch | None
     parity_bias: jax.Array | None
     # (orbits * channels,), orbit by orbit: one dimension, so left out of weight decay as biases are
     orbit_bias: jax.Array | None
@@ -1299,6 +1333,29 @@ class AZResnet(eqx.Module):
         self.stem_conv = conv(in_channels, channels, 3, stem_key)
         self.stem_norm = (
             make_norm(channels, INPUT_STATS, 3) if stem_norm or not pre else None
+        )
+        self.stem_extra = (
+            None
+            if config.stem_extra is None
+            else config.stem_extra(
+                channels,
+                input_shape,
+                key=jax.random.fold_in(stem_key, 1),
+                make_norm=make_norm,
+                stats=INPUT_STATS,
+            )
+        )
+        if config.global_branch is not None and config.heads != "pooled":
+            raise ValueError('global_branch requires heads="pooled"')
+        self.global_branch = (
+            None
+            if config.global_branch is None
+            else config.global_branch(
+                input_shape,
+                key=jax.random.fold_in(stem_key, 2),
+                make_norm=make_norm,
+                stats=INPUT_STATS,
+            )
         )
         self.parity_bias = jnp.zeros((channels,)) if config.parity else None
         self.orbit_bias = None
@@ -1440,6 +1497,9 @@ class AZResnet(eqx.Module):
                 else None,
                 value_outputs=value_outputs,
                 score_bins=score_bins,
+                extra_global_dim=(
+                    0 if self.global_branch is None else self.global_branch.output_dim
+                ),
             )
         self.inference = False
         self.inference_dtype = config.inference_dtype
@@ -1468,13 +1528,14 @@ class AZResnet(eqx.Module):
         # between them), in the train dtype in training
         dtype = jnp.dtype(self.inference_dtype if self.inference else self.train_dtype)
         # parity of the non-zero input count, computed before casting to dtype (-1 even, +1 odd)
+        raw_x = x
         parity = (
-            2.0 * (jnp.sum(x != 0, dtype=jnp.int32) & 1).astype(jnp.float32) - 1.0
+            2.0 * (jnp.sum(raw_x != 0, dtype=jnp.int32) & 1).astype(jnp.float32) - 1.0
             if self.parity_bias is not None
             else None
         )
         # inputs are channels-last (and may be e.g. boolean), equinox convolutions are channels-first
-        x = jnp.moveaxis(x, -1, 0).astype(dtype)
+        x = jnp.moveaxis(raw_x, -1, 0).astype(dtype)
         # initial conv layer
         if self.stem_norm is None:
             # the pre-activation trunk, in float32 in training as the post-activation one is
@@ -1482,6 +1543,9 @@ class AZResnet(eqx.Module):
             x = x if self.inference else x.astype(jnp.float32)
         else:
             x, state = conv_norm(self.stem_conv, self.stem_norm, x, state, dtype)
+        if self.stem_extra is not None:
+            extra, state = self.stem_extra(raw_x, state, dtype)
+            x = x + extra.astype(x.dtype)
         if self.parity_bias is not None:
             assert parity is not None
             x = x + (parity * self.parity_bias).reshape(-1, 1, 1).astype(x.dtype)
@@ -1512,7 +1576,15 @@ class AZResnet(eqx.Module):
 
         if self.final_norm is not None:
             x, state = norm_act(self.final_norm, x, state, dtype)
-        (policy, value_out, score), state = self.heads(x, state, dtype)
+        if isinstance(self.heads, PooledHeads):
+            extra_global = None
+            if self.global_branch is not None:
+                extra_global, state = self.global_branch(raw_x, state, dtype)
+            (policy, value_out, score), state = self.heads(
+                x, state, dtype, extra_global=extra_global
+            )
+        else:
+            (policy, value_out, score), state = self.heads(x, state, dtype)
         outputs = {}
         if self.value_head == "wdl":
             assert value_out is not None
@@ -1572,6 +1644,10 @@ def _normalized_weights(net: AZResnet) -> list[Any]:
             add(block.conv1.weight, block.norm2)
 
     add(net.stem_conv.weight, net.stem_norm)
+    for extra in (net.stem_extra, net.global_branch):
+        fn = getattr(extra, "normalized_weights", None)
+        if fn is not None:
+            found.extend(fn())
     for block in net.blocks:
         if isinstance(block, ResidualBlock | PreActBlock):
             basic(block)
@@ -1630,7 +1706,16 @@ def weight_roles(net: AZResnet) -> Any:
                 where, roles, replace_fn=lambda r: new if r == old else r
             )
 
+    def no_decay(tree: Any) -> list[Any]:
+        found = []
+        for extra in (tree.stem_extra, tree.global_branch):
+            fn = getattr(extra, "no_decay_weights", None)
+            if fn is not None:
+                found.extend(fn())
+        return found
+
     relabel(scales, OTHER, NORM_SCALE)
+    relabel(no_decay, UNNORMALIZED, OTHER)
     relabel(_normalized_weights, UNNORMALIZED, NORMALIZED)
     return roles
 

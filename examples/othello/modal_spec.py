@@ -179,6 +179,7 @@ class Job:
     # saved states (state-<EPOCH>.npz) stay in the bucket, for later steps and jobs to start
     # from, rather than coming here with the sync
     states_in_bucket: bool = False
+    arm_run: bool = False
     tags: str = ""
     created: float = 0.0
     launched_from: dict[str, Any] = field(default_factory=dict)

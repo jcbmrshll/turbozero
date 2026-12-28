@@ -35,6 +35,7 @@ start.add_argument("--resume", action="store_true")
 start.add_argument("--branch-from")
 p.add_argument("--init-without-buffers", action="store_true")
 p.add_argument("--monitor", nargs="?", const="")
+p.add_argument("--log-dir")
 p.add_argument("--name")
 p.add_argument("--notes")
 p.add_argument("--die-at", type=int)
@@ -55,7 +56,11 @@ if args.branch_from:
     print(f"branching from {args.branch_from}", flush=True)
 at = {int(e) for e in args.save_state_at.split(",") if e}
 monitor = None
-if args.monitor is not None:
+if args.log_dir:
+    from core.monitoring.run_dir import RunDirMonitor
+    monitor = RunDirMonitor(args.log_dir)
+    monitor.start(config={"args": sys.argv[1:]}, total=args.epochs - 1)
+elif args.monitor is not None:
     monitor = Monitor(args.monitor, project="othello", name=args.name, notes=args.notes)
     monitor.run_id = run_id
     monitor.start(config={"args": sys.argv[1:]}, total=args.epochs - 1)
@@ -63,7 +68,7 @@ try:
     for epoch in range(start, args.epochs):
         if epoch == args.die_at and not os.path.exists(str(ckpt) + ".died"):
             Path(str(ckpt) + ".died").touch()
-            if monitor:
+            if monitor and hasattr(monitor, "_queue"):
                 monitor._queue.join()
             time.sleep(0.5)  # a mirror tick gets what's there
             os.kill(os.getpid(), signal.SIGKILL)
@@ -82,7 +87,7 @@ try:
             path = ckpt / f"state-{done}.npz"
             path.with_suffix(".tmp").write_text(json.dumps({"run": monitor.run_id if monitor else None}))
             os.replace(path.with_suffix(".tmp"), path)
-            if monitor:
+            if monitor and hasattr(monitor, "_queue"):
                 monitor._queue.join()
             if args.save_state_every:
                 for f in ckpt.glob("state-*.npz"):
@@ -148,6 +153,7 @@ class Scene:
             repo=str(self.repo),
             python=sys.executable,
             seaglass_root=str(self.tmp / "container-seaglass"),
+            arm_run_root=str(self.tmp / "container-arm-run"),
             seaglass_port=free_port(),
             mirror_seconds=0.1,
             poll_seconds=0.02,
@@ -956,3 +962,47 @@ def test_a_step_whose_start_was_never_sent_runs_the_step_that_makes_it_again(sce
     assert scene.runner("p").run() == "done"
     assert "attempt 2, from the start" in (scene.root / "l" / "a.log").read_text()
     assert scene.store.sizes("files/.cache/turbozero/c/a/state-3.npz")
+
+
+def test_arm_run_streams_run_dir_files_without_seaglass(scene):
+    log_dir = scene.tmp / "local-arm-run"
+    raw_step = (
+        f"examples/othello/train.py --epochs 3 "
+        f"--ckpt-dir {scene.home}/.cache/turbozero/c/arm > {scene.home}/.cache/turbozero/l/arm.log"
+    )
+    job = modal_spec.Job(
+        name="arm-1",
+        commit="abc",
+        gpu="L40S",
+        hours=1.0,
+        home=str(scene.home),
+        steps=[modal_spec.parse_step(raw_step, str(scene.home))],
+        arm_run=True,
+    )
+
+    def fake_spawn(j, store):
+        # Run the container runner in a background thread, like Modal would
+        threading.Thread(
+            target=lambda: modal_run.Runner(
+                store, j.name, scene.place(), describe_gpu=lambda: {"chip": "fake"}
+            ).run(),
+            daemon=True,
+        ).start()
+
+    code = modal_jobs.run_arm_job(
+        scene.store, job, log_dir, start=fake_spawn, poll_seconds=0.05
+    )
+    assert code == 0
+    assert (log_dir / "config.json").is_file()
+    assert (log_dir / "status").read_text().strip() == "finished"
+    rows = [
+        json.loads(line)
+        for line in (log_dir / "metrics.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert [r["step"] for r in rows] == [0, 1, 2]
+    # No seaglass directory created for arm_run
+    assert not (scene.tmp / "container-seaglass").exists()
+    # Final checkpoints and log synced locally
+    assert (scene.root / "c" / "arm" / "avg4" / "2.eqx").is_file()
+    assert (scene.root / "l" / "arm.log").is_file()

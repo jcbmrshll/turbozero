@@ -12,6 +12,7 @@ import numpy as np
 import optax
 from gated_scan import DIRECTIONS, scan_mixer
 from othello_env import Othello
+from patterns import pattern_branch, pattern_mixer, pattern_stem
 
 from core.evaluators.alphazero import AlphaZero
 from core.evaluators.mcts.action_selection import FPU, LOSS_FPU, PUCTSelector
@@ -262,8 +263,16 @@ def network_options(net: str) -> tuple[str, dict]:
     """`net` without its Othello settings, and those settings as configuration options: the
     depthwise filters' taps by name, dw_taps=rays (see DW_TAPS), and the gated scan along the rays
     in their place, scan=rays, with its scan_length=STEPS (7) and scan_gates=CHANNELS (8) (see
-    `gated_scan.GatedScan`); and a score head by name, score_head=margin (see SCORE_HEADS)."""
+    `gated_scan.GatedScan`); explicit board pattern options (`pat_stem`, `pat_branch`,
+    `pat_mixer`, see `patterns.py`); and a score head by name, score_head=margin (see
+    SCORE_HEADS)."""
     kept, options, scan = [], {}, {}
+    pat_stem_kind: str | None = None
+    pat_stem_opts: dict[str, int] = {}
+    pat_branch_kind: str | None = None
+    pat_branch_opts: dict[str, int] = {}
+    pat_mixer_kind: str | None = None
+    pat_mixer_opts: dict[str, int] = {}
     for setting in net.split(","):
         name, _, value = setting.partition("=")
         if name == "score_head":
@@ -284,12 +293,48 @@ def network_options(net: str) -> tuple[str, dict]:
             scan["steps"] = DIRECTIONS
         elif name in ("scan_length", "scan_gates"):
             scan[name.removeprefix("scan_")] = int(value)
+        elif name == "pat_stem":
+            pat_stem_kind = value
+        elif name == "pat_dim":
+            pat_stem_opts["dim"] = int(value)
+        elif name == "pat_slot_dim":
+            pat_stem_opts["slot_dim"] = int(value)
+        elif name == "pat_branch":
+            pat_branch_kind = value
+        elif name == "pat_branch_dim":
+            pat_branch_opts["out_dim"] = int(value)
+        elif name == "pat_mixer":
+            pat_mixer_kind = value
+        elif name == "pat_gates":
+            pat_mixer_opts["gates"] = int(value)
         else:
             kept.append(setting)
+    if scan and pat_mixer_kind is not None:
+        raise ValueError("scan and pat_mixer both set the block mixer: pick one")
     if scan:
         if "steps" not in scan:
             raise ValueError("scan_length and scan_gates are scan=rays's options")
         options["mixer"] = scan_mixer(**scan)
+    if pat_mixer_kind is not None:
+        options["mixer"] = pattern_mixer(pat_mixer_kind, **pat_mixer_opts)
+    elif pat_mixer_opts:
+        raise ValueError("pat_gates is pat_mixer's option")
+    if pat_stem_kind is not None:
+        stem_kwargs: dict[str, int] = {}
+        if "dim" in pat_stem_opts:
+            if pat_stem_kind == "p32_lut":
+                stem_kwargs["embed_dim"] = pat_stem_opts["dim"]
+            else:
+                stem_kwargs["hidden_dim"] = pat_stem_opts["dim"]
+        if "slot_dim" in pat_stem_opts:
+            stem_kwargs["slot_dim"] = pat_stem_opts["slot_dim"]
+        options["stem_extra"] = pattern_stem(pat_stem_kind, **stem_kwargs)
+    elif pat_stem_opts:
+        raise ValueError("pat_dim and pat_slot_dim are pat_stem's options")
+    if pat_branch_kind is not None:
+        options["global_branch"] = pattern_branch(pat_branch_kind, **pat_branch_opts)
+    elif pat_branch_opts:
+        raise ValueError("pat_branch_dim is pat_branch's option")
     return ",".join(kept), options
 
 
