@@ -165,6 +165,7 @@ class AZResnetConfig:
     bottleneck_inner: int = 1
     expand: int = 4
     mlp: Literal["relu", "relu_glu"] = "relu"
+    mlp_hidden: int | None = None
     expand_norm: bool | None = None
     project_norm: bool | None = None
     dw_kernel: int = 7
@@ -1497,15 +1498,26 @@ class AZResnet(eqx.Module):
         basic, bottleneck = (
             (PreActBlock, PreActBottleneck) if pre else (ResidualBlock, BottleneckBlock)
         )
+        if config.mlp_hidden is not None:
+            if config.block != "convnext":
+                raise ValueError('mlp_hidden is block="convnext"\'s option')
+            if config.mlp_hidden <= 0:
+                raise ValueError(
+                    f"mlp_hidden must be positive, not {config.mlp_hidden}"
+                )
         if config.block == "convnext":
             if not pre:
                 raise ValueError('block="convnext" needs layout="pre"')
             taps = config.dw_taps or square_taps(config.dw_kernel)
             is_glu = config.mlp == "relu_glu"
             hidden = (
-                glu_hidden_dim(channels, config.expand)
-                if is_glu
-                else config.expand * channels
+                config.mlp_hidden
+                if config.mlp_hidden is not None
+                else (
+                    glu_hidden_dim(channels, config.expand)
+                    if is_glu
+                    else config.expand * channels
+                )
             )
             self.blocks = [
                 PreActConvNeXt(

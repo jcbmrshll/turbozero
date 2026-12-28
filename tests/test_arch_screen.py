@@ -55,8 +55,22 @@ SHIPPED_SPECS = [
         f"{BASE_3X64},mlp=relu_glu,scan_axis_gates=2,value_attn_queries=4,value_phase=6",
     ),
     (
+        "speed_matched_3x64",
+        (
+            f"{BASE_3X64},mlp=relu_glu,mlp_hidden=64,scan_gates=4,scan_axis_gates=2,"
+            "value_attn_queries=4,value_phase=6"
+        ),
+    ),
+    (
         "stack_2x128",
         f"{BASE_2X128},mlp=relu_glu,scan_axis_gates=2,value_attn_queries=4,value_phase=6",
+    ),
+    (
+        "speed_matched_2x128",
+        (
+            f"{BASE_2X128},mlp=relu_glu,mlp_hidden=128,scan_gates=4,scan_axis_gates=2,"
+            "value_attn_queries=4,value_phase=6"
+        ),
     ),
 ]
 
