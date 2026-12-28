@@ -33,7 +33,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from cheap_attn import MAX_LOG_SCALE, MicroSlotAttention, ParallelMixer, _l2_norm
-from gated_scan import AXIS_OF_DIR, GatedScan
+from gated_scan import AXIS2_OF_DIR, AXIS_OF_DIR, GatedScan
 from patterns import (
     PAT32_FAMILIES,
     PATTERN_SETS,
@@ -110,7 +110,7 @@ class Shape(eqx.Module):
     draw_value: float
     score_bins: tuple[float, ...] | None
     micro_slot_blocks: tuple[bool, ...] = ()
-    axis_gates: bool = False
+    axis_gates: int = 1
     glu: bool = False
     value_attn_queries: int = 0
     value_phase: int = 0
@@ -685,11 +685,11 @@ def scan_inputs(p: Arrays, i: int, x: jax.Array, shape: Shape):
     )
     pad = ((0, 0), (n, n), (n, n), (0, 0))
     xp = jnp.pad(x, pad)
-    if shape.axis_gates:
-        # (n, 8, 8, 4, gates) -> repeat to (n, 8, 8, 4, channels)
-        gates4 = gates.reshape(*gates.shape[:3], 4, shape.gates)
-        gates4 = jnp.repeat(gates4, shape.channels // shape.gates, axis=-1)
-        gp = jnp.pad(gates4, ((0, 0), (n, n), (n, n), (0, 0), (0, 0)))
+    if shape.axis_gates > 1:
+        # (n, 8, 8, A, gates) -> repeat to (n, 8, 8, A, channels)
+        gates_a = gates.reshape(*gates.shape[:3], shape.axis_gates, shape.gates)
+        gates_a = jnp.repeat(gates_a, shape.channels // shape.gates, axis=-1)
+        gp = jnp.pad(gates_a, ((0, 0), (n, n), (n, n), (0, 0), (0, 0)))
     else:
         gates = jnp.repeat(gates, shape.channels // shape.gates, axis=-1)
         gp = jnp.pad(gates, pad)
@@ -754,9 +754,10 @@ def gated_scan(p: Arrays, i: int, x: jax.Array, shape: Shape) -> jax.Array:
     the product of the gates of the squares it passes."""
     w, xp, gp, shifted = scan_inputs(p, i, x, shape)
     n = shape.scan_length
+    axis_of_dir = AXIS2_OF_DIR if shape.axis_gates == 2 else AXIS_OF_DIR
     out = p[f"b{i}.dw_bias"] + w[:, 0] * x
     for d, (dy, dx) in enumerate(SCAN_DIRECTIONS):
-        gp_d = gp[:, :, :, AXIS_OF_DIR[d], :] if shape.axis_gates else gp
+        gp_d = gp[:, :, :, axis_of_dir[d], :] if shape.axis_gates > 1 else gp
         through = None
         for k in range(1, n + 1):
             tap = w[:, 1 + d * n + k - 1]
@@ -784,10 +785,11 @@ def scan_partials(
     def most(a):
         return jnp.abs(a).max(axis=(0, 1, 2))
 
+    axis_of_dir = AXIS2_OF_DIR if shape.axis_gates == 2 else AXIS_OF_DIR
     total = w[:, 0] * x
     largest = most(total)
     for d, (dy, dx) in enumerate(SCAN_DIRECTIONS):
-        gp_d = gp[:, :, :, AXIS_OF_DIR[d], :] if shape.axis_gates else gp
+        gp_d = gp[:, :, :, axis_of_dir[d], :] if shape.axis_gates > 1 else gp
         s = jnp.zeros_like(x)
         for k in range(n, 0, -1):
             s = shifted(gp_d, k * dy, k * dx) * s + w[:, 1 + d * n + k - 1] * shifted(
@@ -1098,8 +1100,8 @@ def to_npz(p: dict[str, np.ndarray], shape: Shape) -> dict[str, np.ndarray]:
         out[f"{b}.dw"] = np.zeros((shape.channels, 0), np.float32)
         out[f"{b}.dw_bias"] = f32(f"{b}.dw_bias")
         out[f"{b}.scan_length"] = np.array(shape.scan_length)
-        if shape.axis_gates:
-            out[f"{b}.scan_axis_gates"] = np.array(1)
+        if shape.axis_gates > 1:
+            out[f"{b}.scan_axis_gates"] = np.array(shape.axis_gates)
         if shape.glu:
             out[f"{b}.mlp_glu"] = np.array(1)
         for name in ("scan_w", "scan_gate_w", "scan_gate_b"):
@@ -1236,9 +1238,15 @@ def file_shape(arrays: Mapping[str, np.ndarray]) -> Shape:
     """The `Shape` of a -native.npz's network (its scans' taps already in `SCAN_DIRECTIONS`'
     order)."""
     channels, _, head_channels, blocks = (int(m) for m in arrays["meta"])
-    axis_gates = (
-        "b0.scan_axis_gates" in arrays and int(arrays["b0.scan_axis_gates"]) != 0
-    )
+    raw_axis_flag = int(arrays["b0.scan_axis_gates"]) if "b0.scan_axis_gates" in arrays else 0
+    if raw_axis_flag == 0:
+        axis_gates = 1
+    elif raw_axis_flag in (1, 4):
+        axis_gates = 4
+    elif raw_axis_flag == 2:
+        axis_gates = 2
+    else:
+        raise ValueError(f"unsupported b0.scan_axis_gates={raw_axis_flag}")
     glu = "b0.mlp_glu" in arrays and int(arrays["b0.mlp_glu"]) != 0
     raw_gates = arrays["b0.scan_gate_w"].shape[0]
     rich_set = (
@@ -1257,7 +1265,7 @@ def file_shape(arrays: Mapping[str, np.ndarray]) -> Shape:
         pool_channels=int(arrays["b0.pool_channels"]),
         film="b0.pool_gamma.w" in arrays,
         scan_length=int(arrays["b0.scan_length"]),
-        gates=raw_gates // 4 if axis_gates else raw_gates,
+        gates=raw_gates // axis_gates,
         scan_order=tuple(range(len(SCAN_DIRECTIONS))),
         parity="parity_bias" in arrays,
         orbit="orbit_bias" in arrays,

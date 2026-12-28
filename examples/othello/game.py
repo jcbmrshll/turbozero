@@ -325,9 +325,16 @@ def network_options(net: str) -> tuple[str, dict]:
         elif name in ("scan_length", "scan_gates"):
             scan[name.removeprefix("scan_")] = int(value)
         elif name == "scan_axis_gates":
-            if value not in ("true", "false"):
-                raise ValueError(f"scan_axis_gates is true or false, not {value!r}")
-            scan["axis_gates"] = value == "true"
+            if value == "true":
+                scan["axis_gates"] = 4
+            elif value == "false":
+                scan["axis_gates"] = 1
+            elif value in ("1", "2", "4"):
+                scan["axis_gates"] = int(value)
+            else:
+                raise ValueError(
+                    f"scan_axis_gates is true, false, 1, 2, or 4, not {value!r}"
+                )
         elif name == "attn":
             if value not in ("slot", "micro_slot"):
                 raise ValueError(f"attn is 'slot' or 'micro_slot', not {value!r}")

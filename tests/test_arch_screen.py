@@ -48,10 +48,19 @@ BASE_3X64 = (
 ARM_SPECS = [
     ("arm1_rich_phase_lut", f"{BASE_3X64},pat_stem=p56_lut,pat_phase=6"),
     ("arm2_axis_gates", f"{BASE_3X64},pat_stem=p32_lut,scan_axis_gates=true"),
+    ("arm2_axis2_gates", f"{BASE_3X64},pat_stem=p32_lut,scan_axis_gates=2"),
     ("arm3_relu_glu", f"{BASE_3X64},pat_stem=p32_lut,mlp=relu_glu"),
     (
         "arm4_val_attn_phase",
         f"{BASE_3X64},pat_stem=p32_lut,value_attn_queries=4,value_phase=6",
+    ),
+    (
+        "combo_glu_val",
+        f"{BASE_3X64},pat_stem=p32_lut,mlp=relu_glu,value_attn_queries=4,value_phase=6",
+    ),
+    (
+        "combo_glu_val_axis2",
+        f"{BASE_3X64},pat_stem=p32_lut,mlp=relu_glu,value_attn_queries=4,value_phase=6,scan_axis_gates=2",
     ),
 ]
 
@@ -401,3 +410,79 @@ def test_all_four_arms_bfloat16_train_step_and_native_export(name, spec):
     )
     assert logit_rms < 0.05, f"{name}: quantized logit_rms={logit_rms}"
     assert val_rms < 0.02, f"{name}: quantized val_rms={val_rms}"
+
+
+def test_axis2_scan_d4_equivariance_and_kernel_parity() -> None:
+    """2-axis (ortho/diag) GatedScan is strictly D4-equivariant (when radial weights are symmetric)
+    and matches between XLA and Pallas interpret kernels forward + backward."""
+    import gated_scan as gs
+
+    key = jax.random.PRNGKey(42)
+    make_norm = norm_maker("batch", 8, 0.9)
+    stats = (0.0, 1.0)
+    scan, state = eqx.nn.make_with_state(GatedScan)(
+        16, DIRECTIONS, 7, 4, axis_gates=2, key=key, make_norm=make_norm, stats=stats
+    )
+    assert scan.axis_gates == 2
+    assert scan.gate_conv.out_channels == 8  # 2 axes * 4 gates
+
+    # Make radial weights D4-symmetric (same weight across all 4 ortho dirs, same across 4 diag dirs)
+    # and check exact equivariance of the 2-axis gate + scan layer!
+    w = np.asarray(scan.weight, dtype=np.float32).copy()
+    ortho_w = w[:, 1 + 1 * 7 : 1 + 2 * 7].copy()
+    diag_w = w[:, 1 + 0 * 7 : 1 + 1 * 7].copy()
+    for d, (dy, dx) in enumerate(DIRECTIONS):
+        w[:, 1 + d * 7 : 1 + (d + 1) * 7] = ortho_w if (dy == 0 or dx == 0) else diag_w
+    scan = eqx.tree_at(lambda m: m.weight, scan, jnp.asarray(w))
+    scan_inf = eqx.nn.inference_mode(scan)
+
+    x = jax.random.normal(jax.random.PRNGKey(43), (16, 8, 8))
+    y_ref, _ = scan_inf(x, state, jnp.float32)
+    for k in range(4):
+        for flip in (False, True):
+            xt = jnp.flip(x, axis=2) if flip else x
+            xt = jnp.rot90(xt, k=k, axes=(1, 2))
+            yt, _ = scan_inf(xt, state, jnp.float32)
+            expected = jnp.flip(y_ref, axis=2) if flip else y_ref
+            expected = jnp.rot90(expected, k=k, axes=(1, 2))
+            np.testing.assert_allclose(np.asarray(yt), np.asarray(expected), atol=1e-5)
+
+    # XLA vs Pallas interpret forward + backward parity
+    params_s, static_s = eqx.partition(scan_inf, eqx.is_inexact_array)
+
+    def run(mode: str, inp: jax.Array, p_s):
+        old = gs.KERNEL
+        gs.KERNEL = mode
+        try:
+            y, _ = eqx.combine(p_s, static_s)(inp, state, jnp.float32)
+            return jnp.sum(y * jnp.sin(inp))
+        finally:
+            gs.KERNEL = old
+
+    gx_xla, gm_xla = jax.grad(lambda a, p: run("xla", a, p), argnums=(0, 1))(
+        x, params_s
+    )
+    gx_ker, gm_ker = jax.grad(lambda a, p: run("interpret", a, p), argnums=(0, 1))(
+        x, params_s
+    )
+    np.testing.assert_allclose(np.asarray(gx_ker), np.asarray(gx_xla), atol=1e-4)
+    np.testing.assert_allclose(
+        np.asarray(gm_ker.weight), np.asarray(gm_xla.weight), atol=1e-4
+    )
+    np.testing.assert_allclose(
+        np.asarray(gm_ker.gate_conv.weight),
+        np.asarray(gm_xla.gate_conv.weight),
+        atol=1e-4,
+    )
+
+
+def test_phase_knots_cover_non_solved_range() -> None:
+    """board_phase_basis(8x8, 6) hits bucket 0 at 4 discs and bucket 5 at >= 54 discs."""
+    b4 = np.zeros((8, 8, 2), dtype=bool)
+    b4.reshape(-1, 2)[:4, 0] = True
+    b54 = np.zeros((8, 8, 2), dtype=bool)
+    b54.reshape(-1, 2)[:54, 0] = True
+    p4 = np.asarray(board_phase_basis(jnp.asarray(b4), 6))
+    p54 = np.asarray(board_phase_basis(jnp.asarray(b54), 6))
+    np.testing.assert_allclose(p4, [1, 0, 0, 0, 0, 0], atol=1e-6)
+    np.testing.assert_allclose(p54, [0, 0, 0, 0, 0, 1], atol=1e-6)

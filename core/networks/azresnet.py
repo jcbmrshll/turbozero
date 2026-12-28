@@ -1173,11 +1173,14 @@ VALUE_ATTN_MAX_LOG_SCALE = math.log(16.0)
 
 
 def board_phase_basis(raw_x: jax.Array, num_phases: int) -> jax.Array:
-    """Smooth triangular basis weights over board occupancy progress (4..H*W occupied squares),
-    summing to 1.0, shape (num_phases,) float32. Strictly D4-invariant."""
+    """Smooth triangular basis weights over board occupancy progress (4..54 occupied squares on an
+    8x8 board, clamped at the ends so all knots sit inside the non-solved training range), summing
+    to 1.0, shape (num_phases,) float32. Strictly D4-invariant."""
     squares = raw_x.shape[0] * raw_x.shape[1]
     discs = jnp.sum(jnp.any(raw_x != 0, axis=-1), dtype=jnp.int32)
-    span = max(1.0, float(squares - 4))
+    span = (
+        max(1.0, float(squares - 14)) if squares >= 20 else max(1.0, float(squares - 4))
+    )
     pos = jnp.clip((discs.astype(jnp.float32) - 4.0) / span, 0.0, 1.0) * (
         num_phases - 1
     )
