@@ -517,15 +517,15 @@ every `--resume-every` epochs (10) and kept in the bucket only; it repeats the e
 log and metrics hold those epochs twice, the later ones the ones that count, as with `--resume`.
 
 What each chip did on 8x128, 128 sims a move, 8 passes, window 1125 (72 s/epoch on the RTX 5080),
-with 2 cores and 16 GiB, at Modal's list prices of 2026-10-31:
+with 2 cores and 16 GiB, at Modal's list prices of 2026-12-28:
 
 | `--gpu` | s/epoch | speed vs 5080 | $/h | $ per 5080-hour |
 |---|---|---|---|---|
-| L40S | 48 | 1.49 | 2.17 | 1.46 |
-| RTX-PRO-6000 | 34.5 | 2.09 | 3.25 | 1.56 |
-| H100! | 29 | 2.47 | 4.17 | 1.69 |
-| A100-40GB | 56 | 1.29 | 2.32 | 1.80 |
-| A10 | 129 | 0.56 | 1.32 | 2.37 |
+| L40S | 48 | 1.49 | 2.21 | 1.49 |
+| RTX-PRO-6000 | 34.5 | 2.09 | 3.61 | 1.73 |
+| H100! | 29 | 2.47 | 4.51 | 1.83 |
+| A100-40GB | 56 | 1.29 | 2.41 | 1.87 |
+| A10 | 129 | 0.56 | 1.21 | 2.16 |
 
 L40S costs least for the work done on this net; H100! gives results soonest. The advantage shrinks
 on smaller nets: 4x64 at the same settings took 18.9 s/epoch on an L40S against 17.8 on the RTX 5080
