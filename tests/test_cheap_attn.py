@@ -27,9 +27,11 @@ from core.training.loss_fns import az_default_loss_fn
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
 from cheap_attn import MicroSlotAttention, ParallelMixer, SlotAttention
+from export_native import NativeExporter, native_outputs
 from export_native import architecture as native_architecture
 from game import env, make_network, make_optimizer
 from gated_scan import GatedScan
+from patterns import PatternStemLUT
 
 PICO_3X64_BASE = (
     "resnet:3x64,pool_every=1,heads=pooled,pool_channels=16,layout=pre,"
@@ -281,9 +283,72 @@ def test_cheap_attn_bfloat16_train_step_and_weight_roles(spec):
     assert np.all(np.isfinite(np.asarray(pol)))
     assert np.all(np.isfinite(np.asarray(val)))
 
-    # Native donnager export cleanly rejects SlotAttention blocks
-    with pytest.raises(TypeError, match="gated scans"):
-        native_architecture(inf_net)
+    # Native donnager export accepts ParallelMixer(GatedScan, MicroSlotAttention), rejects SlotAttention
+    if spec == ARM_MICRO_SLOT:
+        _ = native_architecture(inf_net)
+    else:
+        with pytest.raises(TypeError, match="gated scans"):
+            native_architecture(inf_net)
+
+
+def test_export_native_micro_slot_round_trip():
+    """Exporting a GatedScan || MicroSlotAttention network matches JAX float & quantized outputs."""
+    import io
+
+    net, state = make_network(ARM_MICRO_SLOT, seed=0)
+    assert isinstance(net, AZResnet)
+    boards = random_boards(seed=29, batch=32)
+    # Turn on non-zero scales BEFORE populating BatchNorm stats so running variances match
+    assert isinstance(net.stem_extra, PatternStemLUT)
+    assert net.stem_extra.out_norm.weight is not None
+    net = eqx.tree_at(
+        lambda m: m.stem_extra.out_norm.weight,
+        net,
+        jnp.full_like(net.stem_extra.out_norm.weight, 0.5),
+    )
+    for idx in range(len(net.blocks)):
+        b = net.blocks[idx]
+        assert isinstance(b, PreActConvNeXt) and isinstance(b.dw, ParallelMixer)
+        assert b.dw.side.out_norm.weight is not None
+        net = eqx.tree_at(
+            lambda m, i=idx: m.blocks[i].dw.side.out_norm.weight,
+            net,
+            jnp.full_like(b.dw.side.out_norm.weight, 0.5),
+        )
+        assert b.project_norm is not None and b.project_norm.weight is not None
+        net = eqx.tree_at(
+            lambda m, i=idx: m.blocks[i].project_norm.weight,
+            net,
+            jnp.full_like(b.project_norm.weight, 0.3),
+        )
+    _, state = apply_nn_with_outputs(net, state, boards)
+    assert state is not None
+    net = eqx.nn.inference_mode(net)
+
+    exporter = NativeExporter(net)
+    params = eqx.filter(net, eqx.is_inexact_array)
+    raw = exporter.export_bytes(params, state, np.asarray(boards))
+    with np.load(io.BytesIO(raw)) as zf:
+        arrays = {k: zf[k] for k in zf.files}
+    for i in range(3):
+        assert arrays[f"b{i}.ms.qk.w"].shape == (16, 16)
+        assert arrays[f"b{i}.ms.slot_q"].shape == (2, 8, 8)
+        assert arrays[f"b{i}.ms.out.w"].shape == (16, 16)
+
+    (ref_pol, ref_val, _), _ = apply_nn_with_outputs(net, state, boards)
+    nat = native_outputs(arrays, np.asarray(boards), quantized=False)
+    np.testing.assert_allclose(nat["logits"], np.asarray(ref_pol), atol=5e-3, rtol=5e-3)
+    np.testing.assert_allclose(
+        nat["values"], np.asarray(ref_val).reshape(-1), atol=5e-3
+    )
+
+    q_nat = native_outputs(arrays, np.asarray(boards), quantized=True)
+    assert np.all(np.isfinite(q_nat["logits"]))
+    assert np.all(np.isfinite(q_nat["values"]))
+    np.testing.assert_allclose(q_nat["logits"], np.asarray(ref_pol), atol=0.15)
+    np.testing.assert_allclose(
+        q_nat["values"], np.asarray(ref_val).reshape(-1), atol=0.05
+    )
 
 
 def test_invalid_attn_and_parallel_stem_specs():

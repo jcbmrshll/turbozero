@@ -32,6 +32,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from cheap_attn import MAX_LOG_SCALE, MicroSlotAttention, ParallelMixer, _l2_norm
 from gated_scan import GatedScan
 from patterns import (
     PAT32_FAMILIES,
@@ -104,6 +105,7 @@ class Shape(eqx.Module):
     score: bool
     draw_value: float
     score_bins: tuple[float, ...] | None
+    micro_slot_blocks: tuple[bool, ...] = ()
 
 
 def architecture(network: AZResnet) -> Shape:
@@ -135,25 +137,52 @@ def architecture(network: AZResnet) -> Shape:
     channels = network.stem_conv.out_channels
     need(channels % 16 == 0, "channels in multiples of 16")
     first = network.blocks[0]
+    first_dw = (
+        first.dw.primary
+        if isinstance(first, PreActConvNeXt) and isinstance(first.dw, ParallelMixer)
+        else (first.dw if isinstance(first, PreActConvNeXt) else None)
+    )
+    micro_slot_blocks: list[bool] = []
     for block in network.blocks:
         need(isinstance(block, PreActConvNeXt), "ConvNeXt blocks")
         assert isinstance(block, PreActConvNeXt)
-        need(isinstance(block.dw, GatedScan), "gated scans")
-        assert isinstance(block.dw, GatedScan)
-        need(sorted(block.dw.steps) == sorted(SCAN_DIRECTIONS), "scans along the rays")
+        has_ms = isinstance(block.dw, ParallelMixer)
+        dw = block.dw.primary if isinstance(block.dw, ParallelMixer) else block.dw
+        need(isinstance(dw, GatedScan), "gated scans")
+        assert isinstance(dw, GatedScan)
+        if has_ms:
+            assert isinstance(block.dw, ParallelMixer)
+            side = block.dw.side
+            need(isinstance(side, MicroSlotAttention), "MicroSlotAttention side-branch")
+            need(
+                side.slice_dim == 16
+                and side.num_slots == 8
+                and side.num_heads == 2
+                and side.qk_dim == 8
+                and side.v_dim == 8,
+                "micro_slot of 16 slice, 8 slots, 2 heads, dim 8",
+            )
+            need(
+                batch_norm(side.qk_norm)
+                and batch_norm(side.v_norm)
+                and batch_norm(side.out_norm),
+                "BatchNorm",
+            )
+        micro_slot_blocks.append(has_ms)
+        need(sorted(dw.steps) == sorted(SCAN_DIRECTIONS), "scans along the rays")
         need(batch_norm(block.norm), "BatchNorm")
-        need(batch_norm(block.dw.gate_norm), "BatchNorm")
+        need(batch_norm(dw.gate_norm), "BatchNorm")
         for norm in (block.expand_norm, block.project_norm):
             need(norm is None or batch_norm(norm), "BatchNorm")
         need(block.pool_channels > 0, "pooling in every block (pool_every=1)")
-        assert isinstance(first, PreActConvNeXt) and isinstance(first.dw, GatedScan)
+        assert isinstance(first, PreActConvNeXt) and isinstance(first_dw, GatedScan)
         need(
             block.pool_channels == first.pool_channels
             and (block.pool_gamma is None) == (first.pool_gamma is None)
-            and block.dw.steps == first.dw.steps
-            and block.dw.length == first.dw.length
-            and block.dw.weight.shape == first.dw.weight.shape
-            and block.dw.gate_conv.out_channels == first.dw.gate_conv.out_channels
+            and dw.steps == first_dw.steps
+            and dw.length == first_dw.length
+            and dw.weight.shape == first_dw.weight.shape
+            and dw.gate_conv.out_channels == first_dw.gate_conv.out_channels
             and block.expand.out_channels == first.expand.out_channels,
             "blocks alike",
         )
@@ -165,7 +194,7 @@ def architecture(network: AZResnet) -> Shape:
     need(
         heads.value_pool_norm is None or batch_norm(heads.value_pool_norm), "BatchNorm"
     )
-    assert isinstance(first, PreActConvNeXt) and isinstance(first.dw, GatedScan)
+    assert isinstance(first, PreActConvNeXt) and isinstance(first_dw, GatedScan)
     hidden = first.expand.out_channels
     # the 1x1s' integer sums exact in float32
     need(255 * 127 * max(channels, hidden) < 2**24, "1x1s of at most 517 inputs")
@@ -176,9 +205,9 @@ def architecture(network: AZResnet) -> Shape:
         hidden=hidden,
         pool_channels=first.pool_channels,
         film=first.pool_gamma is not None,
-        scan_length=first.dw.length,
-        gates=first.dw.gate_conv.out_channels,
-        scan_order=tuple(first.dw.steps.index(d) for d in SCAN_DIRECTIONS),
+        scan_length=first_dw.length,
+        gates=first_dw.gate_conv.out_channels,
+        scan_order=tuple(first_dw.steps.index(d) for d in SCAN_DIRECTIONS),
         parity=network.parity_bias is not None,
         orbit=network.orbit_bias is not None,
         value_outputs=(
@@ -187,6 +216,7 @@ def architecture(network: AZResnet) -> Shape:
         score=heads.score_linear is not None,
         draw_value=float(network.draw_value),
         score_bins=network.score_bins,
+        micro_slot_blocks=tuple(micro_slot_blocks),
     )
 
 
@@ -227,13 +257,37 @@ def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
     n = shape.scan_length
     taps = [0] + [1 + d * n + k for d in shape.scan_order for k in range(n)]
     for i, block in enumerate(network.blocks):
-        assert isinstance(block, PreActConvNeXt) and isinstance(block.dw, GatedScan)
+        assert isinstance(block, PreActConvNeXt)
+        has_ms = isinstance(block.dw, ParallelMixer)
+        dw = block.dw.primary if isinstance(block.dw, ParallelMixer) else block.dw
+        assert isinstance(dw, GatedScan)
         b = f"b{i}"
         scale, offset = inference_affine(block.norm, state)  # type: ignore[arg-type]
         p[f"{b}.dw_bias"] = offset
-        p[f"{b}.scan_w"] = block.dw.weight[:, np.array(taps)] * scale[:, None]
-        gate_w, p[f"{b}.scan_gate_b"] = folded(block.dw.gate_conv, block.dw.gate_norm)
+        p[f"{b}.scan_w"] = dw.weight[:, np.array(taps)] * scale[:, None]
+        gate_w, p[f"{b}.scan_gate_b"] = folded(dw.gate_conv, dw.gate_norm)
         p[f"{b}.scan_gate_w"] = gate_w[:, :, 0, 0]
+        if has_ms:
+            assert isinstance(block.dw, ParallelMixer)
+            side = block.dw.side
+            qk_w, qk_b = folded(side.qk_conv, side.qk_norm)
+            p[f"{b}.ms.qk.w"], p[f"{b}.ms.qk.b"] = qk_w[:, :, 0, 0], qk_b
+            v_w, v_b = folded(side.v_conv, side.v_norm)
+            p[f"{b}.ms.v.w"], p[f"{b}.ms.v.b"] = v_w[:, :, 0, 0], v_b
+            scale_r = jnp.exp(jnp.minimum(side.log_scale_read, MAX_LOG_SCALE))
+            p[f"{b}.ms.slot_q"] = _l2_norm(side.slot_q) * scale_r[:, None, None]
+            p[f"{b}.ms.mix_qkv.w"] = side.slot_mix_qkv.weight.astype(jnp.float32)
+            p[f"{b}.ms.write_kv.w"] = side.slot_write_kv.weight.astype(jnp.float32)
+            p[f"{b}.ms.scale_m"] = jnp.exp(
+                jnp.minimum(side.log_scale_mix, MAX_LOG_SCALE)
+            )
+            p[f"{b}.ms.scale_w"] = jnp.exp(
+                jnp.minimum(side.log_scale_write, MAX_LOG_SCALE)
+            )
+            out_w, out_b = folded(side.out_proj, side.out_norm)
+            bn_s = scale[-side.slice_dim :]
+            p[f"{b}.ms.out.w"] = out_w[:, :, 0, 0] * bn_s[:, None]
+            p[f"{b}.ms.out.b"] = out_b * bn_s
         p[f"{b}.expand.w"], p[f"{b}.expand.b"] = folded(block.expand, block.expand_norm)
         p[f"{b}.project.w"], p[f"{b}.project.b"] = folded(
             block.project, block.project_norm
@@ -495,6 +549,55 @@ def scan_inputs(p: Arrays, i: int, x: jax.Array, shape: Shape):
     return p[f"b{i}.scan_w"], xp, gp, shifted
 
 
+def micro_slot_features(p: Arrays, i: int, x: jax.Array) -> jax.Array:
+    """Block i's MicroSlotAttention side-branch delta, (n, 8, 8, 16), in float32."""
+    b = f"b{i}.ms"
+    n = x.shape[0]
+    x_s = x[..., -16:].reshape(n, 64, 16)
+    qk = jnp.dot(x_s, p[f"{b}.qk.w"].T, precision=HIGHEST) + p[f"{b}.qk.b"]
+    qk = _l2_norm(qk.reshape(n, 64, 2, 8).transpose(0, 2, 1, 3))  # (n, 2, 64, 8)
+    v = jnp.dot(x_s, p[f"{b}.v.w"].T, precision=HIGHEST) + p[f"{b}.v.b"]
+    v = v.reshape(n, 64, 2, 8).transpose(0, 2, 1, 3)  # (n, 2, 64, 8)
+
+    logits_r = jnp.einsum("hmd,nhqd->nhmq", p[f"{b}.slot_q"], qk, precision=HIGHEST)
+    slots = jnp.einsum(
+        "nhmq,nhqv->nhmv", jax.nn.softmax(logits_r, axis=-1), v, precision=HIGHEST
+    )
+    slots_flat = slots.transpose(0, 2, 1, 3).reshape(n, 8, 16)
+
+    mix = jnp.dot(slots_flat, p[f"{b}.mix_qkv.w"].T, precision=HIGHEST)
+    sq = _l2_norm(mix[..., :16].reshape(n, 8, 2, 8).transpose(0, 2, 1, 3))
+    sk = _l2_norm(mix[..., 16:32].reshape(n, 8, 2, 8).transpose(0, 2, 1, 3))
+    sv = mix[..., 32:].reshape(n, 8, 2, 8).transpose(0, 2, 1, 3)
+    logits_m = p[f"{b}.scale_m"][None, :, None, None] * jnp.einsum(
+        "bhmd,bhnd->bhmn", sq, sk, precision=HIGHEST
+    )
+    delta = (
+        jnp.einsum(
+            "bhmn,bhnv->bhmv", jax.nn.softmax(logits_m, axis=-1), sv, precision=HIGHEST
+        )
+        .transpose(0, 2, 1, 3)
+        .reshape(n, 8, 16)
+    )
+    slots_flat = slots_flat + delta
+
+    wr = jnp.dot(slots_flat, p[f"{b}.write_kv.w"].T, precision=HIGHEST)
+    kw = _l2_norm(wr[..., :16].reshape(n, 8, 2, 8).transpose(0, 2, 1, 3))
+    vw = wr[..., 16:].reshape(n, 8, 2, 8).transpose(0, 2, 1, 3)
+    logits_w = p[f"{b}.scale_w"][None, :, None, None] * jnp.einsum(
+        "nhpd,nhmd->nhpm", qk, kw, precision=HIGHEST
+    )
+    y = (
+        jnp.einsum(
+            "nhpm,nhmv->nhpv", jax.nn.softmax(logits_w, axis=-1), vw, precision=HIGHEST
+        )
+        .transpose(0, 2, 1, 3)
+        .reshape(n, 64, 16)
+    )
+    out = jnp.dot(y, p[f"{b}.out.w"].T, precision=HIGHEST) + p[f"{b}.out.b"]
+    return out.reshape(n, 8, 8, 16)
+
+
 def gated_scan(p: Arrays, i: int, x: jax.Array, shape: Shape) -> jax.Array:
     """Block i's gated scan, its bias added: each direction's taps along the ray, each gated by
     the product of the gates of the squares it passes."""
@@ -510,6 +613,8 @@ def gated_scan(p: Arrays, i: int, x: jax.Array, shape: Shape) -> jax.Array:
             out = out + tap * shifted(xp, k * dy, k * dx)
             gate = shifted(gp, k * dy, k * dx)
             through = gate if through is None else through * gate
+    if shape.micro_slot_blocks and shape.micro_slot_blocks[i]:
+        out = out.at[..., -16:].add(micro_slot_features(p, i, x))
     return out
 
 
@@ -537,6 +642,9 @@ def scan_partials(
             )
             largest = jnp.maximum(largest, most(s))
         total = total + s
+        largest = jnp.maximum(largest, most(total))
+    if shape.micro_slot_blocks and shape.micro_slot_blocks[i]:
+        total = total.at[..., -16:].add(micro_slot_features(p, i, x))
         largest = jnp.maximum(largest, most(total))
     return p[f"b{i}.dw_bias"] + total, largest
 
@@ -786,6 +894,21 @@ def to_npz(p: dict[str, np.ndarray], shape: Shape) -> dict[str, np.ndarray]:
         out[f"{b}.scan_length"] = np.array(shape.scan_length)
         for name in ("scan_w", "scan_gate_w", "scan_gate_b"):
             out[f"{b}.{name}"] = f32(f"{b}.{name}")
+        if shape.micro_slot_blocks and shape.micro_slot_blocks[i]:
+            for ms_name in (
+                "qk.w",
+                "qk.b",
+                "v.w",
+                "v.b",
+                "slot_q",
+                "mix_qkv.w",
+                "write_kv.w",
+                "scale_m",
+                "scale_w",
+                "out.w",
+                "out.b",
+            ):
+                out[f"{b}.ms.{ms_name}"] = f32(f"{b}.ms.{ms_name}")
         parts = ["expand", "project", "pool"] + (["pool_gamma"] if shape.film else [])
         for part in parts:
             out[f"{b}.{part}.w"], out[f"{b}.{part}.b"] = (
@@ -919,6 +1042,7 @@ def file_shape(arrays: Mapping[str, np.ndarray]) -> Shape:
         score="score_out.w" in arrays,
         draw_value=float(arrays["draw_value"]) if "draw_value" in arrays else 0.0,
         score_bins=tuple(arrays["score_bins"]) if "score_bins" in arrays else None,
+        micro_slot_blocks=tuple(f"b{i}.ms.out.w" in arrays for i in range(blocks)),
     )
 
 
