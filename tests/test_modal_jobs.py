@@ -257,7 +257,7 @@ def test_with_monitor_replaces_the_server():
 
 def test_cost_per_hour_is_the_list_prices():
     job = modal_spec.Job("j", "c", "L40S", 1, "/h", [], cpu=4, memory_gb=16)
-    assert job.dollars_per_hour() == pytest.approx(1.951 + 0.189 + 0.128, abs=0.01)
+    assert job.dollars_per_hour() == pytest.approx(1.991 + 0.189 + 0.128, abs=0.01)
 
 
 # --- a whole job

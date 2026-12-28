@@ -75,7 +75,12 @@ from typing import Any, Protocol
 
 import modal_learner
 from modal_jobs import resolve_commit
-from modal_spec import CORE_PER_SECOND, GIB_PER_SECOND, GPU_PER_SECOND
+from modal_spec import (
+    CORE_PER_SECOND,
+    GIB_PER_SECOND,
+    GPU_PER_SECOND,
+    billed_cores,
+)
 
 from core.distributed.contract import Control, ControlUnreadable, WorkerStatus
 from core.distributed.transport import LocalDirTransport
@@ -152,9 +157,10 @@ class RunSpec:
     hours: float = 12.0
     learner_cpu: float = 8.0
     learner_mem: int = 64  # GiB
-    worker_cpus: float = 16.0  # Modal's cpu: physical cores
+    worker_cpus: float = 16.0  # Modal's cpu: the cores requested
     worker_mem: int = 8  # GiB
-    # self-play threads an actor; None: two a core (each core's two hardware threads)
+    # self-play threads an actor; None: two a requested core. Each is billed as a core
+    # (`modal_spec.billed_cores`)
     worker_threads: int | None = None
     cpu_req: str | None = "avx512-vnni"
     max_dollars: float | None = None
@@ -192,7 +198,8 @@ class RunSpec:
         )
 
     def worker_dollars_per_s(self) -> float:
-        return self.worker_cpus * CORE_PER_SECOND + self.worker_mem * GIB_PER_SECOND
+        cores = billed_cores(self.worker_cpus, self.threads())
+        return cores * CORE_PER_SECOND + self.worker_mem * GIB_PER_SECOND
 
     def threads(self) -> int:
         return self.worker_threads or max(1, round(2 * self.worker_cpus))
@@ -1341,10 +1348,10 @@ def read_status(
 
 # --- sizing ---
 
-# an actor's self-play evaluations a second per core (Modal's cpu: a physical core), by threads
-# a core, on a host with AVX-512 VNNI, measured on the 9x64 scan net at 2048 sims (AMD Genoa,
-# run scan9x64-r1472-2048x512-e3600-3750's heartbeats: 283k evals/s at 16 threads on 16
-# cores, 558k at 32)
+# an actor's self-play evaluations a second per requested core, by threads a requested core, on
+# a host with AVX-512 VNNI, measured on the 9x64 scan net at 2048 sims (AMD Genoa, run
+# scan9x64-r1472-2048x512-e3600-3750's heartbeats: 283k evals/s at 16 threads on 16 cores,
+# 558k at 32: the second thread does as much as the first, and is billed as much)
 EVALS_PER_CORE_S = {1: 17_700.0, 2: 34_900.0}
 # AMD Milan (Zen 3, no AVX-512) against Genoa: donnager's v3 build at 32 threads on 16 cores
 # made 262k evals/s on the same net (selfplay_bench)
