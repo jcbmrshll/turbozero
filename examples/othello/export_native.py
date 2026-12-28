@@ -32,14 +32,11 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from cheap_attn import MAX_LOG_SCALE, MicroSlotAttention, ParallelMixer, _l2_norm
-from gated_scan import AXIS2_OF_DIR, AXIS_OF_DIR, GatedScan
+from gated_scan import AXIS2_OF_DIR, GatedScan
 from patterns import (
     PAT32_FAMILIES,
-    PATTERN_SETS,
     PatternStemLUT,
     PatternStemMLP,
-    _phase_basis,
     _ternary_cells,
     pattern_layout,
 )
@@ -109,13 +106,10 @@ class Shape(eqx.Module):
     score: bool
     draw_value: float
     score_bins: tuple[float, ...] | None
-    micro_slot_blocks: tuple[bool, ...] = ()
     axis_gates: int = 1
     glu: bool = False
     value_attn_queries: int = 0
     value_phase: int = 0
-    rich_pattern_set: str | None = None
-    rich_pattern_phases: int = 0
 
 
 def architecture(network: AZResnet) -> Shape:
@@ -140,62 +134,23 @@ def architecture(network: AZResnet) -> Shape:
     )
     if extra is not None:
         assert isinstance(extra, PatternStemMLP | PatternStemLUT)
-        if isinstance(extra, PatternStemMLP):
-            need(
-                extra.pattern_set == "p32" and extra.slot_dim == 16,
-                "p32 patterns of 16",
-            )
-        else:
-            need(
-                extra.pattern_set in ("p32", "p56") and extra.slot_dim == 16,
-                "p32 or p56 LUT patterns of 16",
-            )
-            need(extra.num_phases >= 0, "non-negative pattern phases")
+        need(
+            extra.pattern_set == "p32" and extra.slot_dim == 16,
+            "p32 patterns of 16",
+        )
         need(batch_norm(extra.out_norm), "BatchNorm")
-    rich_pattern_set: str | None = None
-    rich_pattern_phases = 0
-    if isinstance(extra, PatternStemLUT) and (
-        extra.pattern_set != "p32" or extra.num_phases > 0
-    ):
-        rich_pattern_set = extra.pattern_set
-        rich_pattern_phases = extra.num_phases
     need(network.global_branch is None, "no global_branch module")
     need(len(network.blocks) >= 1, "a block at least")
     channels = network.stem_conv.out_channels
     need(channels % 16 == 0, "channels in multiples of 16")
     first = network.blocks[0]
-    first_dw = (
-        first.dw.primary
-        if isinstance(first, PreActConvNeXt) and isinstance(first.dw, ParallelMixer)
-        else (first.dw if isinstance(first, PreActConvNeXt) else None)
-    )
-    micro_slot_blocks: list[bool] = []
+    first_dw = first.dw if isinstance(first, PreActConvNeXt) else None
     for block in network.blocks:
         need(isinstance(block, PreActConvNeXt), "ConvNeXt blocks")
         assert isinstance(block, PreActConvNeXt)
-        has_ms = isinstance(block.dw, ParallelMixer)
-        dw = block.dw.primary if isinstance(block.dw, ParallelMixer) else block.dw
+        dw = block.dw
         need(isinstance(dw, GatedScan), "gated scans")
         assert isinstance(dw, GatedScan)
-        if has_ms:
-            assert isinstance(block.dw, ParallelMixer)
-            side = block.dw.side
-            need(isinstance(side, MicroSlotAttention), "MicroSlotAttention side-branch")
-            need(
-                side.slice_dim == 16
-                and side.num_slots == 8
-                and side.num_heads == 2
-                and side.qk_dim == 8
-                and side.v_dim == 8,
-                "micro_slot of 16 slice, 8 slots, 2 heads, dim 8",
-            )
-            need(
-                batch_norm(side.qk_norm)
-                and batch_norm(side.v_norm)
-                and batch_norm(side.out_norm),
-                "BatchNorm",
-            )
-        micro_slot_blocks.append(has_ms)
         need(sorted(dw.steps) == sorted(SCAN_DIRECTIONS), "scans along the rays")
         need(batch_norm(block.norm), "BatchNorm")
         need(batch_norm(dw.gate_norm), "BatchNorm")
@@ -251,13 +206,10 @@ def architecture(network: AZResnet) -> Shape:
         score=heads.score_linear is not None,
         draw_value=float(network.draw_value),
         score_bins=network.score_bins,
-        micro_slot_blocks=tuple(micro_slot_blocks),
         axis_gates=first_dw.axis_gates,
         glu=first.glu,
         value_attn_queries=heads.value_attn_queries,
         value_phase=heads.value_phase,
-        rich_pattern_set=rich_pattern_set,
-        rich_pattern_phases=rich_pattern_phases,
     )
 
 
@@ -299,8 +251,7 @@ def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
     taps = [0] + [1 + d * n + k for d in shape.scan_order for k in range(n)]
     for i, block in enumerate(network.blocks):
         assert isinstance(block, PreActConvNeXt)
-        has_ms = isinstance(block.dw, ParallelMixer)
-        dw = block.dw.primary if isinstance(block.dw, ParallelMixer) else block.dw
+        dw = block.dw
         assert isinstance(dw, GatedScan)
         b = f"b{i}"
         scale, offset = inference_affine(block.norm, state)  # type: ignore[arg-type]
@@ -308,27 +259,6 @@ def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
         p[f"{b}.scan_w"] = dw.weight[:, np.array(taps)] * scale[:, None]
         gate_w, p[f"{b}.scan_gate_b"] = folded(dw.gate_conv, dw.gate_norm)
         p[f"{b}.scan_gate_w"] = gate_w[:, :, 0, 0]
-        if has_ms:
-            assert isinstance(block.dw, ParallelMixer)
-            side = block.dw.side
-            qk_w, qk_b = folded(side.qk_conv, side.qk_norm)
-            p[f"{b}.ms.qk.w"], p[f"{b}.ms.qk.b"] = qk_w[:, :, 0, 0], qk_b
-            v_w, v_b = folded(side.v_conv, side.v_norm)
-            p[f"{b}.ms.v.w"], p[f"{b}.ms.v.b"] = v_w[:, :, 0, 0], v_b
-            scale_r = jnp.exp(jnp.minimum(side.log_scale_read, MAX_LOG_SCALE))
-            p[f"{b}.ms.slot_q"] = _l2_norm(side.slot_q) * scale_r[:, None, None]
-            p[f"{b}.ms.mix_qkv.w"] = side.slot_mix_qkv.weight.astype(jnp.float32)
-            p[f"{b}.ms.write_kv.w"] = side.slot_write_kv.weight.astype(jnp.float32)
-            p[f"{b}.ms.scale_m"] = jnp.exp(
-                jnp.minimum(side.log_scale_mix, MAX_LOG_SCALE)
-            )
-            p[f"{b}.ms.scale_w"] = jnp.exp(
-                jnp.minimum(side.log_scale_write, MAX_LOG_SCALE)
-            )
-            out_w, out_b = folded(side.out_proj, side.out_norm)
-            bn_s = scale[-side.slice_dim :]
-            p[f"{b}.ms.out.w"] = out_w[:, :, 0, 0] * bn_s[:, None]
-            p[f"{b}.ms.out.b"] = out_b * bn_s
         p[f"{b}.expand.w"], p[f"{b}.expand.b"] = folded(block.expand, block.expand_norm)
         p[f"{b}.project.w"], p[f"{b}.project.b"] = folded(
             block.project, block.project_norm
@@ -392,31 +322,13 @@ FAMILY_NAMES = tuple(name for name, _ in PAT32_FAMILIES)
 TABLE_ROWS = tuple(3 ** len(squares) for _, squares in PAT32_FAMILIES)
 TABLE_STARTS = tuple(int(n) for n in np.cumsum((0, *TABLE_ROWS)))
 
-RICH_SET_IDS = {"p32": 0, "p56": 1}
-RICH_SET_BY_ID = {0: "p32", 1: "p56"}
-RICH_MAX_LEN = 10
-
-
-def _set_table_meta(
-    pattern_set: str,
-) -> tuple[tuple[str, ...], tuple[int, ...], tuple[int, ...]]:
-    fams = PATTERN_SETS[pattern_set]
-    names = tuple(name for name, _ in fams)
-    rows = tuple(3 ** len(squares) for _, squares in fams)
-    starts = tuple(int(n) for n in np.cumsum((0, *rows)))
-    return names, rows, starts
-
 
 def pattern_arrays(
     stem: PatternStemMLP | PatternStemLUT, state: eqx.nn.State
 ) -> Arrays:
-    """A pattern stem's arrays, families in `PAT32_FAMILIES`' (or `PAT56_FAMILIES`') order.
-
-    For classic `p32_mlp` / unphased `p32_lut`, emits the legacy `pat.*` layout.
-    For `p56_lut` or phase-conditioned LUT stems (`num_phases > 0`), emits `pat.rich.*`.
-    """
+    """A pattern stem's arrays, families in `PAT32_FAMILIES`' order."""
     p: Arrays = {}
-    layout = pattern_layout(stem.pattern_set)
+    layout = pattern_layout()
     if isinstance(stem, PatternStemMLP):
         layers = zip(layout.groups, stem.w1, stem.b1, stem.w2, stem.b2, strict=True)
         for g, *arrays in layers:
@@ -424,13 +336,7 @@ def pattern_arrays(
                 f = FAMILY_NAMES.index(name)
                 for part, a in zip(("w1", "b1", "w2", "b2"), arrays, strict=True):
                     p[f"pat.mlp.{f}.{part}"] = a[i]
-        scale, offset = inference_affine(stem.out_norm, state)  # type: ignore[arg-type]
-        p["pat.out.w"] = stem.out_conv.weight[:, :, 0, 0] * scale[:, None]
-        p["pat.out.b"] = offset
-        return p
-
-    if stem.pattern_set == "p32" and stem.num_phases == 0:
-        assert stem.out_conv is not None
+    else:
         tables, projs = {}, {}
         for g, table, proj in zip(layout.groups, stem.tables, stem.proj, strict=True):
             rows = table.reshape(g.num_families, g.states_per_family, -1)
@@ -439,86 +345,16 @@ def pattern_arrays(
                 tables[name], projs[name] = rows[i], jnp.pad(proj[i], pad)
         p["pat.lut.table"] = jnp.concatenate([tables[n] for n in FAMILY_NAMES])
         p["pat.lut.proj"] = jnp.stack([projs[n] for n in FAMILY_NAMES])
-        scale, offset = inference_affine(stem.out_norm, state)  # type: ignore[arg-type]
-        p["pat.out.w"] = stem.out_conv.weight[:, :, 0, 0] * scale[:, None]
-        p["pat.out.b"] = offset
-        return p
-
-    # Rich or phase-conditioned LUT stem (`pat.rich.*`)
-    fam_names, _, _ = _set_table_meta(stem.pattern_set)
-    tables, projs = {}, {}
-    pad_to = RICH_MAX_LEN * stem.slot_dim  # 160
-    for g, table, proj in zip(layout.groups, stem.tables, stem.proj, strict=True):
-        rows = table.reshape(g.num_families, g.states_per_family, -1)
-        if stem.num_phases > 0:
-            # proj: (P, F, E, k*S) -> per family (P, E, pad_to)
-            pad = ((0, 0), (0, 0), (0, pad_to - proj.shape[-1]))
-            for i, name in enumerate(g.family_names):
-                tables[name] = rows[i]
-                projs[name] = jnp.pad(proj[:, i], pad)
-        else:
-            # proj: (F, E, k*S) -> per family (1, E, pad_to)
-            pad = ((0, 0), (0, 0), (0, pad_to - proj.shape[-1]))
-            for i, name in enumerate(g.family_names):
-                tables[name] = rows[i]
-                projs[name] = jnp.pad(proj[i][None], pad)
-    p["pat.rich.table"] = jnp.concatenate([tables[n] for n in fam_names])
-    # (P_eff, F, E, 160)
-    p["pat.rich.proj"] = jnp.stack([projs[n] for n in fam_names], axis=1)
     scale, offset = inference_affine(stem.out_norm, state)  # type: ignore[arg-type]
-    if stem.num_phases > 0:
-        assert stem.phase_out_w is not None
-        p["pat.rich.out.w"] = stem.phase_out_w * scale[None, :, None]
-    else:
-        assert stem.out_conv is not None
-        p["pat.rich.out.w"] = (stem.out_conv.weight[:, :, 0, 0] * scale[:, None])[None]
-    p["pat.rich.out.b"] = offset
+    p["pat.out.w"] = stem.out_conv.weight[:, :, 0, 0] * scale[:, None]
+    p["pat.out.b"] = offset
     return p
 
 
-def pattern_features(
-    p: Arrays, observations: jax.Array, shape: Shape | None = None
-) -> jax.Array:
+def pattern_features(p: Arrays, observations: jax.Array) -> jax.Array:
     """What the pattern stem of program `p` adds to the stem's output, in float."""
     n = len(observations)
     cells = jax.vmap(_ternary_cells)(observations)
-    if "pat.rich.out.w" in p:
-        assert shape is not None and shape.rich_pattern_set is not None
-        pset = shape.rich_pattern_set
-        num_phases = shape.rich_pattern_phases
-        fam_names, _, starts = _set_table_meta(pset)
-        layout = pattern_layout(pset)
-        if num_phases > 0:
-            phi = jax.vmap(lambda obs: _phase_basis(obs, num_phases))(
-                observations
-            )  # (n, P)
-        else:
-            phi = jnp.ones((n, 1), jnp.float32)
-        slots = []
-        for g in layout.groups:
-            for i, name in enumerate(g.family_names):
-                f = fam_names.index(name)
-                squares = g.squares[g.family_ids == i]
-                st = jnp.sum(cells[:, squares] * g.pow3, -1)  # (n, m)
-                rows = p["pat.rich.table"][starts[f] + st]  # (n, m, E)
-                # proj_f: (P_eff, E, k*16) -> per-board (n, E, k*16)
-                proj_f = p["pat.rich.proj"][:, f, :, : g.length * 16]
-                proj_n = jnp.einsum("np,peo->neo", phi, proj_f, precision=HIGHEST)
-                out = jnp.einsum("nme,neo->nmo", rows, proj_n, precision=HIGHEST)
-                slots.append(out.reshape(n, -1, 16))
-        grid = jnp.einsum(
-            "nsd,sp->npd",
-            jnp.concatenate(slots, 1),
-            layout.scatter_t,
-            precision=HIGHEST,
-        )
-        out_w = jnp.einsum("np,pcs->ncs", phi, p["pat.rich.out.w"], precision=HIGHEST)
-        y = (
-            jnp.einsum("nps,ncs->npc", grid, out_w, precision=HIGHEST)
-            + p["pat.rich.out.b"]
-        )
-        return y.reshape(n, 8, 8, -1)
-
     planes = observations.reshape(n, 64, 2).astype(jnp.float32)
     layout = pattern_layout()
     slots = []
@@ -700,64 +536,14 @@ def scan_inputs(p: Arrays, i: int, x: jax.Array, shape: Shape):
     return p[f"b{i}.scan_w"], xp, gp, shifted
 
 
-def micro_slot_features(p: Arrays, i: int, x: jax.Array) -> jax.Array:
-    """Block i's MicroSlotAttention side-branch delta, (n, 8, 8, 16), in float32."""
-    b = f"b{i}.ms"
-    n = x.shape[0]
-    x_s = x[..., -16:].reshape(n, 64, 16)
-    qk = jnp.dot(x_s, p[f"{b}.qk.w"].T, precision=HIGHEST) + p[f"{b}.qk.b"]
-    qk = _l2_norm(qk.reshape(n, 64, 2, 8).transpose(0, 2, 1, 3))  # (n, 2, 64, 8)
-    v = jnp.dot(x_s, p[f"{b}.v.w"].T, precision=HIGHEST) + p[f"{b}.v.b"]
-    v = v.reshape(n, 64, 2, 8).transpose(0, 2, 1, 3)  # (n, 2, 64, 8)
-
-    logits_r = jnp.einsum("hmd,nhqd->nhmq", p[f"{b}.slot_q"], qk, precision=HIGHEST)
-    slots = jnp.einsum(
-        "nhmq,nhqv->nhmv", jax.nn.softmax(logits_r, axis=-1), v, precision=HIGHEST
-    )
-    slots_flat = slots.transpose(0, 2, 1, 3).reshape(n, 8, 16)
-
-    mix = jnp.dot(slots_flat, p[f"{b}.mix_qkv.w"].T, precision=HIGHEST)
-    sq = _l2_norm(mix[..., :16].reshape(n, 8, 2, 8).transpose(0, 2, 1, 3))
-    sk = _l2_norm(mix[..., 16:32].reshape(n, 8, 2, 8).transpose(0, 2, 1, 3))
-    sv = mix[..., 32:].reshape(n, 8, 2, 8).transpose(0, 2, 1, 3)
-    logits_m = p[f"{b}.scale_m"][None, :, None, None] * jnp.einsum(
-        "bhmd,bhnd->bhmn", sq, sk, precision=HIGHEST
-    )
-    delta = (
-        jnp.einsum(
-            "bhmn,bhnv->bhmv", jax.nn.softmax(logits_m, axis=-1), sv, precision=HIGHEST
-        )
-        .transpose(0, 2, 1, 3)
-        .reshape(n, 8, 16)
-    )
-    slots_flat = slots_flat + delta
-
-    wr = jnp.dot(slots_flat, p[f"{b}.write_kv.w"].T, precision=HIGHEST)
-    kw = _l2_norm(wr[..., :16].reshape(n, 8, 2, 8).transpose(0, 2, 1, 3))
-    vw = wr[..., 16:].reshape(n, 8, 2, 8).transpose(0, 2, 1, 3)
-    logits_w = p[f"{b}.scale_w"][None, :, None, None] * jnp.einsum(
-        "nhpd,nhmd->nhpm", qk, kw, precision=HIGHEST
-    )
-    y = (
-        jnp.einsum(
-            "nhpm,nhmv->nhpv", jax.nn.softmax(logits_w, axis=-1), vw, precision=HIGHEST
-        )
-        .transpose(0, 2, 1, 3)
-        .reshape(n, 64, 16)
-    )
-    out = jnp.dot(y, p[f"{b}.out.w"].T, precision=HIGHEST) + p[f"{b}.out.b"]
-    return out.reshape(n, 8, 8, 16)
-
-
 def gated_scan(p: Arrays, i: int, x: jax.Array, shape: Shape) -> jax.Array:
     """Block i's gated scan, its bias added: each direction's taps along the ray, each gated by
     the product of the gates of the squares it passes."""
     w, xp, gp, shifted = scan_inputs(p, i, x, shape)
     n = shape.scan_length
-    axis_of_dir = AXIS2_OF_DIR if shape.axis_gates == 2 else AXIS_OF_DIR
     out = p[f"b{i}.dw_bias"] + w[:, 0] * x
     for d, (dy, dx) in enumerate(SCAN_DIRECTIONS):
-        gp_d = gp[:, :, :, axis_of_dir[d], :] if shape.axis_gates > 1 else gp
+        gp_d = gp[:, :, :, AXIS2_OF_DIR[d], :] if shape.axis_gates == 2 else gp
         through = None
         for k in range(1, n + 1):
             tap = w[:, 1 + d * n + k - 1]
@@ -766,8 +552,6 @@ def gated_scan(p: Arrays, i: int, x: jax.Array, shape: Shape) -> jax.Array:
             out = out + tap * shifted(xp, k * dy, k * dx)
             gate = shifted(gp_d, k * dy, k * dx)
             through = gate if through is None else through * gate
-    if shape.micro_slot_blocks and shape.micro_slot_blocks[i]:
-        out = out.at[..., -16:].add(micro_slot_features(p, i, x))
     return out
 
 
@@ -785,11 +569,10 @@ def scan_partials(
     def most(a):
         return jnp.abs(a).max(axis=(0, 1, 2))
 
-    axis_of_dir = AXIS2_OF_DIR if shape.axis_gates == 2 else AXIS_OF_DIR
     total = w[:, 0] * x
     largest = most(total)
     for d, (dy, dx) in enumerate(SCAN_DIRECTIONS):
-        gp_d = gp[:, :, :, axis_of_dir[d], :] if shape.axis_gates > 1 else gp
+        gp_d = gp[:, :, :, AXIS2_OF_DIR[d], :] if shape.axis_gates == 2 else gp
         s = jnp.zeros_like(x)
         for k in range(n, 0, -1):
             s = shifted(gp_d, k * dy, k * dx) * s + w[:, 1 + d * n + k - 1] * shifted(
@@ -797,9 +580,6 @@ def scan_partials(
             )
             largest = jnp.maximum(largest, most(s))
         total = total + s
-        largest = jnp.maximum(largest, most(total))
-    if shape.micro_slot_blocks and shape.micro_slot_blocks[i]:
-        total = total.at[..., -16:].add(micro_slot_features(p, i, x))
         largest = jnp.maximum(largest, most(total))
     return p[f"b{i}.dw_bias"] + total, largest
 
@@ -827,8 +607,8 @@ def forward(
         x = x + (2.0 * odd - 1.0)[:, None, None, None] * p["parity_bias"]
     if shape.orbit:
         x = x + p["orbit_bias"][BOARD_ORBITS].reshape(8, 8, -1)
-    if "pat.out.w" in p or "pat.rich.out.w" in p:
-        x = x + pattern_features(p, observations, shape)
+    if "pat.out.w" in p:
+        x = x + pattern_features(p, observations)
     for i in range(shape.blocks):
         record(f"trunk.{i}", x)
         y = gated_scan(p, i, x, shape) if scan is None else scan(i, x)
@@ -1060,18 +840,6 @@ def to_npz(p: dict[str, np.ndarray], shape: Shape) -> dict[str, np.ndarray]:
         steps_of_rows = np.repeat(steps, TABLE_ROWS, axis=0)
         out["pat.lut.table"] = np.rint(table / steps_of_rows).astype(np.int16)
         out["pat.lut.scale"] = steps
-    if "pat.rich.table" in out:
-        assert shape.rich_pattern_set is not None
-        _, rows, starts = _set_table_meta(shape.rich_pattern_set)
-        table = out["pat.rich.table"]
-        families = [table[a:b] for a, b in itertools.pairwise(starts)]
-        largest = np.stack([np.abs(t).max(0) for t in families])
-        steps = np.where(largest > 0, largest / 32767, 1).astype(np.float32)
-        steps_of_rows = np.repeat(steps, rows, axis=0)
-        out["pat.rich.table"] = np.rint(table / steps_of_rows).astype(np.int16)
-        out["pat.rich.scale"] = steps
-        out["pat.rich.set_id"] = np.array(RICH_SET_IDS[shape.rich_pattern_set])
-        out["pat.rich.num_phases"] = np.array(shape.rich_pattern_phases)
     if shape.value_attn_queries > 0:
         out["value_attn.q"] = f32("value_attn.q")
     if shape.value_phase > 0:
@@ -1106,21 +874,6 @@ def to_npz(p: dict[str, np.ndarray], shape: Shape) -> dict[str, np.ndarray]:
             out[f"{b}.mlp_glu"] = np.array(1)
         for name in ("scan_w", "scan_gate_w", "scan_gate_b"):
             out[f"{b}.{name}"] = f32(f"{b}.{name}")
-        if shape.micro_slot_blocks and shape.micro_slot_blocks[i]:
-            for ms_name in (
-                "qk.w",
-                "qk.b",
-                "v.w",
-                "v.b",
-                "slot_q",
-                "mix_qkv.w",
-                "write_kv.w",
-                "scale_m",
-                "scale_w",
-                "out.w",
-                "out.b",
-            ):
-                out[f"{b}.ms.{ms_name}"] = f32(f"{b}.ms.{ms_name}")
         parts = ["expand", "project", "pool"] + (["pool_gamma"] if shape.film else [])
         for part in parts:
             out[f"{b}.{part}.w"], out[f"{b}.{part}.b"] = (
@@ -1238,25 +991,17 @@ def file_shape(arrays: Mapping[str, np.ndarray]) -> Shape:
     """The `Shape` of a -native.npz's network (its scans' taps already in `SCAN_DIRECTIONS`'
     order)."""
     channels, _, head_channels, blocks = (int(m) for m in arrays["meta"])
-    raw_axis_flag = int(arrays["b0.scan_axis_gates"]) if "b0.scan_axis_gates" in arrays else 0
-    if raw_axis_flag == 0:
+    raw_axis_flag = (
+        int(arrays["b0.scan_axis_gates"]) if "b0.scan_axis_gates" in arrays else 0
+    )
+    if raw_axis_flag in (0, 1):
         axis_gates = 1
-    elif raw_axis_flag in (1, 4):
-        axis_gates = 4
     elif raw_axis_flag == 2:
         axis_gates = 2
     else:
         raise ValueError(f"unsupported b0.scan_axis_gates={raw_axis_flag}")
     glu = "b0.mlp_glu" in arrays and int(arrays["b0.mlp_glu"]) != 0
     raw_gates = arrays["b0.scan_gate_w"].shape[0]
-    rich_set = (
-        RICH_SET_BY_ID[int(arrays["pat.rich.set_id"])]
-        if "pat.rich.set_id" in arrays
-        else None
-    )
-    rich_phases = (
-        int(arrays["pat.rich.num_phases"]) if "pat.rich.num_phases" in arrays else 0
-    )
     return Shape(
         channels=channels,
         head_channels=head_channels,
@@ -1273,7 +1018,6 @@ def file_shape(arrays: Mapping[str, np.ndarray]) -> Shape:
         score="score_out.w" in arrays,
         draw_value=float(arrays["draw_value"]) if "draw_value" in arrays else 0.0,
         score_bins=tuple(arrays["score_bins"]) if "score_bins" in arrays else None,
-        micro_slot_blocks=tuple(f"b{i}.ms.out.w" in arrays for i in range(blocks)),
         axis_gates=axis_gates,
         glu=glu,
         value_attn_queries=(
@@ -1282,8 +1026,6 @@ def file_shape(arrays: Mapping[str, np.ndarray]) -> Shape:
         value_phase=(
             arrays["value_phase.gamma"].shape[1] if "value_phase.gamma" in arrays else 0
         ),
-        rich_pattern_set=rich_set,
-        rich_pattern_phases=rich_phases,
     )
 
 
@@ -1301,11 +1043,6 @@ def native_outputs(
     if "pat.lut.scale" in p:
         steps = jnp.repeat(p["pat.lut.scale"], np.array(TABLE_ROWS), axis=0)
         p["pat.lut.table"] = p["pat.lut.table"] * steps
-    if "pat.rich.scale" in p:
-        assert shape.rich_pattern_set is not None
-        _, rows, _ = _set_table_meta(shape.rich_pattern_set)
-        steps = jnp.repeat(p["pat.rich.scale"], np.array(rows), axis=0)
-        p["pat.rich.table"] = p["pat.rich.table"] * steps
 
     def conv(name, x):
         if quantized:

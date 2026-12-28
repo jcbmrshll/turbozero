@@ -169,11 +169,8 @@ class AZResnetConfig:
     project_norm: bool | None = None
     dw_kernel: int = 7
     dw_taps: tuple[tuple[int, int], ...] | None = None
-    mixer: Callable[..., "Mixer"] | Sequence[Callable[..., "Mixer"] | None] | None = (
-        None
-    )
+    mixer: Callable[..., "Mixer"] | None = None
     stem_extra: Callable[..., "StemExtra"] | None = None
-    stem_extra_block: int = 0
     global_branch: Callable[..., "GlobalBranch"] | None = None
     pool_every: int = 0
     pool_channels: int = 32
@@ -1394,7 +1391,6 @@ class AZResnet(eqx.Module):
     stem_conv: eqx.nn.Conv2d
     stem_norm: Norm | None
     stem_extra: StemExtra | None
-    stem_extra_block: int = eqx.field(static=True)
     global_branch: GlobalBranch | None
     parity_bias: jax.Array | None
     # (orbits * channels,), orbit by orbit: one dimension, so left out of weight decay as biases are
@@ -1459,15 +1455,6 @@ class AZResnet(eqx.Module):
         self.stem_norm = (
             make_norm(channels, INPUT_STATS, 3) if stem_norm or not pre else None
         )
-        if config.stem_extra is None and config.stem_extra_block != 0:
-            raise ValueError("stem_extra_block requires stem_extra")
-        if not (0 <= config.stem_extra_block <= config.num_blocks):
-            raise ValueError(
-                f"stem_extra_block must be in 0..{config.num_blocks}, "
-                f"not {config.stem_extra_block}"
-            )
-        if config.stem_extra_block > 0 and not pre:
-            raise ValueError('stem_extra_block > 0 requires layout="pre"')
         self.stem_extra = (
             None
             if config.stem_extra is None
@@ -1479,7 +1466,6 @@ class AZResnet(eqx.Module):
                 stats=INPUT_STATS,
             )
         )
-        self.stem_extra_block = config.stem_extra_block
         if config.global_branch is not None and config.heads != "pooled":
             raise ValueError('global_branch requires heads="pooled"')
         self.global_branch = (
@@ -1515,15 +1501,6 @@ class AZResnet(eqx.Module):
             if not pre:
                 raise ValueError('block="convnext" needs layout="pre"')
             taps = config.dw_taps or square_taps(config.dw_kernel)
-            if isinstance(config.mixer, Sequence):
-                if len(config.mixer) != config.num_blocks:
-                    raise ValueError(
-                        f"per-block mixer has {len(config.mixer)} entries, "
-                        f"expected {config.num_blocks}"
-                    )
-                block_mixers = list(config.mixer)
-            else:
-                block_mixers = [config.mixer] * config.num_blocks
             is_glu = config.mlp == "relu_glu"
             hidden = (
                 glu_hidden_dim(channels, config.expand)
@@ -1542,8 +1519,8 @@ class AZResnet(eqx.Module):
                     expand_norm=expand_norm,
                     project_norm=project_norm,
                     mixer=None
-                    if make_mixer is None
-                    else make_mixer(
+                    if config.mixer is None
+                    else config.mixer(
                         channels,
                         key=jax.random.fold_in(k, 2),
                         make_norm=make_norm,
@@ -1552,8 +1529,8 @@ class AZResnet(eqx.Module):
                     film=config.pool_film and bool(pool),
                     glu=is_glu,
                 )
-                for pool, k, block_stats, make_mixer in zip(
-                    pool_channels, block_keys, stats[:-1], block_mixers, strict=True
+                for pool, k, block_stats in zip(
+                    pool_channels, block_keys, stats[:-1], strict=True
                 )
             ]
         elif config.block == "basic":
@@ -1702,7 +1679,7 @@ class AZResnet(eqx.Module):
             x = x if self.inference else x.astype(jnp.float32)
         else:
             x, state = conv_norm(self.stem_conv, self.stem_norm, x, state, dtype)
-        if self.stem_extra is not None and self.stem_extra_block == 0:
+        if self.stem_extra is not None:
             extra, state = self.stem_extra(raw_x, state, dtype)
             x = x + extra.astype(x.dtype)
         if self.parity_bias is not None:
@@ -1727,14 +1704,11 @@ class AZResnet(eqx.Module):
             blocks[-1] = eqx.tree_at(
                 lambda b: b.project_norm, last, frozen_offset(last.project_norm)
             )
-        for i, block in enumerate(blocks):
+        for block in blocks:
             if self.remat and not self.inference:
                 x, state = checkpointed(block, x, state, dtype)
             else:
                 x, state = block(x, state, dtype)
-            if self.stem_extra is not None and self.stem_extra_block == i + 1:
-                extra, state = self.stem_extra(raw_x, state, dtype)
-                x = x + extra.astype(x.dtype)
 
         if self.final_norm is not None:
             x, state = norm_act(self.final_norm, x, state, dtype)

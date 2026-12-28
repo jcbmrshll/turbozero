@@ -22,20 +22,6 @@ from core.networks.azresnet import Norm, NormMaker, Stats, conv, conv_norm
 # Othello's 8 directions, the lines along which a move flips discs
 DIRECTIONS = tuple((dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx)
 
-# The 4 line axes of Othello's 8 directions: horizontal, vertical, main diagonal, anti-diagonal.
-# Used when `axis_gates=4` (or `True`) so each axis gets its own gate maps (4 * gates total).
-AXIS_STEPS: tuple[tuple[tuple[int, int], ...], ...] = (
-    ((0, -1), (0, 1)),
-    ((-1, 0), (1, 0)),
-    ((-1, -1), (1, 1)),
-    ((-1, 1), (1, -1)),
-)
-
-# Axis index (0..3) of each direction in `DIRECTIONS` order
-AXIS_OF_DIR: tuple[int, ...] = tuple(
-    next(a for a, pair in enumerate(AXIS_STEPS) if d in pair) for d in DIRECTIONS
-)
-
 # The 2 D4-invariant line-axis classes of Othello's 8 directions:
 # axis 0 = orthogonal (H + V), axis 1 = diagonal (main diag + anti-diag).
 # Used when `axis_gates=2` so orthogonal and diagonal rays have separate gates while keeping
@@ -51,13 +37,12 @@ AXIS2_OF_DIR: tuple[int, ...] = tuple(
 )
 
 
-def normalize_axis_gates(axis_gates: bool | int) -> int:
-    """Coerce `axis_gates` to 1 (shared), 2 (ortho/diag), or 4 (H/V/D1/D2)."""
-    if isinstance(axis_gates, bool):
-        return 4 if axis_gates else 1
-    if axis_gates in (1, 2, 4):
+def normalize_axis_gates(axis_gates: int) -> int:
+    """Validate `axis_gates`: 1 (shared across all 8 rays) or 2 (ortho vs. diag)."""
+    if axis_gates in (1, 2):
         return int(axis_gates)
-    raise ValueError(f"axis_gates must be 1, 2, 4, or bool, not {axis_gates!r}")
+    raise ValueError(f"axis_gates must be 1 or 2, not {axis_gates!r}")
+
 
 # the gate logits' initial offset: gates start at sigmoid(2), about 0.88
 GATE_OFFSET = 2.0
@@ -75,7 +60,7 @@ def scan_mixer(
     steps: tuple[tuple[int, int], ...],
     length: int = 7,
     gates: int = 8,
-    axis_gates: bool | int = 1,
+    axis_gates: int = 1,
 ) -> functools.partial:
     """Makes the ConvNeXt blocks' `GatedScan`s of `steps`, `length`, `gates` and `axis_gates`, as
     `AZResnetConfig.mixer`."""
@@ -94,10 +79,10 @@ class GatedScan(eqx.Module):
     A gate is in (0, 1), a sigmoid of a 1x1 convolution of the input, normalized, so a line can
     stop at a square, e.g. an empty one (a selective scan along lines, as VMamba's along rows and
     columns). `gates` gate channels, each shared by a group of consecutive channels. With
-    `axis_gates=True` (for the 8 standard rays), each of the 4 line axes (H, V, main diag,
-    anti-diag) gets its own `gates` gate channels (`4 * gates` total) so a square can block one
-    axis while passing perpendicular signals. Gates start near 1, the normalization's offset at
-    `GATE_OFFSET`: the filter starts close to the plain filter along the lines."""
+    `axis_gates=2` (for the 8 standard rays), orthogonal (H+V) and diagonal (main+anti) rays each
+    get their own `gates` gate channels (`2 * gates` total) while preserving exact D4 equivariance.
+    Gates start near 1, the normalization's offset at `GATE_OFFSET`: the filter starts close to
+    the plain filter along the lines."""
 
     weight: jax.Array
     gate_conv: eqx.nn.Conv2d
@@ -114,7 +99,7 @@ class GatedScan(eqx.Module):
         length: int,
         gates: int,
         *,
-        axis_gates: bool | int = 1,
+        axis_gates: int = 1,
         key: jax.Array,
         make_norm: NormMaker,
         stats: Stats,
@@ -191,17 +176,18 @@ class GatedScan(eqx.Module):
                 state,
             )
 
-        # Multi-axis directional gates (2 = ortho/diag, 4 = H/V/D1/D2): one scan_p call per axis.
-        axis_groups = AXIS2_STEPS if self.axis_gates == 2 else AXIS_STEPS
+        # 2-axis directional gates (ortho/diag): one scan_p call per axis class.
         g = self.gates_per_axis
         n = self.length
         flat = x.reshape(channels, -1).T[None] if use_kernel else None
         zeros_center = jnp.zeros((channels, 1), dtype=self.weight.dtype)
         total: jax.Array | None = None
-        for axis, a_steps in enumerate(axis_groups):
+        for axis, a_steps in enumerate(AXIS2_STEPS):
             center = self.weight[:, :1] if axis == 0 else zeros_center
             parts = [center] + [
-                self.weight[:, 1 + self.steps.index(d) * n : 1 + (self.steps.index(d) + 1) * n]
+                self.weight[
+                    :, 1 + self.steps.index(d) * n : 1 + (self.steps.index(d) + 1) * n
+                ]
                 for d in a_steps
             ]
             w_a = jnp.concatenate(parts, axis=1)

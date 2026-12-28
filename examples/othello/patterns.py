@@ -68,29 +68,6 @@ PAT32_FAMILIES: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("diag7", _sqs("B1", "C2", "D3", "E4", "F5", "G6", "H7")),
 )
 
-# Expanded 14-family Othello pattern set (56 unoriented / 108 oriented instances, up to 10 sq):
-# all 8 families of p32 plus classic high-value Othello patterns (10-sq edge+2X, 10-sq 2x5
-# corner-edge, interior straight lines hv2/hv3/hv4, and 6-sq diagonal).
-PAT56_FAMILIES: tuple[tuple[str, tuple[int, ...]], ...] = PAT32_FAMILIES + (
-    (
-        "edge_2x",
-        _sqs("A1", "B1", "C1", "D1", "E1", "F1", "G1", "H1", "B2", "G2"),
-    ),
-    (
-        "corner_2x5",
-        _sqs("A1", "B1", "C1", "D1", "E1", "A2", "B2", "C2", "D2", "E2"),
-    ),
-    ("hv2", _sqs("A2", "B2", "C2", "D2", "E2", "F2", "G2", "H2")),
-    ("hv3", _sqs("A3", "B3", "C3", "D3", "E3", "F3", "G3", "H3")),
-    ("hv4", _sqs("A4", "B4", "C4", "D4", "E4", "F4", "G4", "H4")),
-    ("diag6", _sqs("C1", "D2", "E3", "F4", "G5", "H6")),
-)
-
-PATTERN_SETS: dict[str, tuple[tuple[str, tuple[int, ...]], ...]] = {
-    "p32": PAT32_FAMILIES,
-    "p56": PAT56_FAMILIES,
-}
-
 
 def _d4_square_maps() -> list[np.ndarray]:
     """The 8 symmetries of an 8x8 board as square-index maps: image[p] = orig[m[p]]."""
@@ -165,12 +142,10 @@ class PatternLayout:
 @functools.cache
 def pattern_layout(name: str = "p32") -> PatternLayout:
     """Builds and caches the `PatternLayout` for a named pattern set."""
-    if name not in PATTERN_SETS:
-        raise ValueError(
-            f"pattern set is one of {', '.join(PATTERN_SETS)}, not {name!r}"
-        )
+    if name != "p32":
+        raise ValueError(f"pattern set is 'p32', not {name!r}")
     by_len: dict[int, list[tuple[str, tuple[tuple[int, ...], ...], int]]] = {}
-    for fname, canonical in PATTERN_SETS[name]:
+    for fname, canonical in PAT32_FAMILIES:
         instances, mult = d4_orbit(canonical)
         by_len.setdefault(len(canonical), []).append((fname, instances, mult))
 
@@ -362,19 +337,15 @@ class PatternStemLUT(eqx.Module):
     Each pattern family has a `(3^k, embed_dim)` lookup table indexed by its base-3 board
     configuration, projected per family to `k * slot_dim` per-slot features, scatter-averaged
     onto the 8x8 grid, and projected to `channels` with a zero-initialized BatchNorm scale.
-    With `num_phases > 0`, both the per-family projections and the `slot_dim -> channels`
-    output projection are smoothly interpolated over game progress via `_phase_basis`.
     """
 
     tables: tuple[jax.Array, ...]
     proj: tuple[jax.Array, ...]
-    out_conv: eqx.nn.Conv2d | None
-    phase_out_w: jax.Array | None
+    out_conv: eqx.nn.Conv2d
     out_norm: Norm
     pattern_set: str = eqx.field(static=True)
     embed_dim: int = eqx.field(static=True)
     slot_dim: int = eqx.field(static=True)
-    num_phases: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -384,7 +355,6 @@ class PatternStemLUT(eqx.Module):
         pattern_set: str = "p32",
         embed_dim: int = 16,
         slot_dim: int = 16,
-        num_phases: int = 0,
         key: jax.Array,
         make_norm: NormMaker,
         stats: Stats,
@@ -394,8 +364,6 @@ class PatternStemLUT(eqx.Module):
             raise ValueError(
                 f"Othello patterns require (8, 8, 2) inputs, not {input_shape}"
             )
-        if num_phases < 0:
-            raise ValueError(f"num_phases must be >= 0, not {num_phases}")
         layout = pattern_layout(pattern_set)
         keys = jax.random.split(key, 2 * len(layout.groups) + 1)
         tables, projs = [], []
@@ -408,44 +376,24 @@ class PatternStemLUT(eqx.Module):
                 )
             )
             bound = 1.0 / math.sqrt(embed_dim)
-            proj_shape = (
-                (num_phases, g.num_families, embed_dim, g.length * slot_dim)
-                if num_phases > 0
-                else (g.num_families, embed_dim, g.length * slot_dim)
-            )
             projs.append(
                 jax.random.uniform(
                     keys[2 * gi + 1],
-                    proj_shape,
+                    (g.num_families, embed_dim, g.length * slot_dim),
                     minval=-bound,
                     maxval=bound,
                 )
             )
         self.tables = tuple(tables)
         self.proj = tuple(projs)
-        if num_phases > 0:
-            self.out_conv = None
-            out_bound = 1.0 / math.sqrt(slot_dim)
-            self.phase_out_w = jax.random.uniform(
-                keys[-1],
-                (num_phases, channels, slot_dim),
-                minval=-out_bound,
-                maxval=out_bound,
-            )
-        else:
-            self.out_conv = conv(slot_dim, channels, 1, keys[-1])
-            self.phase_out_w = None
+        self.out_conv = conv(slot_dim, channels, 1, keys[-1])
         self.out_norm = zero_scale(make_norm(channels, stats, 1))
         self.pattern_set = pattern_set
         self.embed_dim = embed_dim
         self.slot_dim = slot_dim
-        self.num_phases = num_phases
 
     def normalized_weights(self) -> list[jax.Array]:
-        if self.out_conv is not None:
-            return [self.out_conv.weight]
-        assert self.phase_out_w is not None
-        return [self.phase_out_w]
+        return [self.out_conv.weight]
 
     def no_decay_weights(self) -> list[jax.Array]:
         # Sparse lookup rows aren't visited every step; skip decoupled AdamW decay on them.
@@ -456,16 +404,11 @@ class PatternStemLUT(eqx.Module):
     ) -> tuple[jax.Array, eqx.nn.State]:
         layout = pattern_layout(self.pattern_set)
         cells = _ternary_cells(x)
-        phi = _phase_basis(x, self.num_phases) if self.num_phases > 0 else None
         slot_chunks = []
         for g, table, proj in zip(layout.groups, self.tables, self.proj, strict=True):
             idx = _group_lut_indices(cells, g)
             emb = table[idx].astype(dtype)  # (N, embed_dim)
-            if phi is not None:
-                proj_eff = jnp.einsum("p,pfdo->fdo", phi, proj).astype(dtype)
-            else:
-                proj_eff = proj.astype(dtype)
-            out = jnp.einsum("nd,ndo->no", emb, proj_eff[g.family_ids])
+            out = jnp.einsum("nd,ndo->no", emb, proj[g.family_ids].astype(dtype))
             slot_chunks.append(out.reshape(g.num_instances * g.length, self.slot_dim))
         all_slots = jnp.concatenate(slot_chunks, axis=0)
         grid = jnp.einsum(
@@ -473,12 +416,7 @@ class PatternStemLUT(eqx.Module):
             all_slots.astype(jnp.float32),
             layout.scatter_t,
         ).reshape(self.slot_dim, 8, 8)
-        if self.out_conv is not None:
-            return conv_norm(self.out_conv, self.out_norm, grid, state, dtype)
-        assert self.phase_out_w is not None and phi is not None
-        w_eff = jnp.einsum("p,pcs->cs", phi, self.phase_out_w).astype(dtype)
-        y = jnp.einsum("cs,shw->chw", w_eff, grid.astype(dtype))
-        return norm_act(self.out_norm, y, state, dtype, relu=False)
+        return conv_norm(self.out_conv, self.out_norm, grid, state, dtype)
 
 
 class PatternBranch(eqx.Module):
@@ -771,32 +709,24 @@ class PatternMixer(eqx.Module):
 
 
 def pattern_stem(
-    kind: str,
-    *,
-    hidden_dim: int = 32,
-    slot_dim: int = 16,
-    embed_dim: int = 16,
-    num_phases: int = 0,
+    kind: str, *, hidden_dim: int = 32, slot_dim: int = 16, embed_dim: int = 16
 ) -> functools.partial:
     """Factory for `AZResnetConfig.stem_extra`."""
     if kind == "p32_mlp":
-        if num_phases:
-            raise ValueError("pat_phase is only supported on LUT pattern stems")
         return functools.partial(
             PatternStemMLP,
             pattern_set="p32",
             hidden_dim=hidden_dim,
             slot_dim=slot_dim,
         )
-    if kind in ("p32_lut", "p56_lut"):
+    if kind == "p32_lut":
         return functools.partial(
             PatternStemLUT,
-            pattern_set=kind.removesuffix("_lut"),
+            pattern_set="p32",
             embed_dim=embed_dim,
             slot_dim=slot_dim,
-            num_phases=num_phases,
         )
-    raise ValueError(f"pat_stem is 'p32_mlp', 'p32_lut', or 'p56_lut', not {kind!r}")
+    raise ValueError(f"pat_stem is 'p32_mlp' or 'p32_lut', not {kind!r}")
 
 
 def pattern_branch(kind: str, *, out_dim: int = 64) -> functools.partial:
