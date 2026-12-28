@@ -70,6 +70,7 @@ def test_c_config_and_stats_layout():
     assert CSelfplayConfig.search_value.offset == 152
     assert CSelfplayConfig.margin_tau.offset == 156
     assert CSelfplayConfig.s8r12_starts.offset == 160
+    assert CSelfplayConfig.micro_solve_empties.offset == 164
     assert ctypes.sizeof(CSelfplayStats) == 48
     assert CSelfplayStats.solves.offset == 32
     assert CSelfplayStats.active_weight_version.offset == 40
@@ -119,6 +120,7 @@ def test_c_config_from_search():
         solve_balance_parity=False,
         solve_past_labels="exact",
         solve_exact=True,
+        micro_solve_empties=11,
     )
     cfg = c_config(search, seed=-1, openings=openings)
     assert (cfg.sims, cfg.pcr_prob, cfg.pcr_fast_sims) == (200, 1.0, 0)
@@ -136,13 +138,18 @@ def test_c_config_from_search():
         cfg.solve_balance_parity,
         cfg.solve_past_labels,
         cfg.solve_exact,
-    ) == (18, 12, 6, 0, 1, 1)
+        cfg.micro_solve_empties,
+    ) == (18, 12, 6, 0, 1, 1, 11)
     default_cfg = c_config(SearchConfig(), 0, None)
     assert default_cfg.has_root_fpu == 0
     assert default_cfg.solve_empties == 0
+    assert default_cfg.micro_solve_empties == 0
     assert default_cfg.has_move_temperature == 0
     assert (default_cfg.forced_playouts_k, default_cfg.policy_target) == (0.0, 0)
     assert (default_cfg.search_value, default_cfg.margin_tau) == (0, 8.0)
+    for bad in (-1, 13):
+        with pytest.raises(ValueError, match="micro_solve_empties"):
+            c_config(SearchConfig(micro_solve_empties=bad), 0, None)
 
 
 def test_c_config_carries_the_exploration_settings():
@@ -642,3 +649,15 @@ def test_library_path_prefers_v4_where_it_runs(tmp_path, monkeypatch):
     assert modal_actor.library_path(tmp_path).parent.name == "v3"
     monkeypatch.setattr(hardware, "_cpuinfo", lambda text=None: ("x", {"avx2"}))
     assert modal_actor.library_path(tmp_path).parent.name == "v3"
+
+
+def test_build_command_scopes_rustflags_to_target():
+    cmd = modal_actor._build_command(("selfplay",))
+    # Never bare RUSTFLAGS= (which would compile host build scripts with AVX-512)
+    assert " RUSTFLAGS=" not in cmd
+    assert "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=" in cmd
+    assert "--target x86_64-unknown-linux-gnu" in cmd
+    assert "build/v4/libdonnager_selfplay.so" in cmd
+    assert "build/v3/libdonnager_selfplay.so" in cmd
+    with pytest.raises(ValueError, match="unknown donnager build target"):
+        modal_actor._build_command(("nope",))
