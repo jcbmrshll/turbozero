@@ -22,6 +22,20 @@ from core.networks.azresnet import Norm, NormMaker, Stats, conv, conv_norm
 # Othello's 8 directions, the lines along which a move flips discs
 DIRECTIONS = tuple((dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx)
 
+# The 4 line axes of Othello's 8 directions: horizontal, vertical, main diagonal, anti-diagonal.
+# Used when `axis_gates=True` so each axis gets its own gate maps (4 * gates total).
+AXIS_STEPS: tuple[tuple[tuple[int, int], ...], ...] = (
+    ((0, -1), (0, 1)),
+    ((-1, 0), (1, 0)),
+    ((-1, -1), (1, 1)),
+    ((-1, 1), (1, -1)),
+)
+
+# Axis index (0..3) of each direction in `DIRECTIONS` order
+AXIS_OF_DIR: tuple[int, ...] = tuple(
+    next(a for a, pair in enumerate(AXIS_STEPS) if d in pair) for d in DIRECTIONS
+)
+
 # the gate logits' initial offset: gates start at sigmoid(2), about 0.88
 GATE_OFFSET = 2.0
 
@@ -35,11 +49,16 @@ FLOAT32 = jnp.dtype(jnp.float32)
 
 
 def scan_mixer(
-    steps: tuple[tuple[int, int], ...], length: int = 7, gates: int = 8
+    steps: tuple[tuple[int, int], ...],
+    length: int = 7,
+    gates: int = 8,
+    axis_gates: bool = False,
 ) -> functools.partial:
-    """Makes the ConvNeXt blocks' `GatedScan`s of `steps`, `length` and `gates`, as
+    """Makes the ConvNeXt blocks' `GatedScan`s of `steps`, `length`, `gates` and `axis_gates`, as
     `AZResnetConfig.mixer`."""
-    return functools.partial(GatedScan, steps=steps, length=length, gates=gates)
+    return functools.partial(
+        GatedScan, steps=steps, length=length, gates=gates, axis_gates=axis_gates
+    )
 
 
 class GatedScan(eqx.Module):
@@ -51,15 +70,19 @@ class GatedScan(eqx.Module):
     w[c, d, k] * g[p + d] ... g[p + (k - 1) d] * x[c, p + k d].
     A gate is in (0, 1), a sigmoid of a 1x1 convolution of the input, normalized, so a line can
     stop at a square, e.g. an empty one (a selective scan along lines, as VMamba's along rows and
-    columns). `gates` gate channels, each shared by a group of consecutive channels. Gates start
-    near 1, the normalization's offset at `GATE_OFFSET`: the filter starts close to the plain
-    filter along the lines."""
+    columns). `gates` gate channels, each shared by a group of consecutive channels. With
+    `axis_gates=True` (for the 8 standard rays), each of the 4 line axes (H, V, main diag,
+    anti-diag) gets its own `gates` gate channels (`4 * gates` total) so a square can block one
+    axis while passing perpendicular signals. Gates start near 1, the normalization's offset at
+    `GATE_OFFSET`: the filter starts close to the plain filter along the lines."""
 
     weight: jax.Array
     gate_conv: eqx.nn.Conv2d
     gate_norm: Norm
     steps: tuple[tuple[int, int], ...] = eqx.field(static=True)
     length: int = eqx.field(static=True)
+    axis_gates: bool = eqx.field(static=True)
+    gates_per_axis: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -68,24 +91,33 @@ class GatedScan(eqx.Module):
         length: int,
         gates: int,
         *,
+        axis_gates: bool = False,
         key: jax.Array,
         make_norm: NormMaker,
         stats: Stats,
     ):
         if channels % gates:
             raise ValueError(f"{gates} gates don't divide {channels} channels")
+        norm_steps = tuple((int(dy), int(dx)) for dy, dx in steps)
+        if axis_gates and set(norm_steps) != set(DIRECTIONS):
+            raise ValueError("axis_gates requires the 8 standard ray directions")
         keys = jax.random.split(key, 2)
-        self.steps = tuple((int(dy), int(dx)) for dy, dx in steps)
+        self.steps = norm_steps
         self.length = length
+        self.axis_gates = axis_gates
+        self.gates_per_axis = gates
         taps = 1 + len(steps) * length
         bound = 1 / math.sqrt(taps)
         self.weight = jax.random.uniform(
             keys[0], (channels, taps), minval=-bound, maxval=bound
         )
-        self.gate_conv = conv(channels, gates, 1, keys[1])
-        norm = make_norm(gates, stats, 1)
+        total_gates = 4 * gates if axis_gates else gates
+        self.gate_conv = conv(channels, total_gates, 1, keys[1])
+        norm = make_norm(total_gates, stats, 1)
         self.gate_norm = eqx.tree_at(
-            lambda n: n.bias, norm, jnp.full((gates,), GATE_OFFSET, dtype=jnp.float32)
+            lambda n: n.bias,
+            norm,
+            jnp.full((total_gates,), GATE_OFFSET, dtype=jnp.float32),
         )
 
     @property
@@ -116,17 +148,57 @@ class GatedScan(eqx.Module):
         `xla_scan`, at `dtype`'s factors in inference mode at a narrower `dtype`."""
         channels, height, width = x.shape
         logits, state = self.gate_logits(x, state, dtype)
-        if KERNEL != "xla" and gated_scan_kernel.supported(channels, logits.shape[0]):
-            config = gated_scan_kernel.Config(
-                self.steps, self.length, height, width, KERNEL == "interpret"
-            )
-            flat = x.reshape(channels, -1).T[None]
-            z = logits.reshape(logits.shape[0], -1).T[None]
-            y = scan_p.bind(flat, z, self.weight, config=config)
-            return y[0].T.reshape(x.shape), state
+        use_kernel = KERNEL != "xla" and gated_scan_kernel.supported(
+            channels, self.gates_per_axis
+        )
         narrow = self.gate_norm.inference and jnp.dtype(dtype) != jnp.float32
         factors = jnp.dtype(dtype) if narrow else FLOAT32
-        return xla_scan(self.steps, self.length, x, logits, self.weight, factors), state
+        if not self.axis_gates:
+            if use_kernel:
+                config = gated_scan_kernel.Config(
+                    self.steps, self.length, height, width, KERNEL == "interpret"
+                )
+                flat = x.reshape(channels, -1).T[None]
+                z = logits.reshape(logits.shape[0], -1).T[None]
+                y = scan_p.bind(flat, z, self.weight, config=config)
+                return y[0].T.reshape(x.shape), state
+            return (
+                xla_scan(self.steps, self.length, x, logits, self.weight, factors),
+                state,
+            )
+
+        # 4-axis directional gates: run one 2-direction scan per axis (reusing `scan_p` on CUDA).
+        g = self.gates_per_axis
+        n = self.length
+        flat = x.reshape(channels, -1).T[None] if use_kernel else None
+        zeros_center = jnp.zeros((channels, 1), dtype=self.weight.dtype)
+        total: jax.Array | None = None
+        for axis, a_steps in enumerate(AXIS_STEPS):
+            d0 = self.steps.index(a_steps[0])
+            d1 = self.steps.index(a_steps[1])
+            center = self.weight[:, :1] if axis == 0 else zeros_center
+            w_a = jnp.concatenate(
+                [
+                    center,
+                    self.weight[:, 1 + d0 * n : 1 + (d0 + 1) * n],
+                    self.weight[:, 1 + d1 * n : 1 + (d1 + 1) * n],
+                ],
+                axis=1,
+            )
+            z_a = logits[axis * g : (axis + 1) * g]
+            if use_kernel:
+                assert flat is not None
+                config = gated_scan_kernel.Config(
+                    a_steps, n, height, width, KERNEL == "interpret"
+                )
+                y_a = scan_p.bind(flat, z_a.reshape(g, -1).T[None], w_a, config=config)[
+                    0
+                ].T.reshape(x.shape)
+            else:
+                y_a = xla_scan(a_steps, n, x, z_a, w_a, factors)
+            total = y_a if total is None else total + y_a
+        assert total is not None
+        return total, state
 
 
 def xla_scan(

@@ -324,6 +324,10 @@ def network_options(net: str) -> tuple[str, dict]:
             scan["steps"] = DIRECTIONS
         elif name in ("scan_length", "scan_gates"):
             scan[name.removeprefix("scan_")] = int(value)
+        elif name == "scan_axis_gates":
+            if value not in ("true", "false"):
+                raise ValueError(f"scan_axis_gates is true or false, not {value!r}")
+            scan["axis_gates"] = value == "true"
         elif name == "attn":
             if value not in ("slot", "micro_slot"):
                 raise ValueError(f"attn is 'slot' or 'micro_slot', not {value!r}")
@@ -348,6 +352,8 @@ def network_options(net: str) -> tuple[str, dict]:
             pat_stem_opts["dim"] = int(value)
         elif name == "pat_slot_dim":
             pat_stem_opts["slot_dim"] = int(value)
+        elif name == "pat_phase":
+            pat_stem_opts["num_phases"] = int(value)
         elif name == "pat_branch":
             pat_branch_kind = value
         elif name == "pat_branch_dim":
@@ -423,18 +429,20 @@ def network_options(net: str) -> tuple[str, dict]:
     if pat_stem_kind is not None:
         stem_kwargs: dict[str, int] = {}
         if "dim" in pat_stem_opts:
-            if pat_stem_kind == "p32_lut":
+            if pat_stem_kind.endswith("_lut"):
                 stem_kwargs["embed_dim"] = pat_stem_opts["dim"]
             else:
                 stem_kwargs["hidden_dim"] = pat_stem_opts["dim"]
         if "slot_dim" in pat_stem_opts:
             stem_kwargs["slot_dim"] = pat_stem_opts["slot_dim"]
+        if "num_phases" in pat_stem_opts:
+            stem_kwargs["num_phases"] = pat_stem_opts["num_phases"]
         options["stem_extra"] = pattern_stem(pat_stem_kind, **stem_kwargs)
         if pat_stem_after is not None:
             options["stem_extra_block"] = pat_stem_after
     elif pat_stem_opts or pat_stem_after is not None:
         raise ValueError(
-            "pat_dim, pat_slot_dim and pat_stem_after are pat_stem's options"
+            "pat_dim, pat_slot_dim, pat_phase and pat_stem_after are pat_stem's options"
         )
     if pat_branch_kind is not None:
         options["global_branch"] = pattern_branch(pat_branch_kind, **pat_branch_opts)

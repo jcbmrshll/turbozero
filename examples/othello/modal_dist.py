@@ -1784,6 +1784,8 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
             )
         engine_set = str(engine_set.resolve())
     openings_file = None
+    donnager_dir_override = None
+    donnager_commit_override = None
     cleaned_learner_args: list[str] = []
     i = 0
     while i < len(learner_args):
@@ -1796,6 +1798,26 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
         elif tok.startswith("--openings-file="):
             raw_openings = tok.split("=", 1)[1]
             i += 1
+        elif tok == "--donnager-dir":
+            if i + 1 >= len(learner_args):
+                raise SystemExit("--donnager-dir requires a path")
+            donnager_dir_override = learner_args[i + 1]
+            i += 2
+            continue
+        elif tok.startswith("--donnager-dir="):
+            donnager_dir_override = tok.split("=", 1)[1]
+            i += 1
+            continue
+        elif tok == "--donnager-commit":
+            if i + 1 >= len(learner_args):
+                raise SystemExit("--donnager-commit requires a commit")
+            donnager_commit_override = learner_args[i + 1]
+            i += 2
+            continue
+        elif tok.startswith("--donnager-commit="):
+            donnager_commit_override = tok.split("=", 1)[1]
+            i += 1
+            continue
         else:
             cleaned_learner_args.append(tok)
             i += 1
@@ -1805,9 +1827,12 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
             raise SystemExit(f"--openings-file {raw_openings}: no such file")
         openings_file = str(p.resolve())
     learner_args = cleaned_learner_args
-    donnager_dir = Path(args.donnager_dir).expanduser().resolve()
+    donnager_dir = (
+        Path(donnager_dir_override or args.donnager_dir).expanduser().resolve()
+    )
     if not (donnager_dir / "Makefile").exists():
         raise SystemExit(f"{donnager_dir} isn't a donnager checkout (--donnager-dir)")
+    donnager_commit = donnager_commit_override or args.donnager_commit
     return RunSpec(
         run_id=args.run_id,
         gpu=args.gpu,
@@ -1827,7 +1852,7 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
         learner_grace_s=args.learner_grace,
         commit=args.commit,
         donnager_dir=str(donnager_dir),
-        donnager_commit=resolve_donnager_commit(donnager_dir, args.donnager_commit),
+        donnager_commit=resolve_donnager_commit(donnager_dir, donnager_commit),
         learner_args=learner_args,
         branch_from=branch_from,
         engine_set=engine_set,
