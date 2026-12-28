@@ -236,7 +236,15 @@ def test_invalid_pattern_spec_combinations_rejected():
         make_network("resnet:2x16,heads=alphazero,pat_branch=p32_mlp")
 
 
-@pytest.mark.parametrize("stem_kind", ["p32_mlp", "p32_lut"])
+@pytest.mark.parametrize(
+    "stem_kind",
+    [
+        "p32_mlp",
+        "p32_mlp,pat_dim=16,pat_slot_dim=8",
+        "p32_mlp,pat_dim=8,pat_slot_dim=16",
+        "p32_lut",
+    ],
+)
 def test_export_native_pattern_stems_round_trip(stem_kind):
     spec = f"{PICO_BASE},scan=rays,pat_stem={stem_kind}"
     net, state = make_network(spec, seed=0)
@@ -262,7 +270,8 @@ def test_export_native_pattern_stems_round_trip(stem_kind):
     assert arrays["pat.out.w"].dtype == np.float32
     assert arrays["pat.out.b"].shape == (32,)
     assert arrays["pat.out.b"].dtype == np.float32
-    if stem_kind == "p32_mlp":
+    if stem_kind != "p32_lut":
+        # smaller stems too: they're padded to the one size donnager reads
         for f, (_, sqs) in enumerate(PAT32_FAMILIES):
             k = len(sqs)
             assert arrays[f"pat.mlp.{f}.w1"].shape == (2 * k, 32)
@@ -281,7 +290,7 @@ def test_export_native_pattern_stems_round_trip(stem_kind):
     nat = native_outputs(arrays, np.asarray(boards), quantized=False)
     # `logits` matches the float network directly (up to int16 table rounding for p32_lut);
     # `values` and `score` carry the exporter's small last-layer quantization bias correction.
-    logit_tol = 1e-5 if stem_kind == "p32_mlp" else 5e-3
+    logit_tol = 5e-3 if stem_kind == "p32_lut" else 1e-5
     np.testing.assert_allclose(
         nat["logits"], np.asarray(ref_pol), atol=logit_tol, rtol=logit_tol
     )
@@ -307,3 +316,7 @@ def test_export_native_rejects_unsupported_pattern_modules():
     assert isinstance(net_bad_dim, AZResnet)
     with pytest.raises(TypeError, match="stem_extra"):
         native_architecture(net_bad_dim)
+    net_big, _ = make_network(f"{PICO_BASE},scan=rays,pat_stem=p32_mlp,pat_dim=64")
+    assert isinstance(net_big, AZResnet)
+    with pytest.raises(TypeError, match="stem_extra"):
+        native_architecture(net_big)

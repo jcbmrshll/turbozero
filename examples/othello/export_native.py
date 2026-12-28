@@ -122,13 +122,19 @@ def architecture(network: AZResnet) -> Shape:
     extra = network.stem_extra
     need(
         extra is None
-        or (isinstance(extra, PatternStemMLP) and extra.hidden_dim == 32)
+        or (isinstance(extra, PatternStemMLP) and extra.hidden_dim <= NATIVE_UNITS)
         or (isinstance(extra, PatternStemLUT) and extra.embed_dim == 16),
-        "no stem_extra module but a pattern stem of 32 hidden units or 16 embedding values",
+        "no stem_extra module but a pattern stem of at most 32 hidden units or of 16 embedding"
+        " values",
     )
     if extra is not None:
         assert isinstance(extra, PatternStemMLP | PatternStemLUT)
-        need(extra.pattern_set == "p32" and extra.slot_dim == 16, "p32 patterns of 16")
+        need(extra.pattern_set == "p32", "the p32 patterns")
+        need(
+            extra.slot_dim == NATIVE_SLOT
+            or (isinstance(extra, PatternStemMLP) and extra.slot_dim < NATIVE_SLOT),
+            "16 values a square, or fewer of an MLP stem",
+        )
         need(batch_norm(extra.out_norm), "BatchNorm")
     need(network.global_branch is None, "no global_branch module")
     need(len(network.blocks) >= 1, "a block at least")
@@ -278,6 +284,12 @@ def extract(network: AZResnet, state: eqx.nn.State, shape: Shape) -> Arrays:
     return {k: v.astype(jnp.float32) for k, v in p.items()}
 
 
+# donnager's one size of MLP pattern stem: its hidden units, and its values a square. A smaller
+# stem is exported at this size, the rest zeros: units that are never on, which donnager's
+# kernels skip, and values that add nothing to the trunk
+NATIVE_UNITS = 32
+NATIVE_SLOT = 16
+
 # the lookup tables' rows a family, one family after another in `PAT32_FAMILIES`' order
 FAMILY_NAMES = tuple(name for name, _ in PAT32_FAMILIES)
 TABLE_ROWS = tuple(3 ** len(squares) for _, squares in PAT32_FAMILIES)
@@ -292,16 +304,24 @@ def pattern_arrays(
     disc on its square j, "b1" (32), "w2" (32, 16 k), whose columns from 16 j are square j's, and
     "b2" (16 k); of the lookup stem, "pat.lut.table" (74358, 16), the families' 3^k rows in turn,
     and "pat.lut.proj" (8, 16, 144), padded with zeros; of both, the projection "pat.out.w"
-    (channels, 16) and "pat.out.b" (channels), its norm folded in."""
+    (channels, 16) and "pat.out.b" (channels), its norm folded in. An MLP stem of fewer hidden
+    units or values a square is padded with zeros to these shapes (see `NATIVE_UNITS`)."""
     p: Arrays = {}
     layout = pattern_layout(stem.pattern_set)
     if isinstance(stem, PatternStemMLP):
+        units = (0, NATIVE_UNITS - stem.hidden_dim)
+        slot = (0, NATIVE_SLOT - stem.slot_dim)
         layers = zip(layout.groups, stem.w1, stem.b1, stem.w2, stem.b2, strict=True)
-        for g, *arrays in layers:
+        for g, w1, b1, w2, b2 in layers:
+            w2 = w2.reshape(*w2.shape[:2], g.length, stem.slot_dim)
+            b2 = b2.reshape(-1, g.length, stem.slot_dim)
             for i, name in enumerate(g.family_names):
-                f = FAMILY_NAMES.index(name)
-                for part, a in zip(("w1", "b1", "w2", "b2"), arrays, strict=True):
-                    p[f"pat.mlp.{f}.{part}"] = a[i]
+                mlp = f"pat.mlp.{FAMILY_NAMES.index(name)}"
+                p[f"{mlp}.w1"] = jnp.pad(w1[i], ((0, 0), units))
+                p[f"{mlp}.b1"] = jnp.pad(b1[i], units)
+                w2_padded = jnp.pad(w2[i], (units, (0, 0), slot))
+                p[f"{mlp}.w2"] = w2_padded.reshape(NATIVE_UNITS, -1)
+                p[f"{mlp}.b2"] = jnp.pad(b2[i], ((0, 0), slot)).reshape(-1)
     else:
         tables, projs = {}, {}
         for g, table, proj in zip(layout.groups, stem.tables, stem.proj, strict=True):
@@ -312,7 +332,10 @@ def pattern_arrays(
         p["pat.lut.table"] = jnp.concatenate([tables[n] for n in FAMILY_NAMES])
         p["pat.lut.proj"] = jnp.stack([projs[n] for n in FAMILY_NAMES])
     scale, offset = inference_affine(stem.out_norm, state)  # type: ignore[arg-type]
-    p["pat.out.w"] = stem.out_conv.weight[:, :, 0, 0] * scale[:, None]
+    p["pat.out.w"] = jnp.pad(
+        stem.out_conv.weight[:, :, 0, 0] * scale[:, None],
+        ((0, 0), (0, NATIVE_SLOT - stem.slot_dim)),
+    )
     p["pat.out.b"] = offset
     return p
 
