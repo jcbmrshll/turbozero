@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from cheap_attn import slot_attention_mixer
 from gated_scan import DIRECTIONS, scan_mixer
 from othello_env import Othello
 from patterns import pattern_branch, pattern_mixer, pattern_stem
@@ -259,20 +260,50 @@ SCORE_HEADS = {"margin": MARGINS}
 SCORE_THRESHOLDS = (-8.0, 0.0, 2.0, 8.0, 16.0)
 
 
+def _parse_block_indices(spec: str, depth: int) -> set[int]:
+    """Parses a block selector like 'all', '1', '1:', '1:3', or '1+2' into block indices."""
+    if spec == "all":
+        return set(range(depth))
+    indices: set[int] = set()
+    for part in spec.split("+"):
+        if ":" in part:
+            start_s, _, stop_s = part.partition(":")
+            start = 0 if not start_s else int(start_s)
+            stop = depth if not stop_s else int(stop_s)
+            if not (0 <= start <= stop <= depth):
+                raise ValueError(
+                    f"attn_blocks slice {part!r} out of range for depth {depth}"
+                )
+            indices.update(range(start, stop))
+        else:
+            idx = int(part)
+            if not (0 <= idx < depth):
+                raise ValueError(
+                    f"attn_blocks index {idx} out of range for depth {depth}"
+                )
+            indices.add(idx)
+    return indices
+
+
 def network_options(net: str) -> tuple[str, dict]:
     """`net` without its Othello settings, and those settings as configuration options: the
     depthwise filters' taps by name, dw_taps=rays (see DW_TAPS), and the gated scan along the rays
     in their place, scan=rays, with its scan_length=STEPS (7) and scan_gates=CHANNELS (8) (see
-    `gated_scan.GatedScan`); explicit board pattern options (`pat_stem`, `pat_branch`,
-    `pat_mixer`, see `patterns.py`); and a score head by name, score_head=margin (see
-    SCORE_HEADS)."""
+    `gated_scan.GatedScan`); bottleneck slot attention, attn=slot, with attn_slots, attn_heads,
+    attn_qk_dim, attn_v_dim, and attn_blocks (e.g. 'all', '1:', '1+2'); explicit board pattern
+    options (`pat_stem`, `pat_stem_after`, `pat_branch`, `pat_mixer`, see `patterns.py`); and a
+    score head by name, score_head=margin (see SCORE_HEADS)."""
     kept, options, scan = [], {}, {}
     pat_stem_kind: str | None = None
     pat_stem_opts: dict[str, int] = {}
+    pat_stem_after: int | None = None
     pat_branch_kind: str | None = None
     pat_branch_opts: dict[str, int] = {}
     pat_mixer_kind: str | None = None
     pat_mixer_opts: dict[str, int] = {}
+    attn_kind: str | None = None
+    attn_opts: dict[str, int] = {}
+    attn_blocks_spec: str | None = None
     for setting in net.split(","):
         name, _, value = setting.partition("=")
         if name == "score_head":
@@ -293,8 +324,24 @@ def network_options(net: str) -> tuple[str, dict]:
             scan["steps"] = DIRECTIONS
         elif name in ("scan_length", "scan_gates"):
             scan[name.removeprefix("scan_")] = int(value)
+        elif name == "attn":
+            if value != "slot":
+                raise ValueError(f"attn is 'slot', not {value!r}")
+            attn_kind = value
+        elif name == "attn_slots":
+            attn_opts["num_slots"] = int(value)
+        elif name == "attn_heads":
+            attn_opts["num_heads"] = int(value)
+        elif name == "attn_qk_dim":
+            attn_opts["qk_dim"] = int(value)
+        elif name == "attn_v_dim":
+            attn_opts["v_dim"] = int(value)
+        elif name == "attn_blocks":
+            attn_blocks_spec = value
         elif name == "pat_stem":
             pat_stem_kind = value
+        elif name == "pat_stem_after":
+            pat_stem_after = int(value)
         elif name == "pat_dim":
             pat_stem_opts["dim"] = int(value)
         elif name == "pat_slot_dim":
@@ -311,10 +358,43 @@ def network_options(net: str) -> tuple[str, dict]:
             kept.append(setting)
     if scan and pat_mixer_kind is not None:
         raise ValueError("scan and pat_mixer both set the block mixer: pick one")
-    if scan:
-        if "steps" not in scan:
-            raise ValueError("scan_length and scan_gates are scan=rays's options")
-        options["mixer"] = scan_mixer(**scan)
+    if attn_kind is not None and pat_mixer_kind is not None:
+        raise ValueError("attn and pat_mixer both set the block mixer: pick one")
+    if attn_kind is None and (attn_opts or attn_blocks_spec is not None):
+        raise ValueError(
+            "attn_slots, attn_heads, attn_qk_dim, attn_v_dim and attn_blocks are attn's options"
+        )
+    if scan and "steps" not in scan:
+        raise ValueError("scan_length and scan_gates are scan=rays's options")
+
+    scan_maker = scan_mixer(**scan) if scan else None
+    attn_maker = slot_attention_mixer(**attn_opts) if attn_kind is not None else None
+    if scan_maker is not None and attn_maker is not None:
+        if attn_blocks_spec is None:
+            raise ValueError(
+                "combining scan=rays and attn=slot requires attn_blocks (e.g. attn_blocks=1:)"
+            )
+        head = kept[0] if kept else ""
+        _, _, size = head.partition(":")
+        depth = int(size.split("x")[0])
+        attn_idx = _parse_block_indices(attn_blocks_spec, depth)
+        options["mixer"] = tuple(
+            attn_maker if i in attn_idx else scan_maker for i in range(depth)
+        )
+    elif attn_maker is not None:
+        if attn_blocks_spec is None or attn_blocks_spec == "all":
+            options["mixer"] = attn_maker
+        else:
+            head = kept[0] if kept else ""
+            _, _, size = head.partition(":")
+            depth = int(size.split("x")[0])
+            attn_idx = _parse_block_indices(attn_blocks_spec, depth)
+            options["mixer"] = tuple(
+                attn_maker if i in attn_idx else None for i in range(depth)
+            )
+    elif scan_maker is not None:
+        options["mixer"] = scan_maker
+
     if pat_mixer_kind is not None:
         options["mixer"] = pattern_mixer(pat_mixer_kind, **pat_mixer_opts)
     elif pat_mixer_opts:
@@ -329,8 +409,12 @@ def network_options(net: str) -> tuple[str, dict]:
         if "slot_dim" in pat_stem_opts:
             stem_kwargs["slot_dim"] = pat_stem_opts["slot_dim"]
         options["stem_extra"] = pattern_stem(pat_stem_kind, **stem_kwargs)
-    elif pat_stem_opts:
-        raise ValueError("pat_dim and pat_slot_dim are pat_stem's options")
+        if pat_stem_after is not None:
+            options["stem_extra_block"] = pat_stem_after
+    elif pat_stem_opts or pat_stem_after is not None:
+        raise ValueError(
+            "pat_dim, pat_slot_dim and pat_stem_after are pat_stem's options"
+        )
     if pat_branch_kind is not None:
         options["global_branch"] = pattern_branch(pat_branch_kind, **pat_branch_opts)
     elif pat_branch_opts:
