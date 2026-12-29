@@ -43,8 +43,8 @@ RUN = "compare"
 
 
 def learner_command(side: str, out: Path, args: argparse.Namespace) -> list[str]:
-    """Either learner with the same settings; the JAX one without the metrics and the upkeep
-    (reviving dead channels) that the C++ one doesn't have."""
+    """Either learner with the same settings; the JAX one without the validation, metrics
+    and upkeep (reviving dead channels) that the C++ one doesn't have."""
     common = {
         "--run-id": RUN,
         "--weights-root": out / "weights",
@@ -69,6 +69,7 @@ def learner_command(side: str, out: Path, args: argparse.Namespace) -> list[str]
             "--weight-decay": 0.5,
             "--log-dir": out / "log",
             "--revive-dead-every": 0,
+            "--validate-every": 0,
             "--noise-probe-every": 0,
             "--data-positions": 0,
         }
@@ -231,6 +232,8 @@ def timed(side: str, out: Path, args: argparse.Namespace, shards, **env) -> dict
         sys.exit((out / "learner.log").read_text()[-3000:])
     at = feeder.published
     rows = metrics(side, out)
+    extra = [k for k in rows[-1] if k.startswith("engine_")]
+    assert not extra, f"the learner also spent time on {extra}"
     # epochs from the 4th: the first ones take in the shards given at the start
     epochs = [at[v] - at[v - 1] for v in range(5, args.epochs + 2)]
     step = [
