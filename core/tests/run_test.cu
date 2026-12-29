@@ -243,26 +243,26 @@ int main() {
         if (plays == 2)
             replace_file(directory / "live", "learning_rate 0.003\nlength_weight 0\n\nepochs 8\nfull_visits 5\ntemperature_end 0.5\n");
         if (plays == 3) replace_file(directory / "live", "weight_decay 0.5\nlearning_rate 2\n");  // refused whole
-        if (plays == 4) fs::remove(directory / "live");
+        if (plays == 4) replace_file(directory / "live", "weight_decay 0.02\n");  // for epoch 5, stopped or not
     };
     on_play = person, plays = 0;
     report("a run fails", launch(whole), 0);
 
-    // the same, stopped inside an epoch, during self-play, and at an epoch's last step
+    // the same, stopped inside an epoch, during self-play twice, and at an epoch's last step
     on_play = [&](const RandomPlay& s) {
         person(s);
-        if (plays == 4) raise(SIGTERM);
+        if (plays == 4 || plays == 5) raise(SIGTERM);
     };
     plays = 0;
     int launches = 0;
-    for (const int steps : {16 + 5, 0, 16 + 16, 0}) {
+    for (const int steps : {16 + 5, 0, 0, 16 + 16, 0}) {
         stop_in = steps, launches++;
         report("a stopped or resumed run fails", launch(halted), 0);
         printf("   it is %s\n", read_file(halted / "status").c_str());
         if (read_file(halted / "status") == "finished") break;
     }
     on_play = nullptr, stop_in = 0;
-    report("launches it took, not 4", abs(launches - 4), 0);
+    report("launches it took, not 5", abs(launches - 5), 0);
     // all but the seconds since the last epoch, which are in the metrics so far
     auto state = [](const fs::path& run) {
         const std::string all = read_file(run / "state");
@@ -301,9 +301,12 @@ int main() {
     report("steps with another weight of the length head", unweighed, 0);
     report("steps by another learning rate", unhurried, 0);
     report("epochs whose self-play had other settings", unseen, 0);
-    const std::vector<std::string> changes = lines(whole / "changes.jsonl");
-    report("changes recorded, other than one at epoch 3", changes.size() != 1 || field(changes[0], "step") != 3 ||
-           field(changes[0], "epochs") != 8 || !std::isnan(field(changes[0], "weight_decay")), 0);
+    for (const fs::path& run : {whole, halted}) {
+        const std::vector<std::string> changes = lines(run / "changes.jsonl");
+        report("changes recorded, other than one at epoch 3 and one at 5", changes.size() != 2 ||
+               field(changes[0], "step") != 3 || field(changes[0], "epochs") != 8 ||
+               !std::isnan(field(changes[0], "weight_decay")) || field(changes[1], "step") != 5, 0);
+    }
     double made = 0, trained = 0;
     for (const std::string& row : rows) made += field(row, "positions_made"), trained += field(row, "positions_trained");
     double measuring = 0;
@@ -312,6 +315,27 @@ int main() {
     report("times each position was trained on, not 4, by", fabs(trained / made - 4), 0.04);
     for (const char* loss : {"policy_loss", "value_loss", "length_loss"})
         report((std::string(loss) + " at the end, of the first epoch's").c_str(), field(rows[7], loss) / field(rows[0], loss), 0.95);
+
+    // a crash, in the second epoch after a save, that leaves half a line; and one before the first epoch ends
+    const fs::path crashed = root / "crashed";
+    int crash_at = 0;
+    on_play = [&](const RandomPlay& s) {
+        person(s);
+        if (plays == crash_at) throw std::runtime_error("made to crash");
+    };
+    plays = 0;
+    report("a run made to crash at once doesn't", launch(crashed) == 0 || !fs::exists(crashed / "state"), 0);
+    crash_at = 5;
+    report("or later", launch(crashed) == 0 || lines(crashed / "metrics.jsonl").size() != 5, 0);
+    if (FILE* f = fopen((crashed / "metrics.jsonl").c_str(), "a")) fputs("{\"step\": 5, \"ti", f), fclose(f);
+    crash_at = -1, plays = 4;  // it goes on from epoch 4, with the weights of 3
+    fs::remove(crashed / "weights/000004.weights");
+    report("one that crashed fails to go on", launch(crashed), 0);
+    on_play = nullptr;
+    int other = state(crashed) != state(whole) || lines(crashed / "changes.jsonl").size() != 2;
+    const std::vector<std::string> again = lines(crashed / "metrics.jsonl");
+    for (size_t e = 0; e < again.size(); e++) other += field(again[e], "step") != e;
+    report("its state or logs, other than those of a run that didn't", other + (again.size() != 8), 0);
 
     // the last average: the one before, moved to the last weights by 1 / (1 + 7 / 10)
     const std::string saved = read_file(whole / "state");
@@ -330,10 +354,14 @@ int main() {
     launch(whole);  // resumes the finished run, which ends at once
     const std::string last = whole / "weights/000007.weights";
     auto launch_branch = [&](const char* epochs) {
-        return launch(branch, {"--from", whole, "--epochs", epochs, "--buffer", "300", "--seed", "5"}, last);
+        return launch(branch, {"--from", whole, "--epochs", epochs, "--buffer", "300", "--seed", "5", "--save-every", "3"}, last);
     };
     report("a branch past its epochs starts", launch_branch("8") == 0, 0);
+    int unsaved = 0;
+    on_play = [&](const RandomPlay&) { unsaved += !fs::exists(directory / "state"); };
     report("a branch fails", launch_branch("9"), 0);
+    on_play = nullptr;
+    report("it plays before it can go on after a crash", unsaved, 0);
     report("its epochs, other than the ninth", lines(branch / "metrics.jsonl").size() != 1 ||
            field(lines(branch / "metrics.jsonl")[0], "step") != 8, 0);
     // a new run from its last weights

@@ -1,7 +1,6 @@
 // A training run: self-play makes positions, training learns from them, and the weights' average
 // plays the next games. A game's program is games/<name>/train.cu, which calls run() below.
 #pragma once
-#include <csignal>
 #include <functional>
 #include <utility>
 
@@ -24,10 +23,8 @@ struct EpochEnd {
 template <class G>
 using OwnMetrics = std::function<void(const EpochEnd<G>& end, Metrics& metrics)>;
 
-inline volatile std::sig_atomic_t stop_asked = 0;  // by a signal
-
 // `Source` makes the positions: SelfPlay, or a test's own class with its constructor, `settings`,
-// `choice`, `metrics`, set_network, play and keep
+// `choice`, `metrics`, set_network, play and keep. Its play may return none if a stop was asked for
 template <GameLike G, NetworkLike<G> N, class H, class C, class Source>
 class Run {
     static_assert(value_head(H{}) < H::COUNT, "no head has a value for the search");
@@ -46,10 +43,15 @@ class Run {
         while (true) {
             if (!training()) {  // a stopped run may go on from between two steps
                 if (stop_asked) break;
-                change_settings();
-                if (epoch >= settings.epochs) break;
-                if (epoch > saved && epoch % settings.save_every == 0) save();
+                if (!begun) {
+                    change_settings();
+                    if (epoch >= settings.epochs) break;
+                    begun = true;
+                    // first of all, so that a new run too can go on after a crash
+                    if (saved < 0 || (epoch > saved && epoch % settings.save_every == 0)) save();
+                }
                 play();
+                if (made.empty()) break;  // asked to stop
             }
             take_steps();
             if (training()) break;  // asked to stop
@@ -57,7 +59,7 @@ class Run {
             move_the_average();
             publish();
             log();
-            epoch++;
+            epoch++, begun = false;
         }
         save();
         ended(stop_asked ? "stopped" : "finished");
@@ -68,6 +70,11 @@ class Run {
         StateFile file(path, false);
         keep(file), source.keep(file);
         saved = epoch;
+        // What was logged after the save goes, half a line too, as those epochs come again
+        for (auto [name, size] : {std::pair{"/metrics.jsonl", logged[0]}, {"/changes.jsonl", logged[1]}}) {
+            const std::string log = read_file(directory + name);
+            if (log.size() > size) replace_file(directory + name, log.substr(0, size));
+        }
         printf("resuming at epoch %d of %d\n", epoch, settings.epochs);
     }
     // starts from its networks, positions and epoch, with this run's settings and new games
@@ -75,7 +82,8 @@ class Run {
         const Settings<H, C> given = settings;
         StateFile file(path, false);
         keep(file);
-        settings = started = given, random = {uint64_t(settings.seed)}, owed = 0, now.clear(), made.clear();
+        settings = started = given, random = {uint64_t(settings.seed)}, owed = 0, begun = false;
+        now.clear(), made.clear();
         if (epoch >= settings.epochs)
             throw std::runtime_error("epochs must be over " + std::to_string(epoch) + ", those " + path + " has had");
         printf("starting from %s, after its %d epochs\n", path.c_str(), epoch);
@@ -123,11 +131,12 @@ class Run {
         source.settings = settings.selfplay, source.choice = settings.choice;
         source.set_network(gpu_average, statistics);
         made = source.play(settings.positions);
+        now["selfplay_seconds"] += lap();
+        if (made.empty()) return;
         now.insert(source.metrics.begin(), source.metrics.end());
         replay.add(made.data(), made.size());
         owed += made.size() * double(settings.passes);
         now["positions_made"] += made.size();
-        now["selfplay_seconds"] += lap();
     }
 
     bool training() const { return owed >= settings.trainer.batch; }  // a step at least is still to do
@@ -221,6 +230,8 @@ class Run {
     void save() {
         replace_file(directory + "/status", doing + ", saving");
         now["other_seconds"] += lap();
+        logged[0] = read_file(directory + "/metrics.jsonl").size();
+        logged[1] = read_file(directory + "/changes.jsonl").size();
         StateFile file(directory + "/state", true);
         keep(file), source.keep(file);
         file.place();
@@ -237,7 +248,9 @@ class Run {
         file.text("the settings it started with", first);  // first: main reads it alone
         file.text("the settings", text);
         file.text("the epoch's metrics so far", metrics);
-        file("epoch", &epoch, 1), file("owed", &owed, 1), file("random", &random, 1);
+        file("sizes of the logs", logged, 2);
+        file("epoch", &epoch, 1), file("whether it has begun", &begun, 1);
+        file("owed", &owed, 1), file("random", &random, 1);
         size_t count = made.size();
         file("the epoch's new positions", &count, 1);
         made.resize(count);
@@ -281,7 +294,9 @@ class Run {
     std::vector<real_t> average;
     real_t* gpu_average = device<real_t>(size);
     Statistics statistics{device<real_t>(N::STATISTICS), device<real_t>(N::STATISTICS)};  // the average's
-    int epoch = 0, saved = 0;
+    int epoch = 0, saved = -1;
+    bool begun = false;    // the epoch: its settings are taken, and a change to `live` is for the next
+    size_t logged[2]{};    // bytes in metrics.jsonl and changes.jsonl, at the last save
     double owed = 0;  // positions to train on, for those made
     Metrics now;      // the epoch's so far; the losses summed over its steps
     std::vector<Sample<G>> made;  // by the epoch's self-play
