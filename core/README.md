@@ -20,7 +20,8 @@ and in `heads.cuh` if it doesn't.
 
 `games/<name>/train.cu` includes `run.cuh` and the game, and its `main` returns
 `run<Game, GameNetwork, GameHeads>(argc, argv)`. It may also give the game's own default settings,
-and a function that adds metrics from each epoch's new positions (`tests/toy/train.cu` does both).
+and a function that adds the game's own metrics after each epoch, from its new positions and its
+network (`tests/toy/train.cu` does both).
 
 ```
 ./build.sh othello

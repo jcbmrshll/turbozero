@@ -2,6 +2,7 @@
 // plays the next games. A game's program is games/<name>/train.cu, which calls run() below.
 #pragma once
 #include <csignal>
+#include <functional>
 
 #include "files.h"
 #include "replay.cuh"
@@ -9,9 +10,17 @@
 #include "settings.cuh"
 #include "trainer.cuh"
 
-// A game's own metrics, if it has any: each epoch's new positions, and where to add names and numbers
+// A game's own metrics, if it has any: called after each epoch, it adds names and numbers to
+// `metrics`. It may run the epoch's network, in one of its own GameNetworks in PLAY mode
 template <class G>
-using OwnMetrics = void (*)(const std::vector<Sample<G>>& made, Metrics& metrics);
+struct EpochEnd {
+    int epoch;
+    const std::vector<Sample<G>>& made;  // the epoch's new positions
+    const real_t* weights;               // averaged, as published, and their statistics; on the GPU
+    Statistics statistics;
+};
+template <class G>
+using OwnMetrics = std::function<void(const EpochEnd<G>& end, Metrics& metrics)>;
 
 inline volatile std::sig_atomic_t stop_asked = 0;  // by a signal
 
@@ -28,7 +37,7 @@ class Run {
     static_assert(value_head(H{}) < H::COUNT, "no head has a value for the search");
 
   public:
-    Run(const std::string& directory, const Settings<H>& settings, OwnMetrics<G> own)
+    Run(const std::string& directory, const Settings<H>& settings, const OwnMetrics<G>& own)
         : directory(directory), started(settings), settings(settings), own(own), random{uint64_t(settings.seed)},
           trainer(settings.trainer), replay(settings.buffer), source(settings.selfplay, value_head(H{}), random.next()) {
         average = initial_weights(N::params(), random);
@@ -69,7 +78,7 @@ class Run {
         const Settings<H> given = settings;
         StateFile file(path, false);
         keep(file);
-        settings = started = given, random = {uint64_t(settings.seed)}, owed = 0, now.clear();
+        settings = started = given, random = {uint64_t(settings.seed)}, owed = 0, now.clear(), made.clear();
         if (epoch >= settings.epochs)
             throw std::runtime_error("epochs must be over " + std::to_string(epoch) + ", those " + path + " has had");
         printf("starting from %s, after its %d epochs\n", path.c_str(), epoch);
@@ -102,11 +111,10 @@ class Run {
         activity("self-play");
         source.settings = settings.selfplay;
         source.set_network(gpu_average, statistics);
-        const std::vector<Sample<G>> made = source.play(settings.positions);
+        made = source.play(settings.positions);
         replay.add(made.data(), made.size());
         owed += made.size() * double(settings.passes);
         now["positions_made"] += made.size();
-        if (own) own(made, now);
         now["selfplay_seconds"] += lap();
     }
 
@@ -159,6 +167,12 @@ class Run {
 
     void log() {
         now["other_seconds"] += lap();
+        Metrics owned;
+        if (own) {
+            own({epoch, made, gpu_average, statistics}, owned);
+            now["own_metrics_seconds"] = lap();  // a part of the others
+            now["other_seconds"] += now["own_metrics_seconds"];
+        }
         const double steps = now["steps"];
         now.erase("steps");
         for (int h = 0; h < H::COUNT; h++) {
@@ -172,13 +186,14 @@ class Run {
         now["positions_trained"] = steps * settings.trainer.batch;
         now["epoch_seconds"] = now["selfplay_seconds"] + now["train_seconds"] + now["other_seconds"];
         now["positions_per_second"] = now["positions_made"] / now["epoch_seconds"];
+        now.insert(owned.begin(), owned.end());
         std::map<std::string, std::string> fields;
         for (const auto& [name, value] : now) fields[name] = std::isfinite(value) ? shortest(float(value)) : "null";
         append_row(directory + "/metrics.jsonl", epoch, fields);
         printf("epoch %d:", epoch);
         for (const auto& [name, value] : now) printf(" %s %.4g", name.c_str(), value);
         printf("\n");
-        now.clear();
+        now.clear(), made.clear();
     }
 
     void save() {
@@ -201,6 +216,10 @@ class Run {
         file.text("the settings", text);
         file.text("the epoch's metrics so far", metrics);
         file("epoch", &epoch, 1), file("owed", &owed, 1), file("random", &random, 1);
+        size_t count = made.size();
+        file("the epoch's new positions", &count, 1);
+        made.resize(count);
+        file("them", made.data(), count);
         file("trainer's steps", &trainer.state.steps, 1);
         file.on_gpu("weights", trainer.state.weights, size);
         file.on_gpu("mean gradients", trainer.state.mu, size);
@@ -243,12 +262,13 @@ class Run {
     int epoch = 0, saved = 0;
     double owed = 0;  // positions to train on, for those made
     Metrics now;      // the epoch's so far; the losses summed over its steps
+    std::vector<Sample<G>> made;  // by the epoch's self-play
     std::chrono::steady_clock::time_point clock = std::chrono::steady_clock::now();
 };
 
 // The program: starts the run in --dir, or goes on with it if it has a saved state
 template <GameLike G, NetworkLike<G> N, class H, class Source = SelfPlay<G, N, H>>
-int run(int argc, char** argv, const RunSettings& defaults = {}, OwnMetrics<G> own = nullptr) {
+int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetrics<G>& own = nullptr) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     stop_asked = 0;
     for (int s : {SIGTERM, SIGINT}) std::signal(s, [](int) { stop_asked = 1; });

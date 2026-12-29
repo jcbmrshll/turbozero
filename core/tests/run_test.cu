@@ -31,28 +31,30 @@ struct Network : GameNetwork {
     }
 };
 
-int foreign;                  // networks to play with that weren't the newest published
+int foreign;                  // networks played with or measured that weren't the newest published
 std::string newest;           // the .weights file expected, if any
 fs::path directory;           // of the run
 std::function<void(const SelfPlaySettings&)> on_play;
+
+void check_network(const real_t* weights, Statistics statistics) {
+    bool own = false;  // the run has published
+    for (const auto& file : fs::directory_iterator(directory / "weights"))
+        if (!own || file.path() > newest) newest = file.path(), own = true;
+    std::vector<real_t> mean(GameNetwork::STATISTICS, 0), var(GameNetwork::STATISTICS, 1), all;
+    const std::vector<real_t> got = to_host(weights, nim::SIZE);
+    if (newest.empty()) {
+        foreign += to_host(statistics.mean, mean.size()) != mean || to_host(statistics.var, var.size()) != var;
+        return;
+    }
+    for (const Tensor& t : read_weights(newest)) all.insert(all.end(), t.values.begin(), t.values.end());
+    std::vector<real_t> want = got;
+    for (real_t v : to_host(statistics.mean, mean.size())) want.push_back(v);
+    for (real_t v : to_host(statistics.var, var.size())) want.push_back(v);
+    foreign += all != want;
+}
 struct Play : RandomPlay {
     using RandomPlay::RandomPlay;
-    void set_network(const real_t* weights, Statistics statistics) {
-        bool own = false;  // the run has published
-        for (const auto& file : fs::directory_iterator(directory / "weights"))
-            if (!own || file.path() > newest) newest = file.path(), own = true;
-        std::vector<real_t> mean(GameNetwork::STATISTICS, 0), var(GameNetwork::STATISTICS, 1), all;
-        const std::vector<real_t> got = to_host(weights, nim::SIZE);
-        if (newest.empty()) {
-            foreign += to_host(statistics.mean, mean.size()) != mean || to_host(statistics.var, var.size()) != var;
-            return;
-        }
-        for (const Tensor& t : read_weights(newest)) all.insert(all.end(), t.values.begin(), t.values.end());
-        std::vector<real_t> want = got;
-        for (real_t v : to_host(statistics.mean, mean.size())) want.push_back(v);
-        for (real_t v : to_host(statistics.var, var.size())) want.push_back(v);
-        foreign += all != want;
-    }
+    void set_network(const real_t* weights, Statistics statistics) { check_network(weights, statistics); }
     std::vector<Sample<Nim>> play(int positions) {
         if (on_play) on_play(settings);
         plays++;
@@ -71,8 +73,11 @@ int launch(const fs::path& dir, std::vector<std::string> flags = {}, const std::
     flags.insert(flags.begin(), {"run_test", "--dir", dir});
     std::vector<char*> argv;
     for (std::string& f : flags) argv.push_back(f.data());
-    auto own = [](const std::vector<Sample<Nim>>& made, Metrics& metrics) {
-        for (const auto& s : made) metrics["moves_left"] += s.labels[0];
+    auto own = [calls = 0](const EpochEnd<Nim>& end, Metrics& metrics) mutable {
+        check_network(end.weights, end.statistics);
+        foreign += newest.find(std::to_string(end.epoch) + ".weights") == std::string::npos;
+        metrics["calls"] = ++calls;
+        for (const auto& s : end.made) metrics["moves_left"] += s.labels[0];
     };
     return run<Game, Network, GameHeads, Play>(argv.size(), argv.data(), defaults(), own);
 }
@@ -166,6 +171,9 @@ int main() {
            field(changes[0], "epochs") != 8 || !std::isnan(field(changes[0], "weight_decay")), 0);
     double made = 0, trained = 0;
     for (const std::string& row : rows) made += field(row, "positions_made"), trained += field(row, "positions_trained");
+    double measuring = 0;
+    for (const std::string& row : rows) measuring += field(row, "own_metrics_seconds") > field(row, "other_seconds");
+    report("own metrics called other than once an epoch, or untimed", fabs(field(rows[7], "calls") - 8) + measuring, 0);
     report("times each position was trained on, not 4, by", fabs(trained / made - 4), 0.04);
     for (const char* loss : {"policy_loss", "value_loss", "length_loss"})
         report((std::string(loss) + " at the end, of the first epoch's").c_str(), field(rows[7], loss) / field(rows[0], loss), 0.95);
@@ -193,7 +201,7 @@ int main() {
     report("a branch fails", launch_branch("9"), 0);
     report("its epochs, other than the ninth", lines(branch / "metrics.jsonl").size() != 1 ||
            field(lines(branch / "metrics.jsonl")[0], "step") != 8, 0);
-    report("networks played with that weren't the newest published", foreign, 0);
+    report("networks played with or measured, not the newest published", foreign, 0);
 
     // the weights file's names and shapes
     const std::vector<Tensor> tensors = read_weights(last);
