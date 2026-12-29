@@ -66,10 +66,10 @@ class Run {
     }
     // starts from its networks, positions and epoch, with this run's settings and new games
     void branch(const std::string& path) {
-        const Settings<H> own = settings;
+        const Settings<H> given = settings;
         StateFile file(path, false);
         keep(file);
-        settings = started = own, random = {uint64_t(settings.seed)}, owed = 0, now.clear();
+        settings = started = given, random = {uint64_t(settings.seed)}, owed = 0, now.clear();
         if (epoch >= settings.epochs)
             throw std::runtime_error("epochs must be over " + std::to_string(epoch) + ", those " + path + " has had");
         printf("starting from %s, after its %d epochs\n", path.c_str(), epoch);
