@@ -84,20 +84,20 @@ __global__ void k_stem_grads(const real_t* sums, real_t* grads) {
     for (int i = 18; i < STEM; i++) grads[i * C + c] = sums[i];
 }
 
-// The trunk after a block: `before` it, and what it added, normalized. With `cast`, that too as
-// compute_t; with `part`, its sums around `near`
+// The trunk after a block: `before` it, or x itself if that is null, and what it added, normalized.
+// With `cast`, that too as compute_t; with `part`, its sums around `near`
 template <int C>
 __global__ void k_trunk(const real_t* __restrict__ before, const compute_t* __restrict__ y, Norm norm,
                         real_t* __restrict__ x, compute_t* __restrict__ cast, const real_t* near, real_t* part) {
     const int c = threadIdx.x;
     const size_t at = size_t(blockIdx.x) * 64 * C + c;
-    before += at, y += at, x += at;
+    y += at, x += at;
     const Channel n(norm, c);
     const real_t m = part ? near[c] : real_t(0);
     Sums sums;
 #pragma unroll
     for (int sq = 0; sq < 64; sq++) {
-        const real_t v = before[sq * C] + n.y(real(y[sq * C]));
+        const real_t v = (before ? before[at + sq * C] : x[sq * C]) + n.y(real(y[sq * C]));
         x[sq * C] = v;
         if (cast) cast[at + sq * C] = compute(v);
         sums.add(v - m, (v - m) * (v - m));
@@ -295,19 +295,21 @@ __global__ void k_scan_back(int count, int boards, const real_t* __restrict__ x,
 }
 
 // A block's filters' output y normalized; and the means, then the maxima, of its last channels over
-// the board, (boards, 2 MIXED), and how many squares share each maximum
+// the board, (boards, 2 MIXED), and how many squares share each maximum. y and out may be the same
 template <int C>
-__global__ void k_mix(const compute_t* __restrict__ y, Norm norm, compute_t* __restrict__ out, real_t* pooled,
+__global__ void k_mix(const compute_t* y, Norm norm, compute_t* out, real_t* pooled,
                       uint8_t* ties) {
     const int c = threadIdx.x, m = c - (C - MIXED), board = blockIdx.x;
     const size_t at = size_t(board) * 64 * C + c;
     y += at, out += at;
     const Channel n(norm, c);
-    real_t sum = 0, most = -INFINITY;
+    real_t sum = 0, most = -INFINITY, all[64];
     int tied = 0;
 #pragma unroll
+    for (int sq = 0; sq < 64; sq++) all[sq] = n.y(real(y[sq * C]));
+#pragma unroll
     for (int sq = 0; sq < 64; sq++) {
-        const real_t v = n.y(real(y[sq * C]));
+        const real_t v = all[sq];
         out[sq * C] = compute(v);
         sum += v;
         tied = v > most ? 1 : tied + (v == most);
@@ -355,21 +357,24 @@ __global__ void k_scale(real_t* grads, Norm norm) {
 }
 
 // A block's hidden channels, from its first layer's output y: a thread one of U. film is (boards,
-// 2 U): what the pooled features add, and what they scale by, before a tanh
+// 2 U): what the pooled features add, and what they scale by, before a tanh. Unless GATED, y and out
+// may be the same
 template <int U, bool GATED>
-__global__ void k_hidden(const compute_t* __restrict__ y, Norm norm, const real_t* film, compute_t* __restrict__ out) {
+__global__ void k_hidden(const compute_t* y, Norm norm, const real_t* film, compute_t* out) {
     constexpr int H = GATED ? 2 * U : U;
     const int u = threadIdx.x;
     y += size_t(blockIdx.x) * 64 * H + u, out += size_t(blockIdx.x) * 64 * U + u;
     film += size_t(blockIdx.x) * 2 * U + u;
     const Channel n(norm, u), other(norm, GATED ? U + u : u);
     const real_t add = film[0], scale = 1 + tanh(film[U]);
+    real_t all[64];
 #pragma unroll
     for (int sq = 0; sq < 64; sq++) {
-        real_t v = relu(n.y(real(y[sq * H])) * scale + add);
-        if (GATED) v *= other.y(real(y[sq * H + U]));
-        out[sq * U] = compute(v);
+        all[sq] = relu(n.y(real(y[sq * H])) * scale + add);
+        if (GATED) all[sq] *= other.y(real(y[sq * H + U]));
     }
+#pragma unroll
+    for (int sq = 0; sq < 64; sq++) out[sq * U] = compute(all[sq]);
 }
 // Its backward pass, from its output's gradient g: that of y normalized, gy, with the normalization's
 // first half; and film's
