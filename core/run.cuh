@@ -85,13 +85,14 @@ class Run {
     void start(const std::string& path) {
         std::vector<Tensor> tensors = published();
         read_weights(path, tensors);
-        const std::vector<Param> params = N::params();
-        for (size_t i = 0; i < params.size(); i++)
-            std::copy(tensors[i].values.begin(), tensors[i].values.end(), &average[params[i].offset]);
+        std::vector<real_t> all(size + 2 * N::STATISTICS);
+        for (size_t i = 0; i < tensors.size(); i++)
+            std::copy(tensors[i].values.begin(), tensors[i].values.end(), all.begin() + in_files[i].offset);
+        std::copy_n(all.begin(), size, average.begin());
         to_device(trainer.state.weights, average.data(), size);
         to_device(gpu_average, average.data(), size);
-        for (auto [to, at] : {std::pair{statistics.mean, params.size()}, {statistics.var, params.size() + 1}})
-            to_device(to, std::vector<real_t>(tensors[at].values.begin(), tensors[at].values.end()).data(), N::STATISTICS);
+        to_device(statistics.mean, all.data() + size, N::STATISTICS);
+        to_device(statistics.var, all.data() + size + N::STATISTICS, N::STATISTICS);
         printf("starting anew, from the weights in %s\n", path.c_str());
     }
 
@@ -170,14 +171,15 @@ class Run {
         trainer.statistics_finish(statistics);
     }
 
-    std::vector<Tensor> published() const {  // the averaged weights, then their statistics
-        std::vector<Tensor> tensors;
-        for (const Param& p : N::params())
-            tensors.push_back({p.name, p.shape, {&average[p.offset], &average[p.offset] + p.size()}});
-        for (auto [name, values] : {std::pair{"statistics.mean", statistics.mean}, {"statistics.var", statistics.var}}) {
+    std::vector<Tensor> published() const {  // the averaged weights and their statistics
+        std::vector<real_t> all = average;
+        for (const real_t* values : {statistics.mean, statistics.var}) {
             const std::vector<real_t> host = to_host(values, N::STATISTICS);
-            tensors.push_back({name, {N::STATISTICS}, {host.begin(), host.end()}});
+            all.insert(all.end(), host.begin(), host.end());
         }
+        std::vector<Tensor> tensors;
+        for (const Param& p : in_files)
+            tensors.push_back({p.name, p.shape, {all.begin() + p.offset, all.begin() + p.offset + p.size()}});
         return tensors;
     }
     void publish() {
@@ -269,6 +271,7 @@ class Run {
     }
 
     static inline const int size = size_of(N::params());
+    static inline const std::vector<Param> in_files = file_tensors(N::params(), N::STATISTICS);
     const std::string directory;
     Settings<H, C> started, settings;
     std::string live, doing = "starting";  // the file as last read; the status

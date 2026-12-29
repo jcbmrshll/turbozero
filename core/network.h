@@ -15,6 +15,9 @@ struct Param {
     float uniform = 0, constant = 0;  // starts uniform within +-uniform, around constant
     float decay = 1;                  // the share of the weight decay it takes
     bool frozen = false;              // never trained
+    // Of a normalization's scale, or its offset if it has no scale: its first channel in Statistics,
+    // which has one for each of the tensor's numbers. Files name them after it: see file_tensors
+    int statistics = -1;
     int size() const {
         int n = 1;
         for (int d : shape) n *= d;
@@ -79,4 +82,18 @@ concept NetworkLike =
 
 inline int size_of(const std::vector<Param>& params) {
     return params.empty() ? 0 : params.back().offset + params.back().size();
+}
+
+// The tensors of a file of weights: the network's, and for each `<name>.<any>` that has statistics,
+// <name>.mean and <name>.var. Offsets are into the weights, all means and all variances, one after another
+inline std::vector<Param> file_tensors(const std::vector<Param>& params, int statistics) {
+    std::vector<Param> all = params;
+    for (const Param& p : params) {
+        if (p.statistics < 0) continue;
+        const std::string name = p.name.substr(0, p.name.rfind('.'));
+        const int mean = size_of(params) + p.statistics;
+        all.push_back({name + ".mean", mean, p.shape});
+        all.push_back({name + ".var", mean + statistics, p.shape});
+    }
+    return all;
 }

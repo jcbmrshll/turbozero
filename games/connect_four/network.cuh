@@ -227,6 +227,7 @@ class ResidualNetwork {
             if (i == LAST) weights(name + ".w", conv(i), {HEAD, C});
             else weights(name + ".w", conv(i), {C, 3, 3, i ? C : PLANES});
             undecayed(name + ".scale", scale(i), channels(i), 1);
+            all.back().statistics = i * C;
             undecayed(name + ".offset", offset(i), channels(i), 0);
         }
         weights("policy.w", POLICY, {ConnectFour::ACTIONS, FEATURES});

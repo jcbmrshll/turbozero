@@ -44,11 +44,11 @@ def test_small_network():
     what, tensors = convert(list(arrays.values()))
     assert what.startswith("4x64 of games/othello\n")
     sizes = shapes(tensors)
-    assert len(sizes) == 60
+    assert len(sizes) == 58 + 2 * 17
     assert sizes["b3.dw.w"] == (64, 57) and sizes["b3.dw.b"] == (64,)
     assert sizes["b0.expand.w"] == (128, 64) and sizes["b0.project.w"] == (64, 128)
     assert sizes["value_out.w"] == (1, 256) and sizes["value_out.b"] == (1,)
-    assert sizes["statistics.mean"] == (4 * (64 + 128 + 64) + 64 + 64 + 96,)
+    assert sizes["b0.expand.mean"] == (128,) and sizes["value.var"] == (32,)
     assert np.array_equal(tensors["b2.dw.w"], arrays["blocks[2].dw.weight"])
 
 
@@ -70,19 +70,21 @@ def test_large_network_with_all_parts():
     assert np.array_equal(t["phase_add.w"], a["heads.value_phase_bias"])
     assert np.array_equal(t["pool_linear.w"], a["heads.policy_pool_linear.weight"])
 
-    # as the kernels keep them: the stem's first, the patterns' two last
+    scales = {n.removesuffix(".a"): s for n, s in sizes.items() if n.endswith(".a")}
     share = 1 - MOMENTUM**BATCHES
-    for name in ("mean", "var"):
-        both = tensors[f"statistics.{name}"]
-        assert len(both) == 32 + 2 * (8 + 32 + 64 + 32) + 32 + 96 + 192 + 32 + 16
-        np.testing.assert_allclose(both[:32], a[f"stem_norm {name}"] / share)
-        gates = a[f"blocks[0].dw.gate_norm {name}"]
-        np.testing.assert_allclose(both[32:40], gates / share)
-        out = a[f"stem_extra.out_norm {name}"]
-        np.testing.assert_allclose(both[-48:-16], out / share)
-        np.testing.assert_allclose(
-            both[-16:], a[f"stem_extra.grid_norm {name}"] / share
-        )
+    for what in ("mean", "var"):
+        named = {n: s for n, s in sizes.items() if n.endswith(f".{what}")}
+        assert named == {f"{n}.{what}": shape for n, shape in scales.items()}
+        rays = a[f"blocks[1].norm {what}"] / share
+        for ours, values in {
+            "stem": a[f"stem_norm {what}"] / share,
+            "b0.gates": a[f"blocks[0].dw.gate_norm {what}"] / share,
+            "b1.rays": rays[:16],
+            "b1.rays.pooled": rays[16:],
+            "patterns": a[f"stem_extra.out_norm {what}"] / share,
+            "patterns.grid": a[f"stem_extra.grid_norm {what}"] / share,
+        }.items():
+            np.testing.assert_allclose(t[f"{ours}.{what}"], values)
 
 
 def test_refuses_what_the_networks_cant_hold():

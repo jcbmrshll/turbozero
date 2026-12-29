@@ -131,6 +131,7 @@ struct Rays {
             auto norm = [&](const std::string& name, int at, int channels, float start, bool frozen = false) {
                 constant(name + (offsets ? ".b" : ".a"), (offsets ? W::offsets : W::scales) + at, {channels}, start, 0,
                          offsets && frozen);
+                if (!offsets) all.back().statistics = at;
             };
             const float one = offsets ? 0 : 1;
             norm("stem", N::added(0), C, one);
