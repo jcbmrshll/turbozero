@@ -5,8 +5,10 @@
 #include "search.cuh"
 
 struct SelfPlaySettings {
-    int games = 4096;       // at once
-    int play_batch = 1024;  // positions evaluated together, at most: what the network is fastest at
+    int games = 4096;  // at once
+    // Positions evaluated together, at most. The best size depends on the network and the GPU: this
+    // one, and those the games' programs give, were measured on an RTX 5080
+    int play_batch = 1024;
     SearchOptions full, fast;
     float full_share = 0.25f;  // of moves searched in full; only those become positions
 };
