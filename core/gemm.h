@@ -35,11 +35,16 @@ class Blas {
 };
 #else
 class Blas {
-    typedef real_t Vector __attribute__((vector_size(64)));
-    static constexpr int WIDE = 64 / sizeof(real_t), VECTORS = 2;
-    static constexpr int ROWS = VECTORS * WIDE, COLUMNS = 12;  // of c at a time: their sums stay in registers
-    static constexpr int DEEP = 256;                           // of k at a time: their part of a stays in the cache
-    static constexpr int GROUP = 8 * COLUMNS;                  // ROWS x GROUP of c are a thread's piece of work
+    // These fit the CPU: ROWS x COLUMNS of c at a time, whose sums stay in its 32 registers, or 16 without
+    // AVX-512; DEEP of k at a time, whose part of a stays in the first cache, of 32 KB or more
+#ifdef __AVX512F__
+    static constexpr int BYTES = 64, COLUMNS = 12;
+#else
+    static constexpr int BYTES = 32, COLUMNS = 6;
+#endif
+    typedef real_t Vector __attribute__((vector_size(BYTES)));
+    static constexpr int WIDE = BYTES / sizeof(real_t), VECTORS = 2, ROWS = VECTORS * WIDE, DEEP = 256;
+    static constexpr int GROUP = 32 * COLUMNS;  // ROWS x GROUP of c are a thread's piece of work
 
   public:
     void gemm(char op_a, char op_b, int m, int n, int k, const real_t* a, int lda, const real_t* b, int ldb, real_t* c,
@@ -53,14 +58,18 @@ class Blas {
             alignas(64) real_t part[DEEP][ROWS] = {};  // of a; zeros after its last row
             for (int from = 0; from < k; from += DEEP) {
                 const int deep = std::min(DEEP, k - from);
-                for (int i = 0; i < deep; i++)
-                    for (int r = 0; r < rows; r++) part[i][r] = a[(row + r) * a_row + (from + i) * a_k];
+                for (int i = 0; i < deep; i++) {
+                    const real_t* at = a + row * a_row + (from + i) * a_k;
+                    if (a_row == 1) std::copy_n(at, rows, part[i]);
+                    else for (int r = 0; r < rows; r++) part[i][r] = at[r * a_row];
+                }
                 for (int column = first; column < last;) {
                     const real_t* at = b + column * b_column + from * b_k;
                     real_t* to = c + size_t(column) * m + row;
-                    const bool all = last - column >= COLUMNS;
-                    (all ? tile<COLUMNS> : tile<1>)(part, at, b_column, b_k, deep, to, m, rows, from ? 1 : keep);
-                    column += all ? COLUMNS : 1;
+                    const int left = last - column, columns = left >= COLUMNS ? COLUMNS : left >= 4 ? 4 : 1;
+                    (columns == COLUMNS ? tile<COLUMNS> : columns == 4 ? tile<4> : tile<1>)(
+                        part, at, b_column, b_k, deep, to, m, rows, from ? 1 : keep);
+                    column += columns;
                 }
             }
         }, 1);
@@ -77,11 +86,11 @@ class Blas {
 #pragma GCC unroll 4
                 for (int v = 0; v < VECTORS; v++)
                     sums[j][v] += reinterpret_cast<const Vector*>(a[i])[v] * b[j * b_column];
-        for (int j = 0; j < N; j++)
-            for (int r = 0; r < rows; r++) {
-                real_t& to = c[size_t(j) * m + r];
-                to = sums[j][r / WIDE][r % WIDE] + (keep == 0 ? 0 : keep * to);  // with 0, c may start as anything
-            }
+        for (int j = 0; j < N; j++, c += m) {
+            const real_t* sum = reinterpret_cast<const real_t*>(sums[j]);
+            if (keep == 0) std::copy_n(sum, rows, c);  // c may start as anything
+            else for (int r = 0; r < rows; r++) c[r] = sum[r] + keep * c[r];
+        }
     }
 };
 #endif
