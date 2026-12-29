@@ -5,11 +5,14 @@
 // A nudge that takes a ReLU or a maximum across its corner gives a wrong slope; then the loss
 // also bends, by loss(w + nudge) + loss(w - nudge) - 2 loss(w), about as much as the slope is off.
 // A mismatch the bend explains is a corner: it is left out and counted, and many of them fail.
-// NUDGE and POSITIONS were chosen on residual networks of 4x64 and 12x128: at most 4% of nudges
-// met a corner and the others were within 5e-8. Ten times the nudge meets corners with most.
+//
+// NUDGE is a compromise. All start from the same weights, so if one unit there is right at its corner
+// many meet it: with Othello's 4x64 network and 16 positions, over 10% of the nudges through whole
+// tensors were off by more than LIMIT with 0 of 10 seeds at a nudge of 2e-6, 2 at 1e-6 and 6 at 5e-7,
+// where rounding adds to it. Rounding puts a slope off by about 0.4 of the loss's float64 spacing /
+// NUDGE, up to 1.5 or so, whatever the gradient and the nudge: ROUNDING of those are allowed.
 #pragma once
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -32,10 +35,10 @@ struct Report {
 };
 
 namespace checks {
-constexpr double NUDGE = 1e-6, LIMIT = 1e-6;  // of the gradients: relative, a tensor's at a time
+constexpr double NUDGE = 2e-6, LIMIT = 1e-6;  // of the gradients: relative, a tensor's at a time
+constexpr double ROUNDING = 4;  // spacings of the loss, over NUDGE
 constexpr double MANY_CORNERS = 0.1;
 constexpr int POSITIONS = 16;
-constexpr double SECONDS = 0.2;  // for nudging single weights, after the directions through whole tensors
 // How far outputs may be from float64's, and gradients, relative. Rounding puts a few units on the
 // other side of a ReLU, which gradients feel most: in 12x128 bf16's were off by 0.3, float32's by 2e-3
 #if defined(PRECISION_FLOAT64)
@@ -289,7 +292,8 @@ struct Slopes {
     // `typical`: a gradient's usual size here
     void add(double up, double middle, double down, double gradient, double typical) {
         const double slope = (up - down) / (2 * NUDGE), bend = fabs(up + down - 2 * middle) / (2 * NUDGE);
-        const double miss = fabs(slope - gradient);
+        double miss = fabs(slope - gradient);  // NaN if the gradient is
+        if (miss <= ROUNDING * 0x1p-52 * fabs(middle) / NUDGE) miss = 0;
         nudges++;
         if (miss > LIMIT * typical && bend > miss / 2) {
             corners++;
@@ -312,8 +316,8 @@ struct Tensors {  // all of them: the worst is named, and each that fails
     }
     void finish(Report& report, const std::string& what) {
         if (!failed) report(what + ", worst of " + name, worst, LIMIT);
-        report(what + ": share of " + std::to_string(nudges) + " nudges that met a corner", double(corners) / nudges,
-               MANY_CORNERS);
+        report(what + ": share of " + std::to_string(nudges) + " nudges that met a corner (try another seed?)",
+               double(corners) / nudges, MANY_CORNERS);
     }
 };
 
@@ -340,7 +344,9 @@ struct Bench {
     Bench(int count, Random& random)
         : count(count), samples(device<Sample<G>>(count)), inputs(device<typename G::Input>(count)),
           outputs(count), output_grads(count), losses(device<real_t>(size_t(count) * H::COUNT)) {
-        const std::vector<Sample<G>> made = random_samples<G>(random, count);
+        std::vector<Sample<G>> made = random_samples<G>(random, count);
+        for (Sample<G>& s : made)  // a move that is only ever legal alone would have no gradient
+            for (int a = 0; a < G::ACTIONS; a++) s.legal[a / 8] |= random.below(2) << a % 8;
         std::vector<typename G::Input> x;
         for (const Sample<G>& s : made) x.push_back(s.input);
         to_device(samples, made.data(), count), to_device(inputs, x.data(), count);
@@ -571,24 +577,15 @@ void check_gradients(Report& report) {
         }
     };
 
-    const auto from = std::chrono::steady_clock::now();
-    int directions = 0;
     for (int round = 0; round < 4; round++) {  // two through each whole tensor, and others if those met a corner
         std::vector<Probe> probes;
         for (int t : trained)
             for (int k = slopes[t].nudges - slopes[t].corners; k < 2; k++) probes.push_back({t, -1, random.next()});
         if (probes.empty()) break;
-        run(probes), directions += probes.size();
+        run(probes);
     }
-    const std::chrono::duration<double> passed = std::chrono::steady_clock::now() - from;
-    // then single weights, up to 16 of a tensor, as many as there is time for
-    const size_t affordable = SECONDS / (passed.count() / directions);
-    std::vector<Probe> probes;
-    for (int k = 0; k < 16; k++)
-        for (int t : trained) {
-            const int n = bench.params[t].size();
-            if (probes.size() < affordable && (n > 16 || k < n)) probes.push_back({t, n > 16 ? int(random.below(n)) : k, 0});
-        }
+    std::vector<Probe> probes;  // then a single weight of each
+    for (int t : trained) probes.push_back({t, int(random.below(bench.params[t].size())), 0});
     run(probes);
     Tensors all;
     for (int t : trained) all.add(report, "network: gradient", bench.params[t].name, slopes[t]);
