@@ -8,12 +8,11 @@ using Small = RayNetwork<othello::Rays<1, 32, true, true>>;
 namespace {
 __global__ void k_rows(Othello::Input x, int* rows) { rows[threadIdx.x] = othello::pattern_row(x, threadIdx.x); }
 
-// Rows of tables by hand, for the start with the disc of the player to move on d5 and e4: the first
+// Rows of tables by hand, for the opening with the disc of the player to move on d5 and e4: the first
 // square's digit is the lowest, 0 for that player, 1 for the other, 2 for an empty square
 void check_rows(Report& report) {
     int* rows = device<int>(64);
-    Random random{1};
-    LAUNCH(1, 64, k_rows, Othello::input(Othello::start(random)), rows);
+    LAUNCH(1, 64, k_rows, Othello::input(OPENING), rows);
     const std::vector<int> got = to_host(rows, 64);
     int wrong = 0, first = 0;
     auto expect = [&](int f, std::vector<const char*> digits) {  // of the pattern as it lies, then turned once
@@ -40,7 +39,7 @@ int main() {
     Report report;
 #if defined(PRECISION_FLOAT64)
     check_rows(report);
-    check_known_answer<Small>(report, -1.33752884873);
+    check_known_answer<Small>(report, -25.3419242708);
     check_gradients<Othello, Small, GameHeads>(report);
 #endif
     check_modes<Othello, Small, GameHeads>(report);
