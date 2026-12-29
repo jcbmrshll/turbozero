@@ -4,7 +4,6 @@
 #pragma once
 #include <algorithm>
 #include <iomanip>
-#include <variant>
 
 #include "files.h"
 #include "selfplay.cuh"
@@ -25,39 +24,13 @@ struct RunSettings {
     SelfPlaySettings selfplay;
 };
 
-struct Setting {
-    std::string name;
-    std::variant<int*, float*, std::string*> value;
-    double least = 0, most = 0;
-    bool live = false;
-
-    std::string text() const {
-        return std::visit([](auto* v) {
-            if constexpr (std::is_same_v<decltype(v), std::string*>) return *v;
-            else return shortest(*v);
-        }, value);
-    }
-    void set(const std::string& text) const {
-        std::visit([&](auto* v) {
-            if constexpr (std::is_same_v<decltype(v), std::string*>) {
-                *v = text;
-            } else {
-                auto number = *v;
-                const char* end = text.data() + text.size();
-                const auto [stop, error] = std::from_chars(text.data(), end, number);
-                if (error != std::errc() || stop != end || !(number >= least && number <= most))
-                    throw std::runtime_error(name + " can't be \"" + text + "\": it is a" +
-                                             (std::is_same_v<decltype(number), int> ? " whole" : "") + " number from " +
-                                             shortest(least) + " to " + shortest(most));
-                *v = number;
-            }
-        }, value);
-    }
-};
-
-template <class H>
+template <class H, class C = ByTemperature>
 struct Settings : RunSettings {
-    explicit Settings(const RunSettings& defaults) : RunSettings(defaults) { trainer.head_weights.resize(H::COUNT, 1); }
+    explicit Settings(const RunSettings& defaults, const C& choice = {}) : RunSettings(defaults), choice(choice) {
+        trainer.head_weights.resize(H::COUNT, 1);
+    }
+
+    C choice;  // of self-play's moves
 
     std::vector<Setting> list() {
         constexpr bool LIVE = true;
@@ -78,16 +51,15 @@ struct Settings : RunSettings {
             {"from", &from},
             {"games", &selfplay.games, 1, MANY},
             {"full_share", &selfplay.full_share, 0.001, 1, LIVE},
-            {"temperature_start", &selfplay.temperature_start, 0, 100, LIVE},
-            {"temperature_end", &selfplay.temperature_end, 0, 100, LIVE},
-            {"temperature_halflife", &selfplay.temperature_halflife, 0.001, MANY, LIVE},
         };
+        for (const Setting& s : choice.list()) all.push_back(s);
         for (auto [kind, search] : {std::pair{"full_", &selfplay.full}, {"fast_", &selfplay.fast}}) {
             const std::string k = kind;
             all.push_back({k + "visits", &search->visits, 1, MANY, LIVE});
             all.push_back({k + "noise", &search->noise, 0, 1, LIVE});
             all.push_back({k + "noise_alpha", &search->noise_alpha, 0.001, 1000, LIVE});
             all.push_back({k + "prior_temperature", &search->prior_temperature, 0.001, 1000, LIVE});
+            all.push_back({k + "value_scale", &search->value_scale, 0, MANY, LIVE});
         }
         for (int h = 0; h < H::COUNT; h++)
             all.push_back({std::string(H::NAMES[h]) + "_weight", &trainer.head_weights[h], 0, 1e6, LIVE});
@@ -126,6 +98,7 @@ struct Settings : RunSettings {
             }
             next.set(name, value);
         }
+        next.check();
         return next;
     }
     // name to value, as JSON; of those that differ from `before`, if given
@@ -140,11 +113,21 @@ struct Settings : RunSettings {
         }
         return fields;
     }
+
+  private:
+    template <class... Head>
+    static bool own_units(Heads<Head...> heads) {
+        const bool each[] = {HasOutcome<Head>...};
+        return each[value_head(heads)];
+    }
     // what no single range says
     void check() const {
         if (positions < trainer.batch)
             throw std::runtime_error("positions must be at least batch: the first epoch trains on them");
         if (buffer < trainer.batch) throw std::runtime_error("buffer must be at least batch");
         if (positions * double(passes) < trainer.batch) throw std::runtime_error("passes is too low for a step an epoch");
+        if (own_units(H{}) && !(selfplay.full.value_scale > 0 && selfplay.fast.value_scale > 0))
+            throw std::runtime_error("full_value_scale and fast_value_scale must be over 0: the values the search uses, "
+                                     "the " + std::string(H::NAMES[value_head(H{})]) + " head's, are not from -1 to 1");
     }
 };

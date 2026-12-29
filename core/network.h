@@ -53,6 +53,13 @@ concept NetworkLike =
     { net.forward(mode, weights, statistics, inputs, count, outputs) } -> std::same_as<void>;
     // of the last forward, a TRAIN one with the same weights and inputs: writes all of grads
     { net.backward(weights, inputs, count, output_grads, grads) } -> std::same_as<void>;
+
+    // It may have one more function, to tend its own weights, such as to start dead channels afresh:
+    //     void between_epochs(const TrainerState& state, int epoch, Random& random, Metrics& metrics)
+    // The trainer calls it after an epoch's last step, before the average moves. It may write to all
+    // the arrays in `state` (trainer.cuh), on the GPU, and add to the epoch's metrics. What it does
+    // must follow from its arguments alone, so that a resumed run has the same bits. `random` is
+    // another one for each seed and epoch
 };
 // clang-format on
 

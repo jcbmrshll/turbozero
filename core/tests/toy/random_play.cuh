@@ -10,6 +10,7 @@ class RandomPlay {
     RandomPlay(const SelfPlaySettings& settings, int, uint64_t seed) : settings(settings), random{seed} {}
 
     SelfPlaySettings settings;
+    ByTemperature choice;
     Metrics metrics;
     void set_network(const real_t*, Statistics) {}
     std::vector<Sample<Nim>> play(int positions) {
