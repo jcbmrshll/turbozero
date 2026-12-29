@@ -99,6 +99,23 @@ void check_known_answer(Report& report) {
     report("the network's known answer, off by", fabs(sum / KNOWN - 1), 1e-5);
 }
 
+// Which margin each output is: sure of one, the head expects it, and has no loss where it came true
+__global__ void k_sure(real_t* off) {
+    const int i = threadIdx.x, margin = 2 * i - 64;
+    real_t logits[Margin::OUTPUTS] = {}, grad[Margin::OUTPUTS];
+    logits[i] = 60;
+    Sample<Othello> sample{};
+    sample.labels[0] = margin;
+    off[i] = fabs(Margin::value(logits) - tanh(margin / real_t(6.5))) + Margin::loss(logits, sample, grad);
+}
+void check_margin(Report& report) {
+    real_t* off = device<real_t>(Margin::OUTPUTS);
+    LAUNCH(1, Margin::OUTPUTS, k_sure, off);
+    double worst = 0;
+    for (real_t v : to_host(off, Margin::OUTPUTS)) worst = std::max(worst, double(v));
+    report("the margin head when it is sure, off by", worst, 1e-12);
+}
+
 // More boards than a tile
 void check_tiles(Report& report) {
     constexpr int HALF = 520;
@@ -149,6 +166,7 @@ int main() {
     check_scan(report);
     check_rows(report);
     check_known_answer(report);
+    check_margin(report);
     check_tiles(report);
     check_ties(report);
     check_heads<Othello>(report, GameHeads{});
