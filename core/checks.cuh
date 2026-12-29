@@ -552,6 +552,7 @@ void check_gradients(Report& report, uint64_t seed = 4) {
     // All are queued at once and their losses read at the end, so only one wait for the GPU
     auto run = [&](const std::vector<Probe>& probes) {
         constexpr int EACH = POSITIONS * H::COUNT;
+        Scope scope;
         auto* losses = device<real_t>((2 * probes.size() + 1) * EACH);
         auto queue = [&](size_t k) {
             bench.net.forward(Mode::TRAIN, bench.weights, bench.statistics, bench.inputs, POSITIONS, bench.outputs.host);
@@ -568,7 +569,6 @@ void check_gradients(Report& report, uint64_t seed = 4) {
             nudge(NUDGE), queue(2 * k + 1), nudge(-NUDGE), queue(2 * k + 2), nudge(0);
         }
         const std::vector<real_t> all = to_host(losses, (2 * probes.size() + 1) * EACH);
-        CHECK_CUDA(cudaFree(losses));
         auto loss = [&](size_t k) {
             double sum = 0;
             for (int i = 0; i < EACH; i++) sum += all[k * EACH + i] * bench.each[i % H::COUNT] / POSITIONS;

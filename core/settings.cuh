@@ -24,6 +24,11 @@ struct RunSettings {
     std::string from;
     TrainerSettings trainer;      // head weights: 1 each, unless the game's program gives others
     SelfPlaySettings selfplay;
+    std::vector<Size> sizes;      // the network's own
+
+    void place_sizes() const {  // for the networks made from now on
+        for (const Size& size : sizes) *size.at = size.value;
+    }
 };
 
 template <class H, class C = ByTemperature>
@@ -55,6 +60,7 @@ struct Settings : RunSettings {
             {"play_batch", &selfplay.play_batch, 1, MANY},
             {"full_share", &selfplay.full_share, 0.001, 1, LIVE},
         };
+        for (Size& size : sizes) all.push_back({size.name, &size.value, 1, MANY});
         for (const Setting& s : choice.list()) all.push_back(s);
         for (auto [kind, search] : {std::pair{"full_", &selfplay.full}, {"fast_", &selfplay.fast}}) {
             const std::string k = kind;

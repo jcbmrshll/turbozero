@@ -59,15 +59,18 @@ __global__ void k_answers(Heads<H...>, int value_head, const real_t* policy, con
     (one.template operator()<H>(), ...);
 }
 
+// Games are searched in groups of up to `batch`, whose positions are evaluated together. There are two at
+// least, as the CPU searches one while the GPU evaluates another
+inline int group_count(int games, int batch) { return std::max(2, blocks_of(games, batch)); }
+inline int group_size(int games, int batch) { return blocks_of(games, group_count(games, batch)); }
+
 template <GameLike G, NetworkLike<G> N, class H>
 class Search {
   public:
-    // `batch` is the most positions evaluated together: the games are in groups of up to as many, but
-    // two at least, as the CPU searches one while the GPU evaluates another.
-    // The value comes from head `value_head`, which must have one (HasValue)
+    // `batch` is the most positions evaluated together. The value comes from head `value_head`, which must have one (HasValue)
     Search(int games, int batch, int value_head, uint64_t seed, int threads = cpus())
-        : value_head(value_head), trees(games), groups(std::max(2, blocks_of(games, batch))),
-          size(blocks_of(games, groups.size())), threads(threads), net(size, Mode::PLAY),
+        : value_head(value_head), trees(games), groups(group_count(games, batch)),
+          size(group_size(games, batch)), threads(threads), net(size, Mode::PLAY),
           known(KNOWN) {
         if (!has_value(H{}, value_head)) fprintf(stderr, "head %d has no value to search by\n", value_head), exit(1);
         Random seeds{seed};
