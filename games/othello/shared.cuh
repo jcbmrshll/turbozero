@@ -11,8 +11,6 @@ constexpr int HEAD = 32;    // channels of each of the heads' three convolutions
 constexpr int HEADS = 96;   // the policy's, those pooled for the policy, those pooled for the value
 constexpr int POOLED = 64;  // features pooled over the board: 32 means, then 32 maxima
 constexpr int TAPS = 57;    // a filter's weights along the rays: its centre and 7 along each
-constexpr int BACK_BOARDS = 4;  // boards a block takes in the kernels that sum the gradients of the
-                                // filters' weights: fewer partial sums of so many weights
 
 __device__ __forceinline__ real_t relu(real_t v) { return v > 0 ? v : real_t(0); }
 template <class O>
@@ -249,13 +247,12 @@ __global__ void k_logits_back(const compute_t* __restrict__ y, Norm norm, const 
     if (c == 0) part[board * (HEAD + 1) + HEAD] = glogits[Othello::PASS];
 }
 
-constexpr int TILE = 1024;  // boards
 struct Tile {
     int board, boards, rows;  // the first board; how many boards, and squares
     size_t at;                // the first square
 };
 template <class F>
-void tiles(int count, F each, int size = TILE) {
+void tiles(int count, F each, int size) {
     for (int board = 0; board < count; board += size) {
         const int boards = std::min(size, count - board);
         each(Tile{board, boards, boards * 64, size_t(board) * 64});

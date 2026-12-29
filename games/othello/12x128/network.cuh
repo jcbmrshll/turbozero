@@ -17,16 +17,18 @@ class RayNetwork : othello::Layers {
     static constexpr int MARGINS = othello::MARGINS, ACTIONS = Othello::ACTIONS, PASS = Othello::PASS;
     static constexpr int FEATURES = S::FEATURES, PHASES = othello::PHASES, ATTENDED = othello::QUERIES * (HEAD + 1);
     static constexpr int WIDEST = std::max({H, HEADS, FEATURES});  // of the maps, in channels
-    static constexpr int TILE = 512;                   // boards
 
   public:
     static constexpr int STATISTICS = N::size;
+    // Sizes that fit the GPU, read when a network is made. The gradients' last bits depend on both
+    static inline int tile = 512;       // boards whose maps stay in the cache together: for one of 64 MB
+    static inline int back_boards = 4;  // that a block takes in the scan's backward pass
     static std::vector<Param> params() { return S::params(); }
 
     RayNetwork(int batch, Mode mode) : Layers((batch / 64 + 2) * size_t(C) * othello::TAPS) {
         const bool train = mode == Mode::TRAIN;
-        const size_t boards = batch, squares = boards * 64, tile = std::min(batch, TILE) * size_t(64);
-        const size_t backs = blocks_of(batch, othello::BACK_BOARDS);
+        const size_t boards = batch, squares = boards * 64, tiled = std::min(batch, tile) * size_t(64);
+        const size_t backs = blocks_of(batch, back_boards);
         // backward needs every block's; to play, a block takes the place of the one before
         auto keep = [&]<class T>(T*& map, T* last, size_t size) { map = train || !last ? device<T>(size) : last; };
         for (int i = 0; i <= BLOCKS; i++) {
@@ -43,7 +45,7 @@ class RayNetwork : othello::Layers {
         }
         cast = device<compute_t>(W::cast);
         heads = device<compute_t>(squares * HEADS);
-        tile_a = device<compute_t>(tile * WIDEST), tile_b = device<compute_t>(tile * WIDEST);
+        tile_a = device<compute_t>(tiled * WIDEST), tile_b = device<compute_t>(tiled * WIDEST);
         for (auto* a : {&norm.mean, &norm.rsq, &norm.scale, &norm.offset, &norm.gmean, &norm.gzmean})
             *a = device<real_t>(N::size);
         pooled = device<real_t>(boards * 2 * POOLED), ties = device<uint8_t>(boards * 2 * HEAD);
@@ -116,7 +118,7 @@ class RayNetwork : othello::Layers {
                 product(TR, NO, GATES, t.rows, C, cast + W::gates(i), C, tile_a, C, gates[i] + t.at * GATES, GATES);
                 if (train) LAUNCH(t.boards, GATES, k_sums<GATES>, gates[i] + t.at * GATES, mean(ng),
                                   part + t.board * 2 * GATES);
-            }, TILE);
+            });
             ready(ng, GATES);
             LAUNCH(count, C, k_scan<C>, trunk[i], gates[i], norm.at(ng), weights + W::filter(i), mean(n1), filtered[i],
                    part);
@@ -127,7 +129,7 @@ class RayNetwork : othello::Layers {
                        mixed[i] + t.board * 2 * MIXED, mixed_ties[i] + t.board * MIXED);
                 product(TR, NO, H, t.rows, C, cast + W::expand(i), C, tile_a, C, y, H);
                 if (train) LAUNCH(t.boards, H, k_sums<H>, y, mean(n2), part + t.board * 2 * H);
-            }, TILE);
+            });
             product(TR, NO, 2 * U, count, 2 * MIXED, weights + W::film(i), 2 * MIXED, mixed[i], 2 * MIXED, film[i],
                     2 * U);
             ready(n2, H);
@@ -137,7 +139,7 @@ class RayNetwork : othello::Layers {
                        film[i] + t.board * 2 * U, tile_b);
                 product(TR, NO, C, t.rows, U, cast + W::project(i), U, tile_b, U, y, C);
                 if (train) LAUNCH(t.boards, C, k_sums<C>, y, mean(n3), part + t.board * 2 * C);
-            }, TILE);
+            });
             ready(n3, C);
         }
         LAUNCH(count, C, k_trunk<C>, trunk[BLOCKS - 1], added[BLOCKS], norm.at(N::added(BLOCKS)), trunk[BLOCKS],
@@ -148,7 +150,7 @@ class RayNetwork : othello::Layers {
             product(TR, NO, HEADS, t.rows, C, cast + W::heads, C, tile_a, C, heads + t.at * HEADS, HEADS);
             if (train) LAUNCH(t.boards, HEADS, k_sums<HEADS>, heads + t.at * HEADS, mean(N::heads),
                               part + t.board * 2 * HEADS);
-        }, TILE);
+        });
         ready(N::heads, HEADS);
 
         const Norm n = norm.at(N::heads);
@@ -232,7 +234,7 @@ class RayNetwork : othello::Layers {
                 LAUNCH(t.boards, ATTENTION, k_attend_back, y, n, weights + W::queries, features + row * FEATURES,
                        gfeatures + row * FEATURES, norm.at(N::features), g, attended_part + row * ATTENDED);
             LAUNCH(t.boards, HEADS, (k_back_sums<HEADS, false, real_t>), g, y, n, part + row * 2 * HEADS);
-        }, TILE);
+        });
         reduce(tap_part, count, HEAD + 1, grads + W::square);
         if (S::ATTENTIVE) reduce(attended_part, count, ATTENDED, grads + W::queries);
         product(NO, TR, POOLED, HEAD, count, pooled, 2 * POOLED, gbias, HEAD, grads + W::pool_linear, POOLED);
@@ -250,17 +252,17 @@ class RayNetwork : othello::Layers {
             product(NO, NO, C, t.rows, HEADS, cast + W::heads, C, tile_b, HEADS, gc + t.at * C, C);
             LAUNCH(t.boards, C, (k_back_sums<C, true, compute_t, real_t>), gc + t.at * C, x, last,
                    part + t.board * 2 * C);
-        }, TILE);
+        });
         ready(N::last, C, squares);
         LAUNCH(count, C, (k_back_apply<C, true, compute_t, real_t, real_t>), gc, trunk[BLOCKS], last, gtrunk);
 
-        const int backs = blocks_of(count, BACK_BOARDS);
+        // gtrunk is that of the trunk after a block, and so of what the block added, normalized
+        LAUNCH(count, C, (k_back_sums<C, false, real_t>), gtrunk, added[BLOCKS], norm.at(N::added(BLOCKS)), part);
+        ready(N::added(BLOCKS), C, squares);
+        const int backs = blocks_of(count, backs_a_block);
         for (int i = BLOCKS - 1; i >= 0; i--) {
             const Norm ng = norm.at(N::gates(i)), n1 = norm.at(N::filter(i)), n2 = norm.at(N::expand(i));
-            const Norm n3 = norm.at(N::added(i + 1));
-            // gtrunk is that of the trunk after the block, and so of what the block added, normalized
-            LAUNCH(count, C, (k_back_sums<C, false, real_t>), gtrunk, added[i + 1], n3, part);
-            ready(N::added(i + 1), C, squares);
+            const Norm n3 = norm.at(N::added(i + 1)), n0 = norm.at(N::added(i));
             tiles(count, [&](const Tile& t) {
                 const compute_t* y = expanded[i] + t.at * H;
                 const real_t* f = film[i] + t.board * 2 * U;
@@ -271,22 +273,22 @@ class RayNetwork : othello::Layers {
                 product(NO, NO, U, t.rows, C, cast + W::project(i), U, tile_a, C, tile_b, U);
                 LAUNCH(t.boards, U, (k_hidden_back<U, S::GATED>), tile_b, y, n2, f, gh + t.at * H,
                        gfilm + t.board * 2 * U, part + t.board * 2 * H);
-            }, TILE);
+            });
             ready(N::expand(i), H, squares);
             product(NO, TR, 2 * MIXED, 2 * U, count, mixed[i], 2 * MIXED, gfilm, 2 * U, grads + W::film(i), 2 * MIXED);
             product(NO, NO, 2 * MIXED, count, 2 * U, weights + W::film(i), 2 * MIXED, gfilm, 2 * U, gmixed, 2 * MIXED);
             tiles(count, [&](const Tile& t) {
                 const compute_t* y = filtered[i] + t.at * C;
                 LAUNCH(t.boards, H, (k_back_apply<H, false>), gh + t.at * H, expanded[i] + t.at * H, n2, tile_b);
-                LAUNCH(t.boards, C, (k_apply<C, false>), y, n1, tile_a);
-                weights_grad(C, H, t, tile_a, tile_b, grads + W::expand(i));
+                weights_grad(C, H, t, y, tile_b, grads + W::expand(i));
                 product(NO, NO, C, t.rows, H, cast + W::expand(i), C, tile_b, H, gc + t.at * C, C);
                 LAUNCH(t.boards, C, k_mix_back<C>, gc + t.at * C, y, n1, mixed[i] + t.board * 2 * MIXED,
                        mixed_ties[i] + t.board * MIXED, gmixed + t.board * 2 * MIXED, part + t.board * 2 * C);
-            }, TILE);
+            });
+            LAUNCH(H, C, k_scale<C>, grads + W::expand(i), n1);
             ready(N::filter(i), C, squares);
-            LAUNCH(backs, C, k_scan_back<C>, count, trunk[i], gates[i], ng, filtered[i], gc, weights + W::filter(i), n1,
-                   gtrunk, ggates, tap_part);
+            LAUNCH(backs, C, k_scan_back<C>, count, backs_a_block, trunk[i], gates[i], ng, filtered[i], gc,
+                   weights + W::filter(i), n1, gtrunk, ggates, tap_part);
             reduce(tap_part, backs, C * TAPS, grads + W::filter(i));
             LAUNCH(count, GATES, (k_back_sums<GATES, false, real_t>), ggates, gates[i], ng, part);
             ready(N::gates(i), GATES, squares);
@@ -296,12 +298,13 @@ class RayNetwork : othello::Layers {
                 LAUNCH(blocks_of(size_t(t.rows) * C, 256), 256, k_cast, trunk[i] + t.at * C, tile_a, t.rows * C);
                 weights_grad(C, GATES, t, tile_a, tile_b, grads + W::gates(i));
                 product(NO, NO, C, t.rows, GATES, cast + W::gates(i), C, tile_b, GATES, gtrunk + t.at * C, C, 1);
-            }, TILE);
+                LAUNCH(t.boards, C, (k_back_sums<C, false, real_t>), gtrunk + t.at * C, added[i] + t.at * C, n0,
+                       part + t.board * 2 * C);
+            });
+            ready(N::added(i), C, squares);
         }
-        const Norm n0 = norm.at(N::added(0));
-        LAUNCH(count, C, (k_back_sums<C, false, real_t>), gtrunk, added[0], n0, part);
-        ready(N::added(0), C, squares);
-        LAUNCH(backs, C, k_start_back<C>, inputs, count, gtrunk, added[0], n0, tap_part);
+        LAUNCH(backs, C, k_start_back<C>, inputs, count, backs_a_block, gtrunk, added[0], norm.at(N::added(0)),
+               tap_part);
         reduce(tap_part, backs, C * STEM, stem_grads);
         LAUNCH(1, C, k_stem_grads<C>, stem_grads, grads + W::stem);
         if (!S::PATTERNED) return;
@@ -321,6 +324,9 @@ class RayNetwork : othello::Layers {
     }
 
   private:
+    template <class F>
+    void tiles(int count, F each) const { othello::tiles(count, each, boards_a_tile); }
+
     // rows of `width` numbers, each moved by its column's offset (then a ReLU)
     template <bool RELU>
     static void offset(real_t* map, int rows, int width, const real_t* offsets) {
@@ -328,6 +334,7 @@ class RayNetwork : othello::Layers {
         LAUNCH(blocks_of(numbers, 256), 256, othello::k_offset<RELU>, map, numbers, width, offsets);
     }
 
+    const int boards_a_tile = tile, backs_a_block = back_boards;  // as they were when it was made
     compute_t* cast;  // the first of the weights
     // Kept for backward: the trunk before each block and after the last; what the stem and each block
     // added to it, before its normalization; each block's gates' convolution's output, its scan's and
