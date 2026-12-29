@@ -1,0 +1,275 @@
+// The search on Nim, where every position's right answer is known, with an untrained network.
+#include <cstring>
+#include <map>
+#include <numeric>
+
+#include "../search.cuh"
+#include "toy/toy.cuh"
+
+namespace {
+int failed = 0;
+void check(const char* what, bool ok) {
+    failed += !ok;
+    printf("%-72s %s\n", what, ok ? "ok" : "FAILED");
+}
+
+using Results = std::vector<SearchResult<Nim>>;
+int total(const SearchResult<Nim>& r) { return std::accumulate(r.visits, r.visits + Nim::ACTIONS, 0); }
+int most_visited(const SearchResult<Nim>& r) { return int(std::max_element(r.visits, r.visits + Nim::ACTIONS) - r.visits); }
+bool same(const Results& a, const Results& b) {
+    return a.size() == b.size() && !memcmp(a.data(), b.data(), a.size() * sizeof(a[0]));
+}
+
+std::vector<Nim::State> positions;  // all of them but the one where the game is over
+real_t* weights;
+Statistics statistics;
+std::map<std::pair<int, int>, Evaluation<Nim>> answers;  // the network's, by the piles
+
+struct Searcher : Search<Nim, NimNetwork, NimHeads> {  // game i starts at position i
+    explicit Searcher(int threads = 4, uint64_t seed = 1) : Search(int(positions.size()), 1, seed, threads) {
+        set_network(::weights, ::statistics);
+        for (size_t i = 0; i < positions.size(); i++) start(int(i), positions[i]);
+    }
+    Results run_all(const SearchOptions& options) {
+        std::vector<int> games(positions.size());
+        std::iota(games.begin(), games.end(), 0);
+        Results results;
+        run(games, std::vector<SearchOptions>(games.size(), options), results);
+        return results;
+    }
+};
+
+void make_network() {
+    Random random{7};
+    std::vector<real_t> w;
+    for (const Param& p : NimNetwork::params())
+        for (int i = 0; i < p.size(); i++) w.push_back(p.constant + p.uniform * (2 * random.uniform() - 1));
+    weights = device<real_t>(w.size());
+    to_device(weights, w.data(), w.size());
+    const std::vector<real_t> ones(NimNetwork::STATISTICS, 1);
+    statistics = {device<real_t>(ones.size()), device<real_t>(ones.size())};
+    to_device(statistics.var, ones.data(), ones.size());
+
+    const int count = int(positions.size());
+    std::vector<Nim::Input> inputs;
+    for (const auto& s : positions) inputs.push_back(Nim::input(s));
+    auto* x = device<Nim::Input>(count);
+    to_device(x, inputs.data(), count);
+    real_t* outputs[] = {device<real_t>(count * 6), device<real_t>(count), device<real_t>(count)};
+    NimNetwork(count).forward(Mode::PLAY, weights, statistics, x, count, outputs);
+    const auto logits = to_host(outputs[0], count * 6), values = to_host(outputs[1], count);
+    for (int i = 0; i < count; i++) {
+        Evaluation<Nim>& a = answers[{inputs[i].piles[0], inputs[i].piles[1]}];
+        a.value = float(std::tanh(values[i]));
+        for (int j = 0; j < 6; j++) a.logits[j] = float(logits[i * 6 + j]);
+    }
+}
+
+// The search again, as plainly as it can be written: a position is the moves that led to it
+struct Plain {
+    double temperature;
+    std::map<std::vector<int>, std::pair<int, double>> seen;  // visits, and the sum of their values
+
+    double visit(const Nim::State& s, const std::vector<int>& moves) {
+        const auto [visits, sum] = seen[moves];
+        double value;
+        if (Nim::over(s)) value = Nim::result(s, s.player);
+        else if (!visits) value = answers.at({s.piles[0], s.piles[1]}).value;
+        else {
+            const Evaluation<Nim>& answer = answers.at({s.piles[0], s.piles[1]});
+            double all = 0, most = -1;
+            for (int a = 0; a < 6; a++)
+                if (Nim::legal(s, a)) all += exp(answer.logits[a] / temperature);
+            std::vector<int> next;
+            for (int a = 0; a < 6; a++) {
+                if (!Nim::legal(s, a)) continue;
+                std::vector<int> then = moves;
+                then.push_back(a);
+                const auto [n, w] = seen[then];
+                const double q = n ? -w / n : -1, c = 1.25 + log((visits + 19652 + 1) / 19652.);
+                const double score = (q + 1) / 2 + c * exp(answer.logits[a] / temperature) / all * sqrt(visits) / (1 + n);
+                if (score > most) most = score, next = then;
+            }
+            Nim::State after = s;
+            Nim::play(after, next.back());
+            value = -visit(after, next);
+        }
+        seen[moves] = {visits + 1, sum + value};
+        return value;
+    }
+    // whether `r` is what this found below `moves`
+    bool agrees(const SearchResult<Nim>& r, std::vector<int> moves) {
+        const auto [visits, sum] = seen[moves];
+        bool ok = fabs(r.value - sum / visits) < 1e-4;
+        for (int a = 0; a < 6; a++) {
+            moves.push_back(a);
+            ok &= r.visits[a] == seen[moves].first;
+            moves.pop_back();
+        }
+        return ok;
+    }
+};
+
+void check_play() {  // up to 8 counters: a position of 14 needs 30,000 visits
+    Searcher search;
+    const Results results = search.run_all({.visits = 500});
+    int missed = 0, wrong_sign = 0;
+    for (size_t i = 0; i < positions.size(); i++) {
+        Nim::State after = positions[i];
+        if (after.piles[0] + after.piles[1] > 8) continue;
+        Nim::play(after, most_visited(results[i]));
+        missed += Nim::wins(positions[i]) && Nim::wins(after);
+        wrong_sign += (results[i].value > 0) != Nim::wins(positions[i]);
+    }
+    check("the winning move is found wherever there is one", !missed);
+    check("the root's value has the right sign everywhere", !wrong_sign);
+}
+
+void check_formula() {
+    Searcher search;
+    const SearchOptions options{.visits = 200, .prior_temperature = 1.5f};
+    const Results first = search.run_all(options);
+    std::vector<Plain> plain(positions.size(), {options.prior_temperature, {}});
+    bool fresh = true, kept = true, longer = true;
+    for (size_t i = 0; i < positions.size(); i++) {
+        for (int v = 0; v < 1 + options.visits; v++) plain[i].visit(positions[i], {});
+        fresh &= plain[i].agrees(first[i], {});
+        search.advance(int(i), most_visited(first[i]));
+    }
+    check("a tree is the plain formula's: visits and value", fresh);
+    const Results below = search.run_all({.visits = 0}), second = search.run_all(options);
+    for (size_t i = 0; i < positions.size(); i++) {
+        const int move = most_visited(first[i]);
+        kept &= plain[i].agrees(below[i], {move});
+        Nim::State after = positions[i];
+        Nim::play(after, move);
+        for (int v = 0; v < options.visits; v++) plain[i].visit(after, {move});
+        longer &= plain[i].agrees(second[i], {move});
+    }
+    check("advance keeps what the plain formula found below the move", kept);
+    check("and a search from there goes on as the plain formula does", longer);
+}
+
+void check_counts() {
+    Searcher search;
+    bool whole = true, legal = true;
+    std::vector<Nim::State> at = positions;
+    std::vector<int> kept(at.size(), 0);
+    for (int move = 0; move < 4; move++) {
+        const Results results = search.run_all({.visits = 20, .noise = 0.25f});
+        for (size_t i = 0; i < at.size(); i++) {
+            const bool over = Nim::over(at[i]);
+            whole &= total(results[i]) == (over ? 0 : kept[i] + 20);
+            for (int a = 0; a < 6; a++) legal &= Nim::legal(at[i], a) || !results[i].visits[a];
+            if (over) continue;
+            const int a = most_visited(results[i]);
+            kept[i] = results[i].visits[a] - 1;  // the first of them evaluated the position itself
+            search.advance(int(i), a);
+            Nim::play(at[i], a);
+        }
+    }
+    check("visits add up, those kept by advance among them", whole);
+    check("illegal moves get none", legal);
+    // a move made before any search, against a start from the position after it
+    Searcher moved, started;
+    for (size_t i = 0; i < at.size(); i++) {
+        Nim::State after = positions[i];
+        const int a = after.piles[0] ? 0 : 3;
+        Nim::play(after, a);
+        moved.advance(int(i), a), started.start(int(i), after), search.start(int(i), after);
+    }
+    const SearchOptions options{.visits = 20};
+    const Results right = started.run_all(options);
+    check("start forgets the tree", same(search.run_all(options), right));
+    check("advance makes a move that was never searched", same(moved.run_all(options), right));
+}
+
+// three moves of every game, with everything random switched on
+std::vector<Results> play(int threads, uint64_t seed, const std::vector<int>& games) {
+    Searcher search(threads, seed);
+    std::vector<Results> all(3);
+    for (Results& results : all) {
+        std::vector<SearchOptions> options;
+        for (int g : games) options.push_back({.visits = 10 + 5 * (g % 7), .noise = 0.25f});
+        search.run(games, options, results);
+        for (size_t i = 0; i < games.size(); i++)
+            if (total(results[i])) search.advance(games[i], most_visited(results[i]));
+    }
+    return all;
+}
+
+void check_repeats() {
+    std::vector<int> every(positions.size());
+    std::iota(every.begin(), every.end(), 0);
+    const auto one = play(1, 5, every), again = play(1, 5, every), several = play(7, 5, every), other = play(1, 6, every);
+    const std::vector<int> few{40, 3, 17};
+    const auto alone = play(3, 5, few);
+    bool repeats = true, threads = true, seeds = false, apart = true;
+    for (int m = 0; m < 3; m++) {
+        repeats &= same(one[m], again[m]), threads &= same(one[m], several[m]), seeds |= !same(one[m], other[m]);
+        for (size_t i = 0; i < few.size(); i++) apart &= !memcmp(&alone[m][i], &one[m][few[i]], sizeof(alone[m][i]));
+    }
+    check("a second run gives the same", repeats);
+    check("7 threads give what 1 does", threads);
+    check("another seed doesn't", seeds);
+    check("a game's results don't depend on the games beside it", apart);
+    Searcher search;
+    search.start(0, positions[50]), search.start(1, positions[50]);
+    const Results twins = search.run_all({.visits = 20, .noise = 0.25f});
+    check("two games in one position get their own noise", memcmp(&twins[0], &twins[1], sizeof(twins[0])));
+}
+
+void check_priors() {
+    constexpr float SHARE = 0.25f, ALPHA = 0.3f, LOGITS[] = {1, 0, -1, 0.5f, 0.2f, 2};
+    constexpr int DRAWS = 20000;
+    SearchTree<Nim> tree;
+    Nim::Input input;
+    tree.random = {3};
+    tree.start({{7, 7}, 0, 0});
+    tree.begin({.visits = 0});
+    tree.next_leaf(input), tree.evaluated(0, LOGITS);
+    const std::vector<float> clean = tree.priors();
+    double off = 0, least = 0, square = 0, mean = 0;
+    for (int i = 0; i < DRAWS; i++) {
+        tree.begin({.visits = 0, .noise = SHARE, .noise_alpha = ALPHA});  // the same root again, with new noise
+        double sum = 0;
+        for (int a = 0; a < 6; a++) {
+            const double noise = (tree.priors()[a] - (1 - SHARE) * clean[a]) / SHARE;
+            sum += noise, least = std::min(least, noise), mean += a == 0 ? noise / DRAWS : 0;
+            square += a == 0 ? noise * noise / DRAWS : 0;
+        }
+        off = std::max(off, fabs(sum - 1));
+    }
+    check("the priors are the policy's softmax",
+          fabs(clean[5] / clean[1] - exp(2.)) < 1e-4 && fabs(clean[0] / clean[2] - exp(2.)) < 1e-4);
+    check("noise takes its share of them, and no more when drawn again", off < 1e-4 && least > -1e-4);
+    // Dirichlet's variance for k moves: (1/k)(1 - 1/k) / (k alpha + 1)
+    const double variance = (square - mean * mean) / (5 / 36. / (6 * ALPHA + 1));
+    check("it is spread as Dirichlet's", fabs(mean - 1 / 6.) < 0.01 && fabs(variance - 1) < 0.05);
+    tree.begin({.visits = 0});
+    check("and is gone from a search without it", tree.priors() == clean);
+
+    const float equal[6] = {};
+    int first[6] = {};
+    for (int i = 0; i < 600; i++) {
+        tree.start({{7, 7}, 0, 0}), tree.begin({.visits = 1});
+        tree.next_leaf(input), tree.evaluated(0, equal), tree.next_leaf(input), tree.evaluated(0, equal);
+        first[most_visited(tree.result())]++;
+    }
+    check("each of six equal moves is tried first about as often", *std::min_element(first, first + 6) > 60);
+}
+}  // namespace
+
+int main() {
+    for (int a = 0; a < 8; a++)
+        for (int b = 0; b < 8; b++)
+            if (a || b) positions.push_back({{uint8_t(a), uint8_t(b)}, 0, 0});
+    make_network();
+    check_play();
+    check_formula();
+    check_counts();
+    check_repeats();
+    check_priors();
+    printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
+    return failed != 0;
+}
