@@ -41,15 +41,16 @@ __global__ void k_start(const Othello::Input* inputs, const compute_t* __restric
         x[sq * C] = v, cast[sq * C] = compute(v);
     }
 }
-// The stem's weights' gradients: (blocks, C, 18 + 1 + ORBITS) partial sums, from gx, the trunk's
+// The stem's weights' gradients, from gx, the trunk's: (blocks, C, 18 + 1 + ORBITS) partial sums, a
+// block's of `boards` boards
 constexpr int STEM = 18 + 1 + ORBITS;
 template <int C>
-__global__ void k_start_back(const Othello::Input* inputs, int count, const real_t* __restrict__ gx,
+__global__ void k_start_back(const Othello::Input* inputs, int count, int boards, const real_t* __restrict__ gx,
                              const compute_t* __restrict__ y, Norm norm, real_t* part) {
     const int c = threadIdx.x;
     const Channel n(norm, c);
     real_t k[18] = {}, odd = 0, o[ORBITS] = {};
-    for (int board = blockIdx.x * BACK_BOARDS; board < min(count, int(blockIdx.x + 1) * BACK_BOARDS); board++) {
+    for (int board = blockIdx.x * boards; board < min(count, int(blockIdx.x + 1) * boards); board++) {
         const Othello::Input x = inputs[board];
         real_t all = 0;
         for (int sq = 0; sq < 64; sq++) {
@@ -83,20 +84,20 @@ __global__ void k_stem_grads(const real_t* sums, real_t* grads) {
     for (int i = 18; i < STEM; i++) grads[i * C + c] = sums[i];
 }
 
-// The trunk after a block: `before` it, and what it added, normalized. With `cast`, that too as
-// compute_t; with `part`, its sums around `near`
+// The trunk after a block: `before` it, or x itself if that is null, and what it added, normalized.
+// With `cast`, that too as compute_t; with `part`, its sums around `near`
 template <int C>
 __global__ void k_trunk(const real_t* __restrict__ before, const compute_t* __restrict__ y, Norm norm,
                         real_t* __restrict__ x, compute_t* __restrict__ cast, const real_t* near, real_t* part) {
     const int c = threadIdx.x;
     const size_t at = size_t(blockIdx.x) * 64 * C + c;
-    before += at, y += at, x += at;
+    y += at, x += at;
     const Channel n(norm, c);
     const real_t m = part ? near[c] : real_t(0);
     Sums sums;
 #pragma unroll
     for (int sq = 0; sq < 64; sq++) {
-        const real_t v = before[sq * C] + n.y(real(y[sq * C]));
+        const real_t v = (before ? before[at + sq * C] : x[sq * C]) + n.y(real(y[sq * C]));
         x[sq * C] = v;
         if (cast) cast[at + sq * C] = compute(v);
         sums.add(v - m, (v - m) * (v - m));
@@ -198,17 +199,18 @@ __device__ __forceinline__ void turn(real_t* v) {
 }
 
 // Merged with the second half of the normalization after it: from g, that one's output's gradient, its
-// input's, added to the trunk's gx; the filters' weights', (blocks, C, TAPS) partial sums; and the
-// gates' before their sigmoid, (boards, 64, GATES).
+// input's, added to the trunk's gx; the filters' weights', (blocks, C, TAPS) partial sums, a
+// block's of `boards` boards; and the gates' before their sigmoid, (boards, 64, GATES).
 //
 // Its shared memory is for speed: it takes 0.80 ms at 4096 boards of 128 channels, and took 1.34 with
 // all in variables. A thread has at most 255 registers, and the boards `in`, `gy` and `gin` take 192.
 // With the gates and their gradient too, each thread spilled 1.1 KB, so a block 146 KB, where the L1
 // cache has 128. So the gates are in shared memory, as each turn lays them; their gradient, summed over
 // a gate's channels after each line of squares; and the weights'. All at addresses that are constants
-// but for the thread's and the turn's: the gradient of a square looked up by the turn cost 0.3 ms
+// but for the thread's and the turn's: looking up by the turn where a square's gradient goes, instead
+// of turning the gradients, cost up to 0.4 ms
 template <int C>
-__global__ void k_scan_back(int count, const real_t* __restrict__ x, const compute_t* __restrict__ gates,
+__global__ void k_scan_back(int count, int boards, const real_t* __restrict__ x, const compute_t* __restrict__ gates,
                             Norm gate_norm, const compute_t* __restrict__ y, const compute_t* __restrict__ g,
                             const real_t* w, Norm norm, real_t* __restrict__ gx, real_t* __restrict__ ggates,
                             real_t* __restrict__ tap_part) {
@@ -219,7 +221,7 @@ __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compu
     const Channel n(norm, c);
     w += c * TAPS;
     for (int t = 0; t < TAPS; t++) gw[t][c] = 0;
-    for (int board = blockIdx.x * BACK_BOARDS; board < min(count, int(blockIdx.x + 1) * BACK_BOARDS); board++) {
+    for (int board = blockIdx.x * boards; board < min(count, int(blockIdx.x + 1) * boards); board++) {
         __syncthreads();
         for (int i = c; i < GATES * 64; i += C) {
             const real_t v = Channel(gate_norm, i / 64).y(real(gates[(size_t(board) * 64 + i % 64) * GATES + i / 64]));
@@ -294,19 +296,20 @@ __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compu
 }
 
 // A block's filters' output y normalized; and the means, then the maxima, of its last channels over
-// the board, (boards, 2 MIXED), and how many squares share each maximum
+// the board, (boards, 2 MIXED), and how many squares share each maximum. y and out may be the same
 template <int C>
-__global__ void k_mix(const compute_t* __restrict__ y, Norm norm, compute_t* __restrict__ out, real_t* pooled,
-                      uint8_t* ties) {
+__global__ void k_mix(const compute_t* y, Norm norm, compute_t* out, real_t* pooled, uint8_t* ties) {
     const int c = threadIdx.x, m = c - (C - MIXED), board = blockIdx.x;
     const size_t at = size_t(board) * 64 * C + c;
     y += at, out += at;
     const Channel n(norm, c);
-    real_t sum = 0, most = -INFINITY;
+    real_t sum = 0, most = -INFINITY, all[64];
     int tied = 0;
 #pragma unroll
+    for (int sq = 0; sq < 64; sq++) all[sq] = n.y(real(y[sq * C]));
+#pragma unroll
     for (int sq = 0; sq < 64; sq++) {
-        const real_t v = n.y(real(y[sq * C]));
+        const real_t v = all[sq];
         out[sq * C] = compute(v);
         sum += v;
         tied = v > most ? 1 : tied + (v == most);
@@ -345,22 +348,33 @@ __global__ void k_mix_back(compute_t* __restrict__ g, const compute_t* __restric
     sums.store(part, C);
 }
 
+// The gradient of the weights (blocks, C) of a matrix whose input is y normalized, from that with y
+// itself for its input. A normalization follows the matrix, so its output's gradient has a mean of 0,
+// and what y is moved by drops out
+template <int C>
+__global__ void k_scale(real_t* grads, Norm norm) {
+    grads[blockIdx.x * C + threadIdx.x] *= norm.scale[threadIdx.x];
+}
+
 // A block's hidden channels, from its first layer's output y: a thread one of U. film is (boards,
-// 2 U): what the pooled features add, and what they scale by, before a tanh
+// 2 U): what the pooled features add, and what they scale by, before a tanh. Unless GATED, y and out
+// may be the same
 template <int U, bool GATED>
-__global__ void k_hidden(const compute_t* __restrict__ y, Norm norm, const real_t* film, compute_t* __restrict__ out) {
+__global__ void k_hidden(const compute_t* y, Norm norm, const real_t* film, compute_t* out) {
     constexpr int H = GATED ? 2 * U : U;
     const int u = threadIdx.x;
     y += size_t(blockIdx.x) * 64 * H + u, out += size_t(blockIdx.x) * 64 * U + u;
     film += size_t(blockIdx.x) * 2 * U + u;
     const Channel n(norm, u), other(norm, GATED ? U + u : u);
     const real_t add = film[0], scale = 1 + tanh(film[U]);
+    real_t all[64];
 #pragma unroll
     for (int sq = 0; sq < 64; sq++) {
-        real_t v = relu(n.y(real(y[sq * H])) * scale + add);
-        if (GATED) v *= other.y(real(y[sq * H + U]));
-        out[sq * U] = compute(v);
+        all[sq] = relu(n.y(real(y[sq * H])) * scale + add);
+        if (GATED) all[sq] *= other.y(real(y[sq * H + U]));
     }
+#pragma unroll
+    for (int sq = 0; sq < 64; sq++) out[sq * U] = compute(all[sq]);
 }
 // Its backward pass, from its output's gradient g: that of y normalized, gy, with the normalization's
 // first half; and film's

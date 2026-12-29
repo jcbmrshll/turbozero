@@ -89,6 +89,14 @@ void check_tiles(Report& report) {
     report("the same positions twice over: policies, off by",
            checks::off_by(&twice.outputs[HALF * 65], once.outputs.data(), HALF * 65), 1e-9);
     report("their gradients", checks::off_by(twice.grads, once.grads), 1e-9);
+
+    constexpr int FEW = 500;  // fit a tile; more are played in parts
+    const checks::Answer few = bench.answer(bench.net, Mode::PLAY, FEW, once.statistics);
+    const checks::Answer all = bench.answer(bench.net, Mode::PLAY, 2 * HALF, once.statistics);
+    double off = 0;
+    for (int part = 0; part < 4; part++)  // policies, then margins, each of both halves; a sum keeps a NaN
+        off += checks::off_by(&all.outputs[part * HALF * 65], &few.outputs[part / 2 * FEW * 65], FEW * 65);
+    report("played in parts, off by", off, 1e-9);
 }
 
 // Squares that share a maximum share its gradient. Without filters a block's pooled channels, its
