@@ -194,7 +194,8 @@ class Run {
         for (const auto& [name, value] : now) fields[name] = std::isfinite(value) ? shortest(float(value)) : "null";
         append_row(directory + "/metrics.jsonl", epoch, fields);
         printf("epoch %d:", epoch);
-        for (const auto& [name, value] : now) printf(" %s %.4g", name.c_str(), value);
+        for (const auto& [name, value] : now)  // a game's own, which can be many, are only in the file
+            if (!owned.count(name)) printf(" %s %.4g", name.c_str(), value);
         printf("\n");
         now.clear(), made.clear();
     }
