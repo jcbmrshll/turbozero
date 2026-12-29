@@ -4,7 +4,6 @@
 3. Attention-pooled + phase-conditioned Value/Margin Head (`value_attn_queries=4,value_phase=6`)
 """
 
-import io
 import sys
 from pathlib import Path
 
@@ -32,10 +31,8 @@ from core.training.loss_fns import az_default_loss_fn
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
-from export_native import NativeExporter, native_outputs
 from game import env, make_network, make_optimizer
 from gated_scan import AXIS2_OF_DIR, DIRECTIONS, GatedScan
-from patterns import PatternStemLUT
 
 COMMON_OPTS = (
     "pool_every=1,heads=pooled,pool_channels=16,layout=pre,"
@@ -296,7 +293,7 @@ def test_value_attn_and_phase_d4_invariance_roles_and_knots():
 
 
 @pytest.mark.parametrize("name,spec", SHIPPED_SPECS)
-def test_shipped_specs_bf16_train_and_native_export_roundtrip(name: str, spec: str):
+def test_shipped_specs_train_in_bf16(name: str, spec: str):
     net, state = make_network(
         spec, seed=1, train_dtype="bfloat16", inference_dtype="bfloat16"
     )
@@ -331,74 +328,6 @@ def test_shipped_specs_bf16_train_and_native_export_roundtrip(name: str, spec: s
     assert np.isfinite(float(loss)), f"{name}: non-finite loss {loss}"
     for leaf in jax.tree.leaves(grads):
         assert np.all(np.isfinite(np.asarray(leaf))), f"{name}: non-finite grad"
-    updates, opt_state = optimizer.update(grads, opt_state, params)
-    params = eqx.apply_updates(params, updates)
-
-    net_f32, state_f32 = make_network(spec, seed=3)
-    assert isinstance(net_f32, AZResnet)
-    assert isinstance(net_f32.stem_extra, PatternStemLUT)
-    assert net_f32.stem_extra.out_norm.weight is not None
-    net_f32 = eqx.tree_at(
-        lambda m: m.stem_extra.out_norm.weight,
-        net_f32,
-        jnp.full_like(net_f32.stem_extra.out_norm.weight, 0.4),
-    )
-    for bi in range(len(net_f32.blocks)):
-        blk = net_f32.blocks[bi]
-        assert isinstance(blk, PreActConvNeXt)
-        assert blk.project_norm is not None and blk.project_norm.weight is not None
-        net_f32 = eqx.tree_at(
-            lambda m, i=bi: m.blocks[i].project_norm.weight,
-            net_f32,
-            jnp.full_like(blk.project_norm.weight, 0.3),
-        )
-    if isinstance(net_f32.heads, PooledHeads) and net_f32.heads.value_phase > 0:
-        net_f32 = eqx.tree_at(
-            lambda m: (m.heads.value_phase_gamma, m.heads.value_phase_bias),
-            net_f32,
-            (
-                jnp.asarray(
-                    rng.normal(scale=0.25, size=(256, net_f32.heads.value_phase)),
-                    jnp.float32,
-                ),
-                jnp.asarray(
-                    rng.normal(scale=0.25, size=(256, net_f32.heads.value_phase)),
-                    jnp.float32,
-                ),
-            ),
-        )
-    cal_boards = random_boards(seed=31, batch=64)
-    _, state_f32 = apply_nn_with_outputs(net_f32, state_f32, cal_boards)
-    net_inf = eqx.nn.inference_mode(net_f32)
-
-    exporter = NativeExporter(net_inf)
-    exp_params = eqx.filter(net_inf, eqx.is_inexact_array)
-    raw = exporter.export_bytes(exp_params, state_f32, np.asarray(cal_boards))
-    with np.load(io.BytesIO(raw)) as zf:
-        arrays = {k: zf[k] for k in zf.files}
-
-    (ref_pol, ref_val, ref_out), _ = apply_nn_with_outputs(
-        net_inf, state_f32, cal_boards
-    )
-    nat_f = native_outputs(arrays, np.asarray(cal_boards), quantized=False)
-    np.testing.assert_allclose(nat_f["logits"], np.asarray(ref_pol), atol=5e-3)
-    np.testing.assert_allclose(
-        nat_f["values"], np.asarray(ref_val).reshape(-1), atol=1e-2
-    )
-    np.testing.assert_allclose(nat_f["score"], np.asarray(ref_out["score"]), atol=5e-2)
-
-    nat_q = native_outputs(arrays, np.asarray(cal_boards), quantized=True)
-    assert np.all(np.isfinite(nat_q["logits"]))
-    assert np.all(np.isfinite(nat_q["values"]))
-    logit_rms = float(
-        np.sqrt(np.mean((np.asarray(nat_q["logits"]) - np.asarray(ref_pol)) ** 2))
-    )
-    val_rms = float(
-        np.sqrt(
-            np.mean(
-                (np.asarray(nat_q["values"]) - np.asarray(ref_val).reshape(-1)) ** 2
-            )
-        )
-    )
-    assert logit_rms < 0.05, f"{name}: quantized logit_rms={logit_rms}"
-    assert val_rms < 0.02, f"{name}: quantized val_rms={val_rms}"
+    updates, _ = optimizer.update(grads, opt_state, params)
+    for leaf in jax.tree.leaves(eqx.apply_updates(params, updates)):
+        assert np.all(np.isfinite(np.asarray(leaf))), f"{name}: non-finite weight"

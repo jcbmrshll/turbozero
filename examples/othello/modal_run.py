@@ -433,7 +433,6 @@ class Runner:
         os.makedirs(step.ckpt_dir, exist_ok=True)
         os.makedirs(os.path.dirname(step.log), exist_ok=True)
         ensure_input(self.mirror, flag(step.argv, "--engine-set"))
-        ensure_input(self.mirror, flag(step.argv, "--openings-file"))
         for _, path in start_states(step.argv):
             ensure_input(self.mirror, path)
         resume = restore_step(self.mirror, index, step)
