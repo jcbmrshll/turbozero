@@ -7,7 +7,7 @@
 struct SelfPlaySettings {
     int games = 4096;  // at once
     // Positions evaluated together, at most. The best size depends on the network and the GPU: on an
-    // RTX 5080 this one is within 3% of it for the networks in games/, if there are games enough
+    // RTX 5080 this one is within 4% of it for the networks in games/, if there are games enough
     int play_batch = 1024;
     SearchOptions full, fast;
     float full_share = 0.25f;  // of moves searched in full; only those become positions
