@@ -94,9 +94,8 @@ void check_tiles(Report& report) {
     const checks::Answer few = bench.answer(bench.net, Mode::PLAY, FEW, once.statistics);
     const checks::Answer all = bench.answer(bench.net, Mode::PLAY, 2 * HALF, once.statistics);
     double off = 0;
-    for (int part = 0; part < 4; part++)  // policies, then margins, each of both halves
-        off = std::max(off, checks::off_by(&all.outputs[part * HALF * 65], &few.outputs[part / 2 * FEW * 65],
-                                           FEW * 65));
+    for (int part = 0; part < 4; part++)  // policies, then margins, each of both halves; a sum keeps a NaN
+        off += checks::off_by(&all.outputs[part * HALF * 65], &few.outputs[part / 2 * FEW * 65], FEW * 65);
     report("played in parts, off by", off, 1e-9);
 }
 
