@@ -14,6 +14,7 @@ from core.memory.replay_memory import BaseExperience
 from core.networks.azresnet import (
     NORMALIZED,
     OTHER,
+    UNNORMALIZED,
     AZResnet,
     dead_expand_count,
     revive_dead_expand_channels,
@@ -167,10 +168,11 @@ def test_pattern_networks_train_step_bfloat16_and_weight_roles(spec):
     roles = weight_roles(net)
     assert jax.tree.structure(roles) == jax.tree.structure(params)
 
-    # Sparse LUT tables must be classified as OTHER (no decoupled AdamW decay)
+    # PatternStemLUT tables decay at head_weight_decay (UNNORMALIZED); PatternBranch
+    # tables stay OTHER (no decoupled AdamW decay).
     if isinstance(net.stem_extra, PatternStemLUT):
         for role in roles.stem_extra.tables:
-            assert role == OTHER
+            assert role == UNNORMALIZED
         assert roles.stem_extra.out_conv.weight == NORMALIZED
     if isinstance(net.global_branch, PatternBranch):
         assert roles.global_branch.phase_w == NORMALIZED
