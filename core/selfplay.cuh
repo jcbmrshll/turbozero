@@ -1,5 +1,6 @@
 // Self-play: games the network plays against itself, as training positions.
 #pragma once
+#include "files.h"
 #include "search.cuh"
 
 struct SelfPlaySettings {
@@ -18,6 +19,9 @@ class SelfPlay {
     SelfPlaySettings settings;  // may change between calls
     void set_network(const real_t* weights, Statistics statistics);
     // Plays on until at least `positions` more have come from games that ended, and returns them.
-    // Games still going are kept for the next call
+    // Games still going are kept for the next call, but not their search trees
     std::vector<Sample<G>> play(int positions);
+    // Saves or loads all that the next play() depends on: the random state and the games still
+    // going. A run stopped and resumed anywhere then has the bits of one that never stopped
+    void keep(StateFile& file);
 };
