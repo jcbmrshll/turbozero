@@ -40,7 +40,7 @@ struct Othello {
     // Symmetry i is a transpose if i is 4 or more, then i % 4 quarter turns counterclockwise.
     // A quarter turn is a transpose, then the rows reversed
     HD static Input turn(const Input& x, int i) { return {turn(x.me, i), turn(x.opp, i)}; }
-    HD static int turn_action(int a, int i) {
+    HD static constexpr int turn_action(int a, int i) {
         if (a == PASS) return a;
         int row = i / 4 ? a % 8 : a / 8, col = i / 4 ? a / 8 : a % 8;
         for (int t = 0; t < i % 4; t++) {

@@ -131,15 +131,20 @@ int main() {
     std::vector<ScoredPosition> many;  // more than the network takes at once, and not a whole number of times
     for (int i = 0; i < 103; i++) many.insert(many.end(), five.begin(), five.end());
     write(path, many);
-    othello::EngineScore<Lookup, Heads<Policy<Othello>, Unused, Plain>> score(othello::read_engine_set(path));
     real_t* gpu_weights = device<real_t>(weights.size());
-    to_device(gpu_weights, weights.data(), weights.size());
-    Metrics metrics;
-    score(gpu_weights, {}, metrics);
-    for (const auto& [name, value] : known)
-        report(name, metrics.count(name) ? fabs(metrics[name] - value) : NAN, 1e-5);
-    for (const auto& [name, value] : metrics)
-        if (!known.count(name)) report(name + ", which no position counts in", NAN);
+    for (const float scale : {0, 2}) {
+        othello::EngineScore<Lookup, Heads<Policy<Othello>, Unused, Plain>> score(othello::read_engine_set(path),
+                                                                                  scale);
+        if (scale)  // the same values in other units
+            for (const auto& [discs, value] : values) weights[65 + discs] = scale * atanh(value);
+        to_device(gpu_weights, weights.data(), weights.size());
+        Metrics metrics;
+        score(gpu_weights, {}, metrics);
+        for (const auto& [name, value] : known)
+            report(name, metrics.count(name) ? fabs(metrics[name] - value) : NAN, 1e-5);
+        for (const auto& [name, value] : metrics)
+            if (!known.count(name)) report(name + ", which no position counts in", NAN);
+    }
 
     write(path, five, 1);
     report("a file cut short, taken", !refused(path));

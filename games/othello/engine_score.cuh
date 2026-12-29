@@ -104,11 +104,13 @@ inline void add_engine_metrics(const std::vector<EngineRow>& rows, Metrics& metr
             [&](const EngineRow& r) { return r.best >= g.least && r.best <= g.most; });
 }
 
-// A network's score. Metrics of another head's go beside those above, from its `outputs`
+// A network's score. Metrics of another head's go beside those above, from its `outputs`. A value in
+// other units than from -1 to 1 needs a value_scale: it counts as tanh(value / value_scale)
 template <NetworkLike<Othello> N, class H>
 class EngineScore {
   public:
-    explicit EngineScore(const std::vector<ScoredPosition>& positions) : positions(positions) {
+    explicit EngineScore(const std::vector<ScoredPosition>& positions, float value_scale = 0)
+        : positions(positions), value_scale(value_scale) {
         std::vector<Othello::Input> all;
         for (const ScoredPosition& p : positions) all.push_back(p.input);
         to_device(inputs, all.data(), all.size());
@@ -123,15 +125,19 @@ class EngineScore {
             LAUNCH(blocks_of(count, 128), 128, k_answers<Othello>, H{}, v, outputs[0], outputs[v], count,
                    answers + from);
         }
-        const std::vector<Evaluation<Othello>> host = to_host(answers, all);
+        std::vector<Evaluation<Othello>> host = to_host(answers, all);
         std::vector<EngineRow> rows;
-        for (int i = 0; i < all; i++) rows.push_back(engine_row(positions[i], host[i]));
+        for (int i = 0; i < all; i++) {
+            if (value_scale) host[i].value = std::tanh(host[i].value / value_scale);
+            rows.push_back(engine_row(positions[i], host[i]));
+        }
         add_engine_metrics(rows, metrics);
     }
 
   private:
     static constexpr int BATCH = 512;
     const std::vector<ScoredPosition> positions;
+    const float value_scale;
     N net{BATCH, Mode::PLAY};
     Othello::Input* inputs = device<Othello::Input>(positions.size());
     Evaluation<Othello>* answers = device<Evaluation<Othello>>(positions.size());
@@ -140,14 +146,14 @@ class EngineScore {
 
 // for run()
 template <NetworkLike<Othello> N, class H>
-OwnMetrics<Othello> engine_score() {
+OwnMetrics<Othello> engine_score(float value_scale = 0) {
     const std::vector<ScoredPosition> positions = read_engine_set(engine_set_path());
     if (positions.empty()) {
         printf("no engine-labelled positions in %s: training without the engine_ metrics\n", engine_set_path().c_str());
         return nullptr;
     }
-    return [positions](const EpochEnd<Othello>& end, Metrics& metrics) {
-        static EngineScore<N, H> score(positions);  // made once, after the first epoch
+    return [positions, value_scale](const EpochEnd<Othello>& end, Metrics& metrics) {
+        static EngineScore<N, H> score(positions, value_scale);  // made once, after the first epoch
         score(end.weights, end.statistics, metrics);
     };
 }
