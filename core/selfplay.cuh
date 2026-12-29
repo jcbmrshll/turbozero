@@ -6,6 +6,9 @@
 
 struct SelfPlaySettings {
     int games = 4096;  // at once
+    // Positions evaluated together, at most. The best size depends on the network and the GPU: on an
+    // RTX 5080 this one is within 4% of it for the networks in games/, if there are games enough
+    int play_batch = 1024;
     SearchOptions full, fast;
     float full_share = 0.25f;  // of moves searched in full; only those become positions
 };
@@ -15,62 +18,55 @@ class SelfPlay {
   public:
     // the same seed gives the same games, whatever the number of threads
     SelfPlay(const SelfPlaySettings& settings, int value_head, uint64_t seed, int threads = cpus())
-        : settings(settings), search(settings.games, value_head, seed, threads), games(settings.games) {
+        : settings(settings), search(settings.games, settings.play_batch, value_head, seed, threads),
+          games(settings.games) {
         for (size_t g = 0; g < games.size(); g++) games[g].state = G::start(search.random(g));
     }
 
-    SelfPlaySettings settings;  // may change between calls, but for `games`
+    SelfPlaySettings settings;  // may change between calls, but for `games` and `play_batch`
     C choice;                   // of the moves played; may change too
     Metrics metrics;            // of the last play()
 
     void set_network(const real_t* weights, Statistics statistics) { search.set_network(weights, statistics); }
 
-    // Plays on until at least `positions` more have come from games that ended, and returns them.
-    // Games still going are kept for the next call, but not their search trees.
+    // Plays on until at least `positions` more have come from games that ended, and returns them. No
+    // search begins after that, but those under way are finished and their moves played. Games still
+    // going are kept for the next call, but not their search trees.
     //
-    // Short games end first, so the first calls return too many of them. It evens out: no game is
-    // dropped, so the long ones come in the calls after. Where games are about equally long they end
-    // together, and a call can return up to a whole game of each more than asked for
+    // Short games end first, and those that need few evaluations, so the first calls return too many
+    // of them. It evens out: no game is dropped, so the others come in the calls after. Where games are
+    // about equally long they end together, and a call can return up to a whole game of each more than
+    // asked for
     std::vector<Sample<G>> play(int positions) {
-        const int64_t evaluated = search.evaluated;
+        const int64_t evaluated = search.evaluated, reused = search.reused;
         const double waited = search.waited;
-        double searched = 0;
         int64_t moves = 0, ended = 0, length = 0, drawn = 0;
         std::vector<Sample<G>> samples;
-        std::vector<int> all(games.size());
-        std::vector<char> full(games.size());
-        std::vector<SearchOptions> options(games.size());
-        std::vector<SearchResult<G>> results;
-        for (size_t g = 0; g < games.size(); g++) all[g] = g, search.start(g, games[g].state);
-        while (samples.size() < size_t(positions)) {  // a move in every game
-            for (size_t g = 0; g < games.size(); g++) {
-                full[g] = search.random(g).uniform() < settings.full_share;
-                options[g] = full[g] ? settings.full : settings.fast;
-            }
-            const double before = seconds_now();
-            search.run(all, options, results);
-            searched += seconds_now() - before;
-            for (size_t g = 0; g < games.size(); g++) {
-                Game& game = games[g];
-                Random& random = search.random(g);
-                if (full[g]) game.positions.push_back(position(game.state, results[g]));
-                const int action = choice.choose(results[g], game.moves++, game.state, random);
+        for (size_t g = 0; g < games.size(); g++) search.start(g, games[g].state);
+        search.run([&](int g, const SearchResult<G>* found) -> const SearchOptions* {
+            Game& game = games[g];
+            Random& random = search.random(g);
+            if (found) {
+                if (game.full) game.positions.push_back(position(game.state, *found));
+                const int action = choice.choose(*found, game.moves++, game.state, random);
                 G::play(game.state, action);
                 moves++;
-                if (!G::over(game.state)) {
-                    search.advance(g, action);
-                    continue;
+                if (!G::over(game.state)) search.advance(g, action);
+                else {
+                    for (const Position& p : game.positions) samples.push_back(sample(p, game.state));
+                    ended++, length += game.moves, drawn += G::result(game.state, 0) == 0;
+                    game = {G::start(random), 0, {}};
+                    search.start(g, game.state);
                 }
-                for (const Position& p : game.positions) samples.push_back(sample(p, game.state));
-                ended++, length += game.moves, drawn += G::result(game.state, 0) == 0;
-                game = {G::start(random), 0, {}};
-                search.start(g, game.state);
             }
-        }
+            if (samples.size() >= size_t(positions)) return nullptr;
+            game.full = random.uniform() < settings.full_share;
+            return game.full ? &settings.full : &settings.fast;
+        });
         metrics = {{"games_finished", ended}, {"game_length", double(length) / ended},
                    {"games_drawn", double(drawn) / ended}, {"moves_played", moves},
-                   {"positions_evaluated", search.evaluated - evaluated}, {"search_seconds", searched},
-                   {"gpu_wait_seconds", search.waited - waited}};
+                   {"positions_evaluated", search.evaluated - evaluated},
+                   {"evaluations_reused", search.reused - reused}, {"gpu_wait_seconds", search.waited - waited}};
         return samples;
     }
 
@@ -96,6 +92,7 @@ class SelfPlay {
         typename G::State state;
         int moves = 0;
         std::vector<Position> positions;
+        bool full = false;  // whether the search under way is
     };
 
     // The policy learns the shares of all the root's visits, those kept from the move before too

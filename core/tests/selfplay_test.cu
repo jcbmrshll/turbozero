@@ -141,7 +141,7 @@ void check_rules(const Samples& samples) {
 // same options has the same visits: full ones where there is a sample, fast ones elsewhere
 void check_search(const Samples& samples, const SelfPlaySettings& s) {
     const Games games = games_of(samples);
-    Search<Told, NimNetwork, ToldHeads> search(int(games.size()), 1, 99, 4);
+    Search<Told, NimNetwork, ToldHeads> search(int(games.size()), 100, 1, 99, 4);
     search.set_network(weights, statistics);
     std::vector<const std::map<int, Sample<Told>>*> of;
     for (const auto& [id, game] : games) {
@@ -153,22 +153,18 @@ void check_search(const Samples& samples, const SelfPlaySettings& s) {
     }
     int other = 0;
     for (int move = 0; move < Told::MAX_MOVES; move++) {
-        std::vector<int> going;
-        std::vector<SearchOptions> options;
-        for (size_t g = 0; g < of.size(); g++)
-            if (move < of[g]->begin()->second.labels[Told::LENGTH])
-                going.push_back(int(g)), options.push_back(of[g]->count(move) ? s.full : s.fast);
-        std::vector<SearchResult<Told>> results;
-        search.run(going, options, results);
-        for (size_t i = 0; i < going.size(); i++) {
-            const auto& game = *of[going[i]];
-            if (const auto at = game.find(move); at != game.end()) {
-                const int* visits = results[i].visits;
-                const float total = std::accumulate(visits, visits + Told::ACTIONS, 0);
-                for (int a = 0; a < Told::ACTIONS; a++) other += at->second.policy[a] != visits[a] / total;
+        search.run([&](int g, const SearchResult<Told>* result) -> const SearchOptions* {
+            const auto& game = *of[g];
+            const auto at = game.find(move);
+            const float* told = game.begin()->second.labels;
+            if (!result) return move >= told[Told::LENGTH] ? nullptr : at != game.end() ? &s.full : &s.fast;
+            if (at != game.end()) {
+                const float total = std::accumulate(result->visits, result->visits + Told::ACTIONS, 0);
+                for (int a = 0; a < Told::ACTIONS; a++) other += at->second.policy[a] != result->visits[a] / total;
             }
-            search.advance(going[i], int(game.begin()->second.labels[Told::PLAYED + move]));
-        }
+            search.advance(g, int(told[Told::PLAYED + move]));
+            return nullptr;
+        });
     }
     check("policies are the shares of the visits, those kept from before too", !other);
 }
@@ -190,7 +186,7 @@ void check_metrics(const Samples& samples, const Player<ByTemperature>& player, 
     // the games still going have made moves too, and full searches
     check("the metrics' counts fit", count("moves_played") >= count("games_finished") * count("game_length") &&
           fabs(samples.size() / (count("games_finished") * count("game_length")) - share) < 0.02 &&
-          count("positions_evaluated") > count("moves_played") && count("search_seconds") > count("gpu_wait_seconds"));
+          count("positions_evaluated") + count("evaluations_reused") > count("moves_played"));
 }
 
 // The mean over the samples of log(policy of the move played) against its expectation, for each
