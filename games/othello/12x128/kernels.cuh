@@ -201,10 +201,12 @@ __device__ __forceinline__ void turn(real_t* v) {
 // input's, added to the trunk's gx; the filters' weights', (blocks, C, TAPS) partial sums; and the
 // gates' before their sigmoid, (boards, 64, GATES).
 //
-// Three boards, `in`, `gy` and `gin`, are nearly all the registers a thread can have. With more it
-// spills, a block's spills are more than the L1 cache holds, and it took 1.7 times as long. So the rest
-// is in shared memory: the gates as each turn lays them; their gradient, summed over a gate's channels
-// after each line of squares; and the weights'
+// Its shared memory is for speed: it takes 0.80 ms at 4096 boards of 128 channels, and took 1.34 with
+// all in variables. A thread has at most 255 registers, and the boards `in`, `gy` and `gin` take 192.
+// With the gates and their gradient too, each thread spilled 1.1 KB, so a block 146 KB, where the L1
+// cache has 128. So the gates are in shared memory, as each turn lays them; their gradient, summed over
+// a gate's channels after each line of squares; and the weights'. All at addresses that are constants
+// but for the thread's and the turn's: the gradient of a square looked up by the turn cost 0.3 ms
 template <int C>
 __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compute_t* __restrict__ gates,
                             Norm gate_norm, const compute_t* __restrict__ y, const compute_t* __restrict__ g,
