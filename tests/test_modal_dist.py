@@ -1000,6 +1000,11 @@ def test_cli_set_changes_what_the_next_pass_does(scene, tmp_path):
     modal_dist.main(["set", "--run-id", RUN, "--respawn", "--autoscale", "on"], cli)
     state = modal_dist.load_state(RUN, tmp_path / "state")
     assert state.spec.autoscale and not state.live_actors()
+    # the next pass fills their slots, and the two --workers added
+    with cli.run(RUN) as orch:
+        orch.tick()
+    assert scene.backend.live() == [f"w{n:04d}" for n in range(4, 9)]
+    assert not any(slot.restarts for slot in orch.state.slots)
 
 
 def test_cli_set_changes_the_preferred_cpu_of_a_live_run(tmp_path):

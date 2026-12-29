@@ -2278,6 +2278,9 @@ class Cli:
             if respawn:
                 for rec in orch.state.live_actors():
                     orch._cancel(rec, terminate=False)
+                    slot = orch._slot(rec.slot)
+                    if slot is not None:  # the next pass fills it
+                        slot.call_id, slot.rerolls = None, 0
                 orch.log("live actors cancelled, to be replaced with the new settings")
             elif fields.keys() & {
                 "worker_threads",
