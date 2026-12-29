@@ -32,6 +32,8 @@ constexpr int value_head(Heads<H...>) {
     return h;
 }
 
+// `Source` makes the positions: SelfPlay, or a test's own class with its constructor, `settings`,
+// `metrics`, set_network, play and keep
 template <GameLike G, NetworkLike<G> N, class H, class Source>
 class Run {
     static_assert(value_head(H{}) < H::COUNT, "no head has a value for the search");
@@ -112,6 +114,7 @@ class Run {
         source.settings = settings.selfplay;
         source.set_network(gpu_average, statistics);
         made = source.play(settings.positions);
+        now.insert(source.metrics.begin(), source.metrics.end());
         replay.add(made.data(), made.size());
         owed += made.size() * double(settings.passes);
         now["positions_made"] += made.size();
