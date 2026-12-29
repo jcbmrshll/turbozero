@@ -18,7 +18,7 @@ import argparse
 import time
 
 import numpy as np
-from solver import ILLEGAL, PERFECT_LEVEL, Solver, canonical, wins_now
+from solver import ILLEGAL, SQUARES, Solver, canonical, wins_now
 from solver_set import DEFAULT_PATH, SolverSet
 
 # games to play at a time, until a source has its positions
@@ -46,7 +46,7 @@ def play_noisy_games(
             column = rng.choice(legal if rng.random() < noise else best)
             if wins_now(int(row[column]), len(position)):
                 continue
-            if len(position) + 1 < PERFECT_LEVEL:
+            if len(position) + 1 < SQUARES:
                 after.append(position + str(column + 1))
         live = after
     return seen

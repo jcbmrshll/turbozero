@@ -7,19 +7,15 @@ the network (--average-epochs); the network then trains on minibatches sampled f
 memory.
 
     examples/connect_four/setup_solver.sh     # once: the solver and its labelled positions
-    uv run examples/connect_four/train.py --monitor
-    uv run examples/connect_four/train.py --search weighted --monitor
+    uv run examples/connect_four/train.py --log-dir runs/first-log
 
 Every --validate-every epochs it scores the average on the solver-labelled set, if there is one
 (see solver_set.py and --engine-set), logged as `engine_*`, against the solver's scores,
 and `outcome_*`, against how each move's game ends: `outcome_top1_critical`, how often
 its first choice keeps the game's result where the move matters, and `engine_value_mse`, its
-value's squared error against the true result, are the ones to watch. Games against the solver
-(vs_solver.py) measure the saved weights' strength afterwards (see README.md).
+value's squared error against the true result, are the ones to watch.
 
-With --monitor the run logs to slick's seaglass server ($SEAGLASS_URL, set in a slick task;
---monitor URL for another, e.g. `uv run seaglass serve --dir runs` at http://localhost:8008).
-With --log-dir DIR it writes its metrics, status and config as files in DIR instead.
+With --log-dir DIR the run writes its metrics, status and config as files in DIR.
 
 The average's weights go to --ckpt-dir/avg<H>/<epoch>.eqx every --save-weights-every epochs. The
 hyperparameters here are only an example; tune them for your task and hardware.
@@ -62,9 +58,8 @@ from core.evaluators.alphazero import AlphaZero
 from core.evaluators.evaluation_fns import make_nn_eval_fn
 from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS
-from core.evaluators.mcts.weighted_mcts import WeightedMCTS
 from core.memory.replay_memory import EpisodeReplayBuffer
-from core.monitoring import DEFAULT_URL, Monitor, RunDirMonitor
+from core.monitoring import RunDirMonitor
 from core.training.exploration import Exploration
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import Trainer
@@ -117,23 +112,7 @@ def main():
         default=DEFAULT_NET,
         help="the network: KIND:DEPTHxWIDTH[,FIELD=VALUE...], e.g. resnet:4x64 for "
         "AlphaZero's ResNet with 4 blocks of 64 channels, resnet:4x64,pool_every=2 with "
-        "KataGo's global pooling, or transformer:4x64 (see "
-        "core.networks.spec.network_config)",
-    )
-    parser.add_argument(
-        "--search",
-        choices=["mcts", "weighted"],
-        default="mcts",
-        help="the search: AlphaZero's PUCT MCTS, or weighted MCTS, which backs up a "
-        "softmax-weighted sum of child Q-values instead of a plain average "
-        "(https://twitter.com/ptrschmdtnlsn/status/1748800529608888362)",
-    )
-    parser.add_argument(
-        "--q-temperature",
-        type=float,
-        default=1.0,
-        help="with --search weighted, the temperature applied to child Q-values when backing "
-        "them up",
+        "KataGo's global pooling (see core.networks.spec.network_config)",
     )
     parser.add_argument(
         "--sims", type=int, default=64, help="MCTS iterations per self-play move"
@@ -310,22 +289,7 @@ def main():
         help="continue the run in --ckpt-dir from its newest saved state, exactly as if it "
         "hadn't stopped; pass the run's own arguments",
     )
-    parser.add_argument("--name", default=None, help="the run's name on the server")
     parser.add_argument(
-        "--notes",
-        default=None,
-        help="what the run is testing and why, shown on its seaglass page (else $SEAGLASS_NOTES)",
-    )
-    logs = parser.add_mutually_exclusive_group()
-    logs.add_argument(
-        "--monitor",
-        nargs="?",
-        const=DEFAULT_URL,
-        default=None,
-        metavar="URL",
-        help=f"log to a seaglass server (default {DEFAULT_URL}: $SEAGLASS_URL, else slick's)",
-    )
-    logs.add_argument(
         "--log-dir",
         default=None,
         metavar="DIR",
@@ -344,15 +308,6 @@ def main():
         if args.standard_starts >= 1
         else make_opening_init_fn(load_openings(), args.standard_starts)
     )
-    # the search, for self-play
-    if args.search == "weighted":
-        search_backend, search_kwargs = (
-            WeightedMCTS,
-            {"q_temperature": args.q_temperature},
-        )
-    else:
-        search_backend, search_kwargs = MCTS, {}
-
     # the network (see game.py), with its state (BatchNorm's, if it has any)
     network, network_state = make_network(
         args.net,
@@ -362,9 +317,9 @@ def main():
         remat=args.remat,
     )
 
-    # AlphaZero takes an arbitrary search backend, by default classic MCTS. Temperature 1.0
+    # AlphaZero takes an arbitrary search backend, here classic MCTS. Temperature 1.0
     # samples moves in proportion to visit counts, for exploration during self-play
-    evaluator = AlphaZero(search_backend)(
+    evaluator = AlphaZero(MCTS)(
         eval_fn=make_nn_eval_fn(network, state_to_nn_input),
         num_iterations=args.sims,
         max_nodes=int(args.tree_factor * args.sims),
@@ -373,7 +328,6 @@ def main():
         temperature=1.0,
         dirichlet_alpha=DIRICHLET_ALPHA,
         traversal_steps=args.traversal_steps,
-        **search_kwargs,
     )
     # the average's raw moves and values against the truth, on the solver-labelled set: by
     # the solver's scores, in which a slower win gives some up, and by outcomes alone. In
@@ -396,15 +350,7 @@ def main():
         else []
     )
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix="turbozero-connect-four-")
-    monitor = (
-        RunDirMonitor(args.log_dir)
-        if args.log_dir
-        else Monitor(
-            args.monitor, project="connect_four", name=args.name, notes=args.notes
-        )
-        if args.monitor
-        else None
-    )
+    monitor = RunDirMonitor(args.log_dir) if args.log_dir else None
 
     # each epoch collects `collection_steps_per_epoch` self-play steps in each of
     # `batch_size` environments, then takes `train_steps_per_epoch` training steps
@@ -446,7 +392,7 @@ def main():
             "args": {
                 k: v
                 for k, v in vars(args).items()
-                if k not in ("resume", "init_from", "init_without_buffers", "notes")
+                if k not in ("resume", "init_from", "init_without_buffers")
             }
         },
     )

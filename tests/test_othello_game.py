@@ -265,7 +265,6 @@ def test_adamw_decays_a_scan_nets_heads_at_head_weight_decay():
 
 
 def test_a_schedule_is_followed():
-    # distill.py's cosine
     schedule = optax.cosine_decay_schedule(1e-3, decay_steps=4, alpha=0.1)
     rates = [lr for _, lr in decays_and_rates(make_optimizer(schedule), 5)]
     assert rates[0] == pytest.approx(1e-3)

@@ -107,64 +107,6 @@ def random_position(ply: int, seed: int) -> str:
             return position
 
 
-def test_plies_to_end_is_how_long_the_game_lasts_under_perfect_play():
-    def length(position):
-        """The game's remaining moves, with the winner hurrying and the loser delaying."""
-        scores = exact_scores(position)
-        best = scores.max()
-        column = int(np.argmax(scores))
-        if solver_module.wins_now(int(best), len(position)):
-            return 1
-        if len(position) + 1 == 42:
-            return 1
-        return 1 + length(position + str(column + 1))
-
-    checked = 0
-    for seed in range(30):
-        position = random_position(33 + seed % 3, seed)
-        scores = exact_scores(position)
-        ply = len(position)
-        for column in np.flatnonzero(scores != ILLEGAL):
-            after = position + str(column + 1)
-            ends_now = solver_module.wins_now(int(scores[column]), ply) or ply == 41
-            expected = 1 if ends_now else 1 + length(after)
-            assert solver_module.plies_to_end(scores[column], ply) == expected
-            checked += 1
-    assert checked > 50
-
-
-# a position's scores, 10 moves in, with the first column full
-SCORES = np.array([ILLEGAL, 16, -16, 1, 0, -1, 1], dtype=np.int16)
-PLY = 10
-
-
-def test_levels_see_as_far_as_they_look():
-    rng = np.random.default_rng(0)
-    depths = solver_module.plies_to_end(SCORES, PLY)
-    assert depths[1] == 43 - 2 * 16 - PLY == 1  # the win, at once
-    assert depths[2] == 44 - 2 * 16 - PLY == 2  # the opponent wins straight after
-
-    def moves(level):
-        return {solver_module.choose_move(SCORES, PLY, level, rng) for _ in range(200)}
-
-    # level 0 sees nothing: any legal move
-    assert moves(0) == {1, 2, 3, 4, 5, 6}
-    # level 1 takes the win
-    assert moves(1) == {1}
-    # with nothing to take, level 2 won't let the opponent win, and level 1 doesn't care
-    no_win = np.where(SCORES == 16, 0, SCORES)
-    level1 = {solver_module.choose_move(no_win, PLY, 1, rng) for _ in range(200)}
-    level2 = {solver_module.choose_move(no_win, PLY, 2, rng) for _ in range(200)}
-    assert 2 in level1 and 2 not in level2
-    # perfect: the best score, at random between equal ones
-    assert moves(solver_module.PERFECT_LEVEL) == {1}
-    equal = np.where(SCORES == 16, 1, SCORES)
-    assert {
-        solver_module.choose_move(equal, PLY, solver_module.PERFECT_LEVEL, rng)
-        for _ in range(100)
-    } == {1, 3, 6}
-
-
 def test_canonical_counts_mirror_images_and_move_orders_once():
     assert solver_module.canonical("1234") == solver_module.canonical("7654")
     assert solver_module.canonical("1234") == solver_module.canonical("3214")

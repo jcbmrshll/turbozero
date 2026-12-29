@@ -226,7 +226,7 @@ PLAY_PRIOR_TEMPERATURE = 2.0
 # Pooling beat the AlphaZero paper's plain ResNet, resnet:6x128 before, against Edax and on
 # the engine-labelled set, parity=true removes the parity-blindness value bias without waiting
 # hundreds of epochs to learn empties % 2 from the board planes, pool_every=1, orbit_bias and
-# value_pool_norm won on the scan 2x32 bench, and value_pool_norm_eps=1e-3 beat 1e-5 on the
+# value_pool_norm won on a scan 2x32, and value_pool_norm_eps=1e-3 beat 1e-5 on the
 # scan 9x64 bench (see README.md)
 DEFAULT_NET = "resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3"
 
@@ -385,7 +385,7 @@ def make_optimizer(
     """AdamW at learning rate `lr`, or with `sgd` SGD with `momentum` (see
     `core.training.train.sgdw`: its weight decay L2 or, with `decoupled`, AdamW's kind), with
     `weight_decay` on the network's weights, not its biases or BatchNorm scales and offsets (see
-    `weight_decay_mask`). `lr` may be a schedule (distill.py's cosine); training's is constant.
+    `weight_decay_mask`). `lr` may be a schedule; training's is constant.
 
     AdamW's decay may differ by the weights' role (see `core.training.train.adamw_by_role`):
     `head_weight_decay` on the weights no normalization follows (the heads, global pooling),

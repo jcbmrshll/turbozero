@@ -1,7 +1,6 @@
-"""ggs.py: GGS's random starts, its archive, its clock and its scoring."""
+"""ggs.py: GGS's random starts, its archive and its scoring."""
 
 import bz2
-import math
 import sys
 from pathlib import Path
 
@@ -13,12 +12,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 from engines import Board
 from ggs import (
     AVOID,
-    Clock,
-    PlayerClock,
     Start,
     archive_starts,
     disc_result,
-    game_result,
     load_starts,
     random_setup,
     random_setup_2,
@@ -34,7 +30,6 @@ def test_a_start_reads_and_writes_ggf_boards():
     assert start.black >> (2 * 8 + 2) & 1  # c3
     assert start.white >> (2 * 8 + 3) & 1  # d3
     assert Start.parse(start.ggf()) == Start.parse(start.text()) == start
-    assert start.board().text() == start.text()
     assert Start.standard().board().discs == Board().discs
 
 
@@ -105,65 +100,6 @@ def test_an_archive_gives_its_starts_of_a_type_once(tmp_path):
     assert load_starts(text) == [Start.parse(BOARD)]
 
 
-@pytest.mark.parametrize(
-    "text, clock",
-    [
-        ("01:00//02:00", Clock(60, 0, 120)),
-        ("05:00//02:00", Clock(300, 0, 120)),
-        ("03:00//00:30", Clock(180, 0, 30)),
-        ("60/2/120", Clock(60, 2, 120)),
-        ("1:00:00,0//2:00,0", Clock(3600, 0, 120)),
-    ],
-)
-def test_clocks_read_ggs_notation(text, clock):
-    assert Clock.parse(text) == clock
-    assert Clock.parse(str(clock)) == clock
-
-
-def test_clocks_with_move_counts_are_refused():
-    with pytest.raises(ValueError):
-        Clock.parse("30:00,N0//5:00,N10")
-
-
-def test_a_clock_runs_into_its_extension_then_out():
-    clock = PlayerClock(Clock(10, 0, 5))
-    clock.charge(9)
-    assert clock.seconds_left() == 1 and not clock.soft
-    clock.charge(2)
-    assert clock.soft and not clock.hard and clock.seconds_left() == 4
-    clock.charge(4)
-    assert not clock.hard and clock.seconds_left() == 0
-    clock.charge(0.1)
-    assert clock.hard
-
-
-def test_a_clock_adds_its_increment_after_each_move_and_forgives_its_grace():
-    clock = PlayerClock(Clock(10, 2, 0), grace=0.05)
-    clock.charge(5)
-    assert clock.seconds_left() == 7
-    clock.charge(7.01)
-    assert not clock.soft and clock.seconds_left() == pytest.approx(1.99)
-    clock.charge(3)
-    # no extension: out of time is out of the game
-    assert clock.soft and clock.hard
-
-
-def test_a_contest_clock_is_played_out_with_no_time():
-    clock = PlayerClock(Clock.contest(10))
-    clock.charge(11)
-    assert clock.soft and not clock.hard
-    assert clock.seconds_left() == 0
-    clock.charge(100)
-    assert not clock.hard
-    assert math.isinf(Clock.contest(1).ext)
-
-
-def test_results_give_the_winner_the_empty_squares_and_timeouts_their_losses():
+def test_results_give_the_winner_the_empty_squares():
     board = Board.at(0b111, 0b1000, "b")
     assert disc_result(board) == 3 - 1 + 60
-    assert game_result(10, "b", None) == -2
-    assert game_result(-10, "b", None) == -10
-    assert game_result(-10, "w", None) == 2
-    assert game_result(0, "w", None) == 2
-    assert game_result(10, "b", "b") == -64
-    assert game_result(-10, "w", "w") == 64

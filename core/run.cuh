@@ -3,6 +3,7 @@
 #pragma once
 #include <csignal>
 #include <functional>
+#include <utility>
 
 #include "files.h"
 #include "replay.cuh"
@@ -24,22 +25,14 @@ using OwnMetrics = std::function<void(const EpochEnd<G>& end, Metrics& metrics)>
 
 inline volatile std::sig_atomic_t stop_asked = 0;  // by a signal
 
-// the first head the search can take a position's value from
-template <class... H>
-constexpr int value_head(Heads<H...>) {
-    int h = 0;
-    (void)((HasValue<H> || (h++, false)) || ...);
-    return h;
-}
-
 // `Source` makes the positions: SelfPlay, or a test's own class with its constructor, `settings`,
-// `metrics`, set_network, play and keep
-template <GameLike G, NetworkLike<G> N, class H, class Source>
+// `choice`, `metrics`, set_network, play and keep
+template <GameLike G, NetworkLike<G> N, class H, class C, class Source>
 class Run {
     static_assert(value_head(H{}) < H::COUNT, "no head has a value for the search");
 
   public:
-    Run(const std::string& directory, const Settings<H>& settings, const OwnMetrics<G>& own)
+    Run(const std::string& directory, const Settings<H, C>& settings, const OwnMetrics<G>& own)
         : directory(directory), started(settings), settings(settings), own(own), random{uint64_t(settings.seed)},
           trainer(settings.trainer), replay(settings.buffer), source(settings.selfplay, value_head(H{}), random.next()) {
         average = initial_weights(N::params(), random);
@@ -59,6 +52,7 @@ class Run {
             }
             take_steps();
             if (training()) break;  // asked to stop
+            tend_the_network();
             move_the_average();
             publish();
             log();
@@ -77,7 +71,7 @@ class Run {
     }
     // starts from its networks, positions and epoch, with this run's settings and new games
     void branch(const std::string& path) {
-        const Settings<H> given = settings;
+        const Settings<H, C> given = settings;
         StateFile file(path, false);
         keep(file);
         settings = started = given, random = {uint64_t(settings.seed)}, owed = 0, now.clear(), made.clear();
@@ -98,7 +92,7 @@ class Run {
         if (text == live) return;
         live = text;
         try {
-            Settings<H> next = settings.changed(text, true);
+            Settings<H, C> next = settings.changed(text, true);
             const auto changes = next.json(&settings);
             if (changes.empty()) return;
             append_row(directory + "/changes.jsonl", epoch, changes);
@@ -111,7 +105,7 @@ class Run {
 
     void play() {
         activity("self-play");
-        source.settings = settings.selfplay;
+        source.settings = settings.selfplay, source.choice = settings.choice;
         source.set_network(gpu_average, statistics);
         made = source.play(settings.positions);
         now.insert(source.metrics.begin(), source.metrics.end());
@@ -140,6 +134,12 @@ class Run {
             }
         }
         now["train_seconds"] += lap();
+    }
+
+    void tend_the_network() {
+        // from the seed and the epoch alone, so that a resumed run has it too
+        Random own{Random{uint64_t(settings.seed) << 32 | uint64_t(epoch)}.next()};
+        trainer.between_epochs(epoch, own, now);
     }
 
     // and takes the statistics of the averaged weights, which none of the training steps used
@@ -194,7 +194,8 @@ class Run {
         for (const auto& [name, value] : now) fields[name] = std::isfinite(value) ? shortest(float(value)) : "null";
         append_row(directory + "/metrics.jsonl", epoch, fields);
         printf("epoch %d:", epoch);
-        for (const auto& [name, value] : now) printf(" %s %.4g", name.c_str(), value);
+        for (const auto& [name, value] : now)  // a game's own, which can be many, are only in the file
+            if (!owned.count(name)) printf(" %s %.4g", name.c_str(), value);
         printf("\n");
         now.clear(), made.clear();
     }
@@ -251,7 +252,7 @@ class Run {
 
     static inline const int size = size_of(N::params());
     const std::string directory;
-    Settings<H> started, settings;
+    Settings<H, C> started, settings;
     std::string live, doing = "starting";  // the file as last read; the status
     const OwnMetrics<G> own;
     Random random;
@@ -269,13 +270,15 @@ class Run {
     std::chrono::steady_clock::time_point clock = std::chrono::steady_clock::now();
 };
 
-// The program: starts the run in --dir, or goes on with it if it has a saved state
-template <GameLike G, NetworkLike<G> N, class H, class Source = SelfPlay<G, N, H>>
-int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetrics<G>& own = nullptr) {
+// The program: starts the run in --dir, or goes on with it if it has a saved state. `C` picks
+// self-play's moves (move_choice.h), by the settings in `choice` unless the command line has others
+template <GameLike G, NetworkLike<G> N, class H, class C = ByTemperature, class Source = SelfPlay<G, N, H, C>>
+int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetrics<G>& own = nullptr,
+        const C& choice = {}) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     stop_asked = 0;
     for (int s : {SIGTERM, SIGINT}) std::signal(s, [](int) { stop_asked = 1; });
-    Settings<H> settings(defaults);
+    Settings<H, C> settings(defaults, choice);
     std::string directory, flags;
     try {
         for (int i = 1; i < argc || argc == 1; i += 2) {
@@ -297,21 +300,20 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
             std::string text;
             StateFile(state, false).text("the settings it started with", text);
             settings = settings.changed(text, false);
-            Settings<H> asked = settings.changed(flags, false);
+            Settings<H, C> asked = settings.changed(flags, false);
             for (const auto& [name, value] : asked.json(&settings))
                 throw std::runtime_error(name + " can't be " + value + ": the run in " + directory + " started with " +
                                          settings.json()[name] + ". " + directory +
                                          "/live changes what can change; --from starts another run");
         } else {
             settings = settings.changed(flags, false);
-            settings.check();
             std::filesystem::create_directories(directory + "/weights");
             std::string config;
             for (const auto& [name, value] : settings.json())
                 config += (config.empty() ? "{\n \"" : ",\n \"") + name + "\": " + value;
             replace_file(directory + "/config.json", config + "\n}\n");
         }
-        Run<G, N, H, Source> run(directory, settings, own);
+        Run<G, N, H, C, Source> run(directory, settings, own);
         if (resumes) run.resume(state);
         else if (!settings.from.empty()) run.branch(settings.from + "/state");
         try {

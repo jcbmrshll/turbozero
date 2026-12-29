@@ -5,7 +5,7 @@ of its position. It only reads the store.
 
 What it counts is either every game or competition games alone (the default): those whose players
 both play on a clock of at least `COMPETITION_SECONDS` a game, as in a contest, rather than at so
-many visits or an engine's level. Elo is fit to the games counted (`core.league.ratings`), whatever
+many visits or an engine's level. Elo is fit to the games counted (`core.evals.ratings`), whatever
 their match's setup. Players who are linked by games, directly or through others, make a pool;
 pools are fit apart, each with its players' mean at 0, as nothing says how one pool's players
 compare with another's. Pool 1 is the biggest.
@@ -37,8 +37,12 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
 
-from core.league.ratings import Ratings, connected_components, fit_ratings
-from core.league.store import PairRecord
+from core.evals.ratings import (
+    PairRecord,
+    Ratings,
+    connected_components,
+    fit_ratings,
+)
 
 PAGE = Path(__file__).with_name("page.html")
 RECENT_GAMES = 100

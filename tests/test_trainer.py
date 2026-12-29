@@ -6,7 +6,6 @@ compile nothing. A few compile the real thing on the smallest configuration that
 test: self-play's cycles, and (on one shared trainer, see `real`) a whole run, its exact
 resumption, and the donation of the replay buffer."""
 
-import fnmatch
 import gc
 import itertools
 import json
@@ -25,7 +24,6 @@ import numpy as np
 import optax
 import pytest
 from conftest import collect_cycle
-from seaglass import Monitor
 from test_mcts import outer_loop_bodies
 
 import core.training.train as train_module
@@ -35,7 +33,7 @@ from core.evaluators.evaluator import EvalOutput, Evaluator
 from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.memory.replay_memory import BaseExperience, EpisodeReplayBuffer
-from core.monitoring import DECLARED, RunDirMonitor
+from core.monitoring import RunDirMonitor
 from core.networks.azresnet import (
     PreActConvNeXt,
     batch_norm,
@@ -292,13 +290,13 @@ def save_a_state(trainer, **changes):
     return snapshot(output), trainer.save_state(output)
 
 
-class FakeMonitor(Monitor):
+class FakeMonitor:
     """Records what the training loop tells its monitor, in host arrays. Starting a run names it
     (a new name each time) unless it has one already."""
 
     names = itertools.count()
 
-    def __init__(self, run_id: str | None = None):  # pylint: disable=super-init-not-called
+    def __init__(self, run_id: str | None = None):
         self.run_id = run_id
         self.started, self.totals, self.logged = [], [], []
         self.activities, self.finished = [], []
@@ -3136,19 +3134,6 @@ def test_a_real_run_trains_and_reports_its_metrics(real_run):
             "epoch_seconds",
         }
     assert real_run.weights == [0, 1, 2, 3] and real_run.states == [2]
-
-
-def test_runs_describe_every_metric_a_real_run_logs(real_run):
-    logged = {name for metrics in real_run.logged.values() for name in metrics}
-    undescribed = {
-        name
-        for name in logged
-        if not any(
-            fnmatch.fnmatchcase(name, p) and "description" in d
-            for p, d in DECLARED.items()
-        )
-    }
-    assert not undescribed
 
 
 def test_a_run_resumed_from_its_saved_state_is_bit_identical(

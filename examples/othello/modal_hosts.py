@@ -1,13 +1,13 @@
-"""Modal containers as `gcp_cpu_jobs`' hosts: each slot of a job runs in a container of its own,
-as it would on a Spot VM, from the same bucket, by the same runner (`gcp_cpu_runner.run_slot`).
+"""Modal containers as `cpu_jobs`' hosts: each slot of a job runs in a container of its own, by
+`cpu_runner.run_slot`.
 
 The image holds the environment, built from `uv.lock`, and Modal keeps it until the lock changes; a
-container takes the job's code and inputs from the bucket, as a VM does. On a GPU, JAX runs on
-it. Modal's CPUs are a mix of models that changes from day to day (some without AVX-512, which the
-engines' default builds need). Given a CPU requirement (`hardware.fits`: AVX-512 with VNNI, or one
-model), a container on a CPU that doesn't meet it leaves at once, and another call is made in its
-place, up to `REROLLS` times a host. Each game records the model it ran on. A container that ends without its slot done is replaced by
-`gcp_cpu_jobs.watch`, the replacement skipping what's done.
+container takes the job's code and inputs from the bucket. On a GPU, JAX runs on it. Modal's CPUs
+are a mix of models that changes from day to day (some without AVX-512, which the engines' default
+builds need). Given a CPU requirement (`hardware.fits`: AVX-512 with VNNI, or one model), a
+container on a CPU that doesn't meet it leaves at once, and another call is made in its place, up
+to `REROLLS` times a host. Each game records the model it ran on. A container that ends without
+its slot done is replaced by `cpu_jobs.watch`, the replacement skipping what's done.
 """
 
 import os
@@ -67,8 +67,7 @@ def _slot(
     subprocess.run(
         [
             "/src/.venv/bin/python",
-            "examples/othello/gcp_cpu_runner.py",
-            "--modal",
+            "examples/othello/cpu_runner.py",
             bucket,
             prefix,
             str(slot),
@@ -81,16 +80,13 @@ def _slot(
 
 
 class ModalHosts:
-    """`gcp_cpu_jobs.Cloud` on Modal: one app for the launch, a call of its function (each in a
+    """`cpu_jobs.Cloud` on Modal: one app for the launch, a call of its function (each in a
     container of its own) a host, with `gpu` ("CPU" for none), `cpu` cores and `memory` GiB, on
     a CPU meeting `cpu` if one is given (`hardware.fits`). It knows the calls it made, in this process: a launcher
     run again starts new ones for what's left. `close` stops the app."""
 
     # a call's state is a quick look: often, so a container on the wrong CPU is replaced soon
     poll_seconds = 3.0
-    # calls wait in Modal's queue until it starts their containers, and each call's timeout
-    # counts from its start
-    queues = True
 
     def __init__(self, gpu: str, cpus: int, memory: int, cpu: str | None = None):
         self.gpu = gpu
@@ -174,7 +170,6 @@ class ModalHosts:
     def create(
         self,
         name: str,
-        zone: str,
         labels: dict[str, str],
         metadata: dict[str, str],
         hours: float,
@@ -224,21 +219,13 @@ class ModalHosts:
             except Exception:  # noqa: BLE001 - it ended, and how is in the bucket
                 running = False
             if running:
-                out.append(
-                    {
-                        "name": name,
-                        "zone": "modal",
-                        "status": "RUNNING",
-                        "job": of,
-                        "slot": slot,
-                    }
-                )
+                out.append({"name": name, "job": of, "slot": slot})
             else:
                 self.calls.pop(name, None)
         return out
 
-    def delete(self, names: list[tuple[str, str]]) -> None:
-        for name, _ in names:
+    def delete(self, names: list[str]) -> None:
+        for name in names:
             found = self.calls.pop(name, None)
             if found is not None:
                 found[2].cancel()

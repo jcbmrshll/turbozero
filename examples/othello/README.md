@@ -7,30 +7,25 @@ engines, chiefly [Edax](https://github.com/abulmo/edax-reversi) and
 | File | |
 |---|---|
 | `train.py` | Trains a network by self-play, validating its weight average against an engine's scores of fixed positions as it goes |
-| `evaluate.py` | Every evaluation game, between any two players (networks or engines), here, on the GPU, on Google Cloud or on Modal, kept in one store |
-| `eval_players.py`, `eval_games.py` | Its players, each a config with an id of its digest, and its games: one at a time on clocks or fixed budgets, or in batches on the GPU |
-| `engines.py` | Edax and Egaroucid, each driven over GTP, and what their searches made of each position, from their logs; and Melody, Neural Reversi, ymatioun and Edax-FM |
-| `setup_edax.sh`, `setup_egaroucid.sh`, `setup_melody.sh`, `setup_neural_reversi.sh`, `setup_ymatioun.sh`, `setup_edax_fm.sh` | Build the engines |
-| `clock_match.py` | The referee of `evaluate.py`'s games: each side on its own clock or budget, stopped and solved at a depth if asked |
-| `ggs.py` | GGS's random starts, its archive's, and its clock and scoring |
-| `gcp_cpu_jobs.py`, `gcp_cpu_runner.py`, `modal_hosts.py` | Commands on Google Cloud Spot VMs of one CPU model (8 Zen 5 cores, AVX-512 VNNI), for timed games, or in Modal containers |
+| `evaluate.py` | Evaluation games of a network against an engine or another network, here or on Modal, kept in one store |
+| `eval_players.py`, `eval_games.py` | Its players, each a config with an id of its digest, and its games, played in batches on the GPU |
+| `engines.py` | Edax, Egaroucid and Neural Reversi, each driven over GTP, and what scores positions with them |
+| `setup_edax.sh`, `setup_egaroucid.sh`, `setup_neural_reversi.sh` | Build the engines |
+| `ggs.py` | GGS's random starts, its archive's, and its scoring |
+| `cpu_jobs.py`, `cpu_runner.py`, `modal_hosts.py` | Many commands on Modal containers, e.g. to label positions |
 | `export_native.py` | Exports a network as the int8 -native.npz that donnager plays with, quantized in JAX on the training device |
 | `endgame.py`, `endgame.cpp` | The endgame solved exactly in C++, in batches for labels |
 | `engine_set.py`, `label_positions.py`, `score_engine_set.py` | The engine-labelled set: fixed positions with every legal move scored by a strong engine, to build, and to score checkpoints on (train.py validates the weight average on it every epoch) |
-| `distill.py` | Trains a network on a saved training state's replay buffer or a dataset, with no self-play, on a teacher network's values or the games' outcomes |
-| `teacher_dataset.py` | A dataset of whole self-play games from a kept move log (see `core/memory/move_log.py`), labelled with exact endgame results |
-| `bench_nets.py` | Times networks on their own: a forward pass at self-play's batch, a training step at training's |
 | `game.py` | What the scripts share: the environment, board symmetries, network, evaluators |
 | `xot.py`, `xot-openings.txt` | The XOT opening list |
 
 ## Training
 
 ```
-uv run examples/othello/train.py --monitor --ckpt-dir runs/othello --notes "the baseline"
+uv run examples/othello/train.py --log-dir runs/othello --ckpt-dir runs/othello
 ```
 
-`--name` names the run on the server, and `--notes` says what it's testing and why, at the
-top of its page.
+`--log-dir` is where the run writes its metrics, status and config.
 
 Self-play runs in 1024 games at once, searching 128 MCTS iterations a move. Replay memory
 stores each position once, and training maps each position it samples through one of the
@@ -46,9 +41,9 @@ rest of the `engine_*` metrics
 (see [below](#against-edaxs-scores-of-fixed-positions)). They're much finer than games: a
 difference between two checkpoints is good to about ±0.015 discs. Games measure strength
 itself: `evaluate.py` plays checkpoints against engines and each other (see [Evaluating a
-checkpoint](#evaluating-a-checkpoint)), and the Elo league rates them.
+checkpoint](#evaluating-a-checkpoint)).
 
-The run's page also plots `episode_draw`, the fraction of self-play games drawn, which
+It also logs `episode_draw`, the fraction of self-play games drawn, which
 `game.py`'s `episode_metrics` reports through the Trainer's `episode_metrics_fn`. See `--help` for
 the network size, search budget and number of epochs.
 
@@ -117,8 +112,7 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   back up, which cost under a third of a basic block.
 - `norm=`: the normalization. `batch`, BatchNorm, is the default. The others treat each
   position on its own, so the network has no state and training and play compute the
-  same function: `channel` normalizes each square's channels (a transformer's per-token
-  LayerNorm), `layer`, `group` (`norm_groups`) and `rms` the channels and the board
+  same function: `channel` normalizes each square's channels, `layer`, `group` (`norm_groups`) and `rms` the channels and the board
   together; `fixed` (KataGo's fixed variance initialization) and `ws` (weight
   standardization) don't normalize, but scale each convolution to unit variance at
   initialization, and fold into the convolutions as BatchNorm does.
@@ -147,7 +141,7 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   stem output. It tells apart squares that the convolutions see alike away from the edges,
   without breaking the symmetries. A constant map, so it folds into the stem.
 
-  On the scan 2x32 bench (`rapid_experiments.md`), `pool_every=1` with all three against
+  On a scan 2x32, 120 epochs of about 9 s, `pool_every=1` with all three against
   `pool_every=2` with none, paired by seed over two seeds: engine top1 +0.7 points, value MSE
   -0.014, value sign +1.3 points, expected regret -0.09. CPU search and ONNX export don't
   support these three options yet.
@@ -163,25 +157,13 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
 The default, `resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3`
 (`DEFAULT_NET` in `game.py`), has both kinds of global pooling, the stem parity and orbit biases, and
 the normalized pooled value features with `eps=1e-3` (`pool_film` needs ConvNeXt blocks). The three were screened on
-the scan 2x32 bench, not at this size; the evidence below is for the earlier default,
+that scan 2x32, not at this size; the evidence below is for the earlier default,
 `resnet:6x128,pool_every=2,heads=pooled,parity=true`. Trained for 50 epochs at 64 sims a move, then searching
 1000 iterations a move against Edax level 8 (512 games), `resnet:10x128` with the same
 pooling scored 0.73 in two seeds, where the plain `resnet:10x128` scored 0.57 to 0.61 in
 three, in the same training time (about 47 minutes). The pooled 6 × 128 scored 0.71, in
 64% of that time. On the engine-labelled set (below) the pooled networks' regret was
 1.85 to 1.93 discs, the plain ones' 2.07 to 2.12.
-
-`transformer:LAYERSxWIDTH` is a transformer with a token per square, after Leela Chess
-Zero's (`BoardTransformerConfig`): learned attention biases, optionally smolgen. On
-the GPU it is much slower per FLOP than the convolutions: `transformer:8x256` takes
-1.4 times the FLOPs of `resnet:10x128` and 2.9 times the forward time, and needs
-`--remat` to train at the default batch.
-
-`bench_nets.py` times networks as named here:
-
-```
-uv run examples/othello/bench_nets.py resnet:10x128 resnet:10x128,pool_every=3,heads=pooled
-```
 
 ### Training memory
 
@@ -220,61 +202,6 @@ alike):
 Try `--remat` first, since it doesn't change training; `--grad-accum` is for
 networks too big even with it.
 
-### Picking `--envs`, `--advance-every` and `--traversal-steps`
-
-`tune_selfplay.py` picks the three for the fastest run of a configuration: it
-takes train.py's arguments (and `--ckpt`, the network to play with: a trained network's trees
-are deeper than a new one's).
-
-    uv run --extra cuda examples/othello/tune_selfplay.py --net NET --ckpt CKPT.eqx \
-        --sims 64 --playout-cap 0.25:16 --solve-threads 12
-
-Self-play is chunks of `--advance-every` search cycles, each followed by an advance that
-plays the moves whose searches are done, so it times those alone: at each environment count
-(1024, 2048 and 4096 by default, `--env-counts`), a few calls of the loop at a few
-advance_every give a cycle's time, an advance's and each 32 moves' it plays; a model of when
-moves finish (a search starts only at an advance) then gives the fastest advance_every. Each
-count's loop is compiled at each of a few `--traversal-steps` (4, 8 and 16 by default,
-`--traversal-step-counts`), whose best moves with the network and the trees' depth; the search
-is the same at any, so a count's programs take turns on one state. Counts
-whose estimated peak memory doesn't fit are left out: the collection state from its shapes,
-then the largest of training's, self-play's and the headroom probe's temporaries, from their
-compiled programs.
-
-Counts are then compared over whole epochs of the run: self-play's time, then training's (its
-step, timed), or with `--solve-empties` the exact solver's if that's longer, since it solves an
-epoch's games while the next epoch plays and trains, and self-play waits for it. The solver is
-timed on games like self-play's, from the engine-labelled set's positions nearest the solve
-point. Other counts keep the run's epoch: as many positions (`--selfplay-cycles` scaled down,
-to a multiple of the advance_every picked, which train.py requires), replay buffer positions
-and held-out share, so training's steps, reuse and weight average are
-the same; games then take more epochs each. A saved state forks into another count only with
-`--init-without-buffers`, so it's for new runs.
-
-On the RTX 5080 (scan 9x64 at 512 sims, playout cap 0.25:128), it took 67 s with its
-compilation cache warm and 89 s cold. There, and at 64 sims (0.25:16), traversal steps 4 and 8
-tied within the timings' noise at every count and 16 was 1-2% slower. Timing one traversal
-steps count at 64 sims, its self-play predictions (with `--solve-empties off`) came within 3% of
-`bench_selfplay.py`'s measurements:
-
-| envs | advance every | measured moves/s | predicted |
-|---|---|---|---|
-| 1024 | 17 | 12,909 | 12,705-12,832 |
-| 1024 | 5 | 11,640 | 11,356-11,518 |
-| 2048 | 17 | 13,688 | 13,985-14,046 |
-| 2048 | 5 | 12,113 | 12,050-12,100 |
-| 4096 | 17 | 14,201 | 14,247-14,306 |
-| 4096 | 5 | 13,266 | 13,206-13,262 |
-
-The best advance_every there is the fast searches' length, 17 cycles: every fast move plays as
-soon as it can, and a full search waits 3 cycles. With that run's settings (solve from 20,
-played to the end, 12 solver threads, 68 train steps) it put the solver at 27.2 s an epoch at
-1024 environments, against the run's logged 28.2: about as long as self-play and training
-(26.8 s), so more environments don't help until the solver gets more threads (with 24, 4096
-environments made the run about 9% faster). Validation, probes and saves aren't counted: about
-2-3 s of that run's 29-30 s epochs. Counts within 2% of the best are listed beside it, as good
-within the timings' noise.
-
 ### Exact endgame labels
 
 By default every self-play position with 20 or fewer empty squares gets an exact value
@@ -309,7 +236,7 @@ stop position's exact result, or its played result if it ends before its stop. L
 the positions before N, these include the game's own mistakes from there; they take two solves a
 game at most.
 
-On the 2x32 bench (rapid_experiments.md, N = 18, 120 epochs, one seed each, 2026-12-01), against
+On a scan 2x32 (N = 18, 120 epochs, one seed each, 2026-12-01), against
 playing to the end with exact labels: 12:6 played 21% more games an epoch in the same compute and,
 with outcome labels, solved 55% fewer positions. Exact labels from N on sat about +0.035 above the
 labels before N for the player to move; outcome labels matched them at every depth. Engine-set
@@ -351,7 +278,7 @@ per 375 positions per environment.
 `--resume` continues the run in `--ckpt-dir` from its newest state; pass the run's own
 arguments. It carries on exactly as if it hadn't stopped (on the CPU the result is
 bit-identical; on a GPU, convolution autotuning may differ between processes). It logs
-to the same seaglass run, which then holds the epochs between the state and the stop
+to the same `--log-dir`, which then holds the epochs between the state and the stop
 twice, and deletes the weights saved after the state, which it saves again.
 
 ```
@@ -375,7 +302,7 @@ with the network, its optimizer state (taking the branch's `--lr`, `--weight-dec
 another size starts its trees anew, its moves in progress searched again; with the run's own
 settings a branch continues it exactly. A different `--buffer` resizes the replay buffer at the
 branch's start, each environment keeping its newest positions; a different `--buffer-window` only
-changes which of them training samples. The branch logs to a seaglass run of its own, whose config
+changes which of them training samples. Give the branch a `--log-dir` of its own: its config
 records the state as `parent`.
 
 ```
@@ -396,7 +323,7 @@ the newest from). The fork is a run of its own: it starts at epoch 0, with its o
 state, weight average and replay buffer, games in progress included, so its first epochs train
 on as much data as the run it was forked from did. `--init-without-buffers` starts with an empty
 buffer and new games instead. The network size and `--envs` must match. The replay memory may
-differ in size: each environment's newest samples are kept, as many as fit. The seaglass run's
+differ in size: each environment's newest samples are kept, as many as fit. The run's
 config records the parent state as `parent`, and so does every state the fork saves.
 
 This makes it cheap to compare settings late in training. Short runs from scratch only
@@ -449,12 +376,6 @@ Training is unchanged apart from training on 3% fewer games. A train loop starts
 buffers empty, since a saved state's may hold positions trained on, so a fork or resume measures
 again from its start.
 
-What a run's games can still teach its network, offline: `distill.py train --data STATE
---heldout-envs 64 --init-from CKPT` keeps training a checkpoint on a saved state's games, with
-some environments' whole games held out (see distill.py). Once the held-out loss stops falling
-while the trained-on probe's keeps falling, more passes over those games only memorize them.
-Start from a checkpoint older than the state's positions, so that both sets start unseen.
-
 ### What self-play's data is like
 
 Every epoch, before training, `train.py` scores `--data-positions` (default 4096) of the
@@ -483,12 +404,12 @@ side to move (`black`, `white`, from the discs' parity, which is all the network
 ### Training on Modal
 
 `modal_jobs.py` runs train.py on Modal's GPUs, several at once, and brings the results to the
-paths a local run would write them to, so analysis and the Elo league don't need to know:
+paths a local run would write them to, so analysis doesn't need to know:
 
 ```sh
 # steps run in order on one GPU, from the commit named (it must be on GitHub)
 uv run examples/othello/modal_jobs.py launch --name trunk-a --gpu L40S --hours 4 --commit 7b52872 \
-    --step "examples/othello/train.py --epochs 93 --save-state-at 93 --monitor --name a --notes why --ckpt-dir $C/trunk > $L/trunk.log" \
+    --step "examples/othello/train.py --epochs 93 --save-state-at 93 --log-dir $C/trunk --ckpt-dir $C/trunk > $L/trunk.log" \
     --step "examples/othello/train.py --epochs 112 --lr 1e-4 --weight-decay 0.05 --branch-from $C/trunk/state-93.npz --ckpt-dir $C/branch > $L/branch.log"
 uv run examples/othello/modal_jobs.py list [--billed today]
 uv run examples/othello/modal_jobs.py stop trunk-a       # or --all; --now doesn't wait for the run to end as stopped
@@ -509,9 +430,8 @@ A step is the command as you'd write it here, with `> LOG`; paths must be under
 `~/.cache/turbozero`. `--init-from` and `--branch-from` name a `state-<EPOCH>.npz`, here, in the
 bucket, or from an earlier step: a staircase of learning rates is steps that each branch from the
 last one's final state. A job runs without this machine.
-Files go to the bucket as they're written: the sync brings them here, and a `--monitor` run appears
-on slick's seaglass while it runs, tagged with `$SEAGLASS_TAGS` and `modal`, its chip in its
-provenance. `modal-job.json` beside the weights records commit, chip, flags and wall time.
+Files go to the bucket as they're written: the sync brings them here, the metrics of a
+`--log-dir` inside the step's `--ckpt-dir` with them. `modal-job.json` beside the weights records commit, chip, flags and wall time.
 Nothing leaves the bucket on its own. An interrupted job continues from its newest state, saved
 every `--resume-every` epochs (10) and kept in the bucket only; it repeats the epochs since, so its
 log and metrics hold those epochs twice, the later ones the ones that count, as with `--resume`.
@@ -539,20 +459,14 @@ $0.10 in GCS egress, which is why states saved only to continue from stay in the
 
 ## Evaluating a checkpoint
 
-Every game between two players, networks or engines, goes through `evaluate.py`, and every game is
-kept in one store, `~/.cache/turbozero/othello/evals/evals.db`:
+A checkpoint's games against an engine or another network go through `evaluate.py`, and every game
+is kept in one store, `~/.cache/turbozero/othello/evals/evals.db`:
 
 ```
 examples/othello/setup_edax.sh                      # once
-examples/othello/setup_egaroucid.sh                 # once
+examples/othello/setup_neural_reversi.sh            # once, for --solve-at
 
-# two engines at fixed levels, every game solved from 24 empties
-uv run examples/othello/evaluate.py run --cores 16-23 --openings 50 --solve-at 24 \
-    --a egaroucid:level=20 --b edax:level=24
-# each on a 10 s clock, on 4 Google Cloud VMs
-uv run examples/othello/evaluate.py run --on gcp --jobs 4 --openings 100 \
-    --a egaroucid:clock=10 --b edax:clock=10
-# a checkpoint on the GPU, many games at once, against Edax at level 8 (the league's way)
+# a checkpoint against Edax at level 8, many games at once
 uv run --extra cuda examples/othello/evaluate.py run --openings 256 \
     --a net:checkpoint=runs/othello/avg4/199.eqx,spec=resnet:8x128,device=gpu-batched,visits=400 \
     --b edax:level=8
@@ -568,49 +482,43 @@ by games, directly or through others, make a pool, fit on its own with its mean 
 different pools don't compare.
 
 **Players.** A player is `kind:key=value,...` (`eval_players.py`), or a table of a `--config` file
-(TOML or JSON, with the match's other settings): a network, `net:`, the league's by `net=NAME` or
-any checkpoint by `checkpoint=PATH,spec=NET`; or an engine, `edax`, `egaroucid`, `melody`,
-`neural-reversi`, `ymatioun` or `edax-fm`. Each side has its own budget: a network `visits` a move,
-an engine a `level` or a `clock`, a contest's seconds for the whole game (`10`) or GGS's
-(`01:00//02:00`). A network plays on `device=gpu-batched` (core's MCTS, many games moving in step,
-at fixed visits against engines at a level or other such networks, with a tree of 4 x visits
-nodes); `prior_temperature` is the softmax temperature of the search's prior, default 2: flatter
-than the network's policy, which self-play trains at 1. A network's single-game CPU play, on a
-clock, is donnager's.
-Engines get `threads` (all the cores by default, one in batched games) and `args`.
+(TOML or JSON, with the match's other settings): a network, `net:`, by
+`checkpoint=PATH,spec=NET` (or `net=NAME`, one of the old Elo league's store); or an engine,
+`edax`, `egaroucid` or `neural-reversi`. A network has `visits` a move, an engine a `level`. A
+network plays on `device=gpu-batched`: core's MCTS, many games moving in step, with a tree of 4 x
+visits nodes; `prior_temperature` is the softmax temperature of the search's prior, default 2:
+flatter than the network's policy, which self-play trains at 1. A network's single-game CPU play is
+donnager's. An engine gets a process and a thread a game, and `args`.
 
 **Ids.** A player is everything that decides how it plays: its config, defaults filled in, with a
 network's checkpoint by its sha256, and an engine's build by
 its files'. Its id is the config's digest, so the same settings are the same player wherever they
 play, and any change, a level, a thread, a rebuilt engine, is a new player. What it ran on isn't
 part of it: each game records its host (CPU model and ISA extensions, the cores it had, the GPU,
-where: `local`, `gcp:MACHINE`, `modal:GPU:CORESc`) and the machine's load.
+where: `local`, `modal:GPU:CORESc`) and the machine's load.
 
-**Matches.** A match plays `--openings` starts, each with both colors, drawn by `--seed` from
-`--starts` (`xot`, the default; GGS's `random:14`; or `file:PATH`, see [GGS
-conditions](#ggs-conditions)). With `--solve-at N` every game stops at its first position with N
-empties or fewer, solved by `endgame.py` for both sides (for a win, a draw or a loss; `--solve-exact`
-for the margin); without it, games are played to the end. A match's id is its setup's and where
-it's played: running it again continues it, and `--tag` starts another of the same. Each game keeps
-its moves, every move's seconds (where moves are timed alone: not in GPU batches, whose timing is
-the match's), how it ended (`end`, `solved`, `timeout`), and its host.
+**Matches.** A match plays `--openings` XOT openings, each with both colors, drawn by `--seed` from
+`--starts` (`xot-balanced`, the default: openings no engine-labelled set takes positions from whose
+starts are valued even; see `evaluate.py run --help`). With `--solve-at N` every game stops at its
+first position with N empties or fewer, solved by Neural Reversi for its margin; without it, games
+are played to the end. A match's id is its setup's and where it's played: running it again
+continues it, and `--tag` starts another of the same. Each game keeps its moves, how it ended
+(`end`, `solved`), and its host; a batch's timing is the match's.
 
-**Where.** `--on local` plays here, on `--cores` (else every core this process may use), one game
-at a time, or `--jobs N` processes at once, each on its share of the cores (for fixed budgets: timed
-games in parallel share the machine). `--on gcp` plays on `--jobs` Spot VMs of one CPU model (see
-[On Google Cloud CPUs](#on-google-cloud-cpus)), and `--on modal` in Modal containers (`--gpu`,
-`--modal-cpu`, `--modal-memory`): Modal's CPUs are a mix of models, so its seconds don't compare,
-and some have no AVX-512, which the engines' default builds need. Play engines built for x86-64-v3
-there, e.g. `EDAX_DIR=~/.cache/turbozero/othello/engines-2026-10/edax-v3 ARCH=x86-64-v3
+**Where.** `--on local` plays here, the engines on every core this process may use (e.g. with
+`taskset`), and `--on modal` in Modal containers (`--gpu`, `--modal-cpu`, `--modal-memory`): Modal's
+CPUs are a mix of models, and some have no AVX-512, which the engines' default builds need. Play
+engines built for x86-64-v3 there, e.g.
+`EDAX_DIR=~/.cache/turbozero/othello/engines-2026-10/edax-v3 ARCH=x86-64-v3
 examples/othello/setup_edax.sh` (and `ARCH=x86-64-v3 EGAROUCID_DIR=...egaroucid-v3` for
-`setup_egaroucid.sh`), then `edax:dir=...,level=8`: another build, so another player. Cloud hosts send their games to the bucket as
-they go, and `run` brings them into the store while it waits; `evaluate.py sync MATCH` brings in
-what's there later. JAX stays off the GPU unless a player is on it.
+`setup_egaroucid.sh`), then `edax:dir=...,level=8`: another build, so another player. Cloud hosts
+send their games to the bucket as they go, and `run` brings them into the store while it waits;
+`evaluate.py sync MATCH` brings in what's there later. JAX stays off the GPU unless a player is on it.
 
-The engines play with their opening book off at a fixed level: at level L (up to 10) both engines
-search L moves ahead, and solve the game exactly once 2L or fewer squares are empty. In batched
-games each has its own engine process (an Edax process takes about 170 MB and an Egaroucid one about
-1.3 GB, so it runs as many as fit in a quarter of the available memory, up to 128). The engines and
+The engines play with their opening book off: at level L (up to 10) they
+search L moves ahead, and solve the game exactly once 2L or fewer squares are empty. Each game of
+a batch has its own engine process: an Edax process takes about 170 MB and an Egaroucid one about
+1.3 GB, so with Egaroucid pass a `--batch-starts` (64 by default) that fits. The engines and
 our agent (at temperature 0, without root noise) are all deterministic, so games start from **XOT
 openings**: a list of 10,784 eight-move openings that each end in a position Edax judges nearly even
 (the same ones for every checkpoint, given the same `--seed`). Each opening is played twice, with
@@ -624,143 +532,21 @@ iterations a move:
 |---|---|---|---|---|
 | Score | 0.79 | 0.49 | 0.23 | 0.07 |
 
-### On a clock
+`evaluate.py show` also reports a match by pairs (the two games of an opening): how many were
+split, won and lost, and the Elo of the decisive pairs alone.
 
-On a clock, `evaluate.py` plays games the way a contest would: one at a time, the same seconds for
-each side for the whole game, on the same cores. Each engine runs its own time management at its
-strongest settings: Edax over GTP (`time_settings`, then `time_left` before each move), and
-Egaroucid over its console protocol (`-time`, `play`, `go`), since its GTP has no clock.
+### GGS's starts
 
-```
-uv run examples/othello/evaluate.py run --cores 16-23 --openings 100 \
-    --a edax:clock=10,threads=8 --b egaroucid:clock=10,threads=8
-```
-
-which amounts to these engine processes, each with a fresh process for every game:
-
-```
-edax/bin/edax -gtp -q -l 60 -n 8 -book-usage on -h 25    # in edax/
-egaroucid/bin/Egaroucid_for_Console.out -quiet -noboard -threads 8 -time 10    # in egaroucid/bin/
-```
-
-- **Run them with the machine quiet.** Eight busy cores on the other core complex slowed the
-  engines' 8-thread searches by 30-45%, more than any choice of cores or build. Which cores
-  matters less: on an idle Ryzen 9 9900X3D, 16-23 (eight physical cores across both complexes)
-  and 0-5,12,13 (the V-cache complex, two cores doubled) were within 7% for the engines, though
-  16-23 ran a network's batched search 1.45 times faster. An idle sibling is part of the core:
-  16-23 needs 4-11 idle.
-- **Clocks of 2 to 10 seconds a game suit them.** Edax used about 85% of each, and Egaroucid
-  95-100%, passing it by at most 14 ms (hence `GRACE`, 50 ms). At 30 seconds Egaroucid used only 59%:
-  its time management keeps a large margin. Clocks are whole seconds: Egaroucid's `-time` is.
-- **Opening books are on**, as they ship. From XOT openings they hardly matter: of 300 openings,
-  4 start in Egaroucid's book, and Edax ships an empty one.
-- **Neither engine ponders** over these protocols, and between moves neither uses any CPU.
-
-A level is no stand-in for a clock. On real positions, from XOT openings, with 8 threads on 16-23:
-
-| | Seconds a move: mean | 99th percentile | Worst | Seconds a game: mean | Worst |
-|---|---|---|---|---|---|
-| Edax level 16 | 0.018 | 0.31 | 0.67 | 0.47 | 1.0 |
-| Edax level 20 | 0.046 | 0.75 | 1.35 | 1.2 | 2.0 |
-| Edax level 24 | 0.11 | 1.3 | 2.2 | 2.9 | 6.1 |
-| Edax level 28 | 0.64 | 8.0 | 17 | 16.7 | 34 |
-| Egaroucid level 16 | 0.020 | 0.31 | 0.49 | 0.53 | 0.75 |
-| Egaroucid level 20 | 0.048 | 0.40 | 0.73 | 1.3 | 3.1 |
-| Egaroucid level 24 | 0.16 | 1.5 | 7.9 | 4.3 | 11.4 |
-| Egaroucid level 28 | 0.76 | 7.9 | 20 | 19.9 | 56 |
-
-More threads make a level no stronger, only faster (at level 16, 150 games each: 8 threads
-against 1 scored 0.49 for Edax and 0.50 for Egaroucid, each about 0.04 either way), and one
-search took 3.5 times less time on 8 threads than on 1 at level 20.
-
-### More engines
-
-Four more engines, each plausibly near Edax's strength or above, play in `evaluate.py`, on a clock
-or (but for ymatioun) at a level. Each `setup_*.sh` builds one at a pinned commit
-into `~/.cache/turbozero/othello/engines-2026-11/`, for a standard ISA level, never `-march=native`.
-None has an opening book.
-
-| Engine | Name | Licence | Protocol | Levels | Notes |
-|---|---|---|---|---|---|
-| [Melody](https://github.com/HCyrano/Melody), Bruno Causse | `melody` | GPLv3 | its own, IOStd: a whole position and a depth or the milliseconds left | Edax's (`engines.edax_level`) | AVX2 at most. Its time management keeps up to 15 s in reserve and takes at least 1 s a move: it lost on time at 10 s a game, not at 60 |
-| [Neural Reversi](https://github.com/natsutteatsuiyone/neural-reversi) | `neural-reversi` | GPLv3 | GTP, with `setboard` | its own, up to 30 | Edax-like search, neural network evaluation; `time_left` in whole seconds |
-| [ymatioun](https://github.com/ymatioun/reversi), Youri Matiounine | `ymatioun` | MIT | its own, like UCI: `position fen`, `go time <ms>` | none: clock only | threads fixed at build (`bin/ymatioun-t<N>`, `THREADS="1 8"`); the setup script patches its weights' paths, threads, hash size and page-rounded allocations |
-| [Edax-FM](https://github.com/Yoka0014/edax-fm-reversi) | `edax-fm` | GPLv3 | Edax's GTP | Edax's | Edax 4.6 with a factorization-machines layer; "Kalmia" on GGS |
-
-```
-examples/othello/setup_melody.sh                    # once each
-uv run examples/othello/evaluate.py run --cores 8 --openings 50 \
-    --a melody:clock=60,threads=1 --b edax:clock=60,threads=1
-```
-
-### GGS conditions
-
-Programs play each other on GGS, Michael Buro's game server, mostly in `s8r14` synchro matches:
-two games from one random 14-disc position, colours swapped, on a clock of `ini/inc/ext` (most
-often `01:00//02:00`: a minute a game, and once that's out, a loss by 2 discs at best and two
-more minutes to finish). `ggs.py` has its random starts, clock and scoring, and `evaluate.py`
-plays them:
-
-```
-uv run examples/othello/evaluate.py run --cores 16-23 --starts random:14 --openings 50 \
-    --a egaroucid:threads=8,clock=01:00//02:00 --b edax:threads=8,clock=01:00//02:00
-```
-
-- **The starts are far from XOT's.** The server makes half of them by dropping discs near the
-  centre and half by random moves from 5 central discs (`ggs.random_start`). The two ways give
-  different positions, and only their even mix matches the archive's 43,000 `s8r14` starts of
-  2024-2026 (disc balance, squares filled, and how lopsided Edax finds them). Edax at level 12
-  puts a third of them at 8 discs or more for one side, where every XOT opening is within 2.
-  None can be reached from the standard start, so each player is given the board
-  (`set_position`): Edax by `loadsgf` of a GGF file, Egaroucid by its console's `setboard`.
-- **Pairs are the unit.** Top programs split 90-95% of GGS's pairs 1-1, so a match's signal is in
-  the decisive pairs and in the two games' disc results summed, which is how GGS scores a pair.
-  `evaluate.py show` reports both (`pairs`), with the Elo of the decisive pairs alone.
-- **One game at a time by default.** On GGS a pair's games run at once, in lockstep: each round,
-  the player to move in each game moves, at the same time. `--synchro` plays them so, on the
-  same cores.
-- `ggs.py extract` takes an archive's starts (e.g. `Othello.2010-11-2026.ggf.bz2` from
-  https://skatgame.net/mburo/ggs/game-archive/Othello/) for `--starts file:PATH`, and `ggs.py
-  compare` sets them beside `ggs.random_start`'s.
-
-### On Google Cloud CPUs
-
-Timed games need the same CPU every time, and Modal's are a mix (some AMD Zen 3 without AVX-512). `gcp_cpu_jobs.py`
-runs commands on Spot VMs of one model: `n4d-highcpu-16` with one thread a core, 8 physical cores
-of AMD Turin (EPYC 9B45, Zen 5, AVX-512 VNNI), the same generation as razorback's 9900X3D but at a
-lower clock (4.1 GHz at most). `evaluate.py run --on gcp` plays a match on them; underneath, any
-command can run there:
-
-```sh
-uv run examples/othello/gcp_cpu_jobs.py setup --project PROJECT        # once; the bucket is modal_jobs.py's
-uv run examples/othello/gcp_cpu_jobs.py run --name check-1 --jobs jobs.json --out results.jsonl \
-    --vms 2
-uv run examples/othello/gcp_cpu_jobs.py follow check-1                 # lines jobs add to their outputs
-uv run examples/othello/gcp_cpu_jobs.py list
-uv run examples/othello/gcp_cpu_jobs.py cleanup                        # every job's VMs
-```
-
-`jobs.json` is a list of `{"name": ..., "cmd": [...], "outputs": [...]}`: each command runs in
-`examples/othello` with the environment's python first on `PATH`, and the last line of JSON it
-prints is its result. Files named in `outputs` (e.g. `evaluate.py play`'s games) go to the
-bucket every 20 seconds while the job runs, which `follow` prints line by line, and come back
-beside `--out`, in `OUT-files/SLOT/NAME/`, when it ends. The jobs are dealt out over the VMs; with
-`--each`, every VM runs every job, to compare VMs. A VM takes this checkout's files as they are
-(new and uncommitted ones too), the engines' builds and each `--files` path under
-`~/.cache/turbozero/othello`, waits for its CPUs to go idle (Ubuntu's own startup work skewed a
-first timed job by 11%), runs its jobs, sending each result to the bucket as it ends, and deletes
-itself. A preempted VM is replaced, the replacement skipping what's done; `run` again with the
-same `--name` continues a job cut short. Every VM is deleted after `--hours` whatever it's doing,
-and `run` deletes any left when it ends.
-
-The first VM of a `uv.lock` builds the environment (g++ from Ubuntu's mirror, uv, the venv from
-PyPI: 3-13 minutes) and leaves it in the bucket; VMs after it start from that, ready about 40
-seconds after their startup script begins (a minute or so after they're created).
-
-Two VMs playing the same games agreed within 1-4% on each game's time where both played the same
-moves. The engines took about 1.45x their time on razorback's CPUs 16-23 (1.24-1.7x by level),
-Egaroucid a little more than Edax, so these VMs need their own timings rather than razorback's
-scaled.
+Programs play each other on GGS, Michael Buro's game server, mostly in `s8r14` synchro matches: two
+games from one random 14-disc position, colours swapped. `ggs.py` has its random starts and its
+scoring. The starts are far from XOT's: the server makes half of them by dropping discs near the
+centre and half by random moves from 5 central discs (`ggs.random_start`). The two ways give
+different positions, and only their even mix matches the archive's 43,000 `s8r14` starts of
+2024-2026 (disc balance, squares filled, and how lopsided Edax finds them). Edax at level 12 puts a
+third of them at 8 discs or more for one side, where every XOT opening is within 2. `ggs.py
+extract` takes an archive's starts (e.g. `Othello.2010-11-2026.ggf.bz2` from
+https://skatgame.net/mburo/ggs/game-archive/Othello/), and `ggs.py compare` sets them beside
+`ggs.random_start`'s.
 
 ### Against an engine's scores of fixed positions
 
@@ -878,31 +664,6 @@ A network's single-game play on CPU (its MCTS in C++, the int8 forward pass, the
 within a game, the GGS client) lives in donnager. `export_native.py` writes the int8 network it
 loads.
 
-### What a player costs
-
-A player's cost is timed alone: a match of the player against itself from XOT openings, only the
-side to move charged, move by move. Stop everything else on the machine first (other load costs
-engines 30-45%); `--require-idle` won't start unless the cores and their SMT siblings are idle. The
-store keeps every move's seconds, and `timings` sums them up by host, for the league's plot:
-
-```
-uv run examples/othello/evaluate.py run --cores 16-23 --require-idle --openings 12 \
-    --a edax:level=20,threads=8 --b edax:level=20,threads=8
-uv run examples/othello/evaluate.py timings                          # the hosts with timed games
-uv run examples/othello/evaluate.py timings --host HOST --name razorback-8t-16-23 --publish
-```
-
-`--publish` puts the host's run in the league's `timings.json`, replacing one of the same name: each
-player at a fixed budget that played itself there, its games played out. One side's seconds a game
-on 8 threads of those cores, on 2026-11-01:
-
-| Level | 8 | 12 | 16 | 20 | 24 | 28 |
-|---|---|---|---|---|---|---|
-| Edax | 0.087 | 0.240 | 0.268 | 1.07 | 2.54 | 14.0 |
-| Egaroucid | 0.021 | 0.188 | 0.392 | 1.25 | 4.15 | 18.4 |
-
-An engine's slowest move at L20 and up took 33-97 times its mean.
-
 ### The endgame solver
 
 `endgame.py` solves positions exactly (`solve_batch`, many at once, a thread to each), for training
@@ -922,29 +683,3 @@ solve at 18-20 empties, at a similar rate a node; Edax narrows its window with i
 Egaroucid, NBoard and othello-sensei. Edax (Richard Delorme) and Egaroucid (Takuto
 Yamana) are under the GPL; the setup scripts build them from their repositories, they
 aren't part of turbozero.
-
-## The Elo league
-
-`elo_league.py` keeps a rating for every network it's given, at each search budget, and for
-Edax and Egaroucid, from full games played whenever the GPU is free (see `core/league/`). Every
-game is stored; ratings are fit to all of them, with an uncertainty for each player.
-
-A network's players keep a tree of 2 x sims nodes unless they're added with a bigger one
-(`add-player NET --sims 4000 --tree-factor 4`, a player of its own, `NET@4000-t4`). For a session
-of requested series only, with the GPU to itself: `play --requests-only --batch-seconds 900`.
-
-`timings.json`, beside the store, holds what players' moves cost on fixed hardware. A benchmark
-writes it atomically:
-
-```json
-{"runs": [{"name": "...", "hardware": {"cpu": "...", "cores": 8, "threads": 8}, "software": {},
-  "configs": [
-    {"net": "resnet:8x128,...", "sims": 1000, "batch": 16, "batch_strength": "measured_no_loss",
-     "source": "measured", "plot": true, "games": 24, "seconds_per_game": 2.1},
-    {"engine": "edax", "level": 20,
-     "source": "measured", "plot": true, "games": 24, "seconds_per_game": 1.4}]}]}
-```
-
-A run is one host. `seconds_per_game` is one side's mean. Configs are joined to players by
-architecture and sims or engine and level; a `batch_strength` of `unmeasured` means the batch size
-hasn't been shown to lose no strength.
