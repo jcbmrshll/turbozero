@@ -13,7 +13,7 @@ struct Param {
     int offset;
     std::vector<int> shape;
     float uniform = 0, constant = 0;  // starts uniform within +-uniform, around constant
-    bool decayed = true;              // takes weight decay
+    float decay = 1;                  // the share of the weight decay it takes
     bool frozen = false;              // never trained
     int size() const {
         int n = 1;
