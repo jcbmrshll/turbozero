@@ -13,7 +13,8 @@ template <class G>
 concept GameLike = requires(const typename G::State& state, typename G::State& moving, Random& random,
                             const typename G::Input& input, const float* labels, float* out, int i) {
     // A game in progress; and what the network sees of a position, which the replay buffer
-    // stores: from the side of the player to move, as compact as it can be. Both are copied as bytes
+    // stores: from the side of the player to move, as compact as it can be. Both are copied as bytes,
+    // and Input is compared as them: no padding in it (name the spare bytes), and no float
     requires std::is_trivially_copyable_v<typename G::State>;
     requires std::is_trivially_copyable_v<typename G::Input>;
 
@@ -24,7 +25,7 @@ concept GameLike = requires(const typename G::State& state, typename G::State& m
 
     { G::start(random) } -> std::same_as<typename G::State>;
     { G::over(state) } -> std::same_as<bool>;
-    { G::player(state) } -> std::same_as<int>;      // to move: 0 or 1
+    { G::player(state) } -> std::same_as<int>;      // to move: 0 or 1, the other after every move
     { G::legal(state, i) } -> std::same_as<bool>;   // at least one is, until the game is over
     { G::play(moving, i) } -> std::same_as<void>;
     { G::result(state, i) } -> std::same_as<float>; // of a game that is over, for player i: 1, 0 or -1
