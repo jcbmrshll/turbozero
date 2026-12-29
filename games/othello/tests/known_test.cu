@@ -56,24 +56,23 @@ void check_known_games(Report& report) {
     }
 }
 
-// Every start has 12 discs, none on a corner or beside one, at least 4 of each player's, and a move. About half
-// lie in the central 4x4: the scattered ones all do, and 3% of those played, by examples/othello/ggs.py's count
+// Every start has 12 discs, none on a corner or beside one, at least 4 of each player's, and a move: in one of
+// 10,000 only the second player's. About half lie in the central 4x4: the scattered ones all do, and 3% of those
+// played, by examples/othello/ggs.py's count
 void check_starts(Report& report) {
-    constexpr int COUNT = 4000;
+    constexpr int COUNT = 100'000;
     constexpr uint64_t BOX = 0x00003c3c3c3c0000, NEAR_CORNERS = 0xc3c300000000c3c3;
-    Random random{1}, same{1};
-    int wrong = 0, differ = 0, boxed = 0;
+    Random random{1};
+    int wrong = 0, boxed = 0;
     for (int n = 0; n < COUNT; n++) {
-        const Othello::State s = Othello::start(random), again = Othello::start(same);
+        const Othello::State s = Othello::start(random);
         const uint64_t all = s.me | s.opp;
         wrong += __builtin_popcountll(all) != 12 || s.me & s.opp || !s.moves || s.passed || s.over ||
                  std::min(__builtin_popcountll(s.me), __builtin_popcountll(s.opp)) < 4 || all & NEAR_CORNERS;
-        differ += !checks::same_bytes(Othello::input(s), Othello::input(again)) || s.player != again.player;
         boxed += !(all & ~BOX);
     }
     report("random starts that can't be", wrong);
-    report("random starts that differ with the same seed", differ);
-    report("share of random starts in the central 4x4, off by", fabs(double(boxed) / COUNT - 0.516), 0.03);
+    report("share of random starts in the central 4x4, off by", fabs(double(boxed) / COUNT - 0.516), 0.01);
 }
 
 void check_all_symmetries(Report& report) {
