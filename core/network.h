@@ -45,6 +45,8 @@ concept NetworkLike = std::constructible_from<N, int> &&  // N(batch): room for 
     { N::STATISTICS } -> std::convertible_to<int>;  // normalized channels in all, may be 0
 
     // `count` positions; outputs[h] is (count, head h's OUTPUTS). Every array is on the GPU
+    // Neither function waits for the GPU. cudaMemcpy from the host does, so pass `outputs` to
+    // kernels by value, as the toy network does
     { net.forward(mode, weights, statistics, inputs, count, outputs) } -> std::same_as<void>;
     // of the last forward, a TRAIN one with the same weights and inputs: writes all of grads
     { net.backward(weights, inputs, count, output_grads, grads) } -> std::same_as<void>;
