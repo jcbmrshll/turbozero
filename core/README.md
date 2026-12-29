@@ -81,7 +81,9 @@ took 88 seconds, and its first choice went from 34% to 50% right on the solved p
 `./test.sh` builds and runs everything, `./test.sh core` or `./test.sh <game>` a part. Each
 `tests/*_test.cu` is a program, rebuilt when a file it includes changes. The whole run should stay
 under 5 seconds: a program that takes over 2 beside the others is run again alone, and fails if that
-takes over one. Most of a build is reading headers, `<chrono>` above all (half a second), so include few.
+takes over one. On a Ryzen 9900X3D and an RTX 5080 it takes 3.2 to 3.8 seconds with nothing changed, 4.1
+to 4.8 after an edit to the search, and 6.4 to 6.7 when everything is rebuilt, which compiling limits.
+Much of a build is reading headers, `<chrono>` above all (half a second), so include few.
 Tests need no reference from another framework. They need an NVIDIA GPU, but for `./test.sh --cpu`,
 which builds the core's tests, and those of the games that run on both, with g++.
 
