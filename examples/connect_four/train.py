@@ -8,7 +8,6 @@ memory.
 
     examples/connect_four/setup_solver.sh     # once: the solver and its labelled positions
     uv run examples/connect_four/train.py --log-dir runs/first-log
-    uv run examples/connect_four/train.py --search weighted
 
 Every --validate-every epochs it scores the average on the solver-labelled set, if there is one
 (see solver_set.py and --engine-set), logged as `engine_*`, against the solver's scores,
@@ -59,7 +58,6 @@ from core.evaluators.alphazero import AlphaZero
 from core.evaluators.evaluation_fns import make_nn_eval_fn
 from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS
-from core.evaluators.mcts.weighted_mcts import WeightedMCTS
 from core.memory.replay_memory import EpisodeReplayBuffer
 from core.monitoring import RunDirMonitor
 from core.training.exploration import Exploration
@@ -114,23 +112,7 @@ def main():
         default=DEFAULT_NET,
         help="the network: KIND:DEPTHxWIDTH[,FIELD=VALUE...], e.g. resnet:4x64 for "
         "AlphaZero's ResNet with 4 blocks of 64 channels, resnet:4x64,pool_every=2 with "
-        "KataGo's global pooling, or transformer:4x64 (see "
-        "core.networks.spec.network_config)",
-    )
-    parser.add_argument(
-        "--search",
-        choices=["mcts", "weighted"],
-        default="mcts",
-        help="the search: AlphaZero's PUCT MCTS, or weighted MCTS, which backs up a "
-        "softmax-weighted sum of child Q-values instead of a plain average "
-        "(https://twitter.com/ptrschmdtnlsn/status/1748800529608888362)",
-    )
-    parser.add_argument(
-        "--q-temperature",
-        type=float,
-        default=1.0,
-        help="with --search weighted, the temperature applied to child Q-values when backing "
-        "them up",
+        "KataGo's global pooling (see core.networks.spec.network_config)",
     )
     parser.add_argument(
         "--sims", type=int, default=64, help="MCTS iterations per self-play move"
@@ -326,15 +308,6 @@ def main():
         if args.standard_starts >= 1
         else make_opening_init_fn(load_openings(), args.standard_starts)
     )
-    # the search, for self-play
-    if args.search == "weighted":
-        search_backend, search_kwargs = (
-            WeightedMCTS,
-            {"q_temperature": args.q_temperature},
-        )
-    else:
-        search_backend, search_kwargs = MCTS, {}
-
     # the network (see game.py), with its state (BatchNorm's, if it has any)
     network, network_state = make_network(
         args.net,
@@ -344,9 +317,9 @@ def main():
         remat=args.remat,
     )
 
-    # AlphaZero takes an arbitrary search backend, by default classic MCTS. Temperature 1.0
+    # AlphaZero takes an arbitrary search backend, here classic MCTS. Temperature 1.0
     # samples moves in proportion to visit counts, for exploration during self-play
-    evaluator = AlphaZero(search_backend)(
+    evaluator = AlphaZero(MCTS)(
         eval_fn=make_nn_eval_fn(network, state_to_nn_input),
         num_iterations=args.sims,
         max_nodes=int(args.tree_factor * args.sims),
@@ -355,7 +328,6 @@ def main():
         temperature=1.0,
         dirichlet_alpha=DIRICHLET_ALPHA,
         traversal_steps=args.traversal_steps,
-        **search_kwargs,
     )
     # the average's raw moves and values against the truth, on the solver-labelled set: by
     # the solver's scores, in which a slower win gives some up, and by outcomes alone. In

@@ -464,7 +464,7 @@ def make_parser() -> argparse.ArgumentParser:
         default=DEFAULT_NET,
         help="the network: KIND:DEPTHxWIDTH[,FIELD=VALUE...], e.g. resnet:10x128 for "
         "AlphaZero's ResNet with 10 blocks of 128 channels, resnet:10x128,pool_every=3,"
-        "heads=pooled with KataGo's global pooling, or transformer:8x256 (see "
+        "heads=pooled with KataGo's global pooling (see "
         "core.networks.spec.network_config)",
     )
     # self-play
@@ -473,7 +473,7 @@ def make_parser() -> argparse.ArgumentParser:
         type=int,
         default=1024,
         help="self-play environments: games played at once, each with --buffer positions of "
-        "replay memory (tune_selfplay.py picks the fastest that fits). A saved state forks "
+        "replay memory. A saved state forks "
         "into another count only with --init-without-buffers",
     )
     # what self-play plays: the settings distributed actors take too (see add_selfplay_args)
@@ -500,7 +500,7 @@ def make_parser() -> argparse.ArgumentParser:
         default=None,
         help="self-play cycles between plays of the moves whose searches are done (a search "
         "done in between goes on until then): by default a whole search's, or 5 with "
-        "--playout-cap (tune_selfplay.py picks the fastest)",
+        "--playout-cap",
     )
     parser.add_argument(
         "--selfplay-cycles",

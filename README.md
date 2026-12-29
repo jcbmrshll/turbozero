@@ -14,9 +14,8 @@ It contains:
  * self-play and evaluation episodes are batched/vmapped with hardware-acceleration in mind
 
 #### *`turbozero`* is *_extendable_*:
- * see an [idea on twitter](https://twitter.com/ptrschmdtnlsn/status/1748800529608888362) for a simple tweak to MCTS?
-      * [implement it](https://github.com/jcbmrshll/turbozero/blob/main/core/evaluators/mcts/weighted_mcts.py) then [test it](https://github.com/jcbmrshll/turbozero/blob/main/examples/connect_four/train.py) by extending core components (`--search weighted`)
-  
+ * change how the search picks moves, backs up values or makes its training targets by extending its parts in [`core/evaluators/mcts`](https://github.com/jcbmrshll/turbozero/tree/main/core/evaluators/mcts)
+
 #### *`turbozero`* is *_flexible_*:
  * easy to integrate with you custom JAX environment or neural network architecture.
       * networks are [Equinox](https://github.com/patrick-kidger/equinox) modules, trained with [Optax](https://github.com/google-deepmind/optax); see [`apply_nn`](https://github.com/jcbmrshll/turbozero/blob/main/core/networks/utils.py) for the calling convention
@@ -35,7 +34,7 @@ This creates a `.venv` with all dependencies. If an NVIDIA GPU is present it ins
 Example training scripts live in `examples/`:
 ```
 uv run examples/othello/train.py   # AlphaZero, scored every epoch against Edax's scores of fixed positions
-uv run examples/connect_four/train.py   # AlphaZero, measured against a perfect solver; --search weighted for weighted MCTS
+uv run examples/connect_four/train.py   # AlphaZero, scored every epoch against a perfect solver's scores of fixed positions
 ```
 Pass `--help` to see their options.
 
@@ -65,8 +64,6 @@ To run ruff automatically on each commit, install the pre-commit hooks once:
 ```
 uv run pre-commit install
 ```
-
-Bulk reformat commits are listed in `.git-blame-ignore-revs`; GitHub's blame view skips them automatically, and `git config blame.ignoreRevsFile .git-blame-ignore-revs` does the same for local `git blame`.
 
 ## References
 Papers/Repos I found helpful.

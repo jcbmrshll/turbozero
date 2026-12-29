@@ -12,9 +12,6 @@ import numpy as np
 import optax
 import pgx
 
-from core.evaluators.alphazero import AlphaZero
-from core.evaluators.mcts.action_selection import PUCTSelector
-from core.evaluators.mcts.mcts import MCTS
 from core.memory.replay_memory import BaseExperience
 from core.networks.spec import make_network as build_network
 from core.networks.spec import network_config
@@ -170,35 +167,3 @@ def load_checkpoint(path: str, net: str, inference_dtype: str = "float32"):
                 f"{path} doesn't hold a {net} network: pass the --net its run trained with"
             ) from e
     return network, (params, network_state)
-
-
-def make_test_evaluator(
-    eval_fn,
-    num_iterations: int = 64,
-    noise: bool = True,
-    search: type[MCTS] = MCTS,
-    **search_kwargs,
-) -> MCTS:
-    """Evaluator used in test games: temperature 0 to always play the most-visited
-    action. Opponents share these settings, so that only the quality of their
-    policy/value estimates and their search budget differ.
-
-    With `noise`, AlphaZero's Dirichlet noise is mixed into the root policy, so that
-    two deterministic players don't replay the same game; turn it off to measure an
-    evaluator at full strength when the games get their variety elsewhere (e.g. from
-    openings, see `openings.py`). `search` is the search backend, with its own settings in
-    `search_kwargs`."""
-    return AlphaZero(search)(
-        eval_fn=eval_fn,
-        num_iterations=num_iterations,
-        # the tree is kept between moves: room for the subtree a search reuses, and its own
-        # iterations on top (as self-play's, see train.py's --tree-factor)
-        max_nodes=2 * num_iterations,
-        branching_factor=env.num_actions,
-        action_selector=PUCTSelector(),
-        temperature=0.0,
-        dirichlet_alpha=DIRICHLET_ALPHA,
-        dirichlet_epsilon=0.25 if noise else 0.0,
-        traversal_steps=TRAVERSAL_STEPS,
-        **search_kwargs,
-    )
