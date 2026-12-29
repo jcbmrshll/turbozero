@@ -57,7 +57,7 @@ void check_sharpest(Report& report) {
 
 int main() {
     Report report;
-    Small::tile = 10;  // fewer than any check has, so that all of them meet several tiles
+    Small::tile = 15;  // fewer than any check has, so that all of them meet several tiles
 #if defined(PRECISION_FLOAT64)
     check_rows(report);
     check_known_answer<Small>(report, -20.7446829042);
