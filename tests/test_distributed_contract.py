@@ -285,3 +285,56 @@ def test_parse_and_resolve_sim_schedule():
     ):
         with pytest.raises(ValueError):
             parse_sim_schedule(bad)
+
+
+def test_live_override_roundtrip_merge_and_search_resolution():
+    from core.distributed.contract import (
+        LiveOverride,
+        apply_search_override,
+        merge_override,
+    )
+
+    ov1 = merge_override(None, lr=5e-4, weight_decay=0.25, average_epochs=8.0)
+    assert ov1.rev == 1
+    assert LiveOverride.from_bytes(ov1.to_bytes()) == ov1
+
+    # Cumulative merge keeps earlier fields and bumps rev.
+    ov2 = merge_override(
+        ov1, sims=256, micro_solve_empties=11, move_temperature="0.5:0.05:8:8"
+    )
+    assert ov2.rev == 2
+    assert (ov2.lr, ov2.weight_decay, ov2.average_epochs) == (5e-4, 0.25, 8.0)
+    assert (ov2.sims, ov2.micro_solve_empties, ov2.move_temperature) == (
+        256,
+        11,
+        "0.5:0.05:8:8",
+    )
+
+    # Proportional PCR scaling when sims changes without explicit pcr_prob/pcr_fast_sims.
+    base = SearchConfig(sims=128, pcr_prob=0.25, pcr_fast_sims=32, margin_tau=6.0)
+    s2 = apply_search_override(base, ov2)
+    assert (s2.sims, s2.pcr_prob, s2.pcr_fast_sims, s2.micro_solve_empties) == (
+        256,
+        0.25,
+        64,
+        11,
+    )
+    assert s2.move_temperature == "0.5:0.05:8:8"
+
+    # Empty string clears move_temperature back to None; explicit PCR off works.
+    ov3 = merge_override(ov2, move_temperature="", pcr_prob=1.0, pcr_fast_sims=0)
+    s3 = apply_search_override(s2, ov3)
+    assert s3.move_temperature is None
+    assert (s3.pcr_prob, s3.pcr_fast_sims) == (1.0, 0)
+
+    # Invalid bounds rejected.
+    with pytest.raises(ValueError):
+        LiveOverride(rev=0)
+    with pytest.raises(ValueError):
+        LiveOverride(rev=1, lr=0.0)
+    with pytest.raises(ValueError):
+        LiveOverride(rev=1, micro_solve_empties=13)
+    with pytest.raises(ValueError):
+        apply_search_override(
+            base, LiveOverride(rev=1, sims=64, pcr_prob=0.25, pcr_fast_sims=64)
+        )
