@@ -16,7 +16,8 @@ enum Mistake {
     // of the network's gradient; the first is none, by the copy the others are made from
     COPY, NO_MEAN, NO_VARIANCE, NO_RELU, TOO_LARGE, ONE_WEIGHT, UNWRITTEN,
     // of its modes
-    OWN_STATISTICS, KEEPS_STATISTICS, SAMPLE_VARIANCE, WHOLE_ROOM, NEVER_THE_SAME, MOVES_AVERAGES, NEEDS_OUTPUTS, WAITS,
+    OWN_STATISTICS, KEEPS_STATISTICS, SAMPLE_VARIANCE, WHOLE_ROOM, NEVER_THE_SAME, MOVES_AVERAGES, NEEDS_OUTPUTS,
+    OTHER_PLAYER, WAITS,
     // of a precision
     OUTPUTS_OFF, GRADIENT_OFF,
 };
@@ -84,7 +85,8 @@ __global__ void k_wrong_back(const Nim::Input* x, int count, const compute_t* h,
 }
 
 struct WrongNetwork : NimNetwork {
-    explicit WrongNetwork(int room) : NimNetwork(room), room(room), h(device<compute_t>(room * nim::HIDDEN)) {}
+    WrongNetwork(int room, Mode mode)
+        : NimNetwork(room, mode), room(room), player(mode == Mode::PLAY), h(device<compute_t>(room * nim::HIDDEN)) {}
 
     void forward(Mode mode, const real_t* weights, Statistics s, const Nim::Input* x, int count, real_t* const* outputs) {
         used = s;
@@ -99,6 +101,7 @@ struct WrongNetwork : NimNetwork {
         if (made == SAMPLE_VARIANCE && mode == Mode::TRAIN) LAUNCH(1, 1, k_multiply, s.var, STATISTICS, real_t(count) / (count - 1));
         if (made == NEVER_THE_SAME && outputs) LAUNCH(1, 1, k_multiply, outputs[1], count, 1 + ++calls * (sizeof(real_t) == 8 ? 1e-15 : 1e-6));
         if (made == OUTPUTS_OFF) LAUNCH(1, 1, k_multiply, outputs[1], count, sizeof(real_t) == 8 ? 1 : 1.1);
+        if (made == OTHER_PLAYER && player) LAUNCH(1, 1, k_multiply, outputs[1], count, 1.1);
         if (made == WAITS) CHECK_CUDA(cudaDeviceSynchronize());
     }
     void backward(const real_t* weights, const Nim::Input* x, int count, const real_t* const* output_grads, real_t* grads) {
@@ -113,6 +116,7 @@ struct WrongNetwork : NimNetwork {
 
   private:
     int room, calls = 0;
+    bool player;
     compute_t* h;
     Statistics used{}, spare{device<real_t>(STATISTICS), device<real_t>(STATISTICS)};
 };
@@ -224,6 +228,7 @@ int main() {
     caught(WHOLE_ROOM, "all of the room computed, not the count", "written past", modes);
     caught(MOVES_AVERAGES, "the network moves the averages itself", "other running statistics", modes);
     caught(NEEDS_OUTPUTS, "no statistics without outputs", "statistics alone", modes);
+    caught(OTHER_PLAYER, "a network made for PLAY that answers otherwise", "made for PLAY", modes);
     caught(WAITS, "forward waits for the GPU", "waited", waits);
 
     Report copy;

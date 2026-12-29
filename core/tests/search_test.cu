@@ -56,7 +56,7 @@ void make_network() {
     auto* x = device<Nim::Input>(count);
     to_device(x, inputs.data(), count);
     real_t* outputs[] = {device<real_t>(count * 6), device<real_t>(count), device<real_t>(count)};
-    NimNetwork(count).forward(Mode::PLAY, weights, statistics, x, count, outputs);
+    NimNetwork(count, Mode::PLAY).forward(Mode::PLAY, weights, statistics, x, count, outputs);
     const auto logits = to_host(outputs[0], count * 6), values = to_host(outputs[1], count);
     for (int i = 0; i < count; i++) {
         Evaluation<Nim>& a = answers[{inputs[i].piles[0], inputs[i].piles[1]}];

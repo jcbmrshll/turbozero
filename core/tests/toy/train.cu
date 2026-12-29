@@ -6,7 +6,7 @@
 // how often the policy's first choice does it
 struct Right {
     static constexpr int COUNT = 63;
-    GameNetwork net{COUNT};
+    GameNetwork net{COUNT, Mode::PLAY};
     Game::Input* inputs = device<Game::Input>(COUNT);
     real_t* outputs[GameHeads::COUNT];
     Game::State states[COUNT];
