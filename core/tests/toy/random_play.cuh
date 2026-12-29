@@ -15,6 +15,7 @@ class RandomPlay {
     void set_network(const real_t*, Statistics) {}
     std::vector<Sample<Nim>> play(int positions) {
         std::vector<Sample<Nim>> samples;
+        const Random before = random;
         metrics = {{"games_finished", 0}};
         while (int(samples.size()) < positions) {
             std::vector<Nim::State> game{Nim::start(random)};
@@ -43,6 +44,7 @@ class RandomPlay {
             }
             metrics["games_finished"]++;
         }
+        if (stop_asked) return random = before, std::vector<Sample<Nim>>();
         return samples;
     }
     void keep(StateFile& file) { file("random play", &random, 1); }

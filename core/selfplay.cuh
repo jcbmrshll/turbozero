@@ -1,8 +1,12 @@
 // Self-play: games the network plays against itself, as training positions.
 #pragma once
+#include <csignal>
+
 #include "files.h"
 #include "move_choice.h"
 #include "search.cuh"
+
+inline volatile std::sig_atomic_t stop_asked = 0;  // of the program, by a signal
 
 struct SelfPlaySettings {
     int games = 4096;  // at once
@@ -37,7 +41,13 @@ class SelfPlay {
     // of them. It evens out: no game is dropped, so the others come in the calls after. Where games are
     // about equally long they end together, and a call can return up to a whole game of each more than
     // asked for
+    //
+    // Once a stop is asked for, it ends within seconds and returns none, with everything as it was before
+    // the call: made again, in this program or a resumed one, the call gives what it would have given
     std::vector<Sample<G>> play(int positions) {
+        const std::vector<Game> games_before = games;
+        std::vector<Random> random_before;
+        for (size_t g = 0; g < games.size(); g++) random_before.push_back(search.random(g));
         const int64_t evaluated = search.evaluated, reused = search.reused;
         const double waited = search.waited;
         int64_t moves = 0, ended = 0, length = 0, drawn = 0;
@@ -59,10 +69,15 @@ class SelfPlay {
                     search.start(g, game.state);
                 }
             }
-            if (samples.size() >= size_t(positions)) return nullptr;
+            if (stop_asked || samples.size() >= size_t(positions)) return nullptr;
             game.full = random.uniform() < settings.full_share;
             return game.full ? &settings.full : &settings.fast;
         });
+        if (stop_asked) {
+            games = games_before;
+            for (size_t g = 0; g < games.size(); g++) search.random(g) = random_before[g];
+            return {};
+        }
         metrics = {{"games_finished", ended}, {"game_length", double(length) / ended},
                    {"games_drawn", double(drawn) / ended}, {"moves_played", moves},
                    {"positions_evaluated", search.evaluated - evaluated},

@@ -32,8 +32,10 @@ build/othello --dir runs/b --from runs/a --epochs 800         # another run, fro
 build/othello --dir runs/c --from old.weights                 # a new run, from those weights
 ```
 
-SIGTERM or Ctrl-C ends the step, saves and exits; the same command again resumes. Without
-arguments the program lists its settings (`settings.cuh`). `files.h` describes the run's directory
+SIGTERM or Ctrl-C saves and exits; the same command again resumes. It ends the training step first, or
+the searches under way: an epoch's self-play begins again when the run goes on. A change to `live` during
+an epoch is for the next one, also if the run stops in between. After a crash the run goes on from the
+last save, and what it logged since is dropped, as those epochs come again. Without arguments the program lists its settings (`settings.cuh`). `files.h` describes the run's directory
 and the published weights. `--epochs` counts the epochs before `--from` too. From a `.weights` file only
 the network is taken: the run starts at epoch 0, with no positions and no Adam moments.
 
