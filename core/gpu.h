@@ -1,5 +1,9 @@
-// Memory on the GPU, and errors: any failed CUDA or cuBLAS call ends the program, saying where.
+// Memory on the GPU, launches, and errors: any failed CUDA or cuBLAS call ends the program, saying
+// where. Without nvcc, all of it on the CPU (cpu.h).
 #pragma once
+#ifndef __CUDACC__
+#include "cpu.h"
+#else
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -28,6 +32,20 @@
         kernel<<<(blocks), (threads)>>>(__VA_ARGS__); \
         CHECK_CUDA(cudaPeekAtLastError());            \
     } while (0)
+
+// Adds up what each of a block's THREADS threads has in `value`. True in one of them, whose value is
+// then the sum
+template <int THREADS, class T>
+__device__ bool block_sum(T& value) {
+    __shared__ T values[THREADS];
+    values[threadIdx.x] = value;
+    __syncthreads();
+    if (threadIdx.x) return false;
+    value = 0;
+    for (T v : values) value += v;
+    return true;
+}
+#endif
 
 inline int blocks_of(size_t n, int size) { return int((n + size - 1) / size); }
 

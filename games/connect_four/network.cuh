@@ -4,13 +4,14 @@
 //
 // Feature maps are (rows, channels), a position's 42 squares being 42 rows. A 3x3 convolution copies
 // the 9 squares around each square side by side, 9 * channels numbers a row, and is then one matrix
-// product, which cuBLAS does well. Its backward pass is two more: the weights' gradient, and the
+// product, which gemm.h does well. Its backward pass is two more: the weights' gradient, and the
 // input's, which is the same convolution with the weights turned round.
 //
 // For another board, change the squares and what k_stem_taps reads; for other heads, dense layers.
 #pragma once
 #include <algorithm>
 
+#include "../../core/gemm.h"
 #include "../../core/gpu.h"
 #include "../../core/network.h"
 #include "game.h"
@@ -43,7 +44,11 @@ __global__ void k_turn_round(const compute_t* __restrict__ w, compute_t* __restr
     for (int t = 0; t < TAPS; t++) turned[(in * TAPS + t) * OUT + out] = w[(out * TAPS + TAPS - 1 - t) * IN + in];
 }
 
-// The squares around each square, (rows, TAPS, C). A block a position, a thread 8 bytes of a tap
+// The squares around each square, (rows, TAPS, C), a block a position. The CPU has its own version, as
+// 8 bytes a thread took it nearly as long as the network's matrix products
+#ifdef __CUDACC__
+template <int C>
+constexpr int AROUND_THREADS = TAPS * C * sizeof(compute_t) / 8;  // each copies 8 bytes of a tap
 template <int C>
 __global__ void k_around(const compute_t* __restrict__ x, compute_t* __restrict__ around) {
     constexpr int WORDS = C * sizeof(compute_t) / 8;
@@ -55,6 +60,20 @@ __global__ void k_around(const compute_t* __restrict__ x, compute_t* __restrict_
         to[s * TAPS * WORDS] = at < 0 ? 0 : from[at * WORDS];
     }
 }
+#else
+template <int C>
+constexpr int AROUND_THREADS = 1;
+template <int C>
+void k_around(const compute_t* x, compute_t* around) {
+    x += size_t(blockIdx.x) * SQUARES * C, around += size_t(blockIdx.x) * SQUARES * TAPS * C;
+    for (int s = 0; s < SQUARES; s++)
+        for (int t = 0; t < TAPS; t++, around += C) {
+            const int at = tapped(s, t);
+            if (at < 0) std::fill_n(around, C, 0);
+            else std::copy_n(x + at * C, C, around);
+        }
+}
+#endif
 // the same of the input's planes, (rows, TAPS, PLANES)
 static __global__ void k_input_around(const ConnectFour::Input* x, compute_t* around) {
     const int n = blockIdx.x, t = threadIdx.x / PLANES, plane = threadIdx.x % PLANES;
@@ -212,7 +231,6 @@ class ResidualNetwork {
     }
 
     ResidualNetwork(int batch, Mode) {
-        CHECK_BLAS(cublasCreate(&blas));
         const size_t rows = size_t(batch) * SQUARES;
         for (int i = 0; i <= LAST; i++) y[i] = device<compute_t>(rows * channels(i));
         for (int i = 0; i < LAST; i++) x[i] = device<compute_t>(rows * C);
@@ -241,7 +259,7 @@ class ResidualNetwork {
             if (mode == Mode::TRAIN) take_statistics<C>(i, count);
             LAUNCH(count, C, (k_normalize<C>), y[i], norm(weights, i), i % 2 ? nullptr : x[i - 2], x[i]);
         }
-        gemm(CUBLAS_OP_T, CUBLAS_OP_N, HEAD, count * SQUARES, C, w + conv(LAST), C, x[LAST - 1], C, y[LAST]);
+        blas.gemm('T', 'N', HEAD, count * SQUARES, C, w + conv(LAST), C, x[LAST - 1], C, y[LAST]);
         if (mode == Mode::TRAIN) take_statistics<HEAD>(LAST, count);
         if (!outputs) return;
         LAUNCH(count, HEAD, (k_normalize<HEAD>), y[LAST], norm(weights, LAST), nullptr, features);
@@ -259,14 +277,13 @@ class ResidualNetwork {
         LAUNCH(count, HIDDEN, k_hidden_back, hidden, weights + VALUE, output_grads[1], hidden_grad);
         dense_back(count, FEATURES, HIDDEN, features, hidden_grad, grads + HIDDEN_W, grads + HIDDEN_B);
         dense_back(count, FEATURES, ConnectFour::ACTIONS, features, output_grads[0], grads + POLICY, grads + POLICY_B);
-        gemm(CUBLAS_OP_N, CUBLAS_OP_N, FEATURES, count, HIDDEN, weights + HIDDEN_W, FEATURES, hidden_grad, HIDDEN,
-             features_grad);
-        gemm(CUBLAS_OP_N, CUBLAS_OP_N, FEATURES, count, ConnectFour::ACTIONS, weights + POLICY, FEATURES,
-             output_grads[0], ConnectFour::ACTIONS, features_grad, 1);
+        blas.gemm('N', 'N', FEATURES, count, HIDDEN, weights + HIDDEN_W, FEATURES, hidden_grad, HIDDEN, features_grad);
+        blas.gemm('N', 'N', FEATURES, count, ConnectFour::ACTIONS, weights + POLICY, FEATURES, output_grads[0],
+                  ConnectFour::ACTIONS, features_grad, 1);
 
         normalize_back<HEAD>(LAST, count, weights, features_grad, features, grads);
-        gemm(CUBLAS_OP_N, CUBLAS_OP_T, C, HEAD, count * SQUARES, x[LAST - 1], C, y_grad, HEAD, grads + conv(LAST));
-        gemm(CUBLAS_OP_N, CUBLAS_OP_N, C, count * SQUARES, HEAD, w + conv(LAST), C, y_grad, HEAD, trunk_grad);
+        blas.gemm('N', 'T', C, HEAD, count * SQUARES, x[LAST - 1], C, y_grad, HEAD, grads + conv(LAST));
+        blas.gemm('N', 'N', C, count * SQUARES, HEAD, w + conv(LAST), C, y_grad, HEAD, trunk_grad);
 
         // trunk_grad is the gradient of x[2b + 2]; its part from before the ReLU is also x[2b]'s,
         // to which the block's own is added
@@ -283,29 +300,15 @@ class ResidualNetwork {
     }
 
   private:
-    // c = op_a(a) op_b(b) + keep * c. BLAS counts a matrix's columns first: our (rows, channels) is its
-    // channels x rows, and c is m x n
-    template <class In, class Out>
-    void gemm(cublasOperation_t op_a, cublasOperation_t op_b, int m, int n, int k, const In* a, int lda, const In* b,
-              int ldb, Out* c, real_t keep = 0) {
-        constexpr auto type = []<class T>(T*) {
-            return sizeof(T) == 2 ? CUDA_R_16BF : sizeof(T) == 4 ? CUDA_R_32F : CUDA_R_64F;
-        };
-        const real_t one = 1;
-        CHECK_BLAS(cublasGemmEx(blas, op_a, op_b, m, n, k, &one, a, type((In*)0), lda, b, type((In*)0), ldb, &keep, c,
-                                type((Out*)0), m, sizeof(real_t) == 8 ? CUBLAS_COMPUTE_64F : CUBLAS_COMPUTE_32F,
-                                CUBLAS_GEMM_DEFAULT));
-    }
-
     // out = in w + b, w (OUT, IN); and the gradients of w and b
     void dense(int count, int in, int out, const real_t* w, const real_t* b, const real_t* from, real_t* to) {
-        gemm(CUBLAS_OP_T, CUBLAS_OP_N, out, count, in, w, in, from, in, to);
-        gemm(CUBLAS_OP_N, CUBLAS_OP_N, out, count, 1, b, out, ones, 1, to, 1);
+        blas.gemm('T', 'N', out, count, in, w, in, from, in, to);
+        blas.gemm('N', 'N', out, count, 1, b, out, ones, 1, to, 1);
     }
     void dense_back(int count, int in, int out, const real_t* from, const real_t* to_grad, real_t* w_grad,
                     real_t* b_grad) {
-        gemm(CUBLAS_OP_N, CUBLAS_OP_T, in, out, count, from, in, to_grad, out, w_grad);
-        gemm(CUBLAS_OP_N, CUBLAS_OP_N, out, 1, count, to_grad, out, ones, count, b_grad);
+        blas.gemm('N', 'T', in, out, count, from, in, to_grad, out, w_grad);
+        blas.gemm('N', 'N', out, 1, count, to_grad, out, ones, count, b_grad);
     }
 
     template <class F>
@@ -318,8 +321,8 @@ class ResidualNetwork {
     void convolve(int count, const compute_t* w, T* to, F fill, real_t keep = 0) {
         tiles(count, [&](int first, int positions) {
             fill(first, positions);
-            gemm(CUBLAS_OP_T, CUBLAS_OP_N, OUT, positions * SQUARES, TAPS * IN, w, TAPS * IN, around, TAPS * IN,
-                 to + size_t(first) * SQUARES * OUT, keep);
+            blas.gemm('T', 'N', OUT, positions * SQUARES, TAPS * IN, w, TAPS * IN, around, TAPS * IN,
+                      to + size_t(first) * SQUARES * OUT, keep);
         });
     }
     template <class T>
@@ -327,7 +330,7 @@ class ResidualNetwork {
         convolve<C, C>(count, w, to, [&](int first, int positions) { copy_around(from, first, positions); }, keep);
     }
     void copy_around(const compute_t* from, int first, int positions) {
-        LAUNCH(positions, TAPS * C * sizeof(compute_t) / 8, connect_four::k_around<C>,
+        LAUNCH(positions, connect_four::AROUND_THREADS<C>, connect_four::k_around<C>,
                from + size_t(first) * SQUARES * C, around);
     }
 
@@ -336,8 +339,8 @@ class ResidualNetwork {
     void weights_grad(int count, real_t* grad, F fill) {
         tiles(count, [&](int first, int positions) {
             fill(first, positions);
-            gemm(CUBLAS_OP_N, CUBLAS_OP_T, TAPS * IN, C, positions * SQUARES, around, TAPS * IN,
-                 y_grad + size_t(first) * SQUARES * C, C, grad, first ? 1 : 0);
+            blas.gemm('N', 'T', TAPS * IN, C, positions * SQUARES, around, TAPS * IN,
+                      y_grad + size_t(first) * SQUARES * C, C, grad, first ? 1 : 0);
         });
     }
     void convolve_back(int count, int i, const compute_t* from, real_t* grads, real_t* from_grad, real_t keep) {
@@ -367,7 +370,7 @@ class ResidualNetwork {
                y_grad);
     }
 
-    cublasHandle_t blas;
+    Blas blas;
     Statistics normal{};                                     // of the last forward
     compute_t* w = device<compute_t>(POLICY);                // the convolutions' weights
     compute_t* turned = device<compute_t>(C * TAPS * C);

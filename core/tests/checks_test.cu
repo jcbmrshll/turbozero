@@ -186,7 +186,9 @@ struct WrongNim : Nim {
 [[maybe_unused]] void heads(Report& report) { check_heads<Nim>(report, WrongHeads{}); }
 [[maybe_unused]] void gradients(Report& report) { check_gradients<Nim, WrongNetwork, WrongHeads>(report); }
 [[maybe_unused]] void modes(Report& report) { check_modes<Nim, WrongNetwork, WrongHeads>(report); }
+#ifdef __CUDACC__
 [[maybe_unused]] void waits(Report& report) { check_waits<Nim, WrongNetwork, WrongHeads>(report); }
+#endif
 [[maybe_unused]] void precision(Report& report) { check_precision<Nim, WrongNetwork, WrongHeads>(report, "toy"); }
 }  // namespace
 
@@ -208,7 +210,9 @@ int main() {
     caught(WRONG_MOVE, "the wrong move turned", "go otherwise", symmetries);
     caught(SAME_INPUT, "moves turned, the input not", "go otherwise", symmetries);
     caught(WRONG_LABELS, "labels turned wrongly", "go otherwise", symmetries);
+#ifdef __CUDACC__
     caught(OTHER_ON_GPU, "the GPU turns otherwise than the CPU", "the GPU's", symmetries);
+#endif
 
     caught(NO_TANH, "a value's loss without tanh's slope", "of value", heads);
     caught(LARGE_POLICY, "a policy's gradient 0.01% too large", "of policy", heads);
@@ -229,7 +233,9 @@ int main() {
     caught(MOVES_AVERAGES, "the network moves the averages itself", "other running statistics", modes);
     caught(NEEDS_OUTPUTS, "no statistics without outputs", "statistics alone", modes);
     caught(OTHER_PLAYER, "a network made for PLAY that answers otherwise", "made for PLAY", modes);
+#ifdef __CUDACC__
     caught(WAITS, "forward waits for the GPU", "waited", waits);
+#endif
 
     Report copy;
     made = COPY;

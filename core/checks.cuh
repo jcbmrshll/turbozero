@@ -503,10 +503,6 @@ struct NetworkBench : Bench<G, H> {
         return a;
     }
 };
-
-static __global__ void k_busy(long long ticks) {
-    for (const long long from = clock64(); clock64() - from < ticks;) {}
-}
 }  // namespace checks
 
 namespace checks {
@@ -624,6 +620,12 @@ void check_modes(Report& report) {
     report("modes: statistics alone, without outputs, off by", off_by(bench.get_statistics(), train.statistics), NEAR);
 }
 
+#ifdef __CUDACC__
+namespace checks {
+static __global__ void k_busy(long long ticks) {
+    for (const long long from = clock64(); clock64() - from < ticks;) {}
+}
+}  // namespace checks
 template <GameLike G, NetworkLike<G> N, class H>
 void check_waits(Report& report) {
     using namespace checks;
@@ -639,6 +641,7 @@ void check_waits(Report& report) {
     report("modes: forward or backward waited for the GPU", cudaEventQuery(busy) != cudaErrorNotReady);
     CHECK_CUDA(cudaDeviceSynchronize());
 }
+#endif
 
 // The float64 program saves its outputs and gradients, and those of the other precisions, which
 // test.sh runs after it, compare theirs
@@ -697,7 +700,9 @@ int check_game(const std::string& name) {
 #endif
     if (report.failures.empty()) {
         check_modes<G, N, H>(report);
+#ifdef __CUDACC__
         check_waits<G, N, H>(report);
+#endif
         check_precision<G, N, H>(report, name);
     }
     if (report.failures.empty()) printf("all checks passed%s\n", seen.c_str());

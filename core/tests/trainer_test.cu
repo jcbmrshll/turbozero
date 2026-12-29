@@ -131,9 +131,11 @@ struct Plain {
     }
 };
 
+#ifdef __CUDACC__
 __global__ void k_wait(int64_t ticks) {
     for (const int64_t from = clock64(); clock64() - from < ticks;) {}
 }
+#endif
 }  // namespace
 
 int main() {
@@ -261,6 +263,7 @@ int main() {
         report("the average, off by", off, 1e-6);
         report("its decayed tensors' norms, off by", norms, 1e-6);
     }
+#ifdef __CUDACC__
     {  // a step returns while the GPU is busy with what came before
         NimTrainer& t = *trainer();
         t.step(batch(0), 0.01f), t.read_losses();
@@ -273,6 +276,7 @@ int main() {
         t.read_losses();
         report("a step's return, of the time the GPU was busy", returned / ms(), 0.2);
     }
+#endif
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;
 }

@@ -4,6 +4,8 @@
 //     float32   both float
 //     float64   both double                         the gradient check
 //
+// The CPU (build.sh --cpu) has the last two.
+//
 // Networks hold feature maps and multiply matrices in compute_t. Weights, gradients, sums and
 // losses are real_t. Write no plain `float` in a kernel that a gradient passes through: the
 // gradient check would then measure float's rounding.
@@ -38,4 +40,7 @@ __device__ __forceinline__ compute_t compute(real_t v) {
 }
 #else
 #define HD
+using compute_t = real_t;
+inline real_t real(real_t v) { return v; }
+inline compute_t compute(real_t v) { return v; }
 #endif

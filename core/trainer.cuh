@@ -49,36 +49,26 @@ static __global__ void k_adamw(real_t* __restrict__ w, real_t* __restrict__ mu, 
                                real_t learning_rate, real_t weight_decay, real_t debias1, real_t debias2,
                                real_t* squares) {
     constexpr real_t BETA1 = 0.9, BETA2 = 0.999, EPSILON = 1e-8;
-    __shared__ real_t square[THREADS];
-    const int t = threadIdx.x, i = blockIdx.x * THREADS + t;
-    square[t] = 0;
+    const int i = blockIdx.x * THREADS + threadIdx.x;
+    real_t square = 0;
     if (i < size && decays[i] != FROZEN) {
         const real_t g = grads[i];
         const real_t m = mu[i] = BETA1 * mu[i] + (1 - BETA1) * g;
         const real_t v = nu[i] = BETA2 * nu[i] + (1 - BETA2) * g * g;
         w[i] -= learning_rate * (m / debias1 / (sqrt(v / debias2) + EPSILON) + weight_decay * decays[i] * w[i]);
-        square[t] = g * g;
+        square = g * g;
     }
-    __syncthreads();
-    if (t) return;
-    real_t sum = 0;
-    for (int j = 0; j < THREADS; j++) sum += square[j];
-    squares[blockIdx.x] = sum;
+    if (block_sum<THREADS>(square)) squares[blockIdx.x] = square;
 }
 
 // A block a number: head b's mean loss is added to totals[b], the gradient's norm to the last
 static __global__ void k_tally(const real_t* losses, int count, int heads, const real_t* squares, int parts,
                                double* totals) {
-    __shared__ double sums[THREADS];
     const int b = blockIdx.x;
     double sum = 0;
     for (int i = threadIdx.x; i < (b < heads ? count : parts); i += THREADS)
         sum += b < heads ? losses[size_t(i) * heads + b] : squares[i];
-    sums[threadIdx.x] = sum;
-    __syncthreads();
-    if (threadIdx.x) return;
-    for (int j = 1; j < THREADS; j++) sum += sums[j];
-    totals[b] += b < heads ? sum / count : sqrt(sum);
+    if (block_sum<THREADS>(sum)) totals[b] += b < heads ? sum / count : sqrt(sum);
 }
 
 // Welford's update: `mean` of the n batches so far, `spread` the squared distances of their means

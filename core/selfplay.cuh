@@ -14,7 +14,7 @@ template <GameLike G, NetworkLike<G> N, class H, MoveChoice<G> C = ByTemperature
 class SelfPlay {
   public:
     // the same seed gives the same games, whatever the number of threads
-    SelfPlay(const SelfPlaySettings& settings, int value_head, uint64_t seed, int threads = 8)
+    SelfPlay(const SelfPlaySettings& settings, int value_head, uint64_t seed, int threads = cpus())
         : settings(settings), search(settings.games, value_head, seed, threads), games(settings.games) {
         for (size_t g = 0; g < games.size(); g++) games[g].state = G::start(search.random(g));
     }

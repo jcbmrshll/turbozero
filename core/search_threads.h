@@ -1,10 +1,23 @@
 // Threads that share out short loops: each() is called thousands of times a second.
 #pragma once
+#include <sched.h>
+
 #include <algorithm>
 #include <atomic>
 #include <functional>
 #include <thread>
 #include <vector>
+
+// The CPUs this program may use, as taskset gives them; beside a GPU 8 are enough
+inline int cpus() {
+    cpu_set_t set;
+    const int count = sched_getaffinity(0, sizeof set, &set) ? 1 : CPU_COUNT(&set);
+#ifdef __CUDACC__
+    return std::min(count, 8);
+#else
+    return count;
+#endif
+}
 
 class Threads {
   public:
@@ -12,16 +25,18 @@ class Threads {
         for (int i = 1; i < count; i++) workers.emplace_back([this] { work(); });
     }
     ~Threads() {
-        size = -1;
+        ending = true;
         announce();
     }
 
-    // body(i) for every i below n, in any order; returns when all are done
-    void each(int n, const std::function<void(int)>& body) {
-        size = n, task = &body, next = 0, busy = int(workers.size());
-        announce();
+    // body(i) for every i below n, in any order; returns when all are done. A thread takes `chunk`
+    // at a time. Threads that are slow to wake are not waited for, so many of them do no harm
+    void each(int n, const std::function<void(int)>& body, int chunk = 32) {
+        task = &body, this->chunk = chunk, done = 0;
+        left = n;
+        if (n > chunk) announce();
         share();
-        while (busy) pause();
+        for (int i = 0; done < n; i++) i < SPINS ? pause() : std::this_thread::yield();
     }
 
   private:
@@ -31,25 +46,28 @@ class Threads {
         round.notify_all();
     }
     void share() {
-        constexpr int CHUNK = 32;
-        for (int i; (i = next.fetch_add(CHUNK)) < size;)
-            for (int j = i; j < std::min(i + CHUNK, size); j++) (*task)(j);
+        for (int last = left; last > 0;) {
+            const int count = std::min<int>(chunk, last);
+            if (!left.compare_exchange_weak(last, last - count)) continue;  // `last` is now what is left
+            // these are ours, so the loop can't end, nor `task` change, before they are done
+            for (int i = last - count; i < last; i++) (*task)(i);
+            done += count, last = left;
+        }
     }
     void work() {
-        for (unsigned seen = 0;; seen++) {
+        for (unsigned seen = 0;; seen = round) {
+            share();
             // the next loop is usually microseconds away, and waking from sleep takes tens
             for (int i = 0; i < SPINS && round == seen; i++) pause();
             round.wait(seen);
-            if (size < 0) return;
-            share();
-            busy--;
+            if (ending) return;
         }
     }
     static constexpr int SPINS = 2000;
 
-    int size = 0;
     const std::function<void(int)>* task = nullptr;
-    std::atomic<int> next = 0, busy = 0;
+    std::atomic<int> chunk = 0, left = 0, done = 0;
     std::atomic<unsigned> round = 0;
+    std::atomic<bool> ending = false;
     std::vector<std::jthread> workers;  // last, so that they end before the rest does
 };
