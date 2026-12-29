@@ -1,4 +1,5 @@
 // The training step on Nim, against the same arithmetic on the host.
+#include "../checks.cuh"
 #include "../trainer.cuh"
 
 #include <algorithm>
@@ -35,9 +36,8 @@ template <class A>
 double off_by(const std::vector<A>& got, const std::vector<double>& want) {
     double off = 0, most = 0;
     for (size_t i = 0; i < want.size(); i++) {
-        const double d = fabs(got[i] - want[i]);
-        off = d <= off ? off : d;  // keeps a NaN
-        most = std::max(most, fabs(want[i]));
+        off = checks::worse(off, fabs(got[i] - want[i]));
+        most = checks::worse(most, fabs(want[i]));
     }
     return off / most;
 }
@@ -206,7 +206,7 @@ int main() {
             t.step(batch(i), 0.01f);
             for (int h = 0; h <= HEADS; h++) means[h] += plain.losses[h] / 2;
             if (i % 2 == 0) continue;
-            losses = std::max(losses, off_by(t.read_losses(), std::vector<double>(means.begin(), means.end())));
+            losses = checks::worse(losses, off_by(t.read_losses(), std::vector<double>(means.begin(), means.end())));
             means.assign(HEADS + 1, 0);
         }
         report("losses and the gradient's norm, off by", losses, 1e-5);
@@ -256,8 +256,8 @@ int main() {
             }
             if (p.decay)
                 for (double& v : want) v *= sqrt(wanted / moved);
-            if (p.decay) norms = std::max(norms, fabs(sqrt(got / wanted) - 1));
-            off = std::max(off, off_by(std::vector<real_t>(&average[p.offset], &average[p.offset] + p.size()), want));
+            if (p.decay) norms = checks::worse(norms, fabs(sqrt(got / wanted) - 1));
+            off = checks::worse(off, off_by(std::vector<real_t>(&average[p.offset], &average[p.offset] + p.size()), want));
         }
         report("the average, off by", off, 1e-6);
         report("its decayed tensors' norms, off by", norms, 1e-6);

@@ -1,7 +1,8 @@
 // The stem's pattern tables. A pattern is up to 9 squares, each the mover's, the other's or empty; a
 // table has 16 numbers for each way to fill it. A pattern lies on the board in 8 ways, one a symmetry:
 // each looks up its numbers, a matrix makes 16 for each of its squares from them, and a square gets the
-// mean of what the patterns over it give.
+// mean of what the patterns over it give, times GRID_GAIN. Then a normalization, a matrix to the trunk's
+// channels, and another normalization.
 #pragma once
 #include "../shared.cuh"
 
@@ -9,6 +10,10 @@ namespace othello {
 constexpr int FAMILIES = 8, SLOTS = 65;  // patterns, and the squares of all of them
 constexpr int WIDE = 16;                 // numbers of a table's row, and those a square gets
 constexpr int PATTERN_ROWS = 74358;
+// The tables and matrices are all decayed. With only the second normalization, nothing kept the size of
+// what goes into it: in a long run its variance fell to 4e-7, far below the 1e-5 that is added to it, and the
+// patterns' signal faded. The first one holds that size, and this gain keeps its own input's variance large
+constexpr real_t GRID_GAIN = 16;
 struct Patterns {
     static constexpr int SIZES[FAMILIES] = {7, 8, 8, 8, 8, 8, 9, 9};
     static constexpr const char* NAMES[FAMILIES] = {"diagonal7", "inner2x4",  "diagonal8", "centre2x4",
@@ -83,28 +88,32 @@ __global__ void k_patterns(const Othello::Input* inputs, const real_t* table, co
 #pragma unroll
             for (int e = 0; e < WIDE; e++) sum += numbers[e] * matrices[(s * WIDE + d) * WIDE + e];
         }
-        out[(size_t(blockIdx.x) * 64 + sq) * WIDE + d] = compute(sum / PATTERNS.over[sq]);
+        out[(size_t(blockIdx.x) * 64 + sq) * WIDE + d] = compute(sum * GRID_GAIN / PATTERNS.over[sq]);
     }
 }
 
 // Many boards add to a row of a table, in any order: as whole numbers of 2^-44, whose sum is the same
 constexpr double TABLE_UNITS = 1ll << 44;
 constexpr int PATTERN_BOARDS = 16;  // a block's
-// from g, the gradient of k_patterns' output: the tables', and the matrices', (blocks, SLOTS, WIDE,
-// WIDE) partial sums
+// from g, the gradient of k_patterns' output y normalized: the tables', and the matrices', (blocks, SLOTS,
+// WIDE, WIDE) partial sums
 __global__ void k_patterns_back(const Othello::Input* inputs, int count, const real_t* table,
                                 const real_t* __restrict__ matrices, const real_t* __restrict__ g,
-                                unsigned long long* gtable, real_t* part) {
+                                const compute_t* __restrict__ y, Norm norm, unsigned long long* gtable,
+                                real_t* part) {
     __shared__ Found found;
     __shared__ real_t shared[64][WIDE];
     const int t = threadIdx.x, d = t / WIDE, e = t % WIDE;
+    const Channel n(norm, e);
     real_t sums[SLOTS] = {};
     const int from = blockIdx.x * PATTERN_BOARDS;
     for (int board = from; board < min(count, from + PATTERN_BOARDS); board++) {
         __syncthreads();
         found.find(inputs[board], table);
-        for (int i = t; i < 64 * WIDE; i += blockDim.x)
-            shared[i / WIDE][i % WIDE] = g[size_t(board) * 64 * WIDE + i] / PATTERNS.over[i / WIDE];
+        for (int i = t; i < 64 * WIDE; i += blockDim.x) {
+            const size_t at = size_t(board) * 64 * WIDE + i;
+            shared[i / WIDE][e] = n.back(g[at], real(y[at])) * GRID_GAIN / PATTERNS.over[i / WIDE];
+        }
         __syncthreads();
         for (int s = 0; s < SLOTS; s++) {
             real_t sum = 0;

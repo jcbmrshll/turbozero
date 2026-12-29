@@ -49,6 +49,8 @@ constexpr double NEAR = 1e-4, NEAR_GRADIENTS = 0.02;
 constexpr double NEAR = 0.05, NEAR_GRADIENTS = 0.6;
 #endif
 
+// the larger of two errors, or NaN if one of them is: std::max can lose it
+inline double worse(double a, double b) { return a != a || a > b ? a : b; }
 template <class T, class U>
 double off_by(const T* got, const U* want, size_t n) {  // relative
     double off = 0, whole = 0;
@@ -376,7 +378,7 @@ void check_value(Report& report, const std::vector<real_t>& outputs, int count) 
         to_device(out, large.data(), large.size());
         LAUNCH(blocks_of(count, 64), 64, k_values<Head>, out, count, values);
         double most = 0;
-        for (real_t v : to_host(values, count)) most = v == v ? std::max(most, fabs(double(v))) : INFINITY;
+        for (real_t v : to_host(values, count)) most = worse(most, fabs(double(v)));
         report(std::string("heads: size of the value of ") + Head::NAME, most, HasOutcome<Head> ? 1e9 : 1);
     }
 }
@@ -445,7 +447,7 @@ inline double off_by(const std::vector<real_t>& a, const std::vector<real_t>& b)
 }
 inline void compare(Report& report, const std::string& what, const Answer& a, const Answer& b) {
     const double outputs = off_by(a.outputs, b.outputs), statistics = off_by(a.statistics, b.statistics);
-    report(what + ", off by", outputs > statistics || outputs != outputs ? outputs : statistics, NEAR);
+    report(what + ", off by", worse(outputs, statistics), NEAR);
     report(what + ", gradients off by", off_by(a.grads, b.grads), NEAR_GRADIENTS);
 }
 

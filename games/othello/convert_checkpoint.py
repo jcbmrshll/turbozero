@@ -58,6 +58,7 @@ def network_arrays(
         for i, (n, names) in enumerate(PATTERNS):  # transposed: see `convert`
             matrices = [f"patterns.{name}.w" for name in names]
             yield f"stem_extra.proj[{i}]", (len(names), WIDE, n * WIDE), matrices
+        yield from norm("stem_extra.grid_norm", WIDE, "patterns.grid")
         yield "stem_extra.out_conv.weight", (c, WIDE, 1, 1), "patterns.w"
         yield from norm("stem_extra.out_norm", c, "patterns")
     if rays:
@@ -145,6 +146,11 @@ def convert(arrays: list[np.ndarray]) -> tuple[str, dict[str, np.ndarray]]:
             "the network has a head for win, draw and loss, value_head=wdl, which those here don't"
         )
     rays, patterned = (GATES, c, 1, 1) in found, found[3] == (3**7, WIDE)
+    if patterned and found[9:10] != [(WIDE,)]:  # after 3 tables and 3 matrices
+        raise ValueError(
+            "the network has pattern tables without a normalization before their last matrix, "
+            "grid_norm. Those here have it, as without it the tables' signal can fade in a long run"
+        )
     gated, attentive = (c, 2 * MIXED) in found, (QUERIES, HEAD) in found
     blocks = found.count((c, TAPS))
     rows = list(network_arrays(blocks, c, rays, gated, patterned, attentive))
@@ -189,7 +195,8 @@ def convert(arrays: list[np.ndarray]) -> tuple[str, dict[str, np.ndarray]]:
             )
         statistics[name] = np.array(running) / (1 - MOMENTUM ** int(batches))
     if patterned:  # last here
-        statistics["patterns"] = statistics.pop("patterns")
+        for name in ("patterns", "patterns.grid"):
+            statistics[name] = statistics.pop(name)
     mean, var = np.concatenate(list(statistics.values()), axis=1)
 
     if rays:  # the pooled channels' offsets are trained, the others' are 0

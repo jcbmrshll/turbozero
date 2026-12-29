@@ -33,7 +33,8 @@ struct Rays {
         static constexpr int last = added(BLOCKS) + C, heads = last + C;
         static constexpr int features = heads + HEADS;  // the margin's, one a board
         static constexpr int patterns = features + FEATURES;  // what the tables add to the trunk
-        static constexpr int size = patterns + (PATTERNED ? C : 0);
+        static constexpr int grid = patterns + C;             // what they give each square, before the matrix
+        static constexpr int size = patterns + (PATTERNED ? C + WIDE : 0);
     };
 
     // Offsets into the weights. Matrices are (outputs, inputs), row by row
@@ -118,7 +119,7 @@ struct Rays {
             const Patterns& p = HOST_PATTERNS;
             for (int f = 0; f < FAMILIES; f++)
                 linear(std::string("patterns.") + p.NAMES[f] + ".w", W::matrices + p.slots[f] * WIDE * WIDE,
-                       {p.SIZES[f] * WIDE, WIDE}, WIDE, HEAD_DECAY);
+                       {p.SIZES[f] * WIDE, WIDE}, WIDE);
             // A fifth of the run's decay, so 0.1 of 0.5. In a study with 2 million positions the tables raised
             // the share where an engine's best move is the network's first by 1.59 points with it, 1.02 without
             for (int f = 0; f < FAMILIES; f++)
@@ -146,7 +147,7 @@ struct Rays {
             norm("final", N::last, C, one);
             for (int h = 0; h < 3; h++) norm(heads[h], N::heads + h * HEAD, HEAD, one);
             norm("features", N::features, FEATURES, one);
-            if (PATTERNED) norm("patterns", N::patterns, C, 0);
+            if (PATTERNED) norm("patterns", N::patterns, C, 0), norm("patterns.grid", N::grid, WIDE, one, true);
         }
         return all;
     }

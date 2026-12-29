@@ -110,8 +110,14 @@ class RayNetwork : othello::Layers {
         ready(N::added(0), C);
         if (S::PATTERNED) {
             LAUNCH(count, 256, k_patterns, inputs, weights + W::tables, weights + W::matrices, grid);
-            product(TR, NO, C, count * 64, WIDE, cast + W::patterns, WIDE, grid, WIDE, placed, C);
-            if (train) LAUNCH(count, C, k_sums<C>, placed, mean(N::patterns), part);
+            if (train) LAUNCH(count, WIDE, k_sums<WIDE>, grid, mean(N::grid), part);
+            ready(N::grid, WIDE);
+            tiles(count, [&](const Tile& t) {
+                compute_t* y = placed + t.at * C;
+                LAUNCH(t.boards, WIDE, (k_apply<WIDE, false>), grid + t.at * WIDE, norm.at(N::grid), tile_a);
+                product(TR, NO, C, t.rows, WIDE, cast + W::patterns, WIDE, tile_a, WIDE, y, C);
+                if (train) LAUNCH(t.boards, C, k_sums<C>, y, mean(N::patterns), part + t.board * 2 * C);
+            });
             ready(N::patterns, C);
         }
         for (int i = 0; i < BLOCKS; i++) {
@@ -319,16 +325,19 @@ class RayNetwork : othello::Layers {
         LAUNCH(1, C, k_stem_grads<C>, stem_grads, grads + W::stem);
         if (!S::PATTERNED) return;
 
-        const Norm np = norm.at(N::patterns);
+        const Norm np = norm.at(N::patterns), ng = norm.at(N::grid);
         LAUNCH(count, C, (k_back_sums<C, false, real_t>), gtrunk, placed, np, part);
         ready(N::patterns, C, squares);
         LAUNCH(count, C, (k_back_apply<C, false, real_t>), gtrunk, placed, np, gc);
         product(NO, TR, WIDE, C, squares, grid, WIDE, gc, C, grads + W::patterns, WIDE);
+        LAUNCH(C, WIDE, k_scale<WIDE>, grads + W::patterns, ng);
         product(NO, NO, WIDE, squares, C, cast + W::patterns, WIDE, gc, C, ggrid, WIDE);
+        LAUNCH(count, WIDE, (k_back_sums<WIDE, false, real_t>), ggrid, grid, ng, part);
+        ready(N::grid, WIDE, squares);
         CHECK_CUDA(cudaMemsetAsync(gtable, 0, PATTERN_ROWS * WIDE * sizeof *gtable, stream()));
         const int blocks = blocks_of(count, PATTERN_BOARDS);
-        LAUNCH(blocks, 256, k_patterns_back, inputs, count, weights + W::tables, weights + W::matrices, ggrid, gtable,
-               tap_part);
+        LAUNCH(blocks, 256, k_patterns_back, inputs, count, weights + W::tables, weights + W::matrices, ggrid, grid,
+               ng, gtable, tap_part);
         reduce(tap_part, blocks, SLOTS * WIDE * WIDE, grads + W::matrices);
         LAUNCH(blocks_of(PATTERN_ROWS * WIDE, 256), 256, k_table_grads, gtable, PATTERN_ROWS * WIDE, grads + W::tables);
     }
