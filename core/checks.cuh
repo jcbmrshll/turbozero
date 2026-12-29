@@ -449,22 +449,28 @@ inline void compare(Report& report, const std::string& what, const Answer& a, co
     report(what + ", gradients off by", off_by(a.grads, b.grads), NEAR_GRADIENTS);
 }
 
+// Wider than a network starts: a scale that starts at 0 would hide what is behind it
+inline std::vector<real_t> wide_weights(const std::vector<Param>& params, Random& random) {
+    std::vector<real_t> weights;
+    for (const Param& p : params)
+        for (int i = 0; i < p.size(); i++)
+            weights.push_back(p.constant + (p.uniform + 0.1f) * (2 * random.uniform() - 1));
+    return weights;
+}
+
 template <GameLike G, NetworkLike<G> N, class H>
 struct NetworkBench : Bench<G, H> {
     using Bench<G, H>::count, Bench<G, H>::inputs, Bench<G, H>::outputs, Bench<G, H>::output_grads;
     std::vector<Param> params = N::params();
     int size = size_of(params);
-    std::vector<real_t> start;  // the weights
+    std::vector<real_t> start;  // the weights to begin with
     real_t *weights = device<real_t>(size), *grads = device<real_t>(size);
     Statistics statistics{device<real_t>(N::STATISTICS), device<real_t>(N::STATISTICS)};
     N net;
     int beyond = 0;  // outputs written past the positions asked for
 
     NetworkBench(int count, Random& random) : Bench<G, H>(count, random), net(count, Mode::TRAIN) {
-        // Wider than a network starts: a scale that starts at 0 would hide what is behind it
-        for (const Param& p : params)
-            for (int i = 0; i < p.size(); i++)
-                start.push_back(p.constant + (p.uniform + 0.1f) * (2 * random.uniform() - 1));
+        start = wide_weights(params, random);
         to_device(weights, start.data(), size);
     }
     void train(N& net, int count) {
@@ -523,11 +529,12 @@ static __global__ void k_nudge(const real_t* start, int n, Probe probe, double b
 }
 }  // namespace checks
 
-// The network's gradient against the slope of the whole loss. Float64 only
+// The network's gradient against the slope of the whole loss. Float64 only. Another seed is for a network
+// that meets many corners with this one
 template <GameLike G, NetworkLike<G> N, class H>
-void check_gradients(Report& report) {
+void check_gradients(Report& report, uint64_t seed = 4) {
     using namespace checks;
-    Random random{4};
+    Random random{seed};
     NetworkBench<G, N, H> bench(POSITIONS, random);
     const std::vector<real_t> got = bench.answer(bench.net, Mode::TRAIN, POSITIONS).grads;
     real_t* start = device<real_t>(bench.size);

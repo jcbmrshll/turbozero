@@ -69,13 +69,11 @@ void check_margin(Report& report) {
     report("the margin head when it is sure, off by", worst, 1e-12);
 
     // a game's end is worth to a player what the head learns to expect
-    Random random{1};
-    const Othello::State start = Othello::start(random);
-    Othello::State end = start;
+    Othello::State end = OPENING;
     while (!Othello::over(end)) Othello::play(end, checks::legal_moves<Othello>(end).back());
     float label;
-    Othello::labels(start, end, &label);
-    const float mine = Margin::outcome(end, start.player), other = Margin::outcome(end, !start.player);
+    Othello::labels(OPENING, end, &label);
+    const float mine = Margin::outcome(end, OPENING.player), other = Margin::outcome(end, !OPENING.player);
     report("a game's outcome isn't its label, or the label is 0", !label || mine != label || other != -label);
 }
 
@@ -127,12 +125,12 @@ int main() {
     Report report;
 #if defined(PRECISION_FLOAT64)
     check_scan(report);
-    check_known_answer<Small>(report, -18.9406672573);
+    check_known_answer<Small>(report, 14.7762023139);
     check_margin(report);
     check_tiles(report);
     check_ties(report);
     check_heads<Othello>(report, GameHeads{});
-    check_gradients<Othello, Small, GameHeads>(report);
+    check_gradients<Othello, Small, GameHeads>(report, 5);
 #endif
     check_modes<Othello, Small, GameHeads>(report);
     check_waits<Othello, Small, GameHeads>(report);

@@ -1,5 +1,7 @@
 // Othello on bitboards: square 8 * row + column, row by row from a1 to h8.
 #pragma once
+#include <algorithm>
+
 #include "../../core/game.h"
 
 struct Othello {
@@ -19,7 +21,17 @@ struct Othello {
     static State position(uint64_t me, uint64_t opp, int player) {
         return {me, opp, moves(me, opp), uint8_t(player), false, false};
     }
-    static State start(Random&) { return position(1ull << 28 | 1ull << 35, 1ull << 27 | 1ull << 36, 0); }
+    // A random position of 12 discs, made as the Othello server GGS makes them: half the time discs
+    // scattered around the centre, half the time moves drawn from 5 such discs. Player 0 is to move,
+    // unless only the other can
+    static State start(Random& random) {
+        for (;;) {
+            const Discs discs = random.below(2) ? scattered(12, random) : played(random);
+            State s = position(discs.me, discs.opp, 0);
+            if (!s.moves) s = position(discs.opp, discs.me, 1);
+            if (s.moves) return s;
+        }
+    }
     static bool over(const State& s) { return s.over; }
     static int player(const State& s) { return s.player; }
     static bool legal(const State& s, int a) { return a == PASS ? !s.moves : s.moves >> a & 1; }
@@ -59,6 +71,37 @@ struct Othello {
     }
 
   private:
+    using Discs = Input;
+    static constexpr uint64_t CENTRE = 0x0000001818000000, AROUND = 0x00003c24243c0000;  // the 4 squares, the next 12
+    static constexpr uint64_t NEAR_CORNERS = 0xc3c300000000c3c3;                          // and the corners
+    static uint64_t draw(uint64_t set, Random& random) {  // one of its squares
+        for (int i = random.below(__builtin_popcountll(set)); i > 0; i--) set &= set - 1;
+        return set & -set;
+    }
+    // n discs, 4 to 16: on the centre, then around it. Player 1, `opp`, has half, give or take a third of that
+    static Discs scattered(int n, Random& random) {
+        uint64_t all = CENTRE, opp = 0;
+        for (int i = 4; i < n; i++) all |= draw(AROUND & ~all, random);
+        int others = n / 2 + (n % 2 ? random.below(2) : 0);
+        const int third = others / 3;
+        others += int(random.below(2 * third + 1)) - third;
+        for (int i = 0; i < others; i++) opp |= draw(all & ~opp, random);
+        return {all & ~opp, opp};
+    }
+    // 7 random moves from 5 scattered discs, player 1 first, none on a corner or beside one.
+    // Tried again if a player has no such move or ends with 3 discs or fewer, 5 times at most
+    static Discs played(Random& random) {
+        for (int tries = 0; tries < 5; tries++) {
+            const Discs five = scattered(5, random);
+            State s = position(five.opp, five.me, 1);
+            int moves = 0;
+            for (uint64_t open; moves < 7 && (open = s.moves & ~NEAR_CORNERS); moves++)
+                play(s, __builtin_ctzll(draw(open, random)));
+            if (moves == 7 && std::min(__builtin_popcountll(s.me), __builtin_popcountll(s.opp)) > 3) return input(s);
+        }
+        return scattered(12, random);
+    }
+
     // the squares a step from b's in direction d, 0 to 7, none past the board's edge
     static uint64_t step(uint64_t b, int d) {
         static constexpr int BY[] = {1, 7, 8, 9};
