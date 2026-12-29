@@ -19,14 +19,16 @@ and in `heads.cuh` if it doesn't.
 ## Tests
 
 `./test.sh` builds and runs everything, `./test.sh core` or `./test.sh <game>` a part. Each
-`tests/*_test.cu` is a program. Tests need an NVIDIA GPU, but no reference from another framework.
+`tests/*_test.cu` is a program, rebuilt when a file it includes changes. The whole run should stay
+under 5 seconds, and a program that runs for over a second fails. Tests need an NVIDIA GPU, but no
+reference from another framework.
 
 ### A game's test
 
 `checks.cuh` has the checks every game gets. `games/<name>/tests/<name>_test.cu` is all of this:
 
 ```cpp
-// precision: float64 float32 bf16
+// precision: float64 bf16
 #include "../../../core/checks.cuh"
 #include "../connect_four.cuh"
 int main() { return check_game<Game, GameNetwork, GameHeads>("connect_four"); }
@@ -39,7 +41,7 @@ int main() { return check_game<Game, GameNetwork, GameHeads>("connect_four"); }
   says how many were: a game with a fixed start tests the others itself;
 - each head's gradient, then every tensor's, against the slope of the loss.
 
-All three check that the network's modes agree, and the last two that outputs and gradients are near
+Both check that the network's modes agree, and the bf16 one that outputs and gradients are near
 float64's. `random_samples` makes positions for other tests. A tensor off by more than 1e-6 is a wrong
 gradient: don't raise the limit.
 

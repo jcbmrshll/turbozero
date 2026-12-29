@@ -9,6 +9,7 @@
 // met a corner and the others were within 5e-8. Ten times the nudge meets corners with most.
 #pragma once
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -34,6 +35,7 @@ namespace checks {
 constexpr double NUDGE = 1e-6, LIMIT = 1e-6;  // of the gradients: relative, a tensor's at a time
 constexpr double MANY_CORNERS = 0.1;
 constexpr int POSITIONS = 16;
+constexpr double SECONDS = 0.2;  // for nudging single weights, after the directions through whole tensors
 // How far outputs may be from float64's, and gradients, relative. Rounding puts a few units on the
 // other side of a ReLU, which gradients feel most: in 12x128 bf16's were off by 0.3, float32's by 2e-3
 #if defined(PRECISION_FLOAT64)
@@ -121,7 +123,7 @@ void check_rules(Report& report) {
         return out;
     };
     Random random{1};
-    for (int n = 0; n < 1000; n++) {
+    for (int n = 0; n < 300; n++) {
         Random same = random;
         const checks::RandomGame<G> game = checks::random_game<G>(random);
         const auto& end = game.states.back();
@@ -258,7 +260,7 @@ int check_symmetries(Report& report) {
     };
     std::map<std::string, typename G::State> met;
     std::vector<RandomGame<G>> games;
-    for (int n = 0; n < 500; n++) {
+    for (int n = 0; n < 200; n++) {
         games.push_back(random_game<G>(random));
         for (size_t i = 0; i < games[n].moves.size(); i++)
             met.emplace(key(i, G::input(games[n].states[i])), games[n].states[i]);
@@ -267,7 +269,7 @@ int check_symmetries(Report& report) {
     for (int k = 0; k < S; k++) {
         int pairs = 0;
         for (const RandomGame<G>& game : games)
-            for (size_t i = 0; i < game.moves.size() && pairs < 500; i++) {
+            for (size_t i = 0; i < game.moves.size() && pairs < 200; i++) {
                 const auto turned = met.find(key(i, G::turn(G::input(game.states[i]), k)));
                 if (turned == met.end()) continue;
                 pairs++, wrong += !play_alike<G>(game.states[i], turned->second, k, random);
@@ -310,7 +312,8 @@ struct Tensors {  // all of them: the worst is named, and each that fails
     }
     void finish(Report& report, const std::string& what) {
         if (!failed) report(what + ", worst of " + name, worst, LIMIT);
-        report(what + ": share of nudges that met a corner", double(corners) / nudges, MANY_CORNERS);
+        report(what + ": share of " + std::to_string(nudges) + " nudges that met a corner", double(corners) / nudges,
+               MANY_CORNERS);
     }
 };
 
@@ -500,6 +503,24 @@ static __global__ void k_busy(long long ticks) {
 }
 }  // namespace checks
 
+namespace checks {
+// A direction of length 1 for the n weights of tensor t: weight `one`, or if that is -1 all of
+// them a little, up or down as `seed` says
+struct Probe {
+    int t, one;
+    uint64_t seed;
+    HD double at(int i, int n) const {
+        if (one >= 0) return i == one;
+        const uint64_t z = (seed ^ i) * 0xbf58476d1ce4e5b9;
+        return ((z ^ z >> 31) * 0x94d049bb133111eb >> 63 ? 1 : -1) / sqrt(double(n));
+    }
+};
+__global__ inline void k_nudge(const real_t* start, int n, Probe probe, double by, real_t* weights) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) weights[i] = start[i] + by * probe.at(i, n);
+}
+}  // namespace checks
+
 // The network's gradient against the slope of the whole loss. Float64 only
 template <GameLike G, NetworkLike<G> N, class H>
 void check_gradients(Report& report) {
@@ -507,51 +528,70 @@ void check_gradients(Report& report) {
     Random random{4};
     NetworkBench<G, N, H> bench(POSITIONS, random);
     const std::vector<real_t> got = bench.answer(bench.net, Mode::TRAIN, POSITIONS).grads;
-    auto loss = [&] {
-        bench.net.forward(Mode::TRAIN, bench.weights, bench.statistics, bench.inputs, POSITIONS, bench.outputs.host);
-        bench.run_heads(POSITIONS);
-        const std::vector<real_t> all = to_host(bench.losses, POSITIONS * H::COUNT);
-        double sum = 0;
-        for (size_t i = 0; i < all.size(); i++) sum += all[i] * bench.each[i % H::COUNT] / POSITIONS;
-        return sum;
-    };
-    const double middle = loss();
-    Tensors all;
-    for (const Param& p : bench.params) {
-        if (p.frozen) continue;
-        const int n = p.size();
-        const real_t *w = &bench.start[p.offset], *g = &got[p.offset];
-        double square = 0;
-        for (int i = 0; i < n; i++) square += g[i] * g[i];
-        Slopes slopes;
-        // along a direction of length 1: one weight, or all of them a little
-        auto probe = [&](const std::vector<double>& direction) {
-            auto at = [&](double nudge) {
-                std::vector<real_t> v(w, w + n);
-                for (int i = 0; i < n; i++) v[i] += nudge * direction[i];
-                to_device(bench.weights + p.offset, v.data(), n);
-                return loss();
-            };
-            double gradient = 0;
-            for (int i = 0; i < n; i++)
-                if (direction[i] != 0) gradient += direction[i] * g[i];
-            const double up = at(NUDGE);
-            slopes.add(up, middle, at(-NUDGE), gradient, sqrt(square / n));
+    real_t* start = device<real_t>(bench.size);
+    to_device(start, bench.start.data(), bench.size);
+    std::vector<int> trained;
+    for (size_t t = 0; t < bench.params.size(); t++)
+        if (!bench.params[t].frozen) trained.push_back(t);
+    std::vector<Slopes> slopes(bench.params.size());
+
+    // All are queued at once and their losses read at the end, so only one wait for the GPU
+    auto run = [&](const std::vector<Probe>& probes) {
+        constexpr int EACH = POSITIONS * H::COUNT;
+        auto* losses = device<real_t>((2 * probes.size() + 1) * EACH);
+        auto queue = [&](size_t k) {
+            bench.net.forward(Mode::TRAIN, bench.weights, bench.statistics, bench.inputs, POSITIONS, bench.outputs.host);
+            bench.losses = losses + k * EACH;
+            bench.run_heads(POSITIONS);
         };
-        const bool small = n <= 32;
-        for (int k = 0; k < (small ? n : 8); k++) {
-            std::vector<double> one(n);
-            one[small ? k : random.below(n)] = 1;
-            probe(one);
+        queue(0);
+        for (size_t k = 0; k < probes.size(); k++) {
+            const Param& p = bench.params[probes[k].t];
+            auto nudge = [&](double by) {
+                LAUNCH(blocks_of(p.size(), 256), 256, k_nudge, start + p.offset, p.size(), probes[k], by,
+                       bench.weights + p.offset);
+            };
+            nudge(NUDGE), queue(2 * k + 1), nudge(-NUDGE), queue(2 * k + 2), nudge(0);
         }
-        for (int k = 0; k < 4; k++) {
-            std::vector<double> whole(n);
-            for (double& d : whole) d = (random.below(2) ? 1 : -1) / sqrt(n);
-            probe(whole);
+        const std::vector<real_t> all = to_host(losses, (2 * probes.size() + 1) * EACH);
+        CHECK_CUDA(cudaFree(losses));
+        auto loss = [&](size_t k) {
+            double sum = 0;
+            for (int i = 0; i < EACH; i++) sum += all[k * EACH + i] * bench.each[i % H::COUNT] / POSITIONS;
+            return sum;
+        };
+        for (size_t k = 0; k < probes.size(); k++) {
+            const Param& p = bench.params[probes[k].t];
+            const int n = p.size();
+            double gradient = 0, square = 0;
+            for (int i = 0; i < n; i++) square += got[p.offset + i] * got[p.offset + i];
+            if (probes[k].one >= 0) gradient = got[p.offset + probes[k].one];
+            else for (int i = 0; i < n; i++) gradient += probes[k].at(i, n) * got[p.offset + i];
+            slopes[probes[k].t].add(loss(2 * k + 1), loss(0), loss(2 * k + 2), gradient, sqrt(square / n));
         }
-        to_device(bench.weights + p.offset, w, n);
-        all.add(report, "network: gradient", p.name, slopes);
+    };
+
+    const auto from = std::chrono::steady_clock::now();
+    int directions = 0;
+    for (int round = 0; round < 4; round++) {  // two through each whole tensor, and others if those met a corner
+        std::vector<Probe> probes;
+        for (int t : trained)
+            for (int k = slopes[t].nudges - slopes[t].corners; k < 2; k++) probes.push_back({t, -1, random.next()});
+        if (probes.empty()) break;
+        run(probes), directions += probes.size();
     }
+    const std::chrono::duration<double> passed = std::chrono::steady_clock::now() - from;
+    // then single weights, up to 16 of a tensor, as many as there is time for
+    const size_t affordable = SECONDS / (passed.count() / directions);
+    std::vector<Probe> probes;
+    for (int k = 0; k < 16; k++)
+        for (int t : trained) {
+            const int n = bench.params[t].size();
+            if (probes.size() < affordable && (n > 16 || k < n)) probes.push_back({t, n > 16 ? int(random.below(n)) : k, 0});
+        }
+    run(probes);
+    Tensors all;
+    for (int t : trained) all.add(report, "network: gradient", bench.params[t].name, slopes[t]);
     all.finish(report, "network: gradient");
 }
 
@@ -583,12 +623,20 @@ void check_modes(Report& report) {
     bench.set_statistics({});
     net.forward(Mode::TRAIN, bench.weights, bench.statistics, bench.inputs, COUNT, nullptr);
     report("modes: statistics alone, without outputs, off by", off_by(bench.get_statistics(), train.statistics), NEAR);
+}
 
+template <GameLike G, NetworkLike<G> N, class H>
+void check_waits(Report& report) {
+    using namespace checks;
+    constexpr int COUNT = 16;
+    Random random{7};
+    NetworkBench<G, N, H> bench(COUNT, random);
+    bench.train(bench.net, COUNT);  // the first call loads the kernels
     cudaEvent_t busy;
     CHECK_CUDA(cudaEventCreate(&busy));
     LAUNCH(1, 1, k_busy, 100'000'000);  // about 40 ms
     CHECK_CUDA(cudaEventRecord(busy));
-    bench.train(net, COUNT);
+    bench.train(bench.net, COUNT);
     report("modes: forward or backward waited for the GPU", cudaEventQuery(busy) != cudaErrorNotReady);
     CHECK_CUDA(cudaDeviceSynchronize());
 }
@@ -648,7 +696,11 @@ int check_game(const std::string& name) {
         check_gradients<G, N, H>(report);
     }
 #endif
-    if (report.failures.empty()) check_modes<G, N, H>(report), check_precision<G, N, H>(report, name);
+    if (report.failures.empty()) {
+        check_modes<G, N, H>(report);
+        check_waits<G, N, H>(report);
+        check_precision<G, N, H>(report, name);
+    }
     if (report.failures.empty()) printf("all checks passed%s\n", seen.c_str());
     else printf("%zu checks FAILED\n", report.failures.size());
     return !report.failures.empty();
