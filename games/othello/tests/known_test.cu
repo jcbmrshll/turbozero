@@ -1,10 +1,12 @@
 // precision: float32
-// What core/checks.cuh can't know: Othello's rules by known counts and games, the symmetries that
-// play from its one start never shows, an answer of the network, and more boards than it takes at once.
+// What core/checks.cuh can't know: Othello's rules by known counts and games, its random starts, all
+// its symmetries, an answer of the network, and more boards than it takes at once.
 #include "../../../core/checks.cuh"
 #include "../othello.cuh"
 
 namespace {
+const Othello::State OPENING = Othello::position(1ull << 28 | 1ull << 35, 1ull << 27 | 1ull << 36, 0);  // the usual one
+
 long perft(const Othello::State& s, int depth) {
     if (!depth || Othello::over(s)) return !depth;
     long games = 0;
@@ -17,10 +19,9 @@ long perft(const Othello::State& s, int depth) {
 }
 
 void check_known_games(Report& report) {
-    Random random{1};
     const long known[] = {4, 12, 56, 244, 1396, 8200, 55092, 390216};
     int wrong = 0;
-    for (int depth = 1; depth <= 8; depth++) wrong += perft(Othello::start(random), depth) != known[depth - 1];
+    for (int depth = 1; depth <= 8; depth++) wrong += perft(OPENING, depth) != known[depth - 1];
     report("counts of games of 1 to 8 moves that are wrong", wrong);
 
     // {discs of the player to move, the other's, moves to play, then the mover's margin}
@@ -31,7 +32,7 @@ void check_known_games(Report& report) {
         int margin;
     };
     const Game games[] = {
-        {"the shortest win, by taking every disc", Othello::start(random),
+        {"the shortest win, by taking every disc", OPENING,
          {"e6", "f4", "e3", "f6", "g5", "d6", "e7", "f5", "c5"}, 64},
         {"six discs taken in a line, and a full board", Othello::position(1ull << 7 | ~0xffull, 0x7e, 1), {"a1"}, 64},
         {"two passes, 2 discs to 1 and 61 empty squares",
@@ -53,6 +54,25 @@ void check_known_games(Report& report) {
         wrong += !Othello::over(s) || label != game.margin || Othello::result(s, player) != sign;
         report(game.what, wrong);
     }
+}
+
+// Every start has 12 discs, none on a corner or beside one, at least 4 of each player's, and a move: in one of
+// 10,000 only the second player's. About half lie in the central 4x4: the scattered ones all do, and 3% of those
+// played, by examples/othello/ggs.py's count
+void check_starts(Report& report) {
+    constexpr int COUNT = 100'000;
+    constexpr uint64_t BOX = 0x00003c3c3c3c0000, NEAR_CORNERS = 0xc3c300000000c3c3;
+    Random random{1};
+    int wrong = 0, boxed = 0;
+    for (int n = 0; n < COUNT; n++) {
+        const Othello::State s = Othello::start(random);
+        const uint64_t all = s.me | s.opp;
+        wrong += __builtin_popcountll(all) != 12 || s.me & s.opp || !s.moves || s.passed || s.over ||
+                 std::min(__builtin_popcountll(s.me), __builtin_popcountll(s.opp)) < 4 || all & NEAR_CORNERS;
+        boxed += !(all & ~BOX);
+    }
+    report("random starts that can't be", wrong);
+    report("share of random starts in the central 4x4, off by", fabs(double(boxed) / COUNT - 0.516), 0.01);
 }
 
 void check_all_symmetries(Report& report) {
@@ -78,12 +98,9 @@ void check_all_symmetries(Report& report) {
 void check_known_answer(Report& report) {
     constexpr double KNOWN = 5.45058352;
     Random random{1};
-    std::vector<real_t> start;
-    for (const Param& p : GameNetwork::params())
-        for (int i = 0; i < p.size(); i++)
-            start.push_back(p.constant + (p.uniform + 0.1f) * (2 * random.uniform() - 1));
+    const std::vector<real_t> start = checks::wide_weights(GameNetwork::params(), random);
     std::vector<Othello::Input> positions;
-    Othello::State s = Othello::start(random);
+    Othello::State s = OPENING;
     for (; !Othello::over(s); Othello::play(s, checks::legal_moves<Othello>(s).back()))
         positions.push_back(Othello::input(s));
 
@@ -114,7 +131,7 @@ void check_tiles(Report& report) {
 void check_ties(Report& report) {
     constexpr int COUNT = 16;
     constexpr real_t NUDGE = 1e-3;
-    Random random{1};
+    Random random{2};
     checks::NetworkBench<Game, GameNetwork, GameHeads> bench(COUNT, random);
     double gradient = 0, ends[2] = {};
     std::vector<int> moved;
@@ -143,6 +160,7 @@ void check_ties(Report& report) {
 int main() {
     Report report;
     check_known_games(report);
+    check_starts(report);
     check_all_symmetries(report);
     check_known_answer(report);
     check_tiles(report);

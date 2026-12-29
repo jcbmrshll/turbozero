@@ -11,7 +11,12 @@
 #ifdef __CUDACC__
 class Blas {
   public:
-    Blas() { CHECK_BLAS(cublasCreate(&handle)); }
+    // On stream(), a product can be recorded in a Graph: its coefficients, on the host, are kept as they
+    // were. Its bits are the same every time only as long as all products are on one stream
+    Blas() {
+        CHECK_BLAS(cublasCreate(&handle));
+        CHECK_BLAS(cublasSetStream(handle, stream()));
+    }
     template <class In, class Out>
     void gemm(char op_a, char op_b, int m, int n, int k, const In* a, int lda, const In* b, int ldb, Out* c,
               real_t keep = 0) {

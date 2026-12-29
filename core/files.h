@@ -20,7 +20,6 @@
 //         at += math.prod(shape)
 #pragma once
 #include <charconv>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -32,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "clock.h"
 #include "gpu.h"
 
 // the shortest text that reads back as the same number
@@ -168,9 +168,8 @@ using Metrics = std::map<std::string, double>;
 
 // a line of a .jsonl file: `fields` are JSON already
 inline void append_row(const std::string& path, int step, const std::map<std::string, std::string>& fields) {
-    const double time = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     char start[64];
-    snprintf(start, sizeof start, "{\"step\": %d, \"time\": %.3f", step, time);
+    snprintf(start, sizeof start, "{\"step\": %d, \"time\": %.3f", step, unix_time());
     std::string row = start;
     for (const auto& [name, value] : fields) row += ", \"" + name + "\": " + value;
     FILE* f = fopen(path.c_str(), "a");

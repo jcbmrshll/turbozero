@@ -395,13 +395,15 @@ __global__ void k_hidden_back(const compute_t* __restrict__ g, const compute_t* 
     if (GATED) others.store(part, H, U + u);
 }
 
-// The margin's features, pooled over the board, on their own
+// The features pooled for the margin, on their own: the first of its FEATURES
+template <int FEATURES>
 __global__ void k_features(const real_t* pooled, real_t* features) {
     const int i = threadIdx.x, board = blockIdx.x;
-    features[size_t(board) * POOLED + i] = pooled[(size_t(board) * 2 + 1) * POOLED + i];
+    features[size_t(board) * FEATURES + i] = pooled[(size_t(board) * 2 + 1) * POOLED + i];
 }
+template <int FEATURES>
 __global__ void k_features_back(const real_t* g, const real_t* features, Norm norm, real_t* gpooled) {
-    const size_t i = threadIdx.x, board = blockIdx.x, at = board * POOLED + i;
+    const size_t i = threadIdx.x, board = blockIdx.x, at = board * FEATURES + i;
     gpooled[(board * 2 + 1) * POOLED + i] = Channel(norm, i).back(g[at], features[at]);
 }
 // a thread a number of (rows, width): offsets added (then a ReLU)

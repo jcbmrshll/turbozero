@@ -1,19 +1,18 @@
 // precision: float64 bf16
-// The parts the large network can have and that of the runs so far doesn't: the gated layers and the
-// stem's pattern tables.
+// The parts the large network can have and that of the runs so far doesn't: the gated layers, the
+// stem's pattern tables, and the margin's attention and phases.
 #include "12x128_known.cuh"
 
-using Small = RayNetwork<othello::Rays<1, 32, true, true>>;
+using Small = RayNetwork<othello::Rays<1, 32, true, true, true>>;
 
 namespace {
 __global__ void k_rows(Othello::Input x, int* rows) { rows[threadIdx.x] = othello::pattern_row(x, threadIdx.x); }
 
-// Rows of tables by hand, for the start with the disc of the player to move on d5 and e4: the first
+// Rows of tables by hand, for the opening with the disc of the player to move on d5 and e4: the first
 // square's digit is the lowest, 0 for that player, 1 for the other, 2 for an empty square
 void check_rows(Report& report) {
     int* rows = device<int>(64);
-    Random random{1};
-    LAUNCH(1, 64, k_rows, Othello::input(Othello::start(random)), rows);
+    LAUNCH(1, 64, k_rows, Othello::input(OPENING), rows);
     const std::vector<int> got = to_host(rows, 64);
     int wrong = 0, first = 0;
     auto expect = [&](int f, std::vector<const char*> digits) {  // of the pattern as it lies, then turned once
@@ -34,13 +33,34 @@ void check_rows(Report& report) {
     expect(7, {"222222221"});               // b2 to d4
     report("rows of the pattern tables that are wrong", wrong + (first != othello::PATTERN_ROWS));
 }
+
+// Attention is no sharper than a scale of 16, and one beyond it isn't trained
+void check_sharpest(Report& report) {
+    constexpr int COUNT = 16;
+    Random random{1};
+    checks::NetworkBench<Othello, Small, GameHeads> bench(COUNT, random);
+    auto answer = [&](double scale) {
+        for (const Param& p : bench.params)
+            if (p.name == "query_scales") std::fill_n(&bench.start[p.offset], p.size(), log(scale));
+        to_device(bench.weights, bench.start.data(), bench.size);
+        return bench.answer(bench.net, Mode::TRAIN, COUNT);
+    };
+    const checks::Answer below = answer(15.99), most = answer(16.01), beyond = answer(40);
+    double trained = 0, still = 0;
+    for (const Param& p : bench.params)
+        for (int i = p.offset; p.name == "query_scales" && i < p.offset + p.size(); i++)
+            trained += below.grads[i] != 0, still += beyond.grads[i] == 0;
+    report("attention beyond its sharpest, off by", checks::off_by(beyond.outputs, most.outputs), 1e-12);
+    report("scales trained beyond it, or not below it", 2 * othello::QUERIES - trained - still);
+}
 }  // namespace
 
 int main() {
     Report report;
 #if defined(PRECISION_FLOAT64)
     check_rows(report);
-    check_known_answer<Small>(report, -1.33752884873);
+    check_known_answer<Small>(report, -24.2721749475);
+    check_sharpest(report);
     check_gradients<Othello, Small, GameHeads>(report);
 #endif
     check_modes<Othello, Small, GameHeads>(report);
