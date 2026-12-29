@@ -20,7 +20,28 @@ and in `heads.cuh` if it doesn't.
 
 `./test.sh` builds and runs everything, `./test.sh core` or `./test.sh <game>` a part. Each
 `tests/*_test.cu` is a program. Tests need an NVIDIA GPU, but no reference from another framework.
-Gradients are checked against the slope of the loss in float64 (`// precision: float64`).
+
+### A game's test
+
+`checks.cuh` has the checks every game gets. `games/<name>/tests/<name>_test.cu` is all of this:
+
+```cpp
+// precision: float64 float32 bf16
+#include "../../../core/checks.cuh"
+#include "../connect_four.cuh"
+int main() { return check_game<Game, GameNetwork, GameHeads>("connect_four"); }
+```
+
+`test.sh` builds it in each precision and runs the programs in that order. The float64 one checks
+
+- the rules, over random games;
+- the symmetries, against the rules wherever a turned position is itself met in play. The last line
+  says how many were: a game with a fixed start tests the others itself;
+- each head's gradient, then every tensor's, against the slope of the loss.
+
+All three check that the network's modes agree, and the last two that outputs and gradients are near
+float64's. `random_samples` makes positions for other tests. A tensor off by more than 1e-6 is a wrong
+gradient: don't raise the limit.
 
 ## Rules
 
