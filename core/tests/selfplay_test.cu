@@ -276,6 +276,22 @@ void check_repeats(const C& choice) {
     check("saving changes nothing", same(second, several.play(500)));
     check("a copy made by saving and loading goes on with the same bits", same(second, copy.play(500)));
 
+    // a third, stopped after some moves and made again
+    struct Stopping : C {
+        mutable int in = 0;
+        int choose(const SearchResult<Told>& found, int moves, const Told::State& at, Random& random) const {
+            if (--in == 0) stop_asked = 1;
+            return C::choose(found, moves, at, random);
+        }
+    };
+    Player<Stopping> stopped(s, {choice}, 5, 4);
+    stopped.play(500), stopped.play(500);
+    stopped.choice.in = 900;
+    const bool none = stopped.play(500).empty() && stop_asked;
+    stop_asked = 0;
+    check("one that is stopped returns nothing", none);
+    check("made again, it has the bits of one that wasn't", same(one.play(500), stopped.play(500)));
+
     // of the games that went on from one call to the next, no position is lost
     Samples both = first;
     both.insert(both.end(), second.begin(), second.end());
