@@ -25,9 +25,10 @@ changes.
 
 The run goes on without this machine, but only `watch` (or `up --watch`) keeps it to its spec:
 each pass it replaces actors that left, spawning the first once the learner has published
-weights. A slot whose actor lands on a CPU that doesn't meet --cpu-req (`hardware.fits`)
-tries again, up to --rerolls times in a row, and then takes whatever CPU it gets: on some days
-almost no Modal host has AVX-512 VNNI, and a slower actor beats an empty slot. With
+weights. A slot asks for --prefer-cpu first (Granite Rapids: 1.41 times Genoa's evaluations for
+the same price), for up to --prefer-rerolls containers in a row, then for any CPU that meets
+--cpu-req (`hardware.fits`), up to --rerolls more, and then takes whatever CPU it gets: on some
+days almost no Modal host has AVX-512 VNNI, and a slower actor beats an empty slot. With
 --autoscale it resizes the fleet from what it measures, the learner's training time and the
 samples an actor makes (`autoscale`). With
 `--log-dir DIR` it copies the learner's run files (core/monitoring/run_dir.py's format) into
@@ -92,6 +93,7 @@ from core.distributed.contract import (
     merge_override,
 )
 from core.distributed.transport import LocalDirTransport
+from core.evals.hardware import AVX512_VNNI, CPU_NAMES, GRANITE_RAPIDS
 
 STATE_DIR = Path.home() / ".local" / "state" / "turbozero-dist"
 SYNC_ROOT = Path.home() / ".cache" / "turbozero" / "dist"
@@ -155,6 +157,11 @@ def donnager_source(checkout: Path, commit: str, root: Path = DONNAGER_SOURCES) 
 
 # --- what a run is, and what it has started ---
 
+# what a slot asks of its next container's CPU (`RunSpec.cpu_tier`)
+PREFERRED = "preferred"  # --prefer-cpu
+REQUIRED = "required"  # --cpu-req
+ANY_CPU = "any"  # nothing more, after its rerolls
+
 
 @dataclass
 class RunSpec:
@@ -166,19 +173,24 @@ class RunSpec:
     learner_cpu: float = 8.0
     learner_mem: int = 64  # GiB
     worker_cpus: float = 16.0  # Modal's cpu: the cores requested
-    worker_mem: int = 8  # GiB
+    worker_mem: int = 4  # GiB
     # self-play threads an actor; None: two a requested core. Each is billed as a core
     # (`modal_spec.billed_cores`)
     worker_threads: int | None = None
-    cpu_req: str | None = "avx512-vnni"
+    cpu_req: str | None = AVX512_VNNI
+    # the CPU a slot holds out for before it settles for cpu_req, and how many containers in a
+    # row it tries for one (0: no preference). At run arm-1709's 24 s a try, 25 leave a slot
+    # empty for 10 minutes at most, and find a CPU that 1 host in 20 has 72% of the time
+    prefer_cpu: str | None = GRANITE_RAPIDS
+    prefer_rerolls: int = 25
     max_dollars: float | None = None
     # --autoscale's ceiling on the actors
     max_workers: int | None = None
     # new positions the learner takes an epoch (train steps x batch / passes per position)
     epoch_positions: float | None = None
     autoscale: bool = False
-    # containers on the wrong CPU a slot starts in a row before it takes any CPU
-    # (0 = unlimited: keep rerolling forever while cpu_req is set)
+    # containers a slot asks to meet cpu_req in a row (after prefer_rerolls) before it takes
+    # any CPU (0 = unlimited: keep rerolling forever while cpu_req is set)
     rerolls: int = 10
     # actors a slot may lose (died, preempted) before it's given up
     restarts: int = 10
@@ -213,6 +225,24 @@ class RunSpec:
     def threads(self) -> int:
         return self.worker_threads or max(1, round(2 * self.worker_cpus))
 
+    def preferred_tries(self) -> int:
+        """The containers a slot asks to be prefer_cpu before it settles for cpu_req. None
+        unless cpu_req is `AVX512_VNNI`, which leaves a choice of models: no cpu_req asks for
+        no rerolls at all, and a model for that model."""
+        if self.prefer_cpu is None or self.cpu_req != AVX512_VNNI:
+            return 0
+        return self.prefer_rerolls
+
+    def cpu_tier(self, rerolls: int) -> tuple[str, str | None]:
+        """What a slot asks of its next container's CPU after `rerolls` wrong ones in a row:
+        the tier, and what `hardware.fits` checks (None: nothing)."""
+        preferred = self.preferred_tries()
+        if rerolls < preferred:
+            return PREFERRED, self.prefer_cpu
+        if self.rerolls == 0 or rerolls < preferred + self.rerolls:
+            return REQUIRED, self.cpu_req
+        return ANY_CPU, None
+
 
 @dataclass
 class CallRecord:
@@ -234,6 +264,8 @@ class CallRecord:
     container_started: float | None = None
     # it has sent a heartbeat: it got past the CPU check and plays
     landed: bool = False
+    # an actor's: what it was asked of its CPU (`RunSpec.cpu_tier`)
+    cpu_tier: str = ""
 
     def dollars(self, now: float) -> float:
         start = (
@@ -827,7 +859,12 @@ class RunStatus:
     live_workers: int | None = None
     landed_workers: int | None = None
     retired_slots: int = 0
-    settled_slots: int = 0  # slots past --rerolls, taking any CPU
+    # the CPU preferred, if one is, and the slots whose actor holds out for it, whose actor
+    # settles for --cpu-req, and whose actor, past --rerolls, takes any CPU
+    prefer_cpu: str | None = None
+    preferred_slots: int = 0
+    required_slots: int = 0
+    settled_slots: int = 0
     wrong_cpu: int = 0  # containers that landed on another CPU so far
     preempted: int = 0
     reporting: int = 0  # workers whose heartbeats count below
@@ -897,10 +934,12 @@ def aggregate_status(
         status.live_workers = len(actors)
         status.landed_workers = sum(rec.landed for rec in actors)
         status.retired_slots = sum(slot.retired is not None for slot in state.slots)
-        status.settled_slots = sum(
-            state.spec.rerolls > 0 and slot.rerolls >= state.spec.rerolls
-            for slot in state.slots
-        )
+        if state.spec.preferred_tries() > 0:
+            status.prefer_cpu = state.spec.prefer_cpu
+        tiers = [rec.cpu_tier for rec in actors]
+        status.preferred_slots = tiers.count(PREFERRED)
+        status.required_slots = tiers.count(REQUIRED)
+        status.settled_slots = tiers.count(ANY_CPU)
         outcomes = [rec.outcome for rec in state.calls.values()]
         status.wrong_cpu = outcomes.count("wrong_cpu")
         status.preempted = outcomes.count("preempted")
@@ -949,8 +988,14 @@ def format_status(status: RunStatus) -> str:
         )
     parts.append(workers)
     if status.wrong_cpu or status.retired_slots or status.preempted:
+        tiers = f"slots taking any cpu {status.settled_slots}"
+        if status.prefer_cpu is not None or status.preferred_slots:
+            tiers = (
+                f"slots asking for {status.prefer_cpu or 'a preferred cpu'} "
+                f"{status.preferred_slots}, falling back {status.required_slots}, {tiers}"
+            )
         parts.append(
-            f"wrong cpu {status.wrong_cpu}, slots taking any cpu {status.settled_slots}, "
+            f"wrong cpu {status.wrong_cpu}, {tiers}, "
             f"given up {status.retired_slots}, preempted {status.preempted}"
         )
     parts.append(
@@ -1080,8 +1125,9 @@ class Orchestrator:
     def _spawn(self, slot: Slot) -> bool:
         s = self.state
         worker_id = f"w{s.next_worker:04d}"
-        keep_req = self.spec.rerolls == 0 or slot.rerolls < self.spec.rerolls
-        cpu_req = self.spec.cpu_req if keep_req else None
+        tier, cpu = self.spec.cpu_tier(slot.rerolls)
+        # by its model: a run's deployed actors may be from before the CPU had a name
+        cpu_req = CPU_NAMES.get(cpu, cpu) if cpu else None
         try:
             call_id = self.backend.spawn_actor(self.spec, worker_id, cpu_req)
         except Exception as error:  # noqa: BLE001 - Modal's: the next tick tries again
@@ -1095,6 +1141,7 @@ class Orchestrator:
             self.spec.worker_dollars_per_s(),
             slot=slot.index,
             worker_id=worker_id,
+            cpu_tier=tier,
         )
         slot.call_id = call_id
         return True
@@ -1159,7 +1206,7 @@ class Orchestrator:
 
     def scale(self, workers: int) -> None:
         """A new target for the workers, taken up at the next tick; given-up slots get another
-        chance, and every slot tries for --cpu-req again."""
+        chance, and every slot tries for its CPU from the start."""
         if workers < 0:
             raise ValueError(f"workers must be >= 0, got {workers}")
         s = self.state
@@ -1229,14 +1276,16 @@ class Orchestrator:
             return
         slot.call_id = None
         if rec.outcome == "wrong_cpu":
+            before, _ = spec.cpu_tier(slot.rerolls)
             slot.rerolls += 1
-            if spec.rerolls > 0 and slot.rerolls == spec.rerolls:
+            tier, cpu = spec.cpu_tier(slot.rerolls)
+            if tier != before:
                 self.log(
                     f"slot {slot.index}: {slot.rerolls} containers in a row on the wrong "
-                    "CPU, now taking any CPU"
+                    f"CPU, now taking {cpu or 'any CPU'}"
                 )
             return
-        # a lost actor's replacement tries for --cpu-req again
+        # a lost actor's replacement tries for its CPU from the start
         slot.rerolls = 0
         if s.stop_requested is not None:
             return
@@ -1425,7 +1474,9 @@ def evals_per_sample(sims: int, full_probability: float, fast: int) -> float:
 
 def vnni_share(spec: RunSpec, hit_rate: float = VNNI_HIT_RATE) -> float:
     """The actors expected on a VNNI host: a slot tries --rerolls containers for one, then
-    takes any CPU (--rerolls 0 retries forever)."""
+    takes any CPU (--rerolls 0 retries forever). At least this many: the tries for
+    --prefer-cpu come before those, and aren't counted, as how often Modal has that CPU for a
+    whole fleet isn't measured."""
     if not spec.cpu_req:
         return hit_rate
     if spec.rerolls == 0:
@@ -1911,6 +1962,8 @@ def spec_from_args(args: argparse.Namespace, learner_args: list[str]) -> RunSpec
         worker_mem=args.worker_mem,
         worker_threads=args.worker_threads,
         cpu_req=args.cpu_req or None,
+        prefer_cpu=args.prefer_cpu or None,
+        prefer_rerolls=args.prefer_rerolls,
         max_dollars=args.max_dollars,
         max_workers=args.max_workers,
         autoscale=args.autoscale,
@@ -2169,6 +2222,10 @@ class Cli:
             for name, value in fields.items():
                 orch.log(f"{name}: {getattr(spec, name)} -> {value}")
             orch.state.spec = replace(spec, **fields)
+            if fields.keys() & {"cpu_req", "prefer_cpu", "prefer_rerolls"}:
+                # containers that weren't the old CPU say nothing of the new one
+                for slot in orch.state.slots:
+                    slot.rerolls = 0
             if changes.get("workers") is not None:
                 orch.scale(changes["workers"])
             if override_changes:
@@ -2222,7 +2279,12 @@ class Cli:
                 for rec in orch.state.live_actors():
                     orch._cancel(rec, terminate=False)
                 orch.log("live actors cancelled, to be replaced with the new settings")
-            elif "worker_threads" in fields or "cpu_req" in fields:
+            elif fields.keys() & {
+                "worker_threads",
+                "cpu_req",
+                "prefer_cpu",
+                "prefer_rerolls",
+            }:
                 orch.log(
                     "new actor settings apply to actors spawned from now (--respawn: all)"
                 )
@@ -2283,12 +2345,25 @@ def parser() -> argparse.ArgumentParser:
         help="actors to start with (default: the sizing's, from --train-seconds)",
     )
     up.add_argument("--worker-cpus", type=float, default=16.0, help="physical cores")
-    up.add_argument("--worker-mem", type=int, default=8, help="GiB")
+    up.add_argument("--worker-mem", type=int, default=RunSpec.worker_mem, help="GiB")
     up.add_argument(
         "--worker-threads", type=int, default=None, help="default two a core"
     )
     up.add_argument(
-        "--cpu-req", default="avx512-vnni", help="hardware.fits'; '' for any"
+        "--cpu-req",
+        default=RunSpec.cpu_req,
+        help="hardware.fits'; '' for any, with no rerolls or preference",
+    )
+    up.add_argument(
+        "--prefer-cpu",
+        default=RunSpec.prefer_cpu,
+        help="a CPU model to try for before settling for --cpu-req; '' for none",
+    )
+    up.add_argument(
+        "--prefer-rerolls",
+        type=int,
+        default=RunSpec.prefer_rerolls,
+        help="containers a slot tries for --prefer-cpu (0: none)",
     )
     up.add_argument("--max-dollars", type=float, default=None)
     up.add_argument(
@@ -2359,6 +2434,17 @@ def parser() -> argparse.ArgumentParser:
     )
     set_.add_argument(
         "--cpu-req", type=str, default=None, help="hardware.fits'; '' for any"
+    )
+    set_.add_argument(
+        "--prefer-cpu",
+        default=None,
+        help="a CPU model to try for before settling for --cpu-req; '' for none",
+    )
+    set_.add_argument(
+        "--prefer-rerolls",
+        type=int,
+        default=None,
+        help="containers a slot tries for --prefer-cpu (0: none)",
     )
     set_.add_argument("--autoscale", choices=["on", "off"], default=None)
     set_.add_argument(
@@ -2505,6 +2591,7 @@ def main(argv: list[str] | None = None, cli: Cli | None = None) -> None:
                 "hours": args.hours,
                 "worker_threads": args.worker_threads,
                 "rerolls": args.rerolls,
+                "prefer_rerolls": args.prefer_rerolls,
                 "max_workers": args.max_workers,
                 "workers": args.workers,
             }.items()
@@ -2512,6 +2599,8 @@ def main(argv: list[str] | None = None, cli: Cli | None = None) -> None:
         }
         if args.cpu_req is not None:
             changes["cpu_req"] = args.cpu_req or None
+        if args.prefer_cpu is not None:
+            changes["prefer_cpu"] = args.prefer_cpu or None
         if args.autoscale is not None:
             changes["autoscale"] = args.autoscale == "on"
         override_changes = {
