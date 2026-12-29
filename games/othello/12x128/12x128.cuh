@@ -7,7 +7,7 @@
 struct Margin {
     static constexpr const char* NAME = "margin";
     static constexpr int OUTPUTS = othello::MARGINS;
-    // the margin expected, squashed: about 6.5 discs ahead is 0.76
+    // the margin expected, in discs
     HD static real_t value(const real_t* logits) {
         real_t most = logits[0], total = 0, sum = 0;
         for (int i = 1; i < OUTPUTS; i++) most = fmax(most, logits[i]);
@@ -15,8 +15,9 @@ struct Margin {
             const real_t p = exp(logits[i] - most);
             total += p, sum += p * (2 * i - 64);
         }
-        return tanh(sum / total / real_t(6.5));
+        return sum / total;
     }
+    static float outcome(const Othello::State& end, int player) { return Othello::margin(end, player); }
     __device__ static real_t loss(const real_t* logits, const Sample<Othello>& s, real_t* grad) {
         const int margin = (int(s.labels[0]) + 64) / 2;
         real_t most = logits[0], total = 0;

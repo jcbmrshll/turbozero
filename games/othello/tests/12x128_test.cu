@@ -59,7 +59,7 @@ __global__ void k_sure(real_t* off) {
     logits[i] = 60;
     Sample<Othello> sample{};
     sample.labels[0] = margin;
-    off[i] = fabs(Margin::value(logits) - tanh(margin / real_t(6.5))) + Margin::loss(logits, sample, grad);
+    off[i] = fabs(Margin::value(logits) - margin) + Margin::loss(logits, sample, grad);
 }
 void check_margin(Report& report) {
     real_t* off = device<real_t>(Margin::OUTPUTS);
@@ -67,6 +67,16 @@ void check_margin(Report& report) {
     double worst = 0;
     for (real_t v : to_host(off, Margin::OUTPUTS)) worst = std::max(worst, double(v));
     report("the margin head when it is sure, off by", worst, 1e-12);
+
+    // a game's end is worth to a player what the head learns to expect
+    Random random{1};
+    const Othello::State start = Othello::start(random);
+    Othello::State end = start;
+    while (!Othello::over(end)) Othello::play(end, checks::legal_moves<Othello>(end).back());
+    float label;
+    Othello::labels(start, end, &label);
+    const float mine = Margin::outcome(end, start.player), other = Margin::outcome(end, !start.player);
+    report("a game's outcome isn't its label, or the label is 0", !label || mine != label || other != -label);
 }
 
 // More boards than a tile
