@@ -4,6 +4,7 @@
 #include <memory>
 #include <numeric>
 
+#include "../checks.cuh"
 #include "../search.cuh"
 #include "toy/toy.cuh"
 
@@ -288,7 +289,7 @@ void check_priors() {
             sum += noise, least = std::min(least, noise), mean += a == 0 ? noise / DRAWS : 0;
             square += a == 0 ? noise * noise / DRAWS : 0;
         }
-        off = std::max(off, fabs(sum - 1));
+        off = checks::worse(off, fabs(sum - 1));
     }
     check("the priors are the policy's softmax",
           fabs(clean[5] / clean[1] - exp(2.)) < 1e-4 && fabs(clean[0] / clean[2] - exp(2.)) < 1e-4);

@@ -65,7 +65,7 @@ void check_margin(Report& report) {
     real_t* off = device<real_t>(Margin::OUTPUTS);
     LAUNCH(1, Margin::OUTPUTS, k_sure, off);
     double worst = 0;
-    for (real_t v : to_host(off, Margin::OUTPUTS)) worst = std::max(worst, double(v));
+    for (real_t v : to_host(off, Margin::OUTPUTS)) worst = checks::worse(worst, v);
     report("the margin head when it is sure, off by", worst, 1e-12);
 
     // a game's end is worth to a player what the head learns to expect

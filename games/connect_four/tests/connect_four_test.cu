@@ -137,7 +137,7 @@ void check_tiles(Report& report) {
         {"outcome_exp_regret_critical", 0.125}, {"engine_top1_critical", 0.5},
     };
     double off = 0;
-    for (const auto& [name, value] : want) off = std::max(off, got.count(name) ? fabs(got[name] - value) : 1);
+    for (const auto& [name, value] : want) off = checks::worse(off, got.count(name) ? fabs(got[name] - value) : 1);
     report("score: metrics off those worked out by hand", off, 1e-6);
     report("score: metrics missing or added", fabs(got.size() - 60.));
     const size_t read = connect_four::read_solved("games/connect_four/solved.txt").size();

@@ -1,5 +1,6 @@
 // Self-play on Nim, with an untrained network. Every position carries its whole game, so the test
 // plays the game again, by the rules and with a search of its own, and compares.
+#include "../checks.cuh"
 #include "../selfplay.cuh"
 
 #include <array>
@@ -209,7 +210,7 @@ void check_temperature(const Samples& samples, const std::function<double(int mo
     }
     double most = 0;
     for (const auto& [move, sums] : by_move)
-        if (sums[1] > 5) most = std::max(most, fabs(sums[0]) / sqrt(sums[1]));
+        if (sums[1] > 5) most = checks::worse(most, fabs(sums[0]) / sqrt(sums[1]));
     check("moves are drawn by the visits at the temperature of their move", most < 4.5);
 }
 

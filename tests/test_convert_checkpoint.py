@@ -70,20 +70,24 @@ def test_large_network_with_all_parts():
     assert np.array_equal(t["phase_add.w"], a["heads.value_phase_bias"])
     assert np.array_equal(t["pool_linear.w"], a["heads.policy_pool_linear.weight"])
 
-    # as the kernels keep them: the stem's first, the patterns' last
+    # as the kernels keep them: the stem's first, the patterns' two last
     share = 1 - MOMENTUM**BATCHES
     for name in ("mean", "var"):
         both = tensors[f"statistics.{name}"]
-        assert len(both) == 32 + 2 * (8 + 32 + 64 + 32) + 32 + 96 + 192 + 32
+        assert len(both) == 32 + 2 * (8 + 32 + 64 + 32) + 32 + 96 + 192 + 32 + 16
         np.testing.assert_allclose(both[:32], a[f"stem_norm {name}"] / share)
         gates = a[f"blocks[0].dw.gate_norm {name}"]
         np.testing.assert_allclose(both[32:40], gates / share)
-        np.testing.assert_allclose(both[-32:], a[f"stem_extra.out_norm {name}"] / share)
+        out = a[f"stem_extra.out_norm {name}"]
+        np.testing.assert_allclose(both[-48:-16], out / share)
+        np.testing.assert_allclose(
+            both[-16:], a[f"stem_extra.grid_norm {name}"] / share
+        )
 
 
 def test_refuses_what_the_networks_cant_hold():
-    def refusal(change) -> str:
-        rows = list(checkpoint(2, 32, PLAIN).items())
+    def refusal(change, parts=PLAIN) -> str:
+        rows = list(checkpoint(2, 32, parts).items())
         convert([values for _, values in rows])
         change(rows)
         with pytest.raises(ValueError) as error:
@@ -104,6 +108,9 @@ def test_refuses_what_the_networks_cant_hold():
     def without_scales(rows):
         del rows[at(rows, "blocks[1].pool_gamma.weight")]
 
+    def one_pattern_norm(rows):
+        rows[:] = [(n, values) for n, values in rows if "grid_norm" not in n]
+
     def cut_short(rows):
         del rows[-1]
 
@@ -113,6 +120,7 @@ def test_refuses_what_the_networks_cant_hold():
     assert "before December 2026" in refusal(before_december)
     assert "value_head=wdl" in refusal(win_draw_loss)
     assert "blocks[1].pool_gamma.weight, (64, 32)" in refusal(without_scales)
+    assert "grid_norm" in refusal(one_pattern_norm, PLAIN | {"patterned": True})
     assert "normalizations have 3 each" in refusal(cut_short)
     assert "parity" in refusal(not_finite)
 

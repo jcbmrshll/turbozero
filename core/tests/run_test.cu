@@ -25,6 +25,7 @@ void launches_step(...) {}  // any other
     (launches_step(__VA_ARGS__), launch(blocks, threads, [](auto... args) { kernel(args...); }, __VA_ARGS__))
 #endif
 
+#include "../checks.cuh"
 #include "../run.cuh"
 #include "toy/random_play.cuh"
 
@@ -234,7 +235,7 @@ int main() {
     average.resize(nim::SIZE), got.resize(nim::SIZE);
     move_average(GameNetwork::params(), average, raw, 1 / 1.7f);
     double off = 0;
-    for (int i = 0; i < nim::SIZE; i++) off = std::max(off, fabs(double(average[i]) - got[i]));
+    for (int i = 0; i < nim::SIZE; i++) off = checks::worse(off, fabs(double(average[i]) - got[i]));
     report("the last average, off by", off, 1e-6);
 
     // another run from its save, with a smaller buffer
