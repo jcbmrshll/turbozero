@@ -8,16 +8,20 @@ constexpr int MIXED = 16;     // a block's channels that are pooled over the boa
 constexpr int ORBITS = 10;    // sets of squares that the symmetries map onto each other
 constexpr int HIDDEN = 256;   // the margin's hidden layer
 constexpr int MARGINS = 65;   // -64, -62 .. 64
+constexpr int QUERIES = 4;    // of the margin's attention
+constexpr int PHASES = 6;     // of the game, by the discs on the board
 
 // GATED: a block's MLP multiplies relu(u) by v, two halves of its first layer's output, in place of
-// the ReLU of the whole. PATTERNED: the stem adds the pattern tables. The tests check a small network:
-// BLOCKS and C are 12 and 128 in training
-template <int BLOCKS_, int C_, bool GATED_, bool PATTERNED_>
+// the ReLU of the whole. PATTERNED: the stem adds the pattern tables. ATTENTIVE: the margin's features
+// are also pooled by attention, and its hidden layer moves with the phase of the game (margin_head.cuh).
+// The tests check a small network: BLOCKS and C are 12 and 128 in training
+template <int BLOCKS_, int C_, bool GATED_, bool PATTERNED_, bool ATTENTIVE_ = false>
 struct Rays {
     static constexpr int BLOCKS = BLOCKS_, C = C_;
-    static constexpr bool GATED = GATED_, PATTERNED = PATTERNED_;
+    static constexpr bool GATED = GATED_, PATTERNED = PATTERNED_, ATTENTIVE = ATTENTIVE_;
     static constexpr int H = 2 * C;              // channels of a block's first layer
     static constexpr int U = GATED ? C : 2 * C;  // and those its second takes
+    static constexpr int FEATURES = POOLED + (ATTENTIVE ? QUERIES * HEAD : 0);  // of a board, the margin's
 
     // Every normalization's channels, one after another: in the statistics, and in the weights'
     // scales and offsets. added(i) is that of what the trunk before block i last added
@@ -28,7 +32,7 @@ struct Rays {
         static constexpr int expand(int i) { return filter(i) + C; }
         static constexpr int last = added(BLOCKS) + C, heads = last + C;
         static constexpr int features = heads + HEADS;  // the margin's, one a board
-        static constexpr int patterns = features + POOLED;  // what the tables add to the trunk
+        static constexpr int patterns = features + FEATURES;  // what the tables add to the trunk
         static constexpr int size = patterns + (PATTERNED ? C : 0);
     };
 
@@ -53,11 +57,14 @@ struct Rays {
         static constexpr int square = pool_linear + HEAD * POOLED;  // (HEAD), then the pass's offset
         static constexpr int pass_b = square + HEAD;
         static constexpr int pass_w = pass_b + 1;              // (POOLED)
-        static constexpr int hidden_w = pass_w + POOLED;       // (HIDDEN, POOLED)
-        static constexpr int hidden_b = hidden_w + HIDDEN * POOLED;
+        static constexpr int hidden_w = pass_w + POOLED;       // (HIDDEN, FEATURES)
+        static constexpr int hidden_b = hidden_w + HIDDEN * FEATURES;
         static constexpr int margin_w = hidden_b + HIDDEN;     // (MARGINS, HIDDEN)
         static constexpr int margin_b = margin_w + MARGINS * HIDDEN;
-        static constexpr int matrices = margin_b + MARGINS;   // (SLOTS, WIDE, WIDE)
+        static constexpr int queries = margin_b + MARGINS;     // (QUERIES, HEAD), then a scale's logarithm for each
+        // (2 HIDDEN, PHASES): what a phase adds to the hidden layer, and what it scales it by
+        static constexpr int phase = queries + (ATTENTIVE ? QUERIES * (HEAD + 1) : 0);
+        static constexpr int matrices = phase + (ATTENTIVE ? 2 * HIDDEN * PHASES : 0);  // (SLOTS, WIDE, WIDE)
         static constexpr int tables = matrices + (PATTERNED ? SLOTS * WIDE * WIDE : 0);  // (PATTERN_ROWS, WIDE)
         static constexpr int scales = tables + (PATTERNED ? PATTERN_ROWS * WIDE : 0), offsets = scales + Norms::size;
         static constexpr int size = offsets + Norms::size;
@@ -97,18 +104,26 @@ struct Rays {
         linear("square.w", W::square, {1, HEAD}, HEAD, HEAD_DECAY);
         linear("pass.b", W::pass_b, {1}, POOLED, 0);
         linear("pass.w", W::pass_w, {1, POOLED}, POOLED, HEAD_DECAY);
-        linear("hidden.w", W::hidden_w, {HIDDEN, POOLED}, POOLED, HEAD_DECAY);
-        linear("hidden.b", W::hidden_b, {HIDDEN}, POOLED, 0);
+        linear("hidden.w", W::hidden_w, {HIDDEN, FEATURES}, FEATURES, HEAD_DECAY);
+        linear("hidden.b", W::hidden_b, {HIDDEN}, FEATURES, 0);
         linear("margin.w", W::margin_w, {MARGINS, HIDDEN}, HIDDEN, HEAD_DECAY);
         linear("margin.b", W::margin_b, {MARGINS}, HIDDEN, 0);
+        if (ATTENTIVE) {
+            all.push_back({"queries", W::queries, {QUERIES, HEAD}, sqrtf(3), 0, 0});  // a variance of 1
+            constant("query_scales", W::queries + QUERIES * HEAD, {QUERIES}, logf(4));
+            constant("phase_add.w", W::phase, {HIDDEN, PHASES}, 0, HEAD_DECAY);
+            constant("phase_scale.w", W::phase + HIDDEN * PHASES, {HIDDEN, PHASES}, 0, HEAD_DECAY);
+        }
         if (PATTERNED) {
             const Patterns& p = HOST_PATTERNS;
             for (int f = 0; f < FAMILIES; f++)
                 linear(std::string("patterns.") + p.NAMES[f] + ".w", W::matrices + p.slots[f] * WIDE * WIDE,
                        {p.SIZES[f] * WIDE, WIDE}, WIDE, HEAD_DECAY);
-            for (int f = 0; f < FAMILIES; f++)  // no decay: most rows are met in few batches
+            // A fifth of the run's decay, so 0.1 of 0.5. In a study with 2 million positions the tables raised
+            // the share where an engine's best move is the network's first by 1.59 points with it, 1.02 without
+            for (int f = 0; f < FAMILIES; f++)
                 all.push_back({std::string("patterns.") + p.NAMES[f] + ".table", W::tables + p.rows[f] * WIDE,
-                               {p.rows[f + 1] - p.rows[f], WIDE}, 0.087f, 0, 0});
+                               {p.rows[f + 1] - p.rows[f], WIDE}, 0.087f, 0, 0.2f});
         }
 
         for (const bool offsets : {false, true}) {
@@ -130,7 +145,7 @@ struct Rays {
             }
             norm("final", N::last, C, one);
             for (int h = 0; h < 3; h++) norm(heads[h], N::heads + h * HEAD, HEAD, one);
-            norm("features", N::features, POOLED, one);
+            norm("features", N::features, FEATURES, one);
             if (PATTERNED) norm("patterns", N::patterns, C, 0);
         }
         return all;

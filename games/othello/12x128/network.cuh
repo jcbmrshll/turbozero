@@ -5,7 +5,7 @@
 // Its passes follow the 4x64 network's (../network.cuh): partial sums for a normalization at the end
 // of one kernel, applied at the start of the next, and a tile of boards at a time in between.
 #pragma once
-#include "kernels.cuh"
+#include "margin_head.cuh"
 
 template <class S>  // othello::Rays<...>
 class RayNetwork : othello::Layers {
@@ -15,7 +15,8 @@ class RayNetwork : othello::Layers {
     static constexpr int GATES = othello::GATES, MIXED = othello::MIXED, HIDDEN = othello::HIDDEN;
     static constexpr int HEAD = othello::HEAD, HEADS = othello::HEADS, POOLED = othello::POOLED;
     static constexpr int MARGINS = othello::MARGINS, ACTIONS = Othello::ACTIONS, PASS = Othello::PASS;
-    static constexpr int WIDEST = std::max(H, HEADS);  // of the maps, in channels
+    static constexpr int FEATURES = S::FEATURES, PHASES = othello::PHASES, ATTENDED = othello::QUERIES * (HEAD + 1);
+    static constexpr int WIDEST = std::max({H, HEADS, FEATURES});  // of the maps, in channels
     static constexpr int TILE = 512;                   // boards
 
   public:
@@ -46,10 +47,14 @@ class RayNetwork : othello::Layers {
         for (auto* a : {&norm.mean, &norm.rsq, &norm.scale, &norm.offset, &norm.gmean, &norm.gzmean})
             *a = device<real_t>(N::size);
         pooled = device<real_t>(boards * 2 * POOLED), ties = device<uint8_t>(boards * 2 * HEAD);
-        features = device<real_t>(boards * POOLED), inputs_of_hidden = device<real_t>(boards * POOLED);
+        features = device<real_t>(boards * FEATURES), inputs_of_hidden = device<real_t>(boards * FEATURES);
         bias = device<real_t>(boards * HEAD), hidden = device<real_t>(boards * HIDDEN);
         part = device<real_t>(boards * 2 * WIDEST), sums = device<real_t>(2 * WIDEST);
         if (S::PATTERNED) grid = device<compute_t>(squares * othello::WIDE), placed = device<compute_t>(squares * C);
+        if (S::ATTENTIVE) {
+            unphased = device<real_t>(boards * HIDDEN);
+            phases = device<real_t>(boards * PHASES), phased = device<real_t>(boards * 2 * HIDDEN);
+        }
         if (!train) return;
         size_t tap_size = backs * C * othello::TAPS;
         if (S::PATTERNED) {
@@ -60,10 +65,12 @@ class RayNetwork : othello::Layers {
         gtrunk = device<real_t>(squares * C), gheads = device<real_t>(squares * HEADS);
         ggates = device<real_t>(squares * GATES);
         gc = device<compute_t>(squares * C), gh = device<compute_t>(squares * H);
-        gpooled = device<real_t>(boards * 2 * POOLED), gfeatures = device<real_t>(boards * POOLED);
+        gpooled = device<real_t>(boards * 2 * POOLED), gfeatures = device<real_t>(boards * FEATURES);
         gfilm = device<real_t>(boards * 2 * U), gmixed = device<real_t>(boards * 2 * MIXED);
         gbias = device<real_t>(boards * HEAD), ghidden = device<real_t>(boards * HIDDEN);
         tap_part = device<real_t>(tap_size);
+        if (S::ATTENTIVE)
+            gphased = device<real_t>(boards * 2 * HIDDEN), attended_part = device<real_t>(boards * ATTENDED);
     }
 
     void forward(Mode mode, const real_t* weights, Statistics s, const Othello::Input* inputs, int count,
@@ -84,7 +91,7 @@ class RayNetwork : othello::Layers {
         auto mean = [&](int at) { return s.mean + at; };
         if (!train) {
             normalize(nullptr, 0, N::size, 0);
-            normalize(nullptr, N::features, POOLED, 0, 1e-3);
+            normalize(nullptr, N::features, FEATURES, 0, 1e-3);
         }
         LAUNCH(blocks_of(W::cast, 256), 256, k_cast, weights, cast, W::cast);
 
@@ -146,20 +153,29 @@ class RayNetwork : othello::Layers {
 
         const Norm n = norm.at(N::heads);
         LAUNCH(count, 2 * HEAD, k_pool, heads, n, pooled, ties);
-        LAUNCH(count, POOLED, k_features, pooled, features);
+        LAUNCH(count, POOLED, k_features<FEATURES>, pooled, features);
+        if (S::ATTENTIVE) LAUNCH(count, ATTENTION, k_attend, heads, n, weights + W::queries, features);
         if (train) {
-            LAUNCH(count, POOLED, (k_sums<POOLED, real_t, 1>), features, mean(N::features), part);
-            reduce(part, count, 2 * POOLED, sums);
-            normalize(sums, N::features, POOLED, count, 1e-3);
+            LAUNCH(count, FEATURES, (k_sums<FEATURES, real_t, 1>), features, mean(N::features), part);
+            reduce(part, count, 2 * FEATURES, sums);
+            normalize(sums, N::features, FEATURES, count, 1e-3);
         }
         if (!outputs) return;
         product(TR, NO, HEAD, count, POOLED, weights + W::pool_linear, POOLED, pooled, 2 * POOLED, bias, HEAD);
         LAUNCH(count, ACTIONS, k_logits, heads, n, bias, pooled, weights + W::square, outputs[0]);
 
-        LAUNCH(count, POOLED, (k_apply<POOLED, false, real_t, real_t, 1>), features, norm.at(N::features),
+        LAUNCH(count, FEATURES, (k_apply<FEATURES, false, real_t, real_t, 1>), features, norm.at(N::features),
                inputs_of_hidden);
-        product(TR, NO, HIDDEN, count, POOLED, weights + W::hidden_w, POOLED, inputs_of_hidden, POOLED, hidden, HIDDEN);
-        offset<true>(hidden, count, HIDDEN, weights + W::hidden_b);
+        real_t* h = S::ATTENTIVE ? unphased : hidden;
+        product(TR, NO, HIDDEN, count, FEATURES, weights + W::hidden_w, FEATURES, inputs_of_hidden, FEATURES, h,
+                HIDDEN);
+        if (S::ATTENTIVE) {
+            LAUNCH(count, PHASES, k_phases, inputs, phases);
+            product(TR, NO, 2 * HIDDEN, count, PHASES, weights + W::phase, PHASES, phases, PHASES, phased, 2 * HIDDEN);
+            LAUNCH(count, HIDDEN, k_phase, h, weights + W::hidden_b, phased, hidden);
+        } else {
+            offset<true>(hidden, count, HIDDEN, weights + W::hidden_b);
+        }
         product(TR, NO, MARGINS, count, HIDDEN, weights + W::margin_w, HIDDEN, hidden, HIDDEN, outputs[1], MARGINS);
         offset<false>(outputs[1], count, MARGINS, weights + W::margin_b);
     }
@@ -185,14 +201,20 @@ class RayNetwork : othello::Layers {
         reduce(gmargins, count, MARGINS, grads + W::margin_b);
         product(NO, TR, HIDDEN, MARGINS, count, hidden, HIDDEN, gmargins, MARGINS, grads + W::margin_w, HIDDEN);
         product(NO, NO, HIDDEN, count, MARGINS, weights + W::margin_w, HIDDEN, gmargins, MARGINS, ghidden, HIDDEN);
-        LAUNCH(blocks_of(size_t(count) * HIDDEN, 256), 256, k_relu_back, hidden, size_t(count) * HIDDEN, ghidden);
+        if (S::ATTENTIVE) {
+            LAUNCH(count, HIDDEN, k_phase_back, unphased, weights + W::hidden_b, phased, hidden, ghidden, gphased);
+            product(NO, TR, PHASES, 2 * HIDDEN, count, phases, PHASES, gphased, 2 * HIDDEN, grads + W::phase, PHASES);
+        } else {
+            LAUNCH(blocks_of(size_t(count) * HIDDEN, 256), 256, k_relu_back, hidden, size_t(count) * HIDDEN, ghidden);
+        }
         reduce(ghidden, count, HIDDEN, grads + W::hidden_b);
-        product(NO, TR, POOLED, HIDDEN, count, inputs_of_hidden, POOLED, ghidden, HIDDEN, grads + W::hidden_w, POOLED);
-        product(NO, NO, POOLED, count, HIDDEN, weights + W::hidden_w, POOLED, ghidden, HIDDEN, gfeatures, POOLED);
-        LAUNCH(count, POOLED, (k_back_sums<POOLED, false, real_t, real_t, 1>), gfeatures, features,
+        product(NO, TR, FEATURES, HIDDEN, count, inputs_of_hidden, FEATURES, ghidden, HIDDEN, grads + W::hidden_w,
+                FEATURES);
+        product(NO, NO, FEATURES, count, HIDDEN, weights + W::hidden_w, FEATURES, ghidden, HIDDEN, gfeatures, FEATURES);
+        LAUNCH(count, FEATURES, (k_back_sums<FEATURES, false, real_t, real_t, 1>), gfeatures, features,
                norm.at(N::features), part);
-        ready(N::features, POOLED, count);
-        LAUNCH(count, POOLED, k_features_back, gfeatures, features, norm.at(N::features), gpooled);
+        ready(N::features, FEATURES, count);
+        LAUNCH(count, POOLED, k_features_back<FEATURES>, gfeatures, features, norm.at(N::features), gpooled);
 
         // the policy's, and the gradient of the heads' convolutions' output normalized
         const Norm n = norm.at(N::heads);
@@ -206,9 +228,13 @@ class RayNetwork : othello::Layers {
             product(NO, NO, POOLED, t.boards, 1, weights + W::pass_w, POOLED, glogits + row * ACTIONS + PASS, ACTIONS,
                     gpool, 2 * POOLED, 1);
             LAUNCH(t.boards, 2 * HEAD, k_pool_back, y, n, pooled + row * 2 * POOLED, ties + row * 2 * HEAD, gpool, g);
+            if (S::ATTENTIVE)
+                LAUNCH(t.boards, ATTENTION, k_attend_back, y, n, weights + W::queries, features + row * FEATURES,
+                       gfeatures + row * FEATURES, norm.at(N::features), g, attended_part + row * ATTENDED);
             LAUNCH(t.boards, HEADS, (k_back_sums<HEADS, false, real_t>), g, y, n, part + row * 2 * HEADS);
         }, TILE);
         reduce(tap_part, count, HEAD + 1, grads + W::square);
+        if (S::ATTENTIVE) reduce(attended_part, count, ATTENDED, grads + W::queries);
         product(NO, TR, POOLED, HEAD, count, pooled, 2 * POOLED, gbias, HEAD, grads + W::pool_linear, POOLED);
         product(NO, TR, POOLED, 1, count, pooled, 2 * POOLED, glogits + PASS, ACTIONS, grads + W::pass_w, POOLED);
         ready(N::heads, HEADS, squares);
@@ -286,7 +312,7 @@ class RayNetwork : othello::Layers {
         LAUNCH(count, C, (k_back_apply<C, false, real_t>), gtrunk, placed, np, gc);
         product(NO, TR, WIDE, C, squares, grid, WIDE, gc, C, grads + W::patterns, WIDE);
         product(NO, NO, WIDE, squares, C, cast + W::patterns, WIDE, gc, C, ggrid, WIDE);
-        CHECK_CUDA(cudaMemsetAsync(gtable, 0, PATTERN_ROWS * WIDE * sizeof *gtable));
+        CHECK_CUDA(cudaMemsetAsync(gtable, 0, PATTERN_ROWS * WIDE * sizeof *gtable, stream()));
         const int blocks = blocks_of(count, PATTERN_BOARDS);
         LAUNCH(blocks, 256, k_patterns_back, inputs, count, weights + W::tables, weights + W::matrices, ggrid, gtable,
                tap_part);
@@ -314,6 +340,8 @@ class RayNetwork : othello::Layers {
     compute_t *grid = nullptr, *placed = nullptr;
     real_t* ggrid = nullptr;
     unsigned long long* gtable = nullptr;  // a sum of whole numbers
+    // of an ATTENTIVE margin: its hidden layer before the phase moves it, the phases, and what they do
+    real_t *unphased = nullptr, *phases = nullptr, *phased = nullptr, *gphased = nullptr, *attended_part = nullptr;
     othello::Norm norm;
     real_t *pooled, *features, *inputs_of_hidden, *bias, *hidden;
     // gradients

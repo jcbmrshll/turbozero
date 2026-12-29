@@ -11,12 +11,17 @@
 #include <cstdlib>
 #include <vector>
 
+inline void cuda_failed(cudaError_t e, const char* call, const char* file, int line) {
+    fprintf(stderr, "%s:%d: %s: %s\n", file, line, call, cudaGetErrorString(e));
+    if (e >= cudaErrorStreamCaptureUnsupported && e <= cudaErrorStreamCaptureWrongThread)
+        fprintf(stderr, "This was while a training step was recorded. A network's forward() and backward() may not wait "
+                        "for the GPU, nor copy to or from the host, and all they do must be on stream(): see "
+                        "core/network.h\n");
+    exit(1);
+}
 #define CHECK_CUDA(call)                                                                            \
     do {                                                                                            \
-        if (const cudaError_t e_ = (call); e_ != cudaSuccess) {                                     \
-            fprintf(stderr, "%s:%d: %s: %s\n", __FILE__, __LINE__, #call, cudaGetErrorString(e_));  \
-            exit(1);                                                                                \
-        }                                                                                           \
+        if (const cudaError_t e_ = (call); e_ != cudaSuccess) cuda_failed(e_, #call, __FILE__, __LINE__); \
     } while (0)
 #define CHECK_BLAS(call)                                                                            \
     do {                                                                                            \
@@ -26,12 +31,50 @@
             exit(1);                                                                                \
         }                                                                                           \
     } while (0)
+
+// The stream of every launch: a graph can't record the default one, where copies to and from the host
+// go. Those wait for what was launched before, and launches for them
+inline cudaStream_t stream() {
+    static const cudaStream_t stream = [] {
+        cudaStream_t s;
+        CHECK_CUDA(cudaStreamCreate(&s));
+        return s;
+    }();
+    return stream;
+}
 // launches kernel (in parentheses if its name has a comma) on `blocks` blocks of `threads`
-#define LAUNCH(blocks, threads, kernel, ...)          \
-    do {                                              \
-        kernel<<<(blocks), (threads)>>>(__VA_ARGS__); \
-        CHECK_CUDA(cudaPeekAtLastError());            \
+#define LAUNCH(blocks, threads, kernel, ...)                       \
+    do {                                                           \
+        kernel<<<(blocks), (threads), 0, stream()>>>(__VA_ARGS__); \
+        CHECK_CUDA(cudaPeekAtLastError());                         \
     } while (0)
+
+// Launches that are the same every time, recorded once and then replayed. A kernel then starts about
+// 0.5 us after the one before, and not 2. `launches` runs when recorded and never again: what it
+// launches keeps its arguments, so what changes must be in the GPU's memory. It is recorded anew if
+// `batch`, which they read, is another array than before
+class Graph {
+  public:
+    template <class F>
+    void run(const void* batch, F launches) {
+        if (batch != recorded) record(launches), recorded = batch;
+        CHECK_CUDA(cudaGraphLaunch(graph, stream()));
+    }
+
+  private:
+    template <class F>
+    void record(F launches) {
+        if (graph) CHECK_CUDA(cudaGraphExecDestroy(graph));
+        cudaGraph_t list;
+        CHECK_CUDA(cudaStreamBeginCapture(stream(), cudaStreamCaptureModeGlobal));
+        launches();
+        CHECK_CUDA(cudaStreamEndCapture(stream(), &list));
+        CHECK_CUDA(cudaGraphInstantiate(&graph, list, 0));
+        CHECK_CUDA(cudaGraphDestroy(list));
+    }
+    cudaGraphExec_t graph = nullptr;
+    const void* recorded = nullptr;
+};
 
 // Adds up what each of a block's THREADS threads has in `value`. True in one of them, whose value is
 // then the sum

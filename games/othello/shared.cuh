@@ -278,7 +278,10 @@ class Layers {
   protected:
     static constexpr auto NO = CUBLAS_OP_N, TR = CUBLAS_OP_T;
 
-    explicit Layers(size_t numbers) : reduced(device<real_t>(numbers)) { CHECK_BLAS(cublasCreate(&blas)); }
+    explicit Layers(size_t numbers) : reduced(device<real_t>(numbers)) {
+        CHECK_BLAS(cublasCreate(&blas));
+        CHECK_BLAS(cublasSetStream(blas, stream()));  // as in gemm.h
+    }
 
     template <class T>
     static constexpr cudaDataType TYPE = sizeof(T) == 2 ? CUDA_R_16BF : sizeof(T) == 4 ? CUDA_R_32F : CUDA_R_64F;

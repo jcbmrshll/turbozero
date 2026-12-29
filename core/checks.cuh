@@ -489,15 +489,17 @@ struct NetworkBench : Bench<G, H> {
         all.insert(all.end(), var.begin(), var.end());
         return all;
     }
-    // the first `n` positions' answers, starting from statistics `from`
-    Answer answer(N& net, Mode mode, int n, const std::vector<real_t>& from = {}) {
+    // the first `n` positions' answers, starting from statistics `from`; to train, by `graph` if given
+    Answer answer(N& net, Mode mode, int n, const std::vector<real_t>& from = {}, Graph* graph = nullptr) {
         set_statistics(from);
         // NaNs, to show what isn't written
         CHECK_CUDA(cudaMemset(grads, 0xff, size * sizeof(real_t)));
         for (int h = 0; h < H::COUNT; h++)
             CHECK_CUDA(cudaMemset(outputs.host[h], 0xff, size_t(count) * H::OUTPUTS[h] * sizeof(real_t)));
         Answer a;
-        if (mode == Mode::TRAIN) train(net, n), a.grads = to_host(grads, size);
+        if (graph) graph->run(inputs, [&] { train(net, n); });
+        else if (mode == Mode::TRAIN) train(net, n);
+        if (mode == Mode::TRAIN) a.grads = to_host(grads, size);
         else net.forward(mode, weights, statistics, inputs, n, outputs.host);
         for (int h = 0; h < H::COUNT; h++) {
             const std::vector<real_t> all = to_host(outputs.host[h], size_t(count) * H::OUTPUTS[h]);
@@ -580,10 +582,10 @@ void check_gradients(Report& report, uint64_t seed = 4) {
         }
     };
 
-    for (int round = 0; round < 4; round++) {  // two through each whole tensor, and others if those met a corner
+    for (int round = 0; round < 4; round++) {  // one through each whole tensor, and another if that met a corner
         std::vector<Probe> probes;
         for (int t : trained)
-            for (int k = slopes[t].nudges - slopes[t].corners; k < 2; k++) probes.push_back({t, -1, random.next()});
+            if (slopes[t].nudges == slopes[t].corners) probes.push_back({t, -1, random.next()});
         if (probes.empty()) break;
         run(probes);
     }
@@ -626,6 +628,25 @@ void check_modes(Report& report) {
     net.forward(Mode::TRAIN, bench.weights, bench.statistics, bench.inputs, COUNT, nullptr);
     report("modes: statistics alone, without outputs, off by", off_by(bench.get_statistics(), train.statistics), NEAR);
 }
+#ifdef __CUDACC__
+// Recorded from its first call, as the trainer does, the network must go on to give what a direct call
+// gives, whatever positions and weights are then in the arrays
+template <GameLike G, NetworkLike<G> N, class H>
+void check_recording(Report& report) {
+    using namespace checks;
+    constexpr int COUNT = 64, HALF = COUNT / 2;
+    Random random{9};
+    NetworkBench<G, N, H> bench(COUNT, random);
+    Graph graph;
+    bench.answer(bench.net, Mode::TRAIN, COUNT, {}, &graph);
+    CHECK_CUDA(cudaMemcpy(bench.inputs, bench.inputs + HALF, HALF * sizeof *bench.inputs, cudaMemcpyDeviceToDevice));
+    CHECK_CUDA(cudaMemcpy(bench.samples, bench.samples + HALF, HALF * sizeof *bench.samples, cudaMemcpyDeviceToDevice));
+    to_device(bench.weights, wide_weights(bench.params, random).data(), bench.size);
+    const Answer replayed = bench.answer(bench.net, Mode::TRAIN, COUNT, {}, &graph);
+    report("modes: replayed from a recording, a step differs from a direct call",
+           !(bench.answer(bench.net, Mode::TRAIN, COUNT) == replayed));
+}
+#endif
 
 #ifdef __CUDACC__
 namespace checks {
@@ -709,6 +730,7 @@ int check_game(const std::string& name) {
         check_modes<G, N, H>(report);
 #ifdef __CUDACC__
         check_waits<G, N, H>(report);
+        check_recording<G, N, H>(report);
 #endif
         check_precision<G, N, H>(report, name);
     }

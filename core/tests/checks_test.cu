@@ -17,7 +17,7 @@ enum Mistake {
     COPY, NO_MEAN, NO_VARIANCE, NO_RELU, TOO_LARGE, ONE_WEIGHT, UNWRITTEN,
     // of its modes
     OWN_STATISTICS, KEEPS_STATISTICS, SAMPLE_VARIANCE, WHOLE_ROOM, NEVER_THE_SAME, MOVES_AVERAGES, NEEDS_OUTPUTS,
-    OTHER_PLAYER, WAITS,
+    OTHER_PLAYER, WAITS, FIRST_CALL,
     // of a precision
     OUTPUTS_OFF, GRADIENT_OFF,
 };
@@ -76,7 +76,7 @@ __global__ void k_wrong_back(const Nim::Input* x, int count, const compute_t* h,
         in[x[n].piles[0]] += v, in[8 + x[n].piles[1]] += v;
     }
     g[SCALE + c] = product, g[OFFSET + c] = made == TOO_LARGE ? sum * real_t(1.0001) : sum;
-    for (int i = 0; i < INPUTS; i++) g[W1 + c * INPUTS + i] = made == ONE_WEIGHT && c == 5 && i == 3 ? 0 : in[i];
+    for (int i = 0; i < INPUTS; i++) g[W1 + c * INPUTS + i] = made == ONE_WEIGHT && c == 5 && i == x[0].piles[0] ? 0 : in[i];
     for (int j = 0; j < OUT; j++) g[W2 + j * HIDDEN + c] = out[j];
     if (c >= OUT || made == UNWRITTEN) return;
     real_t offset = 0;
@@ -103,6 +103,7 @@ struct WrongNetwork : NimNetwork {
         if (made == OUTPUTS_OFF) LAUNCH(1, 1, k_multiply, outputs[1], count, sizeof(real_t) == 8 ? 1 : 1.1);
         if (made == OTHER_PLAYER && player) LAUNCH(1, 1, k_multiply, outputs[1], count, 1.1);
         if (made == WAITS) CHECK_CUDA(cudaDeviceSynchronize());
+        if (made == FIRST_CALL && !calls++) LAUNCH(1, 1, k_multiply, outputs[1], count, 1.1);
     }
     void backward(const real_t* weights, const Nim::Input* x, int count, const real_t* const* output_grads, real_t* grads) {
         if (made < COPY || made > UNWRITTEN) {
@@ -188,6 +189,7 @@ struct WrongNim : Nim {
 [[maybe_unused]] void modes(Report& report) { check_modes<Nim, WrongNetwork, WrongHeads>(report); }
 #ifdef __CUDACC__
 [[maybe_unused]] void waits(Report& report) { check_waits<Nim, WrongNetwork, WrongHeads>(report); }
+[[maybe_unused]] void recording(Report& report) { check_recording<Nim, WrongNetwork, WrongHeads>(report); }
 #endif
 [[maybe_unused]] void precision(Report& report) { check_precision<Nim, WrongNetwork, WrongHeads>(report, "toy"); }
 }  // namespace
@@ -235,6 +237,7 @@ int main() {
     caught(OTHER_PLAYER, "a network made for PLAY that answers otherwise", "made for PLAY", modes);
 #ifdef __CUDACC__
     caught(WAITS, "forward waits for the GPU", "waited", waits);
+    caught(FIRST_CALL, "forward launches more in its first call", "replayed", recording);
 #endif
 
     Report copy;

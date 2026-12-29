@@ -82,9 +82,10 @@ took 88 seconds, and its first choice went from 34% to 50% right on the solved p
 
 `./test.sh` builds and runs everything, `./test.sh core` or `./test.sh <game>` a part. Each
 `tests/*_test.cu` is a program, rebuilt when a file it includes changes. The whole run should stay
-under 5 seconds, and a program that runs for over a second fails. Tests need no reference from
-another framework. They need an NVIDIA GPU, but for `./test.sh --cpu`, which builds the core's tests,
-and those of the games that run on both, with g++.
+under 5 seconds: a program that takes over 2 beside the others is run again alone, and fails if that
+takes over one. Most of a build is reading headers, `<chrono>` above all (half a second), so include few.
+Tests need no reference from another framework. They need an NVIDIA GPU, but for `./test.sh --cpu`,
+which builds the core's tests, and those of the games that run on both, with g++.
 
 ### A game's test
 
@@ -106,7 +107,8 @@ int main() { return check_game<Game, GameNetwork, GameHeads>("connect_four"); }
 
 All check that the network's modes agree, and the later ones that outputs and gradients are near
 float64's. `random_samples` makes positions for other tests. A tensor off by more than 1e-6 is a wrong
-gradient: don't raise the limit.
+gradient: don't raise the limit. A weight that none of its 16 positions uses has no gradient there, and
+isn't checked.
 
 None of this notices a network that never looks at part of its input, as its gradients are right. Only
 the game can say which inputs must differ in their outputs: see `check_sight` in Connect Four's test.

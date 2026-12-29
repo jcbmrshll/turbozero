@@ -1,7 +1,6 @@
 // The replay buffer, on positions that say which they are and how they were turned.
 #include "../replay.cuh"
 
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -168,14 +167,12 @@ int main() {
 #ifdef __CUDACC__
     {  // a draw returns while the GPU is busy
         static auto* out = device<Sample<Wheel>>(COUNT);
-        auto ms = [from = std::chrono::steady_clock::now()] {
-            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
-        };
+        const double from = seconds_now();
         LAUNCH(1, 1, k_wait, 50'000'000);
         replay.draw(random, COUNT, out);
-        const double returned = ms();
+        const double returned = seconds_now() - from;
         CHECK_CUDA(cudaDeviceSynchronize());
-        report("a draw's return, of the time the GPU was busy", returned / ms(), 0.2);
+        report("a draw's return, of the time the GPU was busy", returned / (seconds_now() - from), 0.2);
     }
 #endif
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
