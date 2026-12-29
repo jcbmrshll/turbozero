@@ -15,6 +15,14 @@ void check(const char* what, bool ok) {
 
 using Results = std::vector<SearchResult<Nim>>;
 int total(const SearchResult<Nim>& r) { return std::accumulate(r.visits, r.visits + Nim::ACTIONS, 0); }
+// a value in counters, for the network's third output: a win is worth more the sooner it comes
+struct Counters {
+    static constexpr const char* NAME = "counters";
+    static constexpr int OUTPUTS = 1;
+    HD static real_t value(const real_t* out) { return 10 * *out; }
+    static float outcome(const Nim::State& end, int player) { return Nim::result(end, player) * (20 - end.moves); }
+};
+using TwoValues = Heads<Policy<Nim>, Value<Nim>, Counters>;
 int most_visited(const SearchResult<Nim>& r) { return int(std::max_element(r.visits, r.visits + Nim::ACTIONS) - r.visits); }
 bool same(const Results& a, const Results& b) {
     return a.size() == b.size() && !memcmp(a.data(), b.data(), a.size() * sizeof(a[0]));
@@ -24,9 +32,11 @@ std::vector<Nim::State> positions;  // all of them but the one where the game is
 real_t* weights;
 Statistics statistics;
 std::map<std::pair<int, int>, Evaluation<Nim>> answers;  // the network's, by the piles
+std::map<std::pair<int, int>, float> counters;           // its other value
 
-struct Searcher : Search<Nim, NimNetwork, NimHeads> {  // game i starts at position i
-    explicit Searcher(int threads = 4, uint64_t seed = 1) : Search(int(positions.size()), 1, seed, threads) {
+struct Searcher : Search<Nim, NimNetwork, TwoValues> {  // game i starts at position i
+    explicit Searcher(int threads = 4, uint64_t seed = 1, int value_head = 1)
+        : Search(int(positions.size()), value_head, seed, threads) {
         set_network(::weights, ::statistics);
         for (size_t i = 0; i < positions.size(); i++) start(int(i), positions[i]);
     }
@@ -57,24 +67,26 @@ void make_network() {
     to_device(x, inputs.data(), count);
     real_t* outputs[] = {device<real_t>(count * 6), device<real_t>(count), device<real_t>(count)};
     NimNetwork(count, Mode::PLAY).forward(Mode::PLAY, weights, statistics, x, count, outputs);
-    const auto logits = to_host(outputs[0], count * 6), values = to_host(outputs[1], count);
+    const auto logits = to_host(outputs[0], count * 6), values = to_host(outputs[1], count),
+               third = to_host(outputs[2], count);
     for (int i = 0; i < count; i++) {
         Evaluation<Nim>& a = answers[{inputs[i].piles[0], inputs[i].piles[1]}];
         a.value = float(std::tanh(values[i]));
+        counters[{inputs[i].piles[0], inputs[i].piles[1]}] = float(10 * third[i]);
         for (int j = 0; j < 6; j++) a.logits[j] = float(logits[i * 6 + j]);
     }
 }
 
 // The search again, as plainly as it can be written: a position is the moves that led to it
 struct Plain {
-    double temperature;
+    double temperature, scale;  // with a scale, by the value in counters
     std::map<std::vector<int>, std::pair<int, double>> seen;  // visits, and the sum of their values
 
     double visit(const Nim::State& s, const std::vector<int>& moves) {
         const auto [visits, sum] = seen[moves];
         double value;
-        if (Nim::over(s)) value = Nim::result(s, s.player);
-        else if (!visits) value = answers.at({s.piles[0], s.piles[1]}).value;
+        if (Nim::over(s)) value = scale ? moves.size() - 20. : -1;
+        else if (!visits) value = scale ? counters.at({s.piles[0], s.piles[1]}) : answers.at({s.piles[0], s.piles[1]}).value;
         else {
             const Evaluation<Nim>& answer = answers.at({s.piles[0], s.piles[1]});
             double all = 0, most = -1;
@@ -86,7 +98,8 @@ struct Plain {
                 std::vector<int> then = moves;
                 then.push_back(a);
                 const auto [n, w] = seen[then];
-                const double q = n ? -w / n : -1, c = 1.25 + log((visits + 19652 + 1) / 19652.);
+                const double q = !n ? -1 : scale ? tanh((-w / n - sum / visits) / scale) : -w / n;
+                const double c = 1.25 + log((visits + 19652 + 1) / 19652.);
                 const double score = (q + 1) / 2 + c * exp(answer.logits[a] / temperature) / all * sqrt(visits) / (1 + n);
                 if (score > most) most = score, next = then;
             }
@@ -125,11 +138,12 @@ void check_play() {  // up to 8 counters: a position of 14 needs 30,000 visits
     check("the root's value has the right sign everywhere", !wrong_sign);
 }
 
-void check_formula() {
-    Searcher search;
-    const SearchOptions options{.visits = 200, .prior_temperature = 1.5f};
+void check_formula(float scale) {
+    printf("by the %s:\n", scale ? "value in counters" : "value");
+    Searcher search(4, 1, scale ? 2 : 1);
+    const SearchOptions options{.visits = scale ? 50 : 200, .prior_temperature = 1.5f, .value_scale = scale};
     const Results first = search.run_all(options);
-    std::vector<Plain> plain(positions.size(), {options.prior_temperature, {}});
+    std::vector<Plain> plain(positions.size(), {options.prior_temperature, scale, {}});
     bool fresh = true, kept = true, longer = true;
     for (size_t i = 0; i < positions.size(); i++) {
         for (int v = 0; v < 1 + options.visits; v++) plain[i].visit(positions[i], {});
@@ -266,7 +280,7 @@ int main() {
             if (a || b) positions.push_back({{uint8_t(a), uint8_t(b)}, 0, 0});
     make_network();
     check_play();
-    check_formula();
+    check_formula(0), check_formula(8);
     check_counts();
     check_repeats();
     check_priors();

@@ -17,9 +17,15 @@ concept HeadLike = requires(const real_t* out, const Sample<G>& sample, real_t* 
     // one position's loss, and its gradient for each output. Runs on the GPU
     { H::loss(out, sample, grad) } -> std::same_as<real_t>;
 };
-// a head the search can take a position's value from, -1 to 1 for the player to move
+// a head the search can take a position's value from, for the player to move: from -1 to 1, unless
+// the head has outcome() too
 template <class H>
 concept HasValue = requires(const real_t* out) { { H::value(out) } -> std::same_as<real_t>; };
+// A head whose value is in other units, such as points. `static float outcome(const State& end, int
+// player)`, on the CPU, says what a game that is over was worth to a player in them: minus what it
+// was to the other. The search takes it in the place of G::result, and needs a value_scale
+template <class H>
+concept HasOutcome = requires { H::outcome; };
 // clang-format on
 
 // Cross-entropy with the search's visits, over the legal moves. A game's first head is its policy.

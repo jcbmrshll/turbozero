@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <numeric>
 
@@ -62,16 +63,29 @@ void make_network() {
     to_device(statistics.var, ones.data(), ones.size());
 }
 
-struct Player : SelfPlay<Told, NimNetwork, ToldHeads> {
-    explicit Player(const SelfPlaySettings& settings, uint64_t seed = 1, int threads = 4)
-        : SelfPlay(settings, 1, seed, threads) {
-        set_network(::weights, ::statistics);
+// A game's own choice of moves: any, then the last on the list
+struct AnyThenLast {
+    int any_moves = 2;
+    std::vector<Setting> list() { return {{"any_moves", &any_moves, 0, 100, true}}; }
+    int choose(const SearchResult<Told>&, int moves, const Told::State& at, Random& random) const {
+        std::vector<int> legal;
+        for (int a = 0; a < Told::ACTIONS; a++)
+            if (Told::legal(at, a)) legal.push_back(a);
+        return moves < any_moves ? legal[random.below(legal.size())] : legal.back();
     }
 };
+
+template <class C>
+struct Player : SelfPlay<Told, NimNetwork, ToldHeads, C> {
+    Player(const SelfPlaySettings& settings, const C& choice, uint64_t seed = 1, int threads = 4)
+        : Player::SelfPlay(settings, 1, seed, threads) {
+        this->choice = choice, this->set_network(::weights, ::statistics);
+    }
+};
+constexpr ByTemperature FADING{.start = 2, .end = 0.3f, .halflife = 1.5f};
 SelfPlaySettings settings() {
     SelfPlaySettings s;
     s.games = 512, s.full = {.visits = 24}, s.fast = {.visits = 5, .prior_temperature = 1.5f};
-    s.temperature_start = 2, s.temperature_end = 0.3f, s.temperature_halflife = 1.5f;
     return s;
 }
 
@@ -171,7 +185,7 @@ void check_share(const Samples& samples, float share) {
     check("the share of moves searched in full is as set", fabs(seen - expected) <= 4.5 * sqrt(spread));
 }
 
-void check_metrics(const Samples& samples, const Player& player, float share) {
+void check_metrics(const Samples& samples, const Player<ByTemperature>& player, float share) {
     auto count = [&](const char* name) { return player.metrics.at(name); };
     // the games still going have made moves too, and full searches
     check("the metrics' counts fit", count("moves_played") >= count("games_finished") * count("game_length") &&
@@ -181,13 +195,12 @@ void check_metrics(const Samples& samples, const Player& player, float share) {
 
 // The mean over the samples of log(policy of the move played) against its expectation, for each
 // move of a game and for all: that number is all a set of draws says of its temperature
-void check_temperature(const Samples& samples, const SelfPlaySettings& s) {
+void check_temperature(const Samples& samples, const std::function<double(int move)>& temperature) {
     constexpr int ALL = -1;
     std::map<int, std::array<double, 2>> by_move;
     for (const auto& sample : samples) {
         const int move = int(sample.labels[Told::MOVE]);
-        const double left = pow(0.5, move / s.temperature_halflife);
-        const double t = s.temperature_end + (s.temperature_start - s.temperature_end) * left;
+        const double t = temperature(move);
         double total = 0, mean = 0, square = 0;
         for (float p : sample.policy)
             if (p) total += pow(p, 1 / t);
@@ -206,9 +219,9 @@ void check_temperature(const Samples& samples, const SelfPlaySettings& s) {
 
 void check_most_visited() {
     SelfPlaySettings s = settings();
-    s.full_share = 1, s.temperature_start = s.temperature_end = 0, s.full.visits = 3;
+    s.full_share = 1, s.full.visits = 3;
     int less = 0, first = 0, ties = 0;
-    for (const auto& sample : Player(s).play(2000)) {
+    for (const auto& sample : Player(s, ByTemperature{.start = 0, .end = 0}).play(2000)) {
         const float *p = sample.policy, *best = std::max_element(p, p + Told::ACTIONS), most = *best;
         const int played = int(sample.labels[Told::PLAYED + int(sample.labels[Told::MOVE])]);
         less += p[played] < most;
@@ -218,13 +231,41 @@ void check_most_visited() {
     check("and of two such moves either, as often", ties > 100 && fabs(first - ties / 2.) < 4.5 * sqrt(ties / 4.));
 }
 
+// the first two moves of each game by their visits, the others the most visited
+void check_sample_then_best() {
+    SelfPlaySettings s = settings();
+    s.full_share = 1;
+    Samples sampled;
+    int less = 0, best = 0;
+    for (const auto& sample : Player(s, SampleThenBest{2}).play(3000)) {
+        const int move = int(sample.labels[Told::MOVE]), played = int(sample.labels[Told::PLAYED + move]);
+        if (move < 2) sampled.push_back(sample);
+        else best++, less += sample.policy[played] < *std::max_element(sample.policy, sample.policy + Told::ACTIONS);
+    }
+    check("after the sampled moves the most visited one is played", !less && best > 500);
+    check_temperature(sampled, [](int) { return 1; });
+}
+
+void check_own_choice() {
+    int other = 0, last = 0, any = 0;
+    for (const auto& sample : Player(settings(), AnyThenLast{3}).play(1000)) {
+        const int move = int(sample.labels[Told::MOVE]), played = int(sample.labels[Told::PLAYED + move]);
+        bool is_last = true;
+        for (int a = played + 1; a < Told::ACTIONS; a++) is_last &= !sample.is_legal(a);
+        if (move < 3) any += !is_last;
+        else last++, other += !is_last;
+    }
+    check("a game's own choice of moves is played", !other && last > 100 && any > 100);
+}
+
 bool same(const Samples& a, const Samples& b) {
     return a.size() == b.size() && !memcmp(a.data(), b.data(), a.size() * sizeof(a[0]));
 }
-void check_repeats() {
+template <class C>
+void check_repeats(const C& choice) {
     SelfPlaySettings s = settings();
     s.full.noise = 0.25f, s.full_share = 1;
-    Player one(s, 5, 1), several(s, 5, 7), other(s, 6), copy(s, 7);
+    Player one(s, choice, 5, 1), several(s, choice, 5, 7), other(s, choice, 6), copy(s, choice, 7);
     const Samples first = one.play(500);
     check("7 threads give what 1 does", same(first, several.play(500)));
     check("another seed doesn't", !same(first, other.play(500)));
@@ -250,16 +291,20 @@ int main() {
     for (const float share : {0.25f, 1.f}) {
         SelfPlaySettings s = settings();
         s.full_share = share;
-        Player player(s);
+        Player player(s, FADING);
         const Samples samples = player.play(3000);
         check_rules(samples);
         check_search(samples, s);
         check_share(samples, share);
         check_metrics(samples, player, share);
-        check_temperature(samples, s);
+        check_temperature(samples, [](int move) {
+            return FADING.end + (FADING.start - FADING.end) * pow(0.5, move / FADING.halflife);
+        });
     }
     check_most_visited();
-    check_repeats();
+    check_sample_then_best();
+    check_own_choice();
+    check_repeats(FADING), check_repeats(SampleThenBest{2}), check_repeats(AnyThenLast{});
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;
 }

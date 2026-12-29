@@ -377,7 +377,7 @@ void check_value(Report& report, const std::vector<real_t>& outputs, int count) 
         LAUNCH(blocks_of(count, 64), 64, k_values<Head>, out, count, values);
         double most = 0;
         for (real_t v : to_host(values, count)) most = v == v ? std::max(most, fabs(double(v))) : INFINITY;
-        report(std::string("heads: size of the value of ") + Head::NAME, most, 1);
+        report(std::string("heads: size of the value of ") + Head::NAME, most, HasOutcome<Head> ? 1e9 : 1);
     }
 }
 }  // namespace checks

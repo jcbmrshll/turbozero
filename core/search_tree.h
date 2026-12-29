@@ -14,6 +14,9 @@ struct SearchOptions {
     float noise = 0;              // the share of Dirichlet noise in the root's priors
     float noise_alpha = 0.3f;
     float prior_temperature = 1;  // the policy's logits are divided by it
+    // For values of any size: a move is scored by tanh((its value - the position's) / value_scale),
+    // in the place of its value. 0: by its value, which is from -1 to 1
+    float value_scale = 0;
 };
 
 template <GameLike G>
@@ -27,6 +30,9 @@ template <GameLike G>
 class SearchTree {
   public:
     Random random;
+    // what a game that is over was worth to a player, in the units of the network's values
+    float (*outcome)(const typename G::State& end, int player) =
+        [](const typename G::State& end, int player) { return G::result(end, player); };
 
     void start(const typename G::State& position) {
         nodes.assign(1, {position, 0, 0});
@@ -67,7 +73,7 @@ class SearchTree {
                 return true;
             }
             const typename G::State& end = nodes[leaf].state;
-            back_up(G::result(end, G::player(end)));
+            back_up(outcome(end, G::player(end)));
         }
         return false;
     }
@@ -98,7 +104,8 @@ class SearchTree {
     const std::vector<float>& priors() const { return root_priors; }  // the root's legal moves', noise and all
 
   private:
-    // AlphaZero's constants. A move without visits counts as a loss
+    // AlphaZero's constants. A move without visits counts as a loss, or with a value_scale as
+    // infinitely worse than the position: both score 0
     static constexpr float C_INIT = 1.25f, C_BASE = 19652, UNVISITED = -1;
 
     struct Edge {     // a move
@@ -113,16 +120,18 @@ class SearchTree {
     };
     std::span<Edge> edges_of(const Node& node) { return {edges.data() + node.first, size_t(node.count)}; }
 
-    // The move with the highest PUCT score, ties broken at random. `visits` are the node's: its
-    // own evaluation and its moves'
-    Edge& choose(const Node& node, int visits) {
+    // The move with the highest PUCT score, ties broken at random. `visits` are the node's, its own
+    // evaluation and its moves', and `value` their mean for the player to move
+    Edge& choose(const Node& node, int visits, float value) {
         const float explore = (C_INIT + std::log((visits + C_BASE + 1) / C_BASE)) * std::sqrt(float(visits));
         float most = -INFINITY;
         int best = 0, ties = 0;
         for (int i = 0; i < node.count; i++) {
             const Edge& e = edges[node.first + i];
             const float prior = &node == nodes.data() ? root_priors[i] : e.prior;
-            const float score = (e.value + 1) / 2 + explore * prior / (e.visits + 1);
+            const bool scaled = options.value_scale && e.visits;
+            const float worth = scaled ? std::tanh((e.value - value) / options.value_scale) : e.value;
+            const float score = (worth + 1) / 2 + explore * prior / (e.visits + 1);
             if (score > most) most = score, best = i, ties = 1;
             else if (score == most && !random.below(++ties)) best = i;
         }
@@ -132,10 +141,11 @@ class SearchTree {
     // Walks from the root to `leaf`, a new node or one where the game is over; true if it is over
     bool descend() {
         path.clear(), leaf = 0;
+        float value = root_value;
         for (int visits = root_visits; nodes[leaf].count;) {
-            Edge& e = choose(nodes[leaf], visits);
+            Edge& e = choose(nodes[leaf], visits, value);
             path.push_back(int(&e - edges.data()));
-            visits = e.visits;
+            visits = e.visits, value = -e.value;
             if (!e.child) {
                 e.child = int(nodes.size());
                 nodes.push_back({nodes[leaf].state, 0, 0});
