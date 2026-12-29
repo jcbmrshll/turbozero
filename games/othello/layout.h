@@ -1,16 +1,12 @@
 // The 4x64 network's sizes, and where its weights and its normalizations' channels are.
 #pragma once
-#include "../../core/network.h"
+#include "shared.cuh"
 
 namespace othello {
 constexpr int BLOCKS = 4;
 constexpr int C = 64;        // the trunk's channels
 constexpr int H = 128;       // a block's hidden channels
-constexpr int HEAD = 32;     // channels of each of the heads' three convolutions, which run as one:
-constexpr int HEADS = 96;    // the policy's, those pooled for the policy, those pooled for the value
-constexpr int POOLED = 64;   // features pooled over the board: 32 means, then 32 maxima
 constexpr int HIDDEN = 256;  // the value's hidden layer
-constexpr int TAPS = 57;     // a depthwise filter's weights: its centre and 7 along each ray
 
 // Every normalization's channels, one after another: in the statistics, and in the weights' scales
 // and offsets. added(i) is that of what the trunk before block i last added, from the stem or a block
