@@ -11,7 +11,7 @@
 #include "search_tree.h"
 
 template <GameLike G>
-struct Answer {  // the network's, for one position
+struct Evaluation {  // the network's, for one position
     float value, logits[G::ACTIONS];
 };
 
@@ -24,7 +24,7 @@ constexpr bool has_value(Heads<H...>, int head) {
 // a thread a position. `value` is the output of head `value_head`
 template <class G, class... H>
 __global__ void k_answers(Heads<H...>, int value_head, const real_t* policy, const real_t* value, int count,
-                          Answer<G>* answers) {
+                          Evaluation<G>* answers) {
     const int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= count) return;
     for (int a = 0; a < G::ACTIONS; a++) answers[n].logits[a] = float(policy[size_t(n) * G::ACTIONS + a]);
@@ -47,7 +47,7 @@ class Search {
         Random seeds{seed};
         for (auto& tree : trees) tree.random.state = seeds.next();
         const int half = (games + 1) / 2;
-        inputs = device<typename G::Input>(half), answers = device<Answer<G>>(half);
+        inputs = device<typename G::Input>(half), answers = device<Evaluation<G>>(half);
         for (int h = 0; h < H::COUNT; h++) outputs[h] = device<real_t>(size_t(half) * H::OUTPUTS[h]);
         for (Batch& b : batches) {
             CHECK_CUDA(cudaMallocHost(&b.inputs, half * sizeof(*b.inputs)));
@@ -102,7 +102,7 @@ class Search {
         std::vector<int> searches;  // whose leaves these are, as indices of `games`
         std::vector<char> waiting;
         typename G::Input* inputs;  // these two in memory the GPU copies from and to by itself
-        Answer<G>* answers;
+        Evaluation<G>* answers;
         cudaEvent_t answered;
     };
 
@@ -124,5 +124,5 @@ class Search {
     Batch batches[2];
     typename G::Input* inputs;  // on the GPU, as the next two
     real_t* outputs[H::COUNT];
-    Answer<G>* answers;
+    Evaluation<G>* answers;
 };

@@ -23,7 +23,7 @@ bool same(const Results& a, const Results& b) {
 std::vector<Nim::State> positions;  // all of them but the one where the game is over
 real_t* weights;
 Statistics statistics;
-std::map<std::pair<int, int>, Answer<Nim>> answers;  // the network's, by the piles
+std::map<std::pair<int, int>, Evaluation<Nim>> answers;  // the network's, by the piles
 
 struct Searcher : Search<Nim, NimNetwork, NimHeads> {  // game i starts at position i
     explicit Searcher(int threads = 4, uint64_t seed = 1) : Search(int(positions.size()), 1, seed, threads) {
@@ -59,7 +59,7 @@ void make_network() {
     NimNetwork(count).forward(Mode::PLAY, weights, statistics, x, count, outputs);
     const auto logits = to_host(outputs[0], count * 6), values = to_host(outputs[1], count);
     for (int i = 0; i < count; i++) {
-        Answer<Nim>& a = answers[{inputs[i].piles[0], inputs[i].piles[1]}];
+        Evaluation<Nim>& a = answers[{inputs[i].piles[0], inputs[i].piles[1]}];
         a.value = float(std::tanh(values[i]));
         for (int j = 0; j < 6; j++) a.logits[j] = float(logits[i * 6 + j]);
     }
@@ -76,7 +76,7 @@ struct Plain {
         if (Nim::over(s)) value = Nim::result(s, s.player);
         else if (!visits) value = answers.at({s.piles[0], s.piles[1]}).value;
         else {
-            const Answer<Nim>& answer = answers.at({s.piles[0], s.piles[1]});
+            const Evaluation<Nim>& answer = answers.at({s.piles[0], s.piles[1]});
             double all = 0, most = -1;
             for (int a = 0; a < 6; a++)
                 if (Nim::legal(s, a)) all += exp(answer.logits[a] / temperature);
