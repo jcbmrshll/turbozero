@@ -1,8 +1,8 @@
 // The network's answers for the positions it has seen lately. Games meet each other's positions, and
 // their own again by another order of moves: in Connect Four nearly half of all.
 //
-// A position has one place, where a newer one that shares it takes over. So the memory is fixed: for
-// 4096 games of Othello, 2^20 places of 288 bytes, or 300 MB.
+// A position has one place, where a newer one that shares it takes over. So the memory is fixed:
+// 2^20 places are 59 MB for Connect Four and 300 MB for Othello.
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -15,8 +15,7 @@
 template <class Input, class Answer>
 class AnswerCache {
   public:
-    explicit AnswerCache(size_t at_least) {
-        while (size < at_least) size *= 2;
+    explicit AnswerCache(size_t size) : size(size) {  // a power of two
         entries.reset(static_cast<Entry*>(calloc(size, sizeof(Entry))));  // zeros, and no memory until it is used
     }
 
@@ -47,7 +46,7 @@ class AnswerCache {
     struct Free {
         void operator()(Entry* p) const { free(p); }
     };
-    size_t size = 1;
+    const size_t size;
     uint32_t era = 1;
     std::unique_ptr<Entry[], Free> entries;
 };

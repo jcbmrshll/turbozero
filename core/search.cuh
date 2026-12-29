@@ -68,7 +68,7 @@ class Search {
     Search(int games, int batch, int value_head, uint64_t seed, int threads = cpus())
         : value_head(value_head), trees(games), groups(std::max(2, blocks_of(games, batch))),
           size(blocks_of(games, groups.size())), threads(threads), net(size, Mode::PLAY),
-          known(size_t(games) * KNOWN_PER_GAME) {
+          known(KNOWN) {
         if (!has_value(H{}, value_head)) fprintf(stderr, "head %d has no value to search by\n", value_head), exit(1);
         Random seeds{seed};
         for (auto& tree : trees) tree.random.state = seeds.next(), set_outcome(tree, H{}, value_head);
@@ -125,7 +125,7 @@ class Search {
     double waited = 0;      // seconds in which run() had nothing to do until the GPU was done
 
   private:
-    static constexpr int KNOWN_PER_GAME = 256;  // answers kept, or up to twice as many
+    static constexpr int KNOWN = 1 << 20;  // answers kept at most
 
     struct Searching {
         int game;
@@ -190,12 +190,12 @@ class Search {
     void evaluate(Group& g) {  // doesn't wait
         const int count = g.waiting;
         evaluated += count;
-        CHECK_CUDA(cudaMemcpyAsync(inputs, g.inputs, count * sizeof(*inputs), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpyAsync(inputs, g.inputs, count * sizeof(*inputs), cudaMemcpyHostToDevice, stream()));
         net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs);
         LAUNCH(blocks_of(count, 256), 256, (k_answers<G>), H{}, value_head, outputs[0], outputs[value_head], count,
                answers);
-        CHECK_CUDA(cudaMemcpyAsync(g.answers, answers, count * sizeof(*answers), cudaMemcpyDeviceToHost));
-        CHECK_CUDA(cudaEventRecord(g.answered));
+        CHECK_CUDA(cudaMemcpyAsync(g.answers, answers, count * sizeof(*answers), cudaMemcpyDeviceToHost, stream()));
+        CHECK_CUDA(cudaEventRecord(g.answered, stream()));
     }
 
     const int value_head;

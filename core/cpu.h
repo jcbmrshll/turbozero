@@ -61,6 +61,8 @@ bool block_sum(T& value) {
     } while (0)
 enum { cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice };
 using cudaEvent_t = int;
+using cudaStream_t = int;
+inline cudaStream_t stream() { return 0; }
 template <class T>
 int cudaMalloc(T** p, size_t bytes) {
     *p = static_cast<T*>(aligned_alloc(64, bytes / 64 * 64 + 64));
@@ -71,8 +73,8 @@ int cudaMallocHost(T** p, size_t bytes) { return cudaMalloc(p, bytes); }
 inline int cudaFree(void* p) { return free(p), 0; }
 inline int cudaMemset(void* p, int byte, size_t bytes) { return memset(p, byte, bytes), 0; }
 inline int cudaMemcpy(void* to, const void* from, size_t bytes, int) { return memcpy(to, from, bytes), 0; }
-inline int cudaMemcpyAsync(void* to, const void* from, size_t bytes, int) { return memcpy(to, from, bytes), 0; }
+inline int cudaMemcpyAsync(void* to, const void* from, size_t bytes, int, cudaStream_t) { return memcpy(to, from, bytes), 0; }
 inline int cudaEventCreate(cudaEvent_t*) { return 0; }
-inline int cudaEventRecord(cudaEvent_t) { return 0; }
+inline int cudaEventRecord(cudaEvent_t, cudaStream_t) { return 0; }
 inline int cudaEventSynchronize(cudaEvent_t) { return 0; }
 inline int cudaDeviceSynchronize() { return 0; }
