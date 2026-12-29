@@ -177,9 +177,22 @@ __global__ void k_scan(const real_t* __restrict__ x, const compute_t* __restrict
     sums.store(part, C);
 }
 
-// Its backward pass, merged with the second half of the normalization after it: from g, that one's
-// output's gradient, its input's, added to the trunk's gx; the filters' weights', (blocks, C, TAPS)
-// partial sums; and the gates' before their sigmoid, (boards, 64, GATES)
+// The scan's backward pass unrolled for all 8 rays is 211 KiB of code, more than the instruction
+// cache holds, and ran many times as long. So two rays are, one right and one down to the right, and the
+// board takes 4 quarter turns under them. The weights of the square at distance 1, by turn and ray:
+__device__ constexpr uint8_t TURNED_TAPS[4][2] = {{29, 50}, {43, 36}, {22, 1}, {8, 15}};
+HD constexpr int turned(int sq) { return sq % 8 * 8 + 7 - sq / 8; }  // the square that comes to sq
+__device__ __forceinline__ void turn(real_t* v) {
+    real_t old[64];
+#pragma unroll
+    for (int sq = 0; sq < 64; sq++) old[sq] = v[sq];
+#pragma unroll
+    for (int sq = 0; sq < 64; sq++) v[sq] = old[turned(sq)];
+}
+
+// Merged with the second half of the normalization after it: from g, that one's output's gradient, its
+// input's, added to the trunk's gx; the filters' weights', (blocks, C, TAPS) partial sums; and the
+// gates' before their sigmoid, (boards, 64, GATES)
 template <int C>
 __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compute_t* __restrict__ gates,
                             Norm gate_norm, const compute_t* __restrict__ y, const compute_t* __restrict__ g,
@@ -187,61 +200,70 @@ __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compu
                             real_t* __restrict__ tap_part) {
     constexpr int GROUP = C / GATES;
     static_assert(GROUP <= 32 && C % 32 == 0);
-    __shared__ real_t logits[GATES * 64];
+    __shared__ real_t opened[GATES * 64], slope[GATES * 64];
     const int c = threadIdx.x, gate = c / GROUP;
     const Channel n(norm, c);
     w += c * TAPS;
     real_t gw[TAPS] = {};
     for (int board = blockIdx.x * BACK_BOARDS; board < min(count, int(blockIdx.x + 1) * BACK_BOARDS); board++) {
         __syncthreads();
-        for (int i = c; i < GATES * 64; i += C)
-            logits[i] = Channel(gate_norm, i / 64).y(real(gates[(size_t(board) * 64 + i % 64) * GATES + i / 64]));
+        for (int i = c; i < GATES * 64; i += C) {
+            const real_t v = Channel(gate_norm, i / 64).y(real(gates[(size_t(board) * 64 + i % 64) * GATES + i / 64]));
+            opened[i] = sigmoid(v), slope[i] = opened[i] * sigmoid(-v);  // 1 - opened loses digits near 1
+        }
         __syncthreads();
         const size_t at = size_t(board) * 64 * C + c;
-        real_t in[64], open[64], gy[64], gin[64], gopen[64] = {};
+        real_t in[64], open[64], gy[64], gin[64], gopen[64] = {}, centre = 0;
 #pragma unroll
         for (int sq = 0; sq < 64; sq++) {
-            in[sq] = x[at + sq * C], open[sq] = sigmoid(logits[gate * 64 + sq]);
+            in[sq] = x[at + sq * C], open[sq] = opened[gate * 64 + sq];
             gy[sq] = n.back(real(g[at + sq * C]), real(y[at + sq * C]));
-            gin[sq] = w[0] * gy[sq], gw[0] += gy[sq] * in[sq];
+            gin[sq] = w[0] * gy[sq], centre += gy[sq] * in[sq];
         }
+        gw[0] += centre;
+#pragma unroll 1
+        for (int quarter = 0; quarter < 4; quarter++) {
 #pragma unroll
-        for (int d = 0; d < 8; d++) {
-            const int step = RAYS.rays[d].step, tap = RAYS.rays[d].tap - 1;
-            real_t k[8];
+            for (int ray = 0; ray < 2; ray++) {
+                const int step = ray ? 9 : 1, tap = TURNED_TAPS[quarter][ray] - 1;
+                real_t k[8], gk[8] = {};
 #pragma unroll
-            for (int i = 1; i < 8; i++) k[i] = w[tap + i];
+                for (int i = 1; i < 8; i++) k[i] = w[tap + i];
 #pragma unroll
-            for (int sq = 0; sq < 64; sq++) {
-                // h[i]: what lies i or more out, as seen from there; e: the gradient that reaches it
-                real_t h[9], e = gy[sq];
+                for (int sq = 0; sq < 64; sq++) {
+                    const int reach = ray && sq / 8 > sq % 8 ? 7 - sq / 8 : 7 - sq % 8;
+                    // h[i]: what lies i or more out, as seen from there; e: the gradient that reaches it
+                    real_t h[9], e = gy[sq];
 #pragma unroll
-                for (int i = 7; i > 1; i--) {
-                    const int reach = RAYS.rays[d].reach[sq], from = sq + i * step;
-                    if (i == reach) h[i] = k[i] * in[from];
-                    else if (i < reach) h[i] = k[i] * in[from] + open[from] * h[i + 1];
+                    for (int i = 7; i > 1; i--) {
+                        const int from = sq + i * step;
+                        if (i == reach) h[i] = k[i] * in[from];
+                        else if (i < reach) h[i] = k[i] * in[from] + open[from] * h[i + 1];
+                    }
+#pragma unroll
+                    for (int i = 1; i < 8; i++) {
+                        const int from = sq + i * step;
+                        if (i > reach) continue;
+                        gk[i] += e * in[from], gin[from] += e * k[i];
+                        if (i < reach) gopen[from] += e * h[i + 1], e *= open[from];
+                    }
                 }
 #pragma unroll
-                for (int i = 1; i < 8; i++) {
-                    const int reach = RAYS.rays[d].reach[sq], from = sq + i * step;
-                    if (i > reach) continue;
-                    gw[tap + i] += e * in[from], gin[from] += e * k[i];
-                    if (i < reach) gopen[from] += e * h[i + 1], e *= open[from];
-                }
+                for (int i = 1; i < 8; i++) gw[tap + i] += gk[i];
             }
+            turn(in), turn(open), turn(gy), turn(gin), turn(gopen);
         }
 #pragma unroll
         for (int sq = 0; sq < 64; sq++) {
             gx[at + sq * C] += gin[sq];
-            real_t sum = gopen[sq];
 #pragma unroll
-            for (int o = GROUP / 2; o; o /= 2) sum += __shfl_xor_sync(0xffffffff, sum, o);
-            // 1 - open would lose digits where a gate is near 1
-            if (c % GROUP == 0)
-                ggates[(size_t(board) * 64 + sq) * GATES + gate] = sum * open[sq] * sigmoid(-logits[gate * 64 + sq]);
+            for (int o = GROUP / 2; o; o /= 2) gopen[sq] += __shfl_xor_sync(0xffffffff, gopen[sq], o);
         }
-    }
+        if (c % GROUP == 0)
 #pragma unroll
+            for (int sq = 0; sq < 64; sq++)
+                ggates[(size_t(board) * 64 + sq) * GATES + gate] = gopen[sq] * slope[gate * 64 + sq];
+    }
     for (int t = 0; t < TAPS; t++) tap_part[(size_t(blockIdx.x) * C + c) * TAPS + t] = gw[t];
 }
 
