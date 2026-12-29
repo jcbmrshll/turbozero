@@ -122,8 +122,8 @@ class RayNetwork : othello::Layers {
                 if (i == 0) LAUNCH(t.boards, C, k_start<C>, inputs + t.board, y, norm.at(n0), weights + W::parity,
                                    weights + W::orbits, S::PATTERNED ? placed + t.at * C : nullptr,
                                    norm.at(N::patterns), x, tile_a);
-                else LAUNCH(t.boards, C, k_trunk<C>, before ? before + t.at * C : nullptr, y, norm.at(n0), x, tile_a, nullptr,
-                            nullptr);
+                else LAUNCH(t.boards, C, k_trunk<C>, before ? before + t.at * C : nullptr, y, norm.at(n0), x, tile_a,
+                            nullptr, nullptr);
                 product(TR, NO, GATES, t.rows, C, cast + W::gates(i), C, tile_a, C, gates[i] + t.at * GATES, GATES);
                 if (train) LAUNCH(t.boards, GATES, k_sums<GATES>, gates[i] + t.at * GATES, mean(ng),
                                   part + t.board * 2 * GATES);
