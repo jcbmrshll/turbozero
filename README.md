@@ -58,7 +58,14 @@ Contributions, improvements, and fixes are more than welcome! For now I don't ha
 
 If you are interested in contributing but don't know what to work on, please reach out. I have plenty of things you could do.
 
-CI runs `uv run ruff check .`, `uv run ruff format --check .` and `uv run pyright` alongside the tests. To run ruff (lint + format) automatically on each commit, install the pre-commit hooks once:
+Before opening a pull request, run the checks CI runs:
+```
+./check.sh           # ruff (lint and format), pyright and the tests
+./check.sh --quick   # without the tests
+```
+It reports every check that fails and lists what it did not run. The tests run on CPU, in up to 8 processes. They take a few minutes the first time and less after that, once JAX has cached the programs they compile (in `~/.cache/turbozero/jax-tests`). To run one check by itself, use `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright` or `uv run pytest`.
+
+To run ruff automatically on each commit, install the pre-commit hooks once:
 ```
 uv run pre-commit install
 ```
