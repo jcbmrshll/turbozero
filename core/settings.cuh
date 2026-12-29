@@ -19,7 +19,9 @@ struct RunSettings {
     int statistics_batches = 32;  // that the averaged weights' statistics are taken over
     int save_every = 10;          // epochs
     int seed = 0;
-    std::string from;             // the directory of a run to go on from, in a new one
+    // The directory of a run to go on from, in a new one. Or a .weights file: a new run from those
+    // weights, at epoch 0, with no positions and no Adam moments
+    std::string from;
     TrainerSettings trainer;      // head weights: 1 each, unless the game's program gives others
     SelfPlaySettings selfplay;
 };
