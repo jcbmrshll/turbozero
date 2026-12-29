@@ -36,7 +36,7 @@ struct Report {
 
 namespace checks {
 constexpr double NUDGE = 2e-6, LIMIT = 1e-6;  // of the gradients: relative, a tensor's at a time
-constexpr double ROUNDING = 4;
+constexpr double ROUNDING = 4;  // spacings of the loss, over NUDGE
 constexpr double MANY_CORNERS = 0.1;
 constexpr int POSITIONS = 16;
 // How far outputs may be from float64's, and gradients, relative. Rounding puts a few units on the
@@ -316,8 +316,8 @@ struct Tensors {  // all of them: the worst is named, and each that fails
     }
     void finish(Report& report, const std::string& what) {
         if (!failed) report(what + ", worst of " + name, worst, LIMIT);
-        report(what + ": share of " + std::to_string(nudges) + " nudges that met a corner (try another seed?)", double(corners) / nudges,
-               MANY_CORNERS);
+        report(what + ": share of " + std::to_string(nudges) + " nudges that met a corner (try another seed?)",
+               double(corners) / nudges, MANY_CORNERS);
     }
 };
 
