@@ -45,7 +45,7 @@ class Hosts(modal_hosts.ModalHosts):
 
 def start(hosts: Hosts, slot: str = "0") -> None:
     labels = {"tz-cpu-slot": slot, "tz-cpu-job": "j"}
-    assert hosts.create(f"h-{slot}", "modal", labels, {"tz-slot": slot}, 1.0) is None
+    assert hosts.create(f"h-{slot}", labels, {"tz-slot": slot}, 1.0) is None
 
 
 def test_every_host_is_a_call_of_the_launchs_one_app():
@@ -90,5 +90,5 @@ def test_a_host_gives_up_after_its_rerolls():
 def test_deleting_a_host_cancels_its_call():
     hosts = Hosts()
     start(hosts)
-    hosts.delete([("h-0", "modal")])
+    hosts.delete(["h-0"])
     assert hosts.started[0].cancelled and hosts.instances("j") == []

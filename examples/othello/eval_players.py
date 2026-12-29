@@ -3,14 +3,12 @@
     net:net=4x64-...,device=gpu-batched,visits=1000
     net:checkpoint=runs/othello/199.eqx,spec=resnet:8x128,device=gpu-batched,visits=1000
     edax:level=24
-    egaroucid:clock=10,threads=8
 
-Every player has a budget: a network `visits` a move, an engine a `level` or a `clock`. A clock
-is a contest's, seconds for the whole game ("10"), or GGS's ("01:00//02:00").
+Every player has a budget: a network `visits` a move, an engine a `level`.
 
-A network is one of the league store's, by `net`, or any checkpoint, by `checkpoint` and its
-`spec` (`net` then just names it). It plays on `device=gpu-batched`: core's MCTS, many games at
-once on the GPU, as the Elo league plays, against engines at a level or other such networks.
+A network is one of the Elo league's old store, by `net`, or any checkpoint, by `checkpoint` and
+its `spec` (`net` then just names it). It plays on `device=gpu-batched`: core's MCTS, many games
+at once on the GPU (`eval_games.play_batched`).
 `prior_temperature` (default 2, `game.PLAY_PRIOR_TEMPERATURE`) is the softmax temperature of the
 search's prior: above 1 flatter than the network's policy. (A network's single-game CPU play is
 donnager's.)
@@ -21,24 +19,19 @@ build by its files' (`engines.build_digest`). Where the files are isn't part of 
 runs on: that's each game's host.
 """
 
-import math
-import os
 import sqlite3
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from engines import (
     CACHE_DIR,
-    CLOCK_ONLY,
     ENGINES,
     RUNTIME,
     build_digest,
     default_dir,
     file_sha256,
 )
-from ggs import Clock
 
 from core.evals.store import player_id
 
@@ -47,8 +40,7 @@ DEVICES = ("gpu-batched",)
 
 # a network's options: (type, default). They're all in its config, so a changed default here is
 # a new player, never the same one playing differently. A tree of 4 x visits nodes, no root
-# noise, temperature 0 (`elo_league.Othello`), the prior the policy's softmax at
-# `prior_temperature`
+# noise, temperature 0, the prior the policy's softmax at `prior_temperature`
 OPTIONS: dict[str, tuple[type, Any]] = {
     "tree_factor": (int, 4),
     "dtype": (str, "bfloat16"),
@@ -58,39 +50,13 @@ OPTIONS: dict[str, tuple[type, Any]] = {
 NETWORK_KEYS = ("net", "checkpoint", "spec", "device")
 
 
-def parse_clock(text: str) -> Clock:
-    """A contest's clock of so many seconds ("10"), or GGS's ("01:00//02:00")."""
-    return Clock.parse(text) if "/" in text else Clock.contest(float(text))
-
-
-def clock_config(clock: Clock) -> dict[str, float | None]:
-    """A clock as JSON: `ext` None for a contest's (played out after a timeout)."""
-    return {
-        "ini": clock.ini,
-        "inc": clock.inc,
-        "ext": None if math.isinf(clock.ext) else clock.ext,
-    }
-
-
-def clock_of(config: dict[str, Any]) -> Clock:
-    ext = config["ext"]
-    return Clock(config["ini"], config["inc"], math.inf if ext is None else ext)
-
-
-def clock_label(clock: dict[str, float | None]) -> str:
-    if clock["ext"] is None:
-        return f"{clock['ini']:g}s"
-    return f"{clock['ini']:g}/{clock['inc']:g}/{clock['ext']:g}s"
-
-
 @dataclass(frozen=True)
 class PlayerSpec:
     """A player resolved: who it is and what builds it.
 
     Attributes:
         config: everything that decides how it plays; its id is this's digest
-        runtime: what builds it on a host (`maker`): its options as the players take them, and
-            where its network is, from `CACHE_DIR`
+        runtime: where its network or its build is on a host, from `CACHE_DIR`
         label: a name for people
         files: what a host needs of `CACHE_DIR` to play it
     """
@@ -104,17 +70,6 @@ class PlayerSpec:
     def id(self) -> str:
         return player_id(self.config)
 
-    @property
-    def device(self) -> str | None:
-        """A network's device; None for an engine."""
-        return self.config.get("device")
-
-    @property
-    def clock(self) -> Clock | None:
-        """Its clock, if it plays on one; None at a fixed budget."""
-        budget = self.config["budget"]
-        return clock_of(budget["clock"]) if "clock" in budget else None
-
 
 def _typed(name: str, value: Any, kind: type) -> Any:
     if value is None:
@@ -125,15 +80,6 @@ def _typed(name: str, value: Any, kind: type) -> Any:
         return kind(value)
     except (TypeError, ValueError) as error:
         raise ValueError(f"{name}={value!r}: not a {kind.__name__}") from error
-
-
-def _budget(options: dict[str, Any], fixed_key: str) -> dict[str, Any]:
-    fixed, clock = options.pop(fixed_key, None), options.pop("clock", None)
-    if (fixed is None) == (clock is None):
-        raise ValueError(f"give one budget: {fixed_key}=N or clock=SECONDS")
-    if fixed is not None:
-        return {fixed_key: _typed(fixed_key, fixed, int)}
-    return {"clock": clock_config(parse_clock(str(clock)))}
 
 
 def _relative(path: Path) -> str | None:
@@ -160,9 +106,7 @@ def league_network(name: str, store: Path = LEAGUE_STORE) -> tuple[Path, str, st
     return Path(row[0]), row[1], row[2]
 
 
-def resolve_net(
-    options: dict[str, Any], cores: int, store: Path = LEAGUE_STORE
-) -> PlayerSpec:
+def resolve_net(options: dict[str, Any], store: Path = LEAGUE_STORE) -> PlayerSpec:
     options = dict(options)
     device = options.pop("device", None)
     if device not in DEVICES:
@@ -181,8 +125,8 @@ def resolve_net(
     else:
         raise ValueError("a network needs net=NAME (the league's) or checkpoint=PATH")
     budget = {"visits": _typed("visits", options.pop("visits", None), int)}
-    if budget["visits"] is None or "clock" in options:
-        raise ValueError(f"device={device} plays at fixed visits only")
+    if budget["visits"] is None:
+        raise ValueError("a network needs its visits=N")
     search: dict[str, Any] = {
         key: _typed(key, options.pop(key, default), kind)
         for key, (kind, default) in OPTIONS.items()
@@ -208,13 +152,11 @@ def resolve_net(
         prior += f" c{search['c_init']:g}"
     relative = _relative(checkpoint)
     runtime = {
-        "player": "net",
         "network": {
             "name": name,
             "checkpoint": relative if relative is not None else str(checkpoint),
             "net": net,
         },
-        "options": {**search, "device": device, "visits": budget["visits"]},
     }
     return PlayerSpec(
         config,
@@ -224,13 +166,14 @@ def resolve_net(
     )
 
 
-def resolve_engine(name: str, options: dict[str, Any], cores: int) -> PlayerSpec:
+def resolve_engine(name: str, options: dict[str, Any]) -> PlayerSpec:
     options = dict(options)
     engine_dir = Path(options.pop("dir")).expanduser() if "dir" in options else None
-    if name in CLOCK_ONLY and "level" in options:
-        raise ValueError(f"{name} plays only on a clock")
-    budget = _budget(options, "level")
-    threads = _typed("threads", options.pop("threads", cores), int)
+    budget = {"level": _typed("level", options.pop("level", None), int)}
+    if budget["level"] is None:
+        raise ValueError(f"{name} needs its level=N")
+    # a process a game, many games at once
+    threads = _typed("threads", options.pop("threads", 1), int)
     args = options.pop("args", [])
     args = args.split() if isinstance(args, str) else [str(a) for a in args]
     if options:
@@ -244,26 +187,15 @@ def resolve_engine(name: str, options: dict[str, Any], cores: int) -> PlayerSpec
         "args": args,
         "budget": budget,
     }
-    budget_label = (
-        f"L{budget['level']}" if "level" in budget else clock_label(budget["clock"])
-    )
     relative = _relative(root)
-    runtime = {
-        "player": name,
-        "dir": relative if relative is not None else str(root),
-        "options": {
-            "threads": threads,
-            "args": " ".join(args),
-            **({"level": budget["level"]} if "level" in budget else {}),
-        },
-    }
+    runtime = {"dir": relative if relative is not None else str(root)}
     extra = f" {' '.join(args)}" if args else ""
     files = tuple(
         f"{relative}/{part}" if relative is not None else str(root / part)
         for part in RUNTIME[name]
     )
     return PlayerSpec(
-        config, runtime, f"{name} {budget_label} t{threads}{extra}", files
+        config, runtime, f"{name} L{budget['level']} t{threads}{extra}", files
     )
 
 
@@ -287,36 +219,11 @@ def parse(spec: str | dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return kind.strip(), options
 
 
-def resolve(
-    spec: str | dict[str, Any],
-    cores: int,
-    batched: bool = False,
-    store: Path = LEAGUE_STORE,
-) -> PlayerSpec:
-    """The player of `spec`, its options defaulting to `cores` threads (an engine's to one in a
-    `batched` match, a process a game)."""
+def resolve(spec: str | dict[str, Any], store: Path = LEAGUE_STORE) -> PlayerSpec:
+    """The player of `spec`, its options' defaults filled in."""
     kind, options = parse(spec)
     if kind == "net":
-        return resolve_net(options, cores, store)
-    if kind not in ENGINES and kind not in CLOCK_ONLY:
+        return resolve_net(options, store)
+    if kind not in ENGINES:
         raise ValueError(f"unknown player {kind!r}: net, or one of {sorted(ENGINES)}")
-    return resolve_engine(kind, options, 1 if batched else cores)
-
-
-def maker(runtime: dict[str, Any], clock: Clock) -> Callable[[], Any]:
-    """What builds an engine (`clock_match.Player`) from its `runtime` for each game, planning
-    for `clock`. Networks play only in batches (`eval_games.play_batched`), never by a maker."""
-    from clock_match import player_maker
-
-    if runtime["player"] == "net":
-        raise ValueError("a network plays only in GPU batches (device=gpu-batched)")
-    options = {k: str(v) for k, v in runtime["options"].items()}
-    path = Path(runtime["dir"])
-    options["dir"] = str(path if path.is_absolute() else CACHE_DIR / path)
-    if not options["args"]:
-        del options["args"]
-    return player_maker(runtime["player"], options, clock)
-
-
-def available_cores() -> int:
-    return len(os.sched_getaffinity(0))
+    return resolve_engine(kind, options)

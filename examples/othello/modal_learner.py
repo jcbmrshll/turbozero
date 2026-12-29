@@ -27,7 +27,7 @@ actors. --log-dir DIR logs the run as train.py's does, as files.
 (--weights-root, --shards-root), e.g. against a local actor:
 
     uv run examples/othello/modal_learner.py learn --run-id dev --weights-root /tmp/al/weights \\
-        --shards-root /tmp/al/shards --net resnet:2x32,... --monitor
+        --shards-root /tmp/al/shards --net resnet:2x32,... --log-dir /tmp/al/log
 
 The weights it publishes are those `--exporter` makes: `jax` (default, JIT-compiled GPU
 quantization via `export_native.NativeExporter`, ~0.16 s) or MODULE:FUNCTION taking (network,
@@ -135,8 +135,6 @@ def learn_parser() -> argparse.ArgumentParser:
     """`learn`'s parser: train.py's flags (its own self-play, training, validation and logging
     ones, with its defaults) but those of self-play on the GPU, and the learner's own."""
     from train import DEFAULT_NET, add_selfplay_args, add_validation_args, epoch_list
-
-    from core.monitoring import DEFAULT_URL
 
     parser = argparse.ArgumentParser(
         prog="modal_learner.py learn", description="Run the distributed learner."
@@ -259,13 +257,7 @@ def learn_parser() -> argparse.ArgumentParser:
     add_selfplay_args(parser)
     add_validation_args(parser)
     logs = parser.add_argument_group("logging (train.py's)")
-    logs.add_argument("--name", default=None, help="the run's name (default --run-id)")
-    logs.add_argument("--notes", default=None)
-    where_logs = logs.add_mutually_exclusive_group()
-    where_logs.add_argument(
-        "--monitor", nargs="?", const=DEFAULT_URL, default=None, metavar="URL"
-    )
-    where_logs.add_argument(
+    logs.add_argument(
         "--log-dir",
         default=None,
         metavar="DIR",
@@ -285,9 +277,6 @@ NOT_INHERITED = (
     "epochs",
     "engine_set",
     "log_dir",
-    "monitor",
-    "name",
-    "notes",
     "compile_cache",
     "branch_from",
     "save_state_at",
@@ -440,7 +429,7 @@ def learn(argv: list[str]) -> None:
     from train import load_engine_set, record_args, use_compile_cache
 
     from core.distributed.learner import Learner, LearnerSettings, learner_trainer
-    from core.monitoring import Monitor, RunDirMonitor
+    from core.monitoring import RunDirMonitor
     from core.training.loss_fns import az_default_loss_fn
     from core.training.train import Validator
     from core.training.validation import ScoredPositionsValidator
@@ -489,18 +478,7 @@ def learn(argv: list[str]) -> None:
             margin_buckets=MARGIN_BUCKETS,
         )
         validators.append(engine_validator)
-    monitor = (
-        RunDirMonitor(args.log_dir)
-        if args.log_dir
-        else Monitor(
-            args.monitor,
-            project="othello",
-            name=args.name or args.run_id,
-            notes=args.notes,
-        )
-        if args.monitor
-        else None
-    )
+    monitor = RunDirMonitor(args.log_dir) if args.log_dir else None
     trainer = learner_trainer(
         network,
         network_state,

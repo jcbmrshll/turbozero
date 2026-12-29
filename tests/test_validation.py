@@ -14,7 +14,6 @@ from core.training.validation import (
     ScoredPositionsValidator,
     SearchTargetValidator,
     TwoPlayerValidator,
-    best_action_sums,
     cluster_index,
     clustered_means,
     scored_position_metrics,
@@ -230,17 +229,17 @@ def test_two_player_validator_reports_win_and_loss_rates(
     )
 
 
-def test_two_player_validator_plays_the_same_games_every_call(ttt):
-    from core.evaluators.random_evaluator import RandomEvaluator
-
+def test_two_player_validator_plays_the_same_games_every_call(ttt, make_search):
+    # moves drawn from few visits, so games differ from key to key
+    search = make_search(num_iterations=4, max_nodes=10, temperature=1.0).evaluator
     validator = TwoPlayerValidator(
-        RandomEvaluator(),
-        RandomEvaluator(),
+        search,
+        search,
         ttt.step_fn,
         ttt.init_fn,
         9,
         num_episodes=64,
-        name="random",
+        name="sampled",
     )
 
     first, second = validator(None), validator(None)
@@ -470,20 +469,6 @@ def test_search_budgets_are_compared_position_by_position_with_clustered_errors(
     # a search without noise repeats itself: every position's KL is the same
     assert metrics["search_kl_x1_repeat_se"] == pytest.approx(0.0, abs=1e-5)
     assert validator.get_config()["clusters"] == 4
-
-
-def test_best_action_sums_split_ties_and_skip_illegal_actions():
-    legal = np.array([[1, 1, 0], [1, 1, 1], [0, 1, 1]], bool)
-    # the third action scores highest on the first position, but isn't legal there; the
-    # second position's first two tie
-    scores = np.array([[2.0, 1.0, 9.0], [3.0, 3.0, 0.0], [0.0, -1.0, 4.0]])
-    top1 = np.array([1.0, 0.0, 1.0])
-    sq_err = np.array([0.5, 2.0, 1.0])
-    sums = best_action_sums(legal, scores, top1, sq_err)
-    np.testing.assert_allclose(sums["n"], [1.5, 0.5, 1.0])
-    np.testing.assert_allclose(sums["top1"], [1.0, 0.0, 1.0])
-    np.testing.assert_allclose(sums["sum_se"], [1.5, 1.0, 1.0])
-    np.testing.assert_allclose(sums["sum_se2"], [2.25, 2.0, 1.0])
 
 
 class OutcomeEcho(eqx.Module):

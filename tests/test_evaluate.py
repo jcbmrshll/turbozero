@@ -4,64 +4,77 @@ import json
 import sys
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
 
 import eval_games
-import eval_players
 import evaluate
-from clock_match import UNTIMED, GameRun
 from engines import Board
 from eval_games import (
+    EngineSide,
     MatchSpec,
-    Opening,
+    NetworkSide,
     numbers_of,
-    play_parallel,
-    play_sequential,
+    play_batched,
+    play_games,
     replay,
 )
 from eval_players import PlayerSpec, resolve
-from ggs import Clock
+from game import PASS
+from xot import XOT_PATH, load_xot
 
 from core.evals import hardware
 from core.evals.store import GameRecord, Store, player_id
 
 
-class FirstLegal:
-    """Plays the first legal move, taking `seconds` of a fake clock each."""
+class FakeEngine:
+    """Plays its first or last legal move on its own board, which refuses a move told as the
+    wrong color's."""
 
-    def __init__(self, now: list[float], seconds: float = 0.0):
-        self.now = now
-        self.seconds = seconds
+    def __init__(self, pick: int = 0):
+        self.pick = pick
         self.board = Board()
-        self.closed = False
-
-    def set_position(self, black, white, color):
-        self.board = Board.at(black, white, color)
+        self.asked = 0
 
     def play(self, color, move):
-        self.board.play(move)
+        if move != PASS:
+            assert color == self.board.color
+            self.board.play(move)
 
-    def move(self, color, seconds_left):
-        self.now[0] += self.seconds
-        move = self.board.legal()[0]
+    def genmove(self, color):
+        assert color == self.board.color
+        self.asked += 1
+        move = self.board.legal()[self.pick]
         self.board.play(move)
         return move
 
-    def info(self):
-        return None
+    def discs(self):
+        return self.board.discs[0].bit_count(), self.board.discs[1].bit_count()
 
     def close(self):
-        self.closed = True
+        pass
 
 
-@pytest.fixture
-def now(monkeypatch):
-    now = [0.0]
-    monkeypatch.setattr("clock_match.time.perf_counter", lambda: now[0])
-    return now
+class FakeSearch:
+    """A search whose tree is a count of the moves it saw, plus its network's parameter for each
+    move it searched; it plays the first legal move."""
+
+    def init(self, states):
+        return jnp.zeros((len(states.current_player), PASS + 1))
+
+    def evaluate(self, keys, trees, states, params):
+        action = jnp.argmax(states.legal_action_mask, axis=1)
+        return SimpleNamespace(eval_state=trees + params, action=action)
+
+    def advance(self, trees, actions):
+        return trees + jax.nn.one_hot(actions, PASS + 1)
 
 
 @pytest.fixture
@@ -79,6 +92,10 @@ def fake(label: str, budget: dict, kind: str = "engine", **config) -> PlayerSpec
     return PlayerSpec(
         {"kind": kind, "budget": budget, "name": label, **config}, {}, label, ()
     )
+
+
+NET = fake("net", {"visits": 10}, kind="net", search={"dtype": "x"})
+ENGINE = fake("engine", {"level": 1}, threads=1)
 
 
 def record(match: str, number: int, **changes) -> GameRecord:
@@ -107,24 +124,23 @@ def record(match: str, number: int, **changes) -> GameRecord:
 
 
 def test_an_engine_is_the_same_player_with_its_defaults_said_or_not(engine_dir):
-    plain = resolve(f"edax:level=8,dir={engine_dir}", cores=8)
-    said = resolve(f"edax:level=8,threads=8,dir={engine_dir}", cores=4)
+    plain = resolve(f"edax:level=8,dir={engine_dir}")
+    said = resolve(f"edax:level=8,threads=1,dir={engine_dir}")
     assert plain.id == said.id
-    assert plain.config["threads"] == 8 and plain.label == "edax L8 t8"
+    assert plain.config["threads"] == 1 and plain.label == "edax L8 t1"
 
 
 def test_any_change_to_how_a_player_plays_is_a_new_player(engine_dir):
-    base = resolve(f"edax:level=8,dir={engine_dir}", cores=8)
+    base = resolve(f"edax:level=8,dir={engine_dir}")
     others = [
-        resolve(f"edax:level=9,dir={engine_dir}", cores=8),
-        resolve(f"edax:level=8,dir={engine_dir}", cores=4),
-        resolve(f"edax:clock=10,dir={engine_dir}", cores=8),
-        resolve(f"edax:level=8,args=-h 22,dir={engine_dir}", cores=8),
+        resolve(f"edax:level=9,dir={engine_dir}"),
+        resolve(f"edax:level=8,threads=4,dir={engine_dir}"),
+        resolve(f"edax:level=8,args=-h 22,dir={engine_dir}"),
     ]
-    assert len({base.id, *(o.id for o in others)}) == 5
+    assert len({base.id, *(o.id for o in others)}) == 4
     # a rebuild that changes a file
     (engine_dir / "data" / "eval.dat").write_bytes(b"other weights")
-    assert resolve(f"edax:level=8,dir={engine_dir}", cores=8).id != base.id
+    assert resolve(f"edax:level=8,dir={engine_dir}").id != base.id
 
 
 def test_where_an_engine_is_built_is_not_who_it_is(engine_dir, tmp_path):
@@ -133,28 +149,29 @@ def test_where_an_engine_is_built_is_not_who_it_is(engine_dir, tmp_path):
 
     shutil.copytree(engine_dir, copy)
     assert (
-        resolve(f"edax:level=8,dir={engine_dir}", cores=8).id
-        == resolve(f"edax:level=8,dir={copy}", cores=8).id
+        resolve(f"edax:level=8,dir={engine_dir}").id
+        == resolve(f"edax:level=8,dir={copy}").id
     )
 
 
-def test_a_player_has_exactly_one_budget(engine_dir):
-    with pytest.raises(ValueError, match="one budget"):
-        resolve(f"edax:dir={engine_dir}", cores=8)
-    with pytest.raises(ValueError, match="one budget"):
-        resolve(f"edax:level=8,clock=10,dir={engine_dir}", cores=8)
+def test_a_player_needs_its_budget(engine_dir, tmp_path):
+    with pytest.raises(ValueError, match="level=N"):
+        resolve(f"edax:dir={engine_dir}")
+    checkpoint = tmp_path / "1.eqx"
+    checkpoint.write_bytes(b"params")
+    with pytest.raises(ValueError, match="visits=N"):
+        resolve(f"net:checkpoint={checkpoint},spec=s,device=gpu-batched")
 
 
 def test_unknown_options_are_refused(engine_dir, tmp_path):
     with pytest.raises(ValueError, match="unknown options"):
-        resolve(f"edax:level=8,depth=3,dir={engine_dir}", cores=8)
+        resolve(f"edax:level=8,depth=3,dir={engine_dir}")
     checkpoint = tmp_path / "1.eqx"
     checkpoint.write_bytes(b"params")
     with pytest.raises(ValueError, match="unknown options"):
         resolve(
             f"net:checkpoint={checkpoint},spec=resnet:2x8,device=gpu-batched,visits=10,"
             "sims=3",
-            8,
         )
 
 
@@ -164,13 +181,13 @@ def test_a_network_is_its_checkpoint_by_content_and_its_search(tmp_path):
         path.parent.mkdir()
         path.write_bytes(b"params")
     spec = "spec=resnet:2x8,device=gpu-batched,visits=100"
-    a = resolve(f"net:checkpoint={one},{spec}", cores=8)
-    b = resolve(f"net:checkpoint={two},{spec}", cores=8)
+    a = resolve(f"net:checkpoint={one},{spec}")
+    b = resolve(f"net:checkpoint={two},{spec}")
     assert a.id == b.id
-    assert resolve(f"net:checkpoint={one},{spec},tree_factor=4", cores=8).id == a.id
-    assert resolve(f"net:checkpoint={one},{spec},tree_factor=8", cores=8).id != a.id
+    assert resolve(f"net:checkpoint={one},{spec},tree_factor=4").id == a.id
+    assert resolve(f"net:checkpoint={one},{spec},tree_factor=8").id != a.id
     two.write_bytes(b"other params")
-    assert resolve(f"net:checkpoint={two},{spec}", cores=8).id != a.id
+    assert resolve(f"net:checkpoint={two},{spec}").id != a.id
 
 
 def test_a_network_plays_only_batched_on_the_gpu(tmp_path):
@@ -178,54 +195,30 @@ def test_a_network_plays_only_batched_on_the_gpu(tmp_path):
     checkpoint.write_bytes(b"params")
     for device in ("", ",device=cpu"):
         with pytest.raises(ValueError, match="one of gpu-batched"):
-            resolve(f"net:checkpoint={checkpoint},spec=s,visits=100{device}", 8)
-
-
-def test_a_clock_is_a_contests_or_ggss(engine_dir):
-    contest = resolve(f"edax:clock=10,dir={engine_dir}", 8)
-    ggs = resolve(f"edax:clock=01:00//02:00,dir={engine_dir}", 8)
-    assert contest.clock == Clock.contest(10)
-    assert ggs.clock == Clock(60, 0, 120)
-    assert contest.config["budget"]["clock"]["ext"] is None
-
-
-def test_batched_networks_play_at_fixed_visits_only(tmp_path):
-    checkpoint = tmp_path / "1.eqx"
-    checkpoint.write_bytes(b"params")
-    base = f"net:checkpoint={checkpoint},spec=s,device=gpu-batched"
-    assert resolve(f"{base},visits=100", 8).config["search"]["tree_factor"] == 4
-    assert resolve(f"{base},visits=100", 8).config["search"]["prior_temperature"] == 2
-    with pytest.raises(ValueError, match="fixed visits"):
-        resolve(f"{base},clock=10", 8)
+            resolve(f"net:checkpoint={checkpoint},spec=s,visits=100{device}")
 
 
 def test_a_batched_networks_prior_temperature_makes_it_another_player(tmp_path):
     checkpoint = tmp_path / "1.eqx"
     checkpoint.write_bytes(b"params")
     base = f"net:checkpoint={checkpoint},spec=s,device=gpu-batched,visits=100"
-    flat = resolve(f"{base},prior_temperature=1.6", 8)
+    flat = resolve(f"{base},prior_temperature=1.6")
+    assert resolve(base).config["search"]["prior_temperature"] == 2
     assert flat.config["search"]["prior_temperature"] == 1.6
-    assert flat.id != resolve(base, 8).id
-    assert flat.label.endswith(" T1.6") and " T" not in resolve(base, 8).label
+    assert flat.id != resolve(base).id
+    assert flat.label.endswith(" T1.6") and " T" not in resolve(base).label
 
 
 def test_a_batched_networks_c_init_is_recorded_only_when_set(tmp_path):
     checkpoint = tmp_path / "1.eqx"
     checkpoint.write_bytes(b"params")
     base = f"net:checkpoint={checkpoint},spec=s,device=gpu-batched,visits=100"
-    plain = resolve(base, 8)
-    explore = resolve(f"{base},c_init=1.14", 8)
+    plain = resolve(base)
+    explore = resolve(f"{base},c_init=1.14")
     # players from before c_init was an option keep their ids
     assert "c_init" not in plain.config["search"] and " c" not in plain.label
     assert explore.config["search"]["c_init"] == 1.14
     assert explore.id != plain.id and explore.label.endswith(" c1.14")
-
-
-def test_engines_in_batched_matches_default_to_a_thread(engine_dir):
-    assert (
-        resolve(f"edax:level=8,dir={engine_dir}", 8, batched=True).config["threads"]
-        == 1
-    )
 
 
 def test_a_league_network_is_found_by_name(tmp_path):
@@ -242,81 +235,50 @@ def test_a_league_network_is_found_by_name(tmp_path):
     )
     db.commit()
     db.close()
-    player = resolve("net:net=4x64-x,device=gpu-batched,visits=10", 8, store=store)
+    player = resolve("net:net=4x64-x,device=gpu-batched,visits=10", store=store)
     assert player.config["network"] == {"sha256": "abc", "net": "resnet:4x64"}
     assert player.runtime["network"]["name"] == "4x64-x"
     with pytest.raises(ValueError, match="no network"):
-        resolve("net:net=nope,device=gpu-batched,visits=10", 8, store=store)
+        resolve("net:net=nope,device=gpu-batched,visits=10", store=store)
 
 
 def test_a_table_is_a_player_as_its_string_is(engine_dir):
     table = {"kind": "edax", "level": 8, "dir": str(engine_dir)}
-    assert resolve(table, 8).id == resolve(f"edax:level=8,dir={engine_dir}", 8).id
-
-
-def test_an_engine_runs_where_its_runtime_says_and_a_network_has_no_maker(
-    monkeypatch, tmp_path, engine_dir
-):
-    made = {}
-
-    def player_maker(name, options, clock):
-        made.update(name=name, options=options, clock=clock)
-        return lambda: None
-
-    import clock_match
-
-    monkeypatch.setattr(clock_match, "player_maker", player_maker)
-    monkeypatch.setattr(eval_players, "CACHE_DIR", tmp_path)
-    runtime = {
-        "player": "edax",
-        "dir": "engines/edax",
-        "options": {"threads": 1, "args": "", "level": 8},
-    }
-    eval_players.maker(runtime, UNTIMED)
-    assert made["name"] == "edax"
-    assert made["options"] == {
-        "threads": "1",
-        "level": "8",
-        "dir": str(tmp_path / "engines/edax"),
-    }
-    net = {"player": "net", "network": {}, "options": {"visits": 10}}
-    with pytest.raises(ValueError, match="GPU batches"):
-        eval_players.maker(net, UNTIMED)
+    assert resolve(table).id == resolve(f"edax:level=8,dir={engine_dir}").id
 
 
 # --- matches ---------------------------------------------------------------------------------
 
 
 def test_a_cloud_host_gets_the_solver_only_for_games_stopped_at_a_depth():
-    a = PlayerSpec({"kind": "engine"}, {}, "a", ("engines/a/bin",))
-    b = PlayerSpec({"kind": "engine"}, {}, "b", ("engines/b/bin",))
+    a = PlayerSpec(NET.config, {}, "a", ("nets/a.eqx",))
+    b = PlayerSpec(ENGINE.config, {}, "b", ("engines/b/bin",))
     assert evaluate.job_files(MatchSpec(a, b, openings=1)) == [
-        "engines/a/bin",
         "engines/b/bin",
+        "nets/a.eqx",
     ]
     files = evaluate.job_files(MatchSpec(a, b, openings=1, solve_at=28))
-    assert set(files) == {"engines/a/bin", "engines/b/bin", *evaluate.referee_files()}
+    assert set(files) == {"nets/a.eqx", "engines/b/bin", *evaluate.referee_files()}
     assert any(f.endswith("target/release/cli") for f in evaluate.referee_files())
 
 
 def test_a_matchs_id_is_its_setup_and_where_its_played():
-    a, b = fake("a", {"level": 1}, threads=1), fake("b", {"level": 2}, threads=1)
+    a, b = NET, ENGINE
     spec = MatchSpec(a, b, openings=4)
     assert spec.id("local") == MatchSpec(a, b, openings=4).id("local")
-    assert spec.id("local") != spec.id("gcp:n4d-highcpu-16")
+    assert spec.id("local") != spec.id("modal:L40S:8c")
     assert spec.id("local") != MatchSpec(a, b, openings=4, tag="again").id("local")
     assert spec.id("local") != MatchSpec(a, b, openings=4, solve_at=24).id("local")
     assert MatchSpec.from_dict(json.loads(json.dumps(spec.to_dict()))) == spec
 
 
-def test_batched_matches_are_at_fixed_budgets_and_an_engine_a_game():
-    net = fake(
-        "n", {"visits": 10}, kind="net", device="gpu-batched", search={"dtype": "x"}
-    )
+def test_a_match_has_a_network_and_an_engine_plays_a_game_a_thread():
+    with pytest.raises(ValueError, match="needs a network"):
+        MatchSpec(ENGINE, ENGINE, openings=1)
     with pytest.raises(ValueError, match="a thread"):
-        MatchSpec(net, fake("e", {"level": 1}, threads=8), openings=1)
-    with pytest.raises(ValueError, match="fixed budgets"):
-        MatchSpec(net, fake("e", {"clock": Clock.contest(1).__dict__}), openings=1)
+        MatchSpec(NET, fake("e", {"level": 1}, threads=8), openings=1)
+    with pytest.raises(ValueError, match="unknown starts"):
+        MatchSpec(NET, ENGINE, openings=1, starts="random:14")
 
 
 def test_jobs_share_a_matchs_starts_each_with_both_colors():
@@ -326,25 +288,23 @@ def test_jobs_share_a_matchs_starts_each_with_both_colors():
 
 
 def test_the_same_seed_draws_the_same_openings():
-    a, b = fake("a", {"level": 1}), fake("b", {"level": 2})
+    a, b = NET, ENGINE
     first = MatchSpec(a, b, openings=3, seed=7).choose_openings()
     assert first == MatchSpec(a, b, openings=3, seed=7).choose_openings()
     assert first != MatchSpec(a, b, openings=3, seed=8).choose_openings()
-    assert all(o.label.startswith("xot:") and len(o.moves) == 8 for o in first)
-    randoms = MatchSpec(a, b, openings=2, starts="random:14").choose_openings()
-    assert all(o.label.startswith("board:") and o.start is not None for o in randoms)
+    assert all(len(o.moves) == 8 for o in first)
 
 
 def test_matches_leave_out_the_openings_engine_sets_use_unless_asked():
     from xot import set_openings
 
-    a, b = fake("a", {"level": 1}), fake("b", {"level": 2})
-    used = {f"xot:{i}" for i in set_openings()}
+    a, b = NET, ENGINE
+    used = {int(i) for i in set_openings()}
     held_out = MatchSpec(a, b, openings=400, seed=1).choose_openings()
-    assert not {o.label for o in held_out} & used
+    assert not {o.index for o in held_out} & used
     # the old draw, every XOT opening, is still there for matches started before
     old = MatchSpec(a, b, openings=400, seed=1, starts="xot").choose_openings()
-    assert {o.label for o in old} <= used  # seed 1's 400 were played for the set
+    assert {o.index for o in old} <= used  # seed 1's 400 were played for the set
 
 
 def test_balanced_starts_are_held_out_openings_valued_nearest_even(tmp_path):
@@ -356,109 +316,151 @@ def test_balanced_starts_are_held_out_openings_valued_nearest_even(tmp_path):
     assert list(balanced_openings(1, values)) == [3, 8, 13]
     index, value = opening_values()
     assert set(index) == set(held_out_openings())
-    a, b = fake("a", {"level": 1}), fake("b", {"level": 2})
+    a, b = NET, ENGINE
     picked = MatchSpec(a, b, openings=50, starts="xot-balanced").choose_openings()
     by_index = dict(zip(index, value))
-    assert all(abs(by_index[int(o.label[4:])]) <= BALANCED_DISCS for o in picked)
+    assert all(abs(by_index[o.index]) <= BALANCED_DISCS for o in picked)
 
 
 # --- games -----------------------------------------------------------------------------------
 
 
-def test_each_side_is_on_its_own_clock(now):
-    timed, fixed = FirstLegal(now, 1.0), FirstLegal(now, 5.0)
-    run = GameRun(timed, fixed, (), (Clock.contest(3), UNTIMED))
-    while not run.over:
-        run.step()
-    game = run.finish()
-    # black ran out on its 4th move; white, at a fixed budget, took 5 s a move and never did
-    assert game.flagged == "b"
-    assert game.seconds[1] > 100
+def engine_side(pick=0):
+    """Starts an engine's side, of fakes that play their first legal move or, at -1, their last."""
+    return lambda states, _key, color: EngineSide(
+        lambda: FakeEngine(pick),  # pyright: ignore[reportArgumentType]
+        len(states.current_player),
+        color,
+    )
 
 
-def test_a_game_stops_at_its_solve_depth_for_the_solvers_result(now):
+def network_side(params, sides):
+    """Starts a network's side, kept in `sides` with its trees as they were at the end."""
+
+    class Kept(NetworkSide):
+        def close(self, results):
+            pass
+
+    def make(states, key, color):
+        sides[color] = Kept(FakeSearch(), params, key, states)  # pyright: ignore[reportArgumentType]
+        return sides[color]
+
+    return make
+
+
+def picks_of(moves, opening_moves):
+    """How each color picked its moves after the opening: which of its legal ones, 0 the first
+    and -1 the last."""
+    board = Board()
+    picks: dict[str, set[int]] = {"b": set(), "w": set()}
+    for ply, move in enumerate(moves):
+        legal = board.legal()
+        if ply >= opening_moves and len(legal) > 1:
+            picks[board.color].add({0: 0, len(legal) - 1: -1}[legal.index(move)])
+        board.play(move)
+    return picks
+
+
+def test_a_network_and_an_engine_play_whole_games_passes_among_them():
+    rows = load_xot(XOT_PATH)[:16]
+    # the engines' boards refuse a move out of turn, and disagree on a wrong result
+    for black, white in (
+        (network_side(0.0, {}), engine_side(-1)),
+        (engine_side(-1), network_side(0.0, {})),
+    ):
+        moves, clocks = play_games(black, white, rows, jax.random.PRNGKey(0))
+        assert [m[: rows.shape[1]] for m in moves] == rows.tolist()
+        assert any(PASS in m for m in moves)
+        assert sum(count for _, count in clocks.values()) == sum(
+            len(m) - rows.shape[1] for m in moves
+        )
+
+
+def test_each_network_has_its_own_tree_of_all_the_games_moves():
+    sides: dict[str, Any] = {}
+    rows = load_xot(XOT_PATH)[:2]
+    moves, _ = play_games(
+        network_side(0.25, sides), network_side(100.0, sides), rows,
+        jax.random.PRNGKey(0),
+    )  # fmt: skip
+    for color, params in (("b", 0.25), ("w", 100.0)):
+        for game, tree in zip(moves, np.asarray(sides[color].trees)):
+            mine = len(range(rows.shape[1] + (color == "w"), len(game), 2))
+            seen = np.bincount(game, minlength=PASS + 1)
+            np.testing.assert_allclose(tree - params * mine, seen, atol=1e-3)
+
+
+def test_an_engine_that_disagrees_on_the_result_ends_the_match():
+    states = SimpleNamespace(current_player=np.zeros(1))
+    side = engine_side()(states, None, "b")
+    side.processes[0].play("b", 37)
+    with pytest.raises(RuntimeError, match="disagrees"):
+        side.close(np.array([-1]))
+    side = engine_side()(states, None, "b")
+    side.processes[0].play("b", 37)
+    side.close(np.array([1]))
+
+
+def test_an_engine_with_no_move_passes_without_being_asked():
+    mask = np.zeros((2, PASS + 1), dtype=bool)
+    mask[0, PASS] = mask[1, 19] = True
+    states: Any = SimpleNamespace(current_player=np.zeros(2), legal_action_mask=mask)
+    side = engine_side()(states, None, "b")
+    assert side.move(states, np.array([True, True])).tolist() == [PASS, 19]
+    processes: Any = side.processes
+    assert [p.asked for p in processes] == [0, 1]
+    side.close(None)
+
+
+def test_a_match_plays_its_numbers_each_start_both_ways(monkeypatch):
+    monkeypatch.setattr(
+        eval_games, "side_makers", lambda players: [engine_side(0), engine_side(-1)]
+    )
+    spec = MatchSpec(NET, ENGINE, openings=3, seed=1, solve_at=10)
     solved = []
 
     def solve(me, opp):
         solved.append(64 - (me | opp).bit_count())
         return 6
 
-    run = GameRun(FirstLegal(now), FirstLegal(now), (), 100, solve_at=40, solve=solve)
-    while not run.over:
-        run.step()
-    game = run.finish()
-    assert solved == [40] and game.solved_at == 40
+    records: list[GameRecord] = []
+    runs = []
+    play_batched(
+        spec, "m-x", [0, 1, 5], records.append, lambda info, host: runs.append(info),
+        games_at_once=2, solve=solve,
+    )  # fmt: skip
+    assert [r.number for r in records] == [0, 1, 5]
+    assert [r.black for r in records] == [NET.id, ENGINE.id, ENGINE.id]
+    assert [run["batch_starts"] for run in runs] == [2]
+    openings = spec.choose_openings()
+    for r in records:
+        opening = openings[r.number // 2]
+        assert r.start == f"xot:{opening.index}"
+        assert r.moves[: r.opening_moves] == list(opening.moves)
+        # a plays its first legal move, b its last
+        assert picks_of(r.moves, r.opening_moves) == (
+            {"b": {0}, "w": {-1}} if r.number % 2 == 0 else {"b": {-1}, "w": {0}}
+        )
+        assert r.ending == "solved" and abs(r.margin) == 6
+        assert r.host["cpu"] == hardware.describe()["cpu"]
+    assert solved == [r.solved_at for r in records]
+
+
+def test_a_game_stops_at_its_solve_depth_for_the_solvers_result():
+    board, moves = Board(), []
+    while legal := board.legal():
+        moves.append(legal[0])
+        board.play(legal[0])
+    game = replay(moves, 0, 40, lambda me, opp: 6)
     # 24 discs on the board after 20 moves from the standard start; the mover's +6 is black's
     # when black is to move
-    assert len(game.moves) == 20
+    assert game.solved_at == 40 and game.moves == moves[:20]
     board = Board()
     for move in game.moves:
         board.play(move)
     assert game.margin == game.result == (6 if board.black_to_move else -6)
-
-
-def test_a_batched_game_cut_where_it_would_have_stopped_is_the_same_game(now):
-    def solve(me, opp):
-        return (me.bit_count() - opp.bit_count()) * 2
-
-    run = GameRun(FirstLegal(now), FirstLegal(now), (), 100, solve_at=30, solve=solve)
-    while not run.over:
-        run.step()
-    stopped = run.finish()
-    whole = GameRun(FirstLegal(now), FirstLegal(now), (), 100)
-    while not whole.over:
-        whole.step()
-    cut = replay(whole.finish().moves, 0, 30, solve)
-    assert cut.moves == stopped.moves
-    assert (cut.margin, cut.solved_at) == (stopped.margin, stopped.solved_at)
-
-
-def test_a_match_plays_its_numbers_each_start_both_ways_by_fresh_players(now):
-    a, b = (
-        fake("a", {"level": 1}),
-        fake("b", {"clock": {"ini": 50.0, "inc": 0.0, "ext": None}}),
-    )
-    spec = MatchSpec(a, b, openings=3, seed=1)
-    made = []
-
-    def make(player, clock):
-        assert clock == (Clock.contest(50) if player is b else UNTIMED)
-
-        def build():
-            made.append(FirstLegal(now, 0.25))
-            return made[-1]
-
-        return build
-
-    records: list[GameRecord] = []
-    play_sequential(spec, "m-x", [0, 1, 5], records.append, make=make)
-    assert [r.number for r in records] == [0, 1, 5]
-    assert [r.black for r in records] == [a.id, b.id, b.id]
-    assert len(made) == 6 and all(p.closed for p in made)
-    openings = spec.choose_openings()
-    for r in records:
-        assert r.start == openings[r.number // 2].label
-        assert r.moves[: r.opening_moves] == list(openings[r.number // 2].moves)
-        assert len(r.move_seconds) == len(r.moves) - r.opening_moves
-        assert r.move_seconds == [0.25] * len(r.move_seconds)
-        assert r.host["cpu"] == hardware.describe()["cpu"]
-
-
-def test_a_synchro_match_plays_a_starts_two_games_at_once(now):
-    a, b = fake("a", {"level": 1}), fake("b", {"level": 2})
-    spec = MatchSpec(a, b, openings=1, synchro=True, starts="random:14")
-    makes = []
-
-    def make(player, clock):
-        makes.append(player.label)
-        return lambda: FirstLegal(now)
-
-    records: list[GameRecord] = []
-    play_sequential(spec, "m-x", [0, 1], records.append, make=make)
-    # a maker each for the pair's second game, as a network can't search two trees at once
-    assert makes == ["a", "b", "a", "b"]
-    assert [r.number for r in records] == [0, 1]
-    assert records[0].moves == records[1].moves
+    # a game already past that depth at the end of its opening is solved there
+    assert len(replay(moves, 25, 40, lambda me, opp: 6).moves) == 25
 
 
 # --- the store -------------------------------------------------------------------------------
@@ -492,7 +494,7 @@ def test_a_game_is_kept_once_however_often_its_recorded(tmp_path):
     # a host is kept once
     assert store.db.execute("SELECT COUNT(*) FROM hosts").fetchone()[0] == 1
     # a match started again is left as it was
-    store.start_match("m-1", "p-a", "p-b", {"other": 1}, "gcp", "def", 9)
+    store.start_match("m-1", "p-a", "p-b", {"other": 1}, "modal", "def", 9)
     match = store.match("m-1")
     assert match is not None and (match.planned, match.played) == (4, 3)
 
@@ -540,15 +542,15 @@ def test_a_cpu_fits_avx512_vnni_by_its_flags_or_a_model_by_its_id():
 
 def test_a_modal_match_is_placed_on_its_cpu_model():
     args = evaluate.build_parser().parse_args(["run", "--on", "modal"])
-    assert evaluate.placement_of(args) == ("modal:CPU:8c:avx512-vnni", 8)
+    assert evaluate.placement_of(args) == "modal:CPU:8c:avx512-vnni"
     args = evaluate.build_parser().parse_args(
         ["run", "--on", "modal", "--modal-cpu-model", "GenuineIntel-6-173"]
     )
-    assert evaluate.placement_of(args) == ("modal:CPU:8c:GenuineIntel-6-173", 8)
+    assert evaluate.placement_of(args) == "modal:CPU:8c:GenuineIntel-6-173"
     args = evaluate.build_parser().parse_args(
         ["run", "--on", "modal", "--modal-cpu-model", "any"]
     )
-    assert evaluate.placement_of(args) == ("modal:CPU:8c", 8)
+    assert evaluate.placement_of(args) == "modal:CPU:8c"
 
 
 def test_a_modal_match_has_a_host_every_ten_games_left_unless_told():
@@ -558,7 +560,6 @@ def test_a_modal_match_has_a_host_every_ten_games_left_unless_told():
     assert (
         evaluate.cloud_hosts(parse(["run", "--on", "modal", "--jobs", "75"]), 300) == 75
     )
-    assert evaluate.cloud_hosts(parse(["run", "--on", "gcp"]), 300) == 1
 
 
 # --- the CLI ---------------------------------------------------------------------------------
@@ -589,10 +590,42 @@ def test_a_summary_scores_player_a_whichever_color(tmp_path):
     assert summary["a"]["seconds_a_game"] == 0.25
 
 
-def test_cloud_jobs_play_shares_of_the_match_and_send_their_games(engine_dir):
-    a = resolve(f"edax:level=1,dir={engine_dir}", 8)
-    spec = MatchSpec(a, a, openings=4)
-    jobs = evaluate.cloud_jobs(spec, "m-1", "gcp:x", 2, {3})
+@pytest.mark.parametrize(
+    "result, a_black, expected",
+    [(10, True, 1), (10, False, 0), (0, True, 0.5), (-2, True, 0), (-2, False, 1)],
+)
+def test_points_are_for_player_a(result, a_black, expected):
+    assert evaluate.points(result, a_black) == expected
+
+
+def test_pairs_are_scored_by_points_and_by_summed_discs():
+    # a pair a wins 1-1 on points but by discs; one it wins 2-0; one it loses 0-2; one even
+    results = [(10, -2), (4, 6), (-2, -8), (0, 0)]
+    blacks, a_black = [], []
+    for first, second in results:
+        # a is black in a pair's first game, white in its second (results are black's)
+        blacks += [first, -second]
+        a_black += [True, False]
+    pairs = evaluate.pair_summary(blacks, a_black)
+    assert (pairs["split"], pairs["won"], pairs["lost"]) == (2, 1, 1)
+    assert (pairs["ggs_won"], pairs["ggs_drawn"], pairs["ggs_lost"]) == (2, 1, 1)
+    assert pairs["disc_sums"] == [8, 10, -10, 0]
+    assert pairs["disc_sum"] == 2
+    assert pairs["disc_sum_ci95"][0] < 2 < pairs["disc_sum_ci95"][1]
+    assert pairs["decisive_elo"] == 0
+    assert pairs["game_elo"] == 0
+
+
+def test_a_single_pair_has_no_intervals_and_writes_as_strict_json():
+    pairs = evaluate.pair_summary([4, 4], [True, False])
+    assert pairs["disc_sum_ci95"] is None and pairs["game_elo_ci95"] is None
+    assert pairs["decisive_elo"] is None and pairs["decisive_elo_ci95"] is None
+    json.dumps(pairs, allow_nan=False)
+
+
+def test_cloud_jobs_play_shares_of_the_match_and_send_their_games():
+    spec = MatchSpec(NET, ENGINE, openings=4)
+    jobs = evaluate.cloud_jobs(spec, "m-1", "modal:x", 2, {3})
     assert [j["name"] for j in jobs] == ["m-1-0", "m-1-1"]
     cmd = jobs[1]["cmd"]
     assert (
@@ -609,7 +642,7 @@ def test_a_hosts_lines_come_into_the_store(tmp_path):
         store.add_player({"kind": "engine", "id": p}, p)
     store.db.execute("UPDATE players SET id = label")
     store.db.commit()
-    store.start_match("m-1", "p-a", "p-b", {}, "gcp", "abc", 4)
+    store.start_match("m-1", "p-a", "p-b", {}, "modal", "abc", 4)
     lines = [
         record("m-1", 0).to_json(),
         json.dumps({"match": "m-1", "run": {"seconds": 3}, "host": {"cpu": "x"}}),
@@ -622,23 +655,23 @@ def test_a_hosts_lines_come_into_the_store(tmp_path):
 
 
 def test_a_host_plays_its_share_and_picks_up_where_it_stopped(monkeypatch, tmp_path):
-    a, b = fake("a", {"level": 1}), fake("b", {"level": 2})
+    a, b = NET, ENGINE
     spec = MatchSpec(a, b, openings=3)
     played = []
 
-    def play(spec_, match_id, numbers, emit, record_run, parallel):
+    def play(spec_, match_id, numbers, emit, record_run):
         played.append(list(numbers))
         for n in numbers:
             emit(record(match_id, n))
 
     monkeypatch.setattr(evaluate, "play", play)
+    monkeypatch.setattr(evaluate, "check_devices", lambda: None)
     out = tmp_path / "out.jsonl"
     args = Namespace(
         match=json.dumps({"id": "m-1", "spec": spec.to_dict()}),
         out=str(out),
         skip="1",
         slice="0/1",
-        parallel=1,
     )
     evaluate.host_play(args)
     evaluate.host_play(args)
@@ -656,11 +689,6 @@ def test_replay_leaves_a_whole_game_whole():
     moves = [37, 43, 34]
     game = replay(moves, 1, None, None)
     assert game.moves == moves and game.solved_at is None
-    assert len(game.move_seconds) == 2
-
-
-def test_an_opening_is_a_label_moves_and_maybe_a_start():
-    assert Opening("xot:1", (1, 2), None).label == "xot:1"
 
 
 def test_jax_stays_off_the_gpu_unless_a_player_is_on_it(tmp_path):
@@ -677,44 +705,6 @@ def test_jax_stays_off_the_gpu_unless_a_player_is_on_it(tmp_path):
     assert evaluate.wants_gpu(["play", "--match", match.read_text()])
 
 
-def test_games_in_parallel_are_the_games_one_at_a_time(now):
-    a, b = fake("a", {"level": 1}), fake("b", {"level": 2})
-    spec = MatchSpec(a, b, openings=3, seed=2)
-
-    def make(player, clock):
-        return lambda: FirstLegal([0.0])
-
-    alone: list[GameRecord] = []
-    together: list[GameRecord] = []
-    play_sequential(spec, "m-x", numbers_of(3), alone.append, make=make)
-    play_parallel(spec, "m-x", numbers_of(3), together.append, 4, make=make)
-    by_number = {r.number: r.moves for r in together}
-    assert by_number == {r.number: r.moves for r in alone}
-
-
-def test_games_in_parallel_share_the_matchs_solve(now):
-    a, b = fake("a", {"level": 1}), fake("b", {"level": 2})
-    spec = MatchSpec(a, b, openings=3, solve_at=50)
-    solved = []
-
-    def solve(me, opp):
-        solved.append((me, opp))
-        return 2
-
-    records: list[GameRecord] = []
-    play_parallel(
-        spec,
-        "m-x",
-        numbers_of(3),
-        records.append,
-        3,
-        make=lambda p, c: lambda: FirstLegal(now),
-        solve=solve,
-    )
-    assert len(solved) == 6
-    assert all(r.solved_at == 50 and abs(r.margin) == 2 for r in records)
-
-
 class FakeSolver:
     def __init__(self, solve_at):
         self.solve_at = solve_at
@@ -727,10 +717,7 @@ class FakeSolver:
         self.closed = True
 
 
-@pytest.mark.parametrize("parallel", [1, 4])
-def test_a_match_scores_its_stopped_games_by_one_solver_closed_after(
-    monkeypatch, parallel
-):
+def test_a_match_scores_its_stopped_games_by_one_solver_closed_after(monkeypatch):
     solvers: list[FakeSolver] = []
 
     def endgame_solve(solve_at):
@@ -739,84 +726,22 @@ def test_a_match_scores_its_stopped_games_by_one_solver_closed_after(
 
     given = []
 
-    def playing(spec, match_id, numbers, emit, *args, solve):
+    def playing(spec, match_id, numbers, emit, record_run, batch_starts, solve):
         given.append(solve)
         raise RuntimeError("a player crashed")
 
     monkeypatch.setattr(eval_games, "endgame_solve", endgame_solve)
-    monkeypatch.setattr(eval_games, "play_sequential", playing)
-    monkeypatch.setattr(eval_games, "play_parallel", playing)
-    a, b = fake("a", {"level": 1}), fake("b", {"level": 2})
+    monkeypatch.setattr(eval_games, "play_batched", playing)
+    a, b = NET, ENGINE
     with pytest.raises(RuntimeError, match="crashed"):
         eval_games.play(
-            MatchSpec(a, b, openings=2, solve_at=24), "m-x", [0, 1, 2], print,
-            parallel=parallel,
-        )  # fmt: skip
+            MatchSpec(a, b, openings=2, solve_at=24), "m-x", [0, 1, 2], print
+        )
     (solver,) = solvers
     assert given == [solver] and solver.solve_at == 24 and solver.closed
     with pytest.raises(RuntimeError):
-        eval_games.play(
-            MatchSpec(a, b, openings=2), "m-x", [0], print, parallel=parallel
-        )
+        eval_games.play(MatchSpec(a, b, openings=2), "m-x", [0], print)
     assert len(solvers) == 1 and given[-1] is None
-
-
-def test_timings_are_each_fixed_budget_players_side_on_one_host(tmp_path):
-    store = Store(tmp_path / "e.db")
-    engine = {"kind": "engine", "engine": "edax", "threads": 8, "budget": {"level": 20}}
-    clocked = {
-        "kind": "engine",
-        "engine": "edax",
-        "threads": 8,
-        "budget": {"clock": {}},
-    }
-    me, other = store.add_player(engine, "edax L20"), store.add_player(clocked, "c")
-    store.start_match("m-self", me, me, {}, "local", "abc", 4)
-    store.start_match("m-vs", me, other, {}, "local", "abc", 2)
-    here, there = {"cpu": "here"}, {"cpu": "there"}
-    # moves: an opening move, then black's, white's, black's
-    timed = {"moves": [37, 43, 34, 29], "opening_moves": 1, "black": me, "white": me}
-    store.record_games(
-        [
-            record("m-self", 0, **timed, move_seconds=[1.0, 2.0, 3.0], host=here,
-                   black_seconds=4.0, white_seconds=2.0),
-            record("m-self", 1, **timed, move_seconds=[1.0, 1.0, 1.0], host=here,
-                   black_seconds=2.0, white_seconds=1.0),
-            # elsewhere, solved, or played in a batch: not timings
-            record("m-self", 2, **timed, move_seconds=[9.0, 9.0, 9.0], host=there,
-                   black_seconds=18.0, white_seconds=9.0),
-            record("m-self", 3, **timed, move_seconds=[9.0] * 3, host=here,
-                   black_seconds=18.0, white_seconds=9.0, ending="solved"),
-            record("m-vs", 0, moves=[37, 43, 34, 29], opening_moves=1, black=me,
-                   white=other, move_seconds=[5.0] * 3, host=here,
-                   black_seconds=10.0, white_seconds=5.0),
-        ]
-    )  # fmt: skip
-    from core.evals.store import host_id
-
-    (config,) = evaluate.timing_configs(store, host_id(here))
-    assert (config["engine"], config["level"], config["games"]) == ("edax", 20, 2)
-    assert config["seconds_per_game"] == 2.25
-    assert config["seconds_per_move"] == 1.5
-    assert config["moves_per_game"] == 1.5
-    with_any = evaluate.timing_configs(store, host_id(here), any_opponent=True)
-    assert [c["games"] for c in with_any] == [3]
-
-
-def test_games_in_parallel_are_emitted_in_the_callers_thread(now):
-    import threading
-
-    a, b = fake("a", {"level": 1}), fake("b", {"level": 2})
-    spec = MatchSpec(a, b, openings=2)
-    threads = []
-
-    def emit(record):
-        threads.append(threading.current_thread())
-
-    play_parallel(
-        spec, "m-x", numbers_of(2), emit, 3, make=lambda p, c: lambda: FirstLegal(now)
-    )
-    assert threads == [threading.current_thread()] * 4
 
 
 def test_every_command_formats_its_help(capsys):
@@ -828,4 +753,4 @@ def test_every_command_formats_its_help(capsys):
         with pytest.raises(SystemExit) as raised:
             parser.parse_args([*command, "--help"])
         assert raised.value.code == 0
-    assert "--require-idle" in capsys.readouterr().out
+    assert "--solve-at" in capsys.readouterr().out

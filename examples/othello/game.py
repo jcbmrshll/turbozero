@@ -385,7 +385,7 @@ def make_optimizer(
     """AdamW at learning rate `lr`, or with `sgd` SGD with `momentum` (see
     `core.training.train.sgdw`: its weight decay L2 or, with `decoupled`, AdamW's kind), with
     `weight_decay` on the network's weights, not its biases or BatchNorm scales and offsets (see
-    `weight_decay_mask`). `lr` may be a schedule (distill.py's cosine); training's is constant.
+    `weight_decay_mask`). `lr` may be a schedule; training's is constant.
 
     AdamW's decay may differ by the weights' role (see `core.training.train.adamw_by_role`):
     `head_weight_decay` on the weights no normalization follows (the heads, global pooling),

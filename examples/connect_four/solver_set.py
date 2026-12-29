@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from solver import CACHE_DIR, COLUMNS, ILLEGAL, PERFECT_LEVEL, ROWS, actions
+from solver import CACHE_DIR, COLUMNS, ILLEGAL, ROWS, SQUARES, actions
 
 from core.training.validation import ScoredPositions
 
@@ -79,7 +79,7 @@ class SolverSet:
     @property
     def empties(self) -> np.ndarray:
         """(N,) empty squares"""
-        return PERFECT_LEVEL - np.array([len(str(p)) for p in self.positions])
+        return SQUARES - np.array([len(str(p)) for p in self.positions])
 
     @property
     def outcomes(self) -> np.ndarray:

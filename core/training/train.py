@@ -17,7 +17,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import zstandard
-from seaglass.client import to_number
 
 from core.common import step_with_output
 from core.evaluators.evaluator import Evaluator
@@ -29,6 +28,7 @@ from core.memory.replay_memory import (
     buffer_capacity,
     transform_randomly,
 )
+from core.monitoring.run_dir import scalar
 from core.monitoring.run_monitor import RunMonitor
 from core.networks.azresnet import (
     convnext_blocks,
@@ -876,9 +876,8 @@ class Trainer:
                 trees) of the environments that played move on this many at a time (see
                 `core.pytree.map_where`). Doesn't change the results
             monitor: (optional) a `RunMonitor` to log the run to, e.g.
-                `core.monitoring.RunDirMonitor` (files in a directory) or
-                `core.monitoring.Monitor` (a seaglass server); a run is started on the first
-                `train_loop`, and later calls (e.g. continuing from `initial_state`) keep
+                `core.monitoring.RunDirMonitor` (files in a directory); a run is started on the
+                first `train_loop`, and later calls (e.g. continuing from `initial_state`) keep
                 logging to it
             ckpt_dir: directory to save to
             save_weights_every: (optional) save the average's weights and network state, all
@@ -2147,7 +2146,7 @@ class Trainer:
         metrics_str = {
             k: f"{number:.4f}"
             for k, v in metrics.items()
-            if (number := to_number(v)) is not None
+            if (number := scalar(v)) is not None
         }
         print(f"Epoch {epoch}: {metrics_str}")
         if self.monitor is not None:

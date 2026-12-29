@@ -439,7 +439,7 @@ def cmd_label(args: argparse.Namespace) -> None:
 
 
 def cmd_cloud(args: argparse.Namespace) -> None:
-    from gcp_cpu_jobs import launch
+    from cpu_jobs import launch
     from modal_hosts import ModalHosts
     from modal_jobs import open_store
 
@@ -475,7 +475,6 @@ def cmd_cloud(args: argparse.Namespace) -> None:
         hours=args.hours,
         files=[relative, f"{engine}/target/release/cli"],
         bucket=config["bucket"],
-        with_engines=False,
     )
 
 

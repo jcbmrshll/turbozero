@@ -83,23 +83,6 @@ def without_flag(argv: list[str], name: str, takes_value: bool) -> list[str]:
     return out
 
 
-def with_monitor(argv: list[str], url: str) -> list[str]:
-    """`argv` logging to `url`, if it logs anywhere: --monitor's value may be absent."""
-    out, i = [], 0
-    while i < len(argv):
-        if argv[i] == "--monitor":
-            has_value = i + 1 < len(argv) and not argv[i + 1].startswith("--")
-            out += ["--monitor", url]
-            i += 2 if has_value else 1
-        elif argv[i].startswith("--monitor="):
-            out.append(f"--monitor={url}")
-            i += 1
-        else:
-            out.append(argv[i])
-            i += 1
-    return out
-
-
 def state_epochs_requested(argv: list[str]) -> set[int]:
     """The epochs of --save-state-at."""
     at = flag(argv, "--save-state-at")
@@ -165,6 +148,11 @@ def parse_step(text: str, home: str) -> Step:
     ):
         if path is not None and not Path(path).is_relative_to(root):
             raise ValueError(f"{path} isn't under {root}: it wouldn't come back here")
+    log_dir = flag(argv, "--log-dir")
+    if log_dir is not None and not Path(log_dir).is_relative_to(ckpt_dir):
+        raise ValueError(
+            f"--log-dir {log_dir} isn't in --ckpt-dir: it wouldn't come back here"
+        )
     return Step(argv, log)
 
 
@@ -189,8 +177,8 @@ class Job:
     # saved states (state-<EPOCH>.npz) stay in the bucket, for later steps and jobs to start
     # from, rather than coming here with the sync
     states_in_bucket: bool = False
+    # its steps log to one directory, which `modal_jobs.py run` copies here as it grows
     arm_run: bool = False
-    tags: str = ""
     created: float = 0.0
     launched_from: dict[str, Any] = field(default_factory=dict)
 
