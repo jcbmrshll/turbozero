@@ -43,9 +43,9 @@ struct Channel {
 struct Sums {
     real_t first = 0, second = 0;
     __device__ __forceinline__ void add(real_t a, real_t b) { first += a, second += b; }
-    __device__ __forceinline__ void store(real_t* part, int channels) const {
-        part[(blockIdx.x * 2) * channels + threadIdx.x] = first;
-        part[(blockIdx.x * 2 + 1) * channels + threadIdx.x] = second;
+    __device__ __forceinline__ void store(real_t* part, int channels, int c = threadIdx.x) const {
+        part[(blockIdx.x * 2) * channels + c] = first;
+        part[(blockIdx.x * 2 + 1) * channels + c] = second;
     }
 };
 
