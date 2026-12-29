@@ -7,7 +7,7 @@ int main(int argc, char** argv) {
     RunSettings defaults;
     defaults.epochs = 100, defaults.positions = 32768, defaults.passes = 4, defaults.buffer = 262144;
     defaults.average_epochs = 1;  // the network's own weights play
-    defaults.selfplay.games = 1024, defaults.selfplay.play_batch = 512;
+    defaults.selfplay.games = 1024;
     defaults.selfplay.full = {.visits = 64, .noise = 0.25f, .noise_alpha = 1};
     defaults.selfplay.full_share = 1;
 

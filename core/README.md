@@ -35,7 +35,7 @@ SIGTERM or Ctrl-C ends the step, saves and exits; the same command again resumes
 arguments the program lists its settings (`settings.cuh`). `files.h` describes the run's directory
 and the published weights. `--epochs` counts the epochs before `--from` too.
 `--play-batch` is how many positions self-play has the network evaluate at a time: the size at which it
-evaluates most a second, which differs between GPUs. The defaults were measured on an RTX 5080.
+evaluates most a second, which differs between GPUs. The default was measured on an RTX 5080.
 
 The loop, `Run::train` in `run.cuh`: self-play with the averaged weights makes `positions` new
 positions, which go into the replay buffer; training steps draw from it until each new position is

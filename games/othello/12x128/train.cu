@@ -7,7 +7,6 @@ int main(int argc, char** argv) {
     defaults.buffer = 2'211'840;
     defaults.statistics_batches = 64;
     defaults.trainer.head_weights = {1, 0.5f};
-    defaults.selfplay.play_batch = 512;
     defaults.selfplay.full.noise = 0.25f;
     defaults.selfplay.fast.visits = 32;
     for (SearchOptions* search : {&defaults.selfplay.full, &defaults.selfplay.fast})
