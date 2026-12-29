@@ -29,6 +29,9 @@ AVX512_VNNI = "avx512-vnni"
 AVX512_VNNI_FLAGS = frozenset(
     {"avx512f", "avx512bw", "avx512vl", "avx512dq", "avx512cd", "avx512_vnni"}
 )
+# CPU models by name, as `cpu_id` gives them: a requirement (`fits`) may use either
+GRANITE_RAPIDS = "granite-rapids"
+CPU_NAMES = {GRANITE_RAPIDS: "GenuineIntel-6-173"}
 # set by the cloud launchers: where the host is, e.g. "gcp:n4d-highcpu-16" or "modal:L40S"
 PLACEMENT_ENV = "TZ_EVAL_PLACEMENT"
 # set by the cloud launchers: the commit their files are from
@@ -78,13 +81,13 @@ def cpu_id(text: str | None = None) -> str | None:
 
 def fits(want: str, text: str | None = None) -> bool:
     """Whether this CPU (or the one /proc/cpuinfo's `text` is of) meets `want`: `AVX512_VNNI`, or
-    a model as `cpu_id` names it."""
+    a model as `CPU_NAMES` or `cpu_id` names it."""
     if text is None:
         path = Path("/proc/cpuinfo")
         text = path.read_text() if path.exists() else ""
     if want == AVX512_VNNI:
         return AVX512_VNNI_FLAGS <= _cpuinfo(text)[1]
-    return cpu_id(text) == want
+    return cpu_id(text) == CPU_NAMES.get(want, want)
 
 
 def physical_cores(cpus: list[int]) -> int:

@@ -733,6 +733,7 @@ class Trainer:
         collection_cycles_per_epoch: int | None = None,
         nn_state: eqx.nn.State | None = None,
         grad_accum_steps: int = 1,
+        grad_clip: float | None = None,
         average_epochs: float = 1.0,
         average_warmup: float = 10.0,
         average_norm_batches: int = 32,
@@ -921,6 +922,9 @@ class Trainer:
             )
         self.grad_accum_steps = grad_accum_steps
         self.micro_batch_size = train_batch_size // grad_accum_steps
+        if grad_clip is not None and grad_clip <= 0:
+            raise ValueError(f"grad_clip must be positive, got {grad_clip}")
+        self.grad_clip = grad_clip
         self.transform_fns = data_transform_fns
         if data_positions < 0 or data_pairs < 2:
             raise ValueError(
@@ -1098,6 +1102,7 @@ class Trainer:
             or None,
             "data_transforms": len(self.transform_fns),
             "average_epochs": self.average_epochs,
+            "grad_clip": self.grad_clip,
             "average_warmup": self.average_warmup,
             "average_norm_batches": self.average_norm_batches,
             "long_average_epochs": self.long_average_epochs,
@@ -1713,12 +1718,16 @@ class Trainer:
             loss, metrics, nn_state, grads = self.accumulate_grads(
                 grad_fn, nn, ts.params, ts.nn_state, batch, num_micro
             )
+        grad_norm = optax.tree.norm(grads).astype(jnp.float32)
+        if self.grad_clip is not None:
+            scale = jnp.minimum(1.0, self.grad_clip / jnp.maximum(grad_norm, 1e-12))
+            grads = jax.tree.map(lambda g: g * scale.astype(g.dtype), grads)
         updates, opt_state = self.optimizer.update(grads, ts.opt_state, ts.params)
         metrics = {
             **metrics,
             **update_size_metrics(ts.params, updates),
             "loss": loss,
-            "grad_norm": optax.tree.norm(grads).astype(jnp.float32),
+            "grad_norm": grad_norm,
         }
         ts = replace(
             ts,

@@ -24,6 +24,8 @@ modal_dist, modal_spec, train = load_example(
 CallResult = modal_dist.CallResult
 RUN = "al-test"
 MILAN = "AuthenticAMD-25-1"
+GRANITE = "GenuineIntel-6-173"
+VNNI = "avx512-vnni"
 
 
 def wrong(started: float | None = None, ended: float | None = None) -> dict:
@@ -240,7 +242,7 @@ def test_a_wrong_cpu_actor_is_replaced_and_costs_its_containers_time(scene):
 
 
 def test_a_slot_takes_any_cpu_after_its_rerolls(tmp_path):
-    scene = Scene(tmp_path, workers=1, rerolls=3)
+    scene = Scene(tmp_path, workers=1, rerolls=3, prefer_rerolls=0)
     scene.start()
     for n in range(3):
         scene.backend.end(scene.backend.spawned[-1], wrong())
@@ -254,6 +256,78 @@ def test_a_slot_takes_any_cpu_after_its_rerolls(tmp_path):
     scene.orch.tick()
     assert scene.backend.cpu_reqs[-1] == "avx512-vnni"
     assert scene.state.slots[0].retired is None
+
+
+def miss(scene: Scene, times: int) -> None:
+    """The one slot's container lands on the wrong CPU, `times` times in a row."""
+    for _ in range(times):
+        scene.backend.end(scene.backend.spawned[-1], wrong())
+        scene.orch.tick()
+
+
+def test_a_slot_prefers_one_cpu_then_settles_for_the_required_then_for_any(tmp_path):
+    scene = Scene(tmp_path, workers=1, prefer_rerolls=2, rerolls=3)
+    scene.start()
+
+    def slots() -> tuple[int, int, int]:
+        status = scene.orch.status()
+        return status.preferred_slots, status.required_slots, status.settled_slots
+
+    miss(scene, 1)
+    assert slots() == (1, 0, 0)
+    line = modal_dist.format_status(scene.orch.status())
+    assert "wrong cpu 1, slots asking for granite-rapids 1, falling back 0" in line
+    miss(scene, 1)
+    assert slots() == (0, 1, 0)
+    miss(scene, 3)
+    assert slots() == (0, 0, 1)
+    assert scene.backend.cpu_reqs == [GRANITE] * 2 + [VNNI] * 3 + [None]
+    changes = [line for line in scene.lines if "in a row" in line]
+    assert len(changes) == 2
+    assert "2 containers" in changes[0] and changes[0].endswith("taking avx512-vnni")
+    assert "5 containers" in changes[1] and changes[1].endswith("taking any CPU")
+    # landed, it's still counted as it was asked, though a new target clears its rerolls
+    scene.land("w0006")
+    scene.orch.scale(1)
+    scene.orch.tick()
+    assert slots() == (0, 0, 1)
+    # its actor, lost, is replaced by one that holds out for the preferred CPU again
+    scene.backend.end("w0006", error="crash")
+    scene.orch.tick()
+    assert scene.backend.cpu_reqs[-1] == GRANITE and slots() == (1, 0, 0)
+
+
+def test_unlimited_rerolls_never_settle_past_the_required_cpu(tmp_path):
+    scene = Scene(tmp_path, workers=1, prefer_rerolls=2, rerolls=0)
+    scene.start()
+    miss(scene, 40)
+    assert scene.backend.cpu_reqs == [GRANITE] * 2 + [VNNI] * 39
+    assert scene.orch.status().settled_slots == 0
+
+
+@pytest.mark.parametrize("cpu_req", [None, "AuthenticAMD-25-17", GRANITE])
+def test_a_cpu_is_preferred_only_among_those_with_avx512_vnni(tmp_path, cpu_req):
+    """--cpu-req '' asks for any CPU with no rerolls, and a model for that model."""
+    spec = modal_dist.RunSpec(RUN, cpu_req=cpu_req, rerolls=3)
+    assert spec.prefer_cpu is not None and spec.preferred_tries() == 0
+    assert [spec.cpu_tier(n)[1] for n in range(4)] == [cpu_req] * 3 + [None]
+    scene = Scene(tmp_path, workers=1, cpu_req=cpu_req)
+    scene.start()
+    assert scene.backend.cpu_reqs == [cpu_req]
+    assert scene.orch.status().prefer_cpu is None
+
+
+def test_a_state_saved_before_there_was_a_preferred_cpu_loads(scene):
+    data = json.loads(json.dumps(scene.state.to_dict()))
+    data["spec"]["worker_mem"] = 8
+    for name in ("prefer_cpu", "prefer_rerolls"):
+        del data["spec"][name]
+    for rec in data["calls"].values():
+        del rec["cpu_tier"]
+    state = modal_dist.RunState.from_dict(data)
+    default = modal_dist.RunSpec(RUN)
+    assert state.spec == replace(default, worker_mem=8)
+    assert all(rec.cpu_tier == "" for rec in state.calls.values())
 
 
 def test_a_preempted_actor_restarted_on_the_wrong_cpu_is_a_restart(scene):
@@ -520,7 +594,7 @@ def test_status_sums_the_live_workers_and_prices_the_run(tmp_path):
 def test_an_actor_is_priced_by_the_cores_its_threads_use(cpus, threads, billed):
     spec = modal_dist.RunSpec(RUN, worker_cpus=cpus, worker_threads=threads)
     assert spec.worker_dollars_per_s() == pytest.approx(
-        billed * modal_spec.CORE_PER_SECOND + 8 * modal_spec.GIB_PER_SECOND
+        billed * modal_spec.CORE_PER_SECOND + 4 * modal_spec.GIB_PER_SECOND
     )
 
 
@@ -926,6 +1000,35 @@ def test_cli_set_changes_what_the_next_pass_does(scene, tmp_path):
     modal_dist.main(["set", "--run-id", RUN, "--respawn", "--autoscale", "on"], cli)
     state = modal_dist.load_state(RUN, tmp_path / "state")
     assert state.spec.autoscale and not state.live_actors()
+    # the next pass fills their slots, and the two --workers added
+    with cli.run(RUN) as orch:
+        orch.tick()
+    assert scene.backend.live() == [f"w{n:04d}" for n in range(4, 9)]
+    assert not any(slot.restarts for slot in orch.state.slots)
+
+
+def test_cli_set_changes_the_preferred_cpu_of_a_live_run(tmp_path):
+    scene = Scene(tmp_path, workers=1, prefer_rerolls=20, rerolls=3)
+    scene.start()
+    miss(scene, 10)
+    cli, _out, err = cli_for(tmp_path, scene)
+
+    def change(*flags: str) -> Any:
+        modal_dist.main(["set", "--run-id", RUN, *flags], cli)
+        return modal_dist.load_state(RUN, tmp_path / "state")
+
+    state = change("--prefer-rerolls", "0")
+    assert state.spec.prefer_rerolls == 0 and state.spec.rerolls == 3
+    # its 10 tries for the preferred CPU aren't tries for the required one
+    assert state.spec.cpu_tier(state.slots[0].rerolls) == ("required", VNNI)
+    assert any("spawned from now" in line for line in err)
+    state = change("--prefer-rerolls", "4", "--prefer-cpu", "AuthenticAMD-25-17")
+    assert state.spec.cpu_tier(3) == ("preferred", "AuthenticAMD-25-17")
+    state = change("--prefer-cpu", "")
+    assert state.spec.prefer_cpu is None
+    assert state.spec.cpu_tier(0) == ("required", VNNI)
+    state = change("--prefer-cpu", "granite-rapids", "--cpu-req", "")
+    assert state.spec.cpu_tier(0)[1] is None
 
 
 def test_cli_status_only_reads(scene, tmp_path):
@@ -1165,6 +1268,7 @@ def test_cli_up_parses_the_spec(tmp_path):
         None,
         25.0,
     )
+    assert spec.worker_mem == 4 and spec.preferred_tries() == 0
     assert len(spec.donnager_commit) == 40
     assert spec.threads() == 8  # two a core
     argv = modal_dist.learner_argv(spec)
@@ -1183,6 +1287,22 @@ def test_cli_up_parses_the_spec(tmp_path):
     args.gpu = "TPU"
     with pytest.raises(SystemExit):
         modal_dist.spec_from_args(args, [])
+
+
+def test_cli_up_takes_a_preferred_cpu_and_the_actors_memory(tmp_path):
+    args = up_args(tmp_path)
+    spec = modal_dist.spec_from_args(args, [])
+    assert (spec.cpu_req, spec.prefer_cpu) == (VNNI, "granite-rapids")
+    assert spec.preferred_tries() == spec.prefer_rerolls > 0
+    more = ["--prefer-cpu", GRANITE, "--prefer-rerolls", "7", "--worker-mem", "8"]
+    args = modal_dist.parser().parse_args(
+        ["up", "--run-id", RUN, *more, "--donnager-dir", args.donnager_dir]
+    )
+    args.engine_set = str(tmp_path / "engine-set.npz")
+    spec = modal_dist.spec_from_args(args, [])
+    assert (spec.prefer_cpu, spec.preferred_tries(), spec.worker_mem) == (GRANITE, 7, 8)
+    args.prefer_cpu = ""
+    assert modal_dist.spec_from_args(args, []).preferred_tries() == 0
 
 
 def test_cli_up_wants_an_engine_set_unless_validation_is_off(tmp_path):
@@ -1328,7 +1448,7 @@ def test_openings_file_uploads_to_inputs_and_rewrites_learner_argv(tmp_path):
 
 
 def test_rerolls_zero_keeps_rerolling_forever(tmp_path):
-    scene = Scene(tmp_path, workers=1, rerolls=0)
+    scene = Scene(tmp_path, workers=1, rerolls=0, prefer_rerolls=0)
     scene.start()
     for _ in range(15):
         scene.backend.end(scene.backend.spawned[-1], wrong())

@@ -30,11 +30,13 @@ import jax.numpy as jnp
 import numpy as np
 
 from core.networks.azresnet import (
+    GroupNorm,
     Norm,
     NormMaker,
     Stats,
     conv,
     conv_norm,
+    frozen_offset,
     norm_act,
     zero_scale,
 )
@@ -331,16 +333,24 @@ class PatternStemMLP(eqx.Module):
         return conv_norm(self.out_conv, self.out_norm, grid, state, dtype)
 
 
+# Fixed pre-normalization gain on PatternStemLUT's scatter-averaged 8x8 grid so
+# `grid_norm`'s input variance stays ~1e-2 (1,000x above BatchNorm's eps=1e-5) across
+# long runs and LR drops. Folds into `pat.out.w` at native export with zero overhead.
+LUT_GRID_GAIN = 16.0
+
+
 class PatternStemLUT(eqx.Module):
     """D4-equivariant spatial stem augmentation using base-3 discrete lookup tables.
 
     Each pattern family has a `(3^k, embed_dim)` lookup table indexed by its base-3 board
     configuration, projected per family to `k * slot_dim` per-slot features, scatter-averaged
-    onto the 8x8 grid, and projected to `channels` with a zero-initialized BatchNorm scale.
+    onto the 8x8 grid, normalized via `grid_norm`, and projected to `channels` with a
+    zero-initialized BatchNorm scale.
     """
 
     tables: tuple[jax.Array, ...]
     proj: tuple[jax.Array, ...]
+    grid_norm: Norm
     out_conv: eqx.nn.Conv2d
     out_norm: Norm
     pattern_set: str = eqx.field(static=True)
@@ -386,6 +396,7 @@ class PatternStemLUT(eqx.Module):
             )
         self.tables = tuple(tables)
         self.proj = tuple(projs)
+        self.grid_norm = make_norm(slot_dim, stats, 1)
         self.out_conv = conv(slot_dim, channels, 1, keys[-1])
         self.out_norm = zero_scale(make_norm(channels, stats, 1))
         self.pattern_set = pattern_set
@@ -393,11 +404,11 @@ class PatternStemLUT(eqx.Module):
         self.slot_dim = slot_dim
 
     def normalized_weights(self) -> list[jax.Array]:
-        return [self.out_conv.weight]
+        return [*self.proj, self.out_conv.weight]
 
-    def no_decay_weights(self) -> list[jax.Array]:
-        # Sparse lookup rows aren't visited every step; skip decoupled AdamW decay on them.
-        return list(self.tables)
+    # Note: self.tables (2D) intentionally stay UNNORMALIZED (head_weight_decay) rather
+    # than OTHER (wd=0): a 12x128 ablation showed +0.57 pp GGS Top-1 over wd=0 and keeps
+    # table norms bounded over long runs.
 
     def __call__(
         self, x: jax.Array, state: eqx.nn.State, dtype: jnp.dtype
@@ -416,6 +427,12 @@ class PatternStemLUT(eqx.Module):
             all_slots.astype(jnp.float32),
             layout.scatter_t,
         ).reshape(self.slot_dim, 8, 8)
+        gnorm = self.grid_norm
+        if isinstance(self.out_norm, eqx.nn.BatchNorm) and isinstance(
+            gnorm, eqx.nn.BatchNorm | GroupNorm
+        ):
+            gnorm = frozen_offset(gnorm)
+        grid, state = norm_act(gnorm, grid * LUT_GRID_GAIN, state, dtype, relu=False)
         return conv_norm(self.out_conv, self.out_norm, grid, state, dtype)
 
 

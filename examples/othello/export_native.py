@@ -34,6 +34,7 @@ import jax.numpy as jnp
 import numpy as np
 from gated_scan import AXIS2_OF_DIR, GatedScan
 from patterns import (
+    LUT_GRID_GAIN,
     PAT32_FAMILIES,
     PatternStemLUT,
     PatternStemMLP,
@@ -139,6 +140,8 @@ def architecture(network: AZResnet) -> Shape:
             "p32 patterns of 16",
         )
         need(batch_norm(extra.out_norm), "BatchNorm")
+        if isinstance(extra, PatternStemLUT):
+            need(batch_norm(extra.grid_norm), "BatchNorm")
     need(network.global_branch is None, "no global_branch module")
     need(len(network.blocks) >= 1, "a block at least")
     channels = network.stem_conv.out_channels
@@ -346,8 +349,14 @@ def pattern_arrays(
         p["pat.lut.table"] = jnp.concatenate([tables[n] for n in FAMILY_NAMES])
         p["pat.lut.proj"] = jnp.stack([projs[n] for n in FAMILY_NAMES])
     scale, offset = inference_affine(stem.out_norm, state)  # type: ignore[arg-type]
-    p["pat.out.w"] = stem.out_conv.weight[:, :, 0, 0] * scale[:, None]
-    p["pat.out.b"] = offset
+    w = stem.out_conv.weight[:, :, 0, 0].astype(jnp.float32)
+    if isinstance(stem, PatternStemLUT):
+        g_scale, g_offset = inference_affine(stem.grid_norm, state)  # type: ignore[arg-type]
+        p["pat.out.w"] = (w * (LUT_GRID_GAIN * g_scale)[None, :]) * scale[:, None]
+        p["pat.out.b"] = offset + scale * (w @ g_offset)
+    else:
+        p["pat.out.w"] = w * scale[:, None]
+        p["pat.out.b"] = offset
     return p
 
 

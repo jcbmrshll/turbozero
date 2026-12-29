@@ -204,7 +204,9 @@ def load_engine_set(
     return EngineSet.load(DEFAULT_ENGINE_SET)
 
 
-def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
+def add_selfplay_args(
+    parser: argparse.ArgumentParser, *, micro_solve_default: int = 0
+) -> None:
     """Adds the self-play settings to `parser`: the search, the moves played, the starts and the
     exact endgame labels. modal_learner.py's distributed learner takes the same ones and
     publishes them to its actors (see `modal_learner.search_config`), so one run's flags mean
@@ -374,13 +376,13 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--solve-stop-empties",
         type=stop_empties,
-        default=(12, 6),
+        default=(14, 12),
         metavar="HIGH:LOW",
         help="with --solve-empties, where games stop past N empty squares: each at a depth "
         "drawn uniformly from LOW + 1 to HIGH empty squares, so the share of games still "
         "playing falls linearly from all at HIGH to none at LOW (an even HIGH - LOW stops as "
         "many at even depths as at odd ones). A single number stops every game there: N or "
-        "more at its solve point, end (0) at its end. Default 12:6",
+        "more at its solve point, end (0) at its end. Default 14:12",
     )
     parser.add_argument(
         "--solve-balance-parity",
@@ -412,10 +414,11 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--micro-solve-empties",
         type=int,
-        default=0,
+        default=micro_solve_default,
         metavar="N",
         help="in distributed native self-play MCTS, exact-solve non-root leaves at <= N empties "
-        "with the bitboard solver instead of evaluating the network (0..12, default 0: off)",
+        "with the bitboard solver instead of evaluating the network (0..12; default 12 in "
+        "modal_learner.py, 0 in local GPU train.py)",
     )
 
 
@@ -637,6 +640,14 @@ def make_parser() -> argparse.ArgumentParser:
         "does, instead of adding it to the gradient (L2)",
     )
     parser.add_argument(
+        "--grad-clip",
+        type=float,
+        default=5.0,
+        metavar="MAX_NORM",
+        help="clip the global gradient L2 norm to MAX_NORM before the optimizer update (the "
+        "unclipped norm is still logged as grad_norm); 0 to disable. Default 5.0",
+    )
+    parser.add_argument(
         "--revive-dead-every",
         type=int,
         default=5,
@@ -651,17 +662,18 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--value-weight",
         type=float,
-        default=0.5,
+        default=None,
         help="weight on MSE (v - z)^2 in total loss = policy_loss + value_weight * (v - z)^2 "
-        "(default 0.5 matches optax.l2_loss; 1.0 matches AlphaZero). A value_head=wdl net "
-        "weights its win/draw/loss cross-entropy 2 * value_weight instead",
+        "(default 0.0 when --net has value_head=none, otherwise 0.5 matching optax.l2_loss; "
+        "1.0 matches AlphaZero). A value_head=wdl net weights its win/draw/loss cross-entropy "
+        "2 * value_weight instead",
     )
     parser.add_argument(
         "--score-weight",
         type=float,
-        default=0.02,
+        default=None,
         help="with score_head=margin in --net, the weight of the final margin head's "
-        "cross-entropy (default 0.02, KataGo's score belief's)",
+        "cross-entropy (default 0.50 when --net has value_head=none, otherwise 0.02)",
     )
     parser.add_argument(
         "--tail-weight",
@@ -1028,6 +1040,8 @@ def check_training_args(
         args.weight_decay = (
             SGD_WEIGHT_DECAY if args.optimizer == "sgd" else WEIGHT_DECAY
         )
+    if args.grad_clip < 0:
+        parser.error("--grad-clip can't be negative")
     if args.average_epochs < 1:
         parser.error("--average-epochs must be at least 1")
     if args.noise_probe_every < 0:
@@ -1046,6 +1060,11 @@ def check_training_args(
         parser.error("--data-positions can't be negative")
     if args.save_raw_every is not None and args.save_raw_every < 1:
         parser.error("--save-raw-every must be positive")
+    score_only = "value_head=none" in args.net.split(",")
+    if args.value_weight is None:
+        args.value_weight = 0.0 if score_only else 0.5
+    if args.score_weight is None:
+        args.score_weight = 0.5 if score_only else 0.02
     if args.value_weight < 0:
         parser.error("--value-weight can't be negative")
     if args.value_weight == 0 and args.score_weight <= 0:
@@ -1211,6 +1230,7 @@ def make_trainer(
         env_init_fn=env_init_fn,
         state_to_nn_input_fn=state_to_nn_input,
         grad_accum_steps=args.grad_accum,
+        grad_clip=args.grad_clip or None,
         average_epochs=args.average_epochs,
         average_norm_batches=args.average_norm_batches,
         long_average_epochs=args.long_average_epochs,

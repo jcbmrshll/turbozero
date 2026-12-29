@@ -90,20 +90,27 @@ def test_run_1472s_self_play_reaches_the_actors():
         root_fpu=None,
         standard_starts=0.0,
         solve_empties=18,
-        solve_stop_high=12,
-        solve_stop_low=6,
+        solve_stop_high=14,
+        solve_stop_low=12,
         solve_balance_parity=True,
         solve_past_labels="outcome",
         solve_exact=True,
+        micro_solve_empties=12,
     )
     native = c_config(search, 0, None)
     assert (native.sims, native.pcr_prob, native.pcr_fast_sims) == (2048, 0.25, 512)
     assert native.prior_temperature == 1.5
     assert (native.fpu_value, native.fpu_relative, native.has_root_fpu) == (-1.0, 0, 0)
-    assert (native.solve_empties, native.solve_stop_high, native.solve_stop_low) == (
+    assert (
+        native.solve_empties,
+        native.solve_stop_high,
+        native.solve_stop_low,
+        native.micro_solve_empties,
+    ) == (
         18,
+        14,
         12,
-        6,
+        12,
     )
     assert (
         native.solve_balance_parity,

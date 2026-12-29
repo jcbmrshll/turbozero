@@ -191,9 +191,10 @@ def learn_parser() -> argparse.ArgumentParser:
     net.add_argument("--head-weight-decay", type=float, default=None)
     net.add_argument("--norm-weight-decay", type=float, default=0.0)
     net.add_argument("--decoupled-decay", action="store_true")
+    net.add_argument("--grad-clip", type=float, default=5.0, metavar="MAX_NORM")
     net.add_argument("--revive-dead-every", type=int, default=5, metavar="N")
-    net.add_argument("--value-weight", type=float, default=0.5)
-    net.add_argument("--score-weight", type=float, default=0.02)
+    net.add_argument("--value-weight", type=float, default=None)
+    net.add_argument("--score-weight", type=float, default=None)
     net.add_argument("--tail-weight", type=float, default=1.0)
     net.add_argument("--average-epochs", type=float, default=4.0)
     net.add_argument("--average-norm-batches", type=int, default=32)
@@ -256,7 +257,8 @@ def learn_parser() -> argparse.ArgumentParser:
         help="also save it once these many epochs are done, kept, e.g. 150 or 50,150",
     )
     # self-play's settings, published to actors in control.json: train.py's own flags
-    add_selfplay_args(parser)
+    # (native CPU actors default to exact micro-solving at <= 12 empties, matching FlipSight)
+    add_selfplay_args(parser, micro_solve_default=12)
     add_validation_args(parser)
     logs = parser.add_argument_group("logging (train.py's)")
     logs.add_argument("--name", default=None, help="the run's name (default --run-id)")
@@ -529,6 +531,7 @@ def learn(argv: list[str]) -> None:
         ckpt_dir=str(transport.weights_local_path("checkpoints")),
         monitor=monitor,
         grad_accum_steps=args.grad_accum,
+        grad_clip=args.grad_clip or None,
         average_epochs=args.average_epochs,
         average_norm_batches=args.average_norm_batches,
         long_average_epochs=args.long_average_epochs,

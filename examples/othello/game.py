@@ -219,16 +219,20 @@ MAX_DEPTH = 128
 # best of 1-4 at both. Also eval_players' default
 PLAY_PRIOR_TEMPERATURE = 2.0
 
-# the network every script here defaults to: a ResNet of 6 blocks of 128 channels with
-# KataGo's global pooling (in every block and in the policy and value heads), an explicit
-# disc-count parity bias and a symmetry-orbit bias in the stem, and normalized pooled value
-# features with eps=1e-3 so tiny-variance channels don't amplify batch noise or INT8 error.
-# Pooling beat the AlphaZero paper's plain ResNet, resnet:6x128 before, against Edax and on
-# the engine-labelled set, parity=true removes the parity-blindness value bias without waiting
-# hundreds of epochs to learn empties % 2 from the board planes, pool_every=1, orbit_bias and
-# value_pool_norm won on the scan 2x32 bench, and value_pool_norm_eps=1e-3 beat 1e-5 on the
-# scan 9x64 bench (see README.md)
-DEFAULT_NET = "resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3"
+# the network every script here defaults to: the 12x128 score-only gated-scan ConvNeXt
+# with explicit base-3 board-pattern lookup tables in the stem (p32_lut), plain ReLU
+# ConvNeXt MLPs (expand=2; ReLU-GLU was dropped after causing 120-sigma activation outliers,
+# trunk gradient spikes, and +52-71% INT8 quantization error at 12x128), a 4-query
+# attention-pooled 6-phase margin value head (value_head=none, score_head=margin), parity
+# and symmetry-orbit stem biases, per-block pooling with FiLM, and normalized pooled value
+# features with eps=1e-3 (scan_axis_gates=2 kept off for baseline CPU speed; see README.md)
+DEFAULT_NET = (
+    "resnet:12x128,pool_every=1,heads=pooled,pool_channels=16,layout=pre,"
+    "block=convnext,expand=2,scan=rays,parity=true,pool_film=true,"
+    "orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3,"
+    "value_head=none,score_head=margin,pat_stem=p32_lut,"
+    "value_attn_queries=4,value_phase=6"
+)
 
 # Othello's lines: from a square, 7 squares each way along its row, its column and its two
 # diagonals, the lines along which a move flips discs. With them as a depthwise filter's taps, every

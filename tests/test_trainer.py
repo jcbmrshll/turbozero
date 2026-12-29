@@ -3774,3 +3774,39 @@ def test_revival_with_nothing_dead_changes_neither_training_nor_rng(env, tmp_pat
     assert leaves_equal(base.train_state, revived.train_state)
     assert leaves_equal(base.average, revived.average)
     np.testing.assert_array_equal(base.key, revived.key)
+
+
+def test_grad_clip_scales_updates_and_logs_unclipped_norm(env, tmp_path):
+    with pytest.raises(ValueError, match="grad_clip must be positive"):
+        make_trainer(env, tmp_path / "bad", grad_clip=0.0)
+
+    # Plain SGD with lr=1.0 makes the parameter step equal to the (clipped) gradient.
+    unclipped = make_trainer(
+        env, tmp_path / "unclipped", optimizer=optax.sgd(1.0), grad_clip=None
+    )
+    clipped = make_trainer(
+        env, tmp_path / "clipped", optimizer=optax.sgd(1.0), grad_clip=1e-3
+    )
+    ts = unclipped.init_train_state()
+    state = unclipped.init_collection_state(jax.random.PRNGKey(0))
+    keys = jax.random.split(jax.random.PRNGKey(1), unclipped.batch_size)
+    state = unclipped.collect_steps(keys, state, None, 4)
+    mask = unclipped.training_mask(state.buffer_state)
+    indices = jnp.unravel_index(
+        unclipped.memory_buffer.sample_indices(
+            jax.random.PRNGKey(2), mask, unclipped.train_batch_size
+        ),
+        mask.shape,
+    )
+    batch = jax.tree.map(lambda x: x[indices], state.buffer_state.buffer)
+
+    _, m_u = unclipped.train_step(ts, batch)
+    ts_c, m_c = clipped.train_step(ts, batch)
+
+    raw_norm = float(m_u["grad_norm"])
+    assert raw_norm > 1e-2
+    # Logged grad_norm stays unclipped so telemetry still sees spikes.
+    np.testing.assert_allclose(float(m_c["grad_norm"]), raw_norm, rtol=1e-5)
+    step_c = jax.tree.map(lambda a, b: a - b, ts.params, ts_c.params)
+    step_norm = float(optax.tree.norm(step_c))
+    np.testing.assert_allclose(step_norm, 1e-3, rtol=1e-4)
