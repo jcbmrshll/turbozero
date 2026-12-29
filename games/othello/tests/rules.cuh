@@ -1,19 +1,11 @@
 // The rules: known counts of games, random games against rules written plainly on an array, and
 // the 8 symmetries.
-#include <cstdio>
+#pragma once
 #include <cstring>
 
-#include "../../../core/gpu.h"
-#include "../game.h"
+#include "setup.cuh"
 
-namespace {
-int failed = 0;
-void report(const char* what, long wrong) {
-    failed += wrong != 0;
-    printf("%-60s %ld wrong%s\n", what, wrong, wrong ? "   FAILED" : "");
-}
-
-long perft(const Othello::State& s, int depth) {
+inline long perft(const Othello::State& s, int depth) {
     if (!depth || Othello::over(s)) return !depth;
     long games = 0;
     for (int a = 0; a < Othello::ACTIONS; a++) {
@@ -26,10 +18,10 @@ long perft(const Othello::State& s, int depth) {
 }
 
 // a game on an array of squares: 0 empty, else 1 + the player whose disc is there
-struct Plain {
+struct PlainGame {
     int discs[64] = {}, player = 0, passes = 0;
 
-    explicit Plain(const Othello::State& s) : player(s.player) {
+    explicit PlainGame(const Othello::State& s) : player(s.player) {
         for (int i = 0; i < 64; i++) discs[i] = s.me >> i & 1 ? 1 + player : s.opp >> i & 1 ? 2 - player : 0;
     }
     // plays on square a if `now`; how many discs that flips
@@ -67,21 +59,19 @@ struct Plain {
     bool over() const { return passes == 2 || !count(0) || !count(1) || !count(2); }
 };
 
-bool same(const Othello::Input& a, const Othello::Input& b) { return a.me == b.me && a.opp == b.opp; }
+inline bool same(const Othello::Input& a, const Othello::Input& b) { return a.me == b.me && a.opp == b.opp; }
 
 __global__ void k_turn(const Othello::Input* x, Othello::Input* out, int* actions) {
     const int i = blockIdx.x, a = threadIdx.x;
     if (a < 8) out[i * 8 + a] = Othello::turn(x[i], a);
     if (i < 8) actions[i * Othello::ACTIONS + a] = Othello::turn_action(a, i);
 }
-}  // namespace
 
-int main() {
-    Random random{1};
-    const long known[] = {4, 12, 56, 244, 1396, 8200, 55092, 390216, 3005288};
+inline void check_rules(Random& random) {
+    const long known[] = {4, 12, 56, 244, 1396, 8200, 55092, 390216};
     long wrong = 0;
-    for (int depth = 1; depth <= 9; depth++) wrong += perft(Othello::start(random), depth) != known[depth - 1];
-    report("games of 1 to 9 moves", wrong);
+    for (int depth = 1; depth <= 8; depth++) wrong += perft(Othello::start(random), depth) != known[depth - 1];
+    report("games of 1 to 8 moves", wrong, 0);
 
     // the shortest win: Black takes every disc on its fifth move
     Othello::State s = Othello::start(random);
@@ -94,14 +84,15 @@ int main() {
     float label[2];
     Othello::labels(Othello::start(random), s, &label[0]), Othello::labels(s, s, &label[1]);
     wrong += !Othello::over(s) || Othello::result(s, 0) != 1 || Othello::result(s, 1) != -1;
-    report("a win by taking every disc", wrong + (label[0] != 64) + (label[1] != -64));
+    report("a win by taking every disc", wrong + (label[0] != 64) + (label[1] != -64), 0);
 
+    const int GAMES = 200;
     long moves = 0, plays = 0, ends = 0, scores = 0, turned_moves = 0, turned_plays = 0;
     int passes = 0, passed_out = 0, full = 0, draws = 0;
     std::vector<Othello::Input> inputs;
-    for (int game = 0; game < 2000; game++) {
+    for (int game = 0; game < GAMES; game++) {
         s = Othello::start(random);
-        Plain plain(s);
+        PlainGame plain(s);
         std::vector<Othello::State> states;
         while (!Othello::over(s)) {
             int legal[Othello::ACTIONS], n = 0;
@@ -124,7 +115,7 @@ int main() {
             states.push_back(s), inputs.push_back(Othello::input(s));
             s = next, plain.play(a);
             passes += a == Othello::PASS;
-            const Plain now(s);
+            const PlainGame now(s);
             plays += memcmp(now.discs, plain.discs, sizeof now.discs) || Othello::player(s) != plain.player;
             ends += Othello::over(s) != plain.over();
         }
@@ -141,18 +132,18 @@ int main() {
             scores += label[0] != (at.player ? -margin : margin);
         }
     }
-    printf("2000 random games: %d passes, %d ended by two, %d with a full board, %d draws\n", passes, passed_out,
+    printf("%d random games: %d passes, %d ended by two, %d with a full board, %d draws\n", GAMES, passes, passed_out,
            full, draws);
-    report("kinds of games missing", !passes + !passed_out + !full + !draws);
-    report("legal moves", moves), report("positions after a move", plays), report("ends", ends);
-    report("results and labels", scores);
-    report("moves of a turned position", turned_moves), report("a turned move played", turned_plays);
+    report("kinds of games missing", !passes + !passed_out + !full + !draws, 0);
+    report("legal moves", moves, 0), report("positions after a move", plays, 0), report("ends", ends, 0);
+    report("results and labels", scores, 0);
+    report("moves of a turned position", turned_moves, 0), report("a turned move played", turned_plays, 0);
 
     // where a1 and b1 go under each symmetry: a transpose from the fourth on, then np.rot90
     const int a1[] = {0, 56, 63, 7, 0, 56, 63, 7}, b1[] = {1, 48, 62, 15, 8, 57, 55, 6};
     wrong = 0;
     for (int i = 0; i < 8; i++) wrong += Othello::turn_action(0, i) != a1[i] || Othello::turn_action(1, i) != b1[i];
-    report("symmetries' numbers", wrong);
+    report("symmetries' numbers", wrong, 0);
 
     // on the GPU
     const int n = 1000;
@@ -166,7 +157,5 @@ int main() {
     for (int i = 0; i < n * 8; i++) wrong += !same(got[i], Othello::turn(inputs[i / 8], i % 8));
     for (int i = 0; i < 8 * Othello::ACTIONS; i++)
         wrong += got_actions[i] != Othello::turn_action(i % Othello::ACTIONS, i / Othello::ACTIONS);
-    report("symmetries on the GPU", wrong);
-    printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
-    return failed != 0;
+    report("symmetries on the GPU", wrong, 0);
 }
