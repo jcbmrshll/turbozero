@@ -24,9 +24,9 @@ __device__ __forceinline__ real_t parity(const Othello::Input& x) {  // of the d
 // parity of the discs and for a square's orbit, less those' mean over the board. And what the patterns
 // give, normalized, unless null
 template <int C>
-__global__ void k_start(const Othello::Input* inputs, const compute_t* __restrict__ y, Norm norm, const real_t* parities,
-                        const real_t* orbits, const compute_t* __restrict__ patterns, Norm patterns_norm,
-                        real_t* __restrict__ x, compute_t* __restrict__ cast) {
+__global__ void k_start(const Othello::Input* inputs, const compute_t* __restrict__ y, Norm norm,
+                        const real_t* parities, const real_t* orbits, const compute_t* __restrict__ patterns,
+                        Norm patterns_norm, real_t* __restrict__ x, compute_t* __restrict__ cast) {
     const int c = threadIdx.x;
     const size_t at = size_t(blockIdx.x) * 64 * C + c;
     y += at, x += at, cast += at;

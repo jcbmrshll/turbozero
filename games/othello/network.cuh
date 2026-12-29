@@ -134,8 +134,8 @@ class OthelloNetwork : othello::Layers {
             const size_t row = t.board;
             const compute_t* y = heads + t.at * HEADS;
             real_t *g = gheads + t.at * HEADS, *gpool = gpooled + row * 2 * POOLED, *gb = gbias + row * HEAD;
-            LAUNCH(t.boards, HEAD, k_logits_back, y, n, bias + row * HEAD, weights + W::square, glogits + row * ACTIONS, g,
-                   gb, tap_part + row * (HEAD + 1));
+            LAUNCH(t.boards, HEAD, k_logits_back, y, n, bias + row * HEAD, weights + W::square,
+                   glogits + row * ACTIONS, g, gb, tap_part + row * (HEAD + 1));
             product(NO, NO, POOLED, t.boards, HEAD, weights + W::pool_linear, POOLED, gb, HEAD, gpool, 2 * POOLED);
             product(NO, NO, POOLED, t.boards, 1, weights + W::pass_w, POOLED, glogits + row * ACTIONS + PASS, ACTIONS,
                     gpool, 2 * POOLED, 1);
