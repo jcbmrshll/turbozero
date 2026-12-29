@@ -1,0 +1,56 @@
+// What a network gives the core. It is one piece: how it computes, what it keeps between forward
+// and backward, and which kernels it merges are its own. core/tests/toy/network.cuh is a small one.
+#pragma once
+#include <concepts>
+#include <string>
+#include <vector>
+
+#include "real.h"
+
+// One tensor of the weights, which are a single flat array of real_t.
+struct Param {
+    std::string name;
+    int offset;
+    std::vector<int> shape;
+    float uniform = 0, constant = 0;  // starts uniform within +-uniform, around constant
+    bool decayed = true;              // takes weight decay
+    bool frozen = false;              // never trained
+    int size() const {
+        int n = 1;
+        for (int d : shape) n *= d;
+        return n;
+    }
+};
+
+// Batch normalization's statistics, on the GPU: STATISTICS means and as many variances.
+struct Statistics {
+    real_t *mean, *var;
+};
+
+enum class Mode {
+    // Normalize by the batch's own statistics. On entry `statistics` has the running averages (a
+    // point near the means to sum around, which loses less to rounding); on return, the batch's.
+    // The core moves the running averages. `outputs` may be null: only the statistics are wanted
+    TRAIN,
+    // normalize by `statistics`, which stay as they are
+    PLAY,
+};
+
+// clang-format off
+template <class N, class G>
+concept NetworkLike = std::constructible_from<N, int> &&  // N(batch): room for that many positions
+    requires(N& net, Mode mode, const real_t* weights, Statistics statistics, const typename G::Input* inputs,
+             int count, real_t* const* outputs, const real_t* const* output_grads, real_t* grads) {
+    { N::params() } -> std::same_as<std::vector<Param>>;
+    { N::STATISTICS } -> std::convertible_to<int>;  // normalized channels in all, may be 0
+
+    // `count` positions; outputs[h] is (count, head h's OUTPUTS). Every array is on the GPU
+    { net.forward(mode, weights, statistics, inputs, count, outputs) } -> std::same_as<void>;
+    // of the last forward, a TRAIN one with the same weights and inputs: writes all of grads
+    { net.backward(weights, inputs, count, output_grads, grads) } -> std::same_as<void>;
+};
+// clang-format on
+
+inline int size_of(const std::vector<Param>& params) {
+    return params.empty() ? 0 : params.back().offset + params.back().size();
+}

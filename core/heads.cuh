@@ -1,0 +1,82 @@
+// Heads: what a network's outputs mean, and the loss each learns by. A game lists its own:
+//
+//     using GameHeads = Heads<Policy<Othello>, Margin>;
+//
+// The core's are below. A game's own are structs like them, in its folder.
+#pragma once
+#include <concepts>
+
+#include "game.h"
+#include "gpu.h"
+
+// clang-format off
+template <class H, class G>
+concept HeadLike = requires(const real_t* out, const Sample<G>& sample, real_t* grad) {
+    { H::NAME } -> std::convertible_to<const char*>;  // in the settings and the metrics
+    { H::OUTPUTS } -> std::convertible_to<int>;       // numbers the network gives a position
+    // one position's loss, and its gradient for each output. Runs on the GPU
+    { H::loss(out, sample, grad) } -> std::same_as<real_t>;
+};
+// a head the search can take a position's value from, -1 to 1 for the player to move
+template <class H>
+concept HasValue = requires(const real_t* out) { { H::value(out) } -> std::same_as<real_t>; };
+// clang-format on
+
+// Cross-entropy with the search's visits, over the legal moves. A game's first head is its policy.
+template <GameLike G>
+struct Policy {
+    static constexpr const char* NAME = "policy";
+    static constexpr int OUTPUTS = G::ACTIONS;
+    __device__ static real_t loss(const real_t* logits, const Sample<G>& s, real_t* grad) {
+        real_t most = -INFINITY, total = 0, loss = 0;
+        for (int a = 0; a < OUTPUTS; a++)
+            if (s.is_legal(a)) most = fmax(most, logits[a]);
+        for (int a = 0; a < OUTPUTS; a++)
+            if (s.is_legal(a)) total += exp(logits[a] - most);
+        for (int a = 0; a < OUTPUTS; a++) {
+            grad[a] = 0;
+            if (!s.is_legal(a)) continue;
+            loss -= s.policy[a] * (logits[a] - most - log(total));
+            grad[a] = exp(logits[a] - most) / total - s.policy[a];
+        }
+        return loss;
+    }
+};
+
+// Half the squared error of tanh(output) from the game's result.
+template <GameLike G>
+struct Value {
+    static constexpr const char* NAME = "value";
+    static constexpr int OUTPUTS = 1;
+    __device__ static real_t value(const real_t* out) { return tanh(*out); }
+    __device__ static real_t loss(const real_t* out, const Sample<G>& s, real_t* grad) {
+        const real_t v = value(out), off = v - s.result;
+        *grad = off * (1 - v * v);
+        return off * off / 2;
+    }
+};
+
+template <class... H>
+struct Heads {
+    static constexpr int COUNT = sizeof...(H);
+    static constexpr const char* NAMES[] = {H::NAME...};
+    static constexpr int OUTPUTS[] = {H::OUTPUTS...};
+};
+
+// Position n's loss under each head, to losses[n, head], and the gradients of the batch's mean
+// loss, each head's times its weight, to grads[head][n]
+template <class G, class... H>
+__global__ void k_head_losses(const Sample<G>* samples, int count, Heads<H...>, const real_t* const* outputs,
+                              const real_t* weights, real_t* const* grads, real_t* losses) {
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= count) return;
+    int h = 0;
+    auto one = [&]<class Head>() {
+        real_t* grad = grads[h] + size_t(n) * Head::OUTPUTS;
+        losses[size_t(n) * sizeof...(H) + h] =
+            Head::loss(outputs[h] + size_t(n) * Head::OUTPUTS, samples[n], grad);
+        for (int i = 0; i < Head::OUTPUTS; i++) grad[i] *= weights[h] / count;
+        h++;
+    };
+    (one.template operator()<H>(), ...);
+}

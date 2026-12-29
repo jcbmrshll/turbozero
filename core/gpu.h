@@ -1,0 +1,49 @@
+// Memory on the GPU, and errors: any failed CUDA or cuBLAS call ends the program, saying where.
+#pragma once
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#define CHECK_CUDA(call)                                                                            \
+    do {                                                                                            \
+        if (const cudaError_t e_ = (call); e_ != cudaSuccess) {                                     \
+            fprintf(stderr, "%s:%d: %s: %s\n", __FILE__, __LINE__, #call, cudaGetErrorString(e_));  \
+            exit(1);                                                                                \
+        }                                                                                           \
+    } while (0)
+#define CHECK_BLAS(call)                                                                            \
+    do {                                                                                            \
+        if (const cublasStatus_t e_ = (call); e_ != CUBLAS_STATUS_SUCCESS) {                        \
+            fprintf(stderr, "%s:%d: %s: cuBLAS status %d\n", __FILE__, __LINE__, #call, int(e_));   \
+            exit(1);                                                                                \
+        }                                                                                           \
+    } while (0)
+// launches kernel (in parentheses if its name has a comma) on `blocks` blocks of `threads`
+#define LAUNCH(blocks, threads, kernel, ...)          \
+    do {                                              \
+        kernel<<<(blocks), (threads)>>>(__VA_ARGS__); \
+        CHECK_CUDA(cudaPeekAtLastError());            \
+    } while (0)
+
+inline int blocks_of(size_t n, int size) { return int((n + size - 1) / size); }
+
+template <class T>
+T* device(size_t n) {  // n zeros
+    void* p;
+    CHECK_CUDA(cudaMalloc(&p, n * sizeof(T)));
+    CHECK_CUDA(cudaMemset(p, 0, n * sizeof(T)));
+    return static_cast<T*>(p);
+}
+template <class T>
+std::vector<T> to_host(const T* p, size_t n) {
+    std::vector<T> v(n);
+    CHECK_CUDA(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+    return v;
+}
+template <class T>
+void to_device(T* p, const T* host, size_t n) {
+    CHECK_CUDA(cudaMemcpy(p, host, n * sizeof(T), cudaMemcpyHostToDevice));
+}
