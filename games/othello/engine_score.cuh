@@ -41,12 +41,14 @@ inline std::vector<ScoredPosition> read_engine_set(const std::string& path) {  /
         for (int a = 0; a < 64; a++) scored |= uint64_t(p.scores[a] != ScoredPosition::ILLEGAL) << a;
         right &= scored && scored == Othello::position(p.input.me, p.input.opp, 0).moves;
     }
-    if (!right) throw std::runtime_error(path + " isn't what engine_set.py writes: its scores aren't of the legal moves");
+    if (!right)
+        throw std::runtime_error(path + " isn't what engine_set.py writes: its scores aren't of the legal moves");
     return positions;
 }
 
 enum EngineMetric { TOP1, REGRET, EXP_REGRET, VALUE_MSE, VALUE_SIGN, RESULT_CHANGE, ENGINE_METRICS };
-constexpr const char* ENGINE_METRIC_NAMES[] = {"top1", "regret", "exp_regret", "value_mse", "value_sign", "result_change"};
+constexpr const char* ENGINE_METRIC_NAMES[] = {"top1",      "regret",     "exp_regret",
+                                               "value_mse", "value_sign", "result_change"};
 struct EngineRow {  // one position's
     int empties, best;
     double metrics[ENGINE_METRICS];
@@ -71,7 +73,8 @@ inline EngineRow engine_row(const ScoredPosition& p, const Evaluation<Othello>& 
     }
     const double value = answer.value, off = value - z;
     return {64 - __builtin_popcountll(p.input.me | p.input.opp), best,
-            {double(regret == 0), double(regret), given_up / total, off * off, double(sign(value) == z), worse / flat_total}};
+            {double(regret == 0), double(regret), given_up / total, off * off, double(sign(value) == z),
+             worse / flat_total}};
 }
 
 inline void add_engine_metrics(const std::vector<EngineRow>& rows, Metrics& metrics) {
@@ -117,7 +120,8 @@ class EngineScore {
         for (int from = 0; from < all; from += BATCH) {
             const int count = std::min(BATCH, all - from);
             net.forward(Mode::PLAY, weights, statistics, inputs + from, count, outputs);
-            LAUNCH(blocks_of(count, 128), 128, k_answers<Othello>, H{}, v, outputs[0], outputs[v], count, answers + from);
+            LAUNCH(blocks_of(count, 128), 128, k_answers<Othello>, H{}, v, outputs[0], outputs[v], count,
+                   answers + from);
         }
         const std::vector<Evaluation<Othello>> host = to_host(answers, all);
         std::vector<EngineRow> rows;
@@ -128,7 +132,7 @@ class EngineScore {
   private:
     static constexpr int BATCH = 512;
     const std::vector<ScoredPosition> positions;
-    N net{BATCH};
+    N net{BATCH, Mode::PLAY};
     Othello::Input* inputs = device<Othello::Input>(positions.size());
     Evaluation<Othello>* answers = device<Evaluation<Othello>>(positions.size());
     real_t* outputs[H::COUNT];

@@ -20,8 +20,9 @@ __global__ void k_lookup(const real_t* weights, const Othello::Input* inputs, in
 struct Lookup {
     static constexpr int STATISTICS = 0;
     static std::vector<Param> params() { return {{"answers", 0, {130}}}; }
-    explicit Lookup(int) {}
-    void forward(Mode mode, const real_t* weights, Statistics, const Othello::Input* inputs, int count, real_t* const* outputs) {
+    Lookup(int, Mode) {}
+    void forward(Mode mode, const real_t* weights, Statistics, const Othello::Input* inputs, int count,
+                 real_t* const* outputs) {
         if (mode != Mode::PLAY) return;
         LAUNCH(count, 1, k_lookup, weights, inputs, count, outputs[0], outputs[1], outputs[2]);
     }
@@ -48,7 +49,8 @@ ScoredPosition position(int discs, int c1, int a3, int c3 = ScoredPosition::ILLE
 }
 
 void write(const std::string& path, const std::vector<ScoredPosition>& positions, size_t cut = 0) {
-    replace_file(path, {reinterpret_cast<const char*>(positions.data()), positions.size() * sizeof(ScoredPosition) - cut});
+    const size_t size = positions.size() * sizeof(ScoredPosition) - cut;
+    replace_file(path, {reinterpret_cast<const char*>(positions.data()), size});
 }
 bool refused(const std::string& path) {
     try {

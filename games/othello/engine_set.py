@@ -28,12 +28,16 @@ def main() -> None:
 
     squares = np.arange(64).reshape(8, 8)
     turns = [np.rot90(b, k).ravel() for b in (squares, squares.T) for k in range(4)]
-    turn = np.array(turns)[[blake2b(x.tobytes(), digest_size=1).digest()[0] % 8 for x in obs]]
+    turn = np.array(turns)[
+        [blake2b(x.tobytes(), digest_size=1).digest()[0] % 8 for x in obs]
+    ]
     discs = np.take_along_axis(discs, turn[:, :, None], axis=1)
 
     out = np.empty(len(obs), [("me", "<u8"), ("opp", "<u8"), ("scores", "i1", 64)])
     for i, player in enumerate(("me", "opp")):
-        out[player] = np.packbits(discs[:, :, i], axis=1, bitorder="little").view("<u8")[:, 0]
+        out[player] = np.packbits(discs[:, :, i], axis=1, bitorder="little").view(
+            "<u8"
+        )[:, 0]
     out["scores"] = np.take_along_axis(scores, turn, axis=1)
     out.tofile(path.with_suffix(".bin"))
     print(f"{len(out)} positions in {path.with_suffix('.bin')}")
