@@ -99,7 +99,7 @@ int main() { return check_game<Game, GameNetwork, GameHeads>("connect_four"); }
 
 - the rules, over random games;
 - the symmetries, against the rules wherever a turned position is itself met in play. The last line
-  says how many were: a game with a fixed start tests the others itself;
+  says how many were: the game's own tests check the others;
 - each head's gradient, then every tensor's, against the slope of the loss.
 
 All check that the network's modes agree, and the later ones that outputs and gradients are near
