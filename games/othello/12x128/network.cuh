@@ -21,8 +21,9 @@ class RayNetwork : othello::Layers {
   public:
     static constexpr int STATISTICS = N::size;
     // Sizes that fit the GPU, read when a network is made. The gradients' last bits depend on both
-    static inline int tile = 512;       // boards whose maps stay in the cache together: for one of 64 MB
-    static inline int back_boards = 4;  // that a block takes in the scan's backward pass
+    static inline int tile = 512;       // boards whose maps stay in the cache together: for one of 64 MB, where
+                                        // 384 is as fast, 256 and 768 take 6% longer. PLAY goes by it too
+    static inline int back_boards = 4;  // that a block takes in the scan's backward pass: 2 to 8 are within 2%
     static std::vector<Param> params() { return S::params(); }
 
     RayNetwork(int batch, Mode mode) : Layers((batch / 64 + 2) * size_t(C) * othello::TAPS) {

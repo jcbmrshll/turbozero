@@ -41,8 +41,8 @@ __global__ void k_start(const Othello::Input* inputs, const compute_t* __restric
         x[sq * C] = v, cast[sq * C] = compute(v);
     }
 }
-// The stem's weights' gradients: (blocks, C, 18 + 1 + ORBITS) partial sums,
-// of `boards` boards a block, from gx, the trunk's
+// The stem's weights' gradients, from gx, the trunk's: (blocks, C, 18 + 1 + ORBITS) partial sums, a
+// block's of `boards` boards
 constexpr int STEM = 18 + 1 + ORBITS;
 template <int C>
 __global__ void k_start_back(const Othello::Input* inputs, int count, int boards, const real_t* __restrict__ gx,
@@ -199,15 +199,16 @@ __device__ __forceinline__ void turn(real_t* v) {
 }
 
 // Merged with the second half of the normalization after it: from g, that one's output's gradient, its
-// input's, added to the trunk's gx; the filters' weights', (blocks, C, TAPS) partial sums; and the
-// gates' before their sigmoid, (boards, 64, GATES).
+// input's, added to the trunk's gx; the filters' weights', (blocks, C, TAPS) partial sums, a
+// block's of `boards` boards; and the gates' before their sigmoid, (boards, 64, GATES).
 //
 // Its shared memory is for speed: it takes 0.80 ms at 4096 boards of 128 channels, and took 1.34 with
 // all in variables. A thread has at most 255 registers, and the boards `in`, `gy` and `gin` take 192.
 // With the gates and their gradient too, each thread spilled 1.1 KB, so a block 146 KB, where the L1
 // cache has 128. So the gates are in shared memory, as each turn lays them; their gradient, summed over
 // a gate's channels after each line of squares; and the weights'. All at addresses that are constants
-// but for the thread's and the turn's: the gradient of a square looked up by the turn cost 0.3 ms
+// but for the thread's and the turn's: looking up by the turn where a square's gradient goes, instead
+// of turning the gradients, cost up to 0.4 ms
 template <int C>
 __global__ void k_scan_back(int count, int boards, const real_t* __restrict__ x, const compute_t* __restrict__ gates,
                             Norm gate_norm, const compute_t* __restrict__ y, const compute_t* __restrict__ g,
@@ -297,8 +298,7 @@ __global__ void k_scan_back(int count, int boards, const real_t* __restrict__ x,
 // A block's filters' output y normalized; and the means, then the maxima, of its last channels over
 // the board, (boards, 2 MIXED), and how many squares share each maximum. y and out may be the same
 template <int C>
-__global__ void k_mix(const compute_t* y, Norm norm, compute_t* out, real_t* pooled,
-                      uint8_t* ties) {
+__global__ void k_mix(const compute_t* y, Norm norm, compute_t* out, real_t* pooled, uint8_t* ties) {
     const int c = threadIdx.x, m = c - (C - MIXED), board = blockIdx.x;
     const size_t at = size_t(board) * 64 * C + c;
     y += at, out += at;
