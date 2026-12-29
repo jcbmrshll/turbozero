@@ -22,7 +22,7 @@ class OthelloNetwork {
     static constexpr int STATISTICS = N::size;
     static std::vector<Param> params() { return othello::params(); }
 
-    explicit OthelloNetwork(int batch) {
+    OthelloNetwork(int batch, Mode) {
         const size_t boards = batch, squares = boards * 64, tile = std::min(batch, TILE) * size_t(64);
         const size_t backs = blocks_of(batch, othello::BACK_BOARDS);
         CHECK_BLAS(cublasCreate(&blas));

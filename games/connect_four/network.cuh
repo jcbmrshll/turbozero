@@ -211,7 +211,7 @@ class ResidualNetwork {
         return all;
     }
 
-    explicit ResidualNetwork(int batch) {
+    ResidualNetwork(int batch, Mode) {
         CHECK_BLAS(cublasCreate(&blas));
         const size_t rows = size_t(batch) * SQUARES;
         for (int i = 0; i <= LAST; i++) y[i] = device<compute_t>(rows * channels(i));

@@ -38,7 +38,10 @@ enum class Mode {
 
 // clang-format off
 template <class N, class G>
-concept NetworkLike = std::constructible_from<N, int> &&  // N(batch): room for that many positions
+concept NetworkLike =
+    // N(batch, mode): room for that many positions. A PLAY one is only ever asked for PLAY, so it can do
+    // without what backward needs; a TRAIN one is asked for both
+    std::constructible_from<N, int, Mode> &&
     requires(N& net, Mode mode, const real_t* weights, Statistics statistics, const typename G::Input* inputs,
              int count, real_t* const* outputs, const real_t* const* output_grads, real_t* grads) {
     { N::params() } -> std::same_as<std::vector<Param>>;

@@ -102,7 +102,7 @@ struct NimNetwork {
                 {"out.b", B2, {OUT}, 0, 0, 0}};
     }
 
-    explicit NimNetwork(int batch) : h(device<compute_t>(size_t(batch) * nim::HIDDEN)) {}
+    NimNetwork(int batch, Mode) : h(device<compute_t>(size_t(batch) * nim::HIDDEN)) {}
 
     void forward(Mode mode, const real_t* weights, Statistics s, const Nim::Input* x, int count, real_t* const* outputs) {
         LAUNCH(1, nim::HIDDEN, nim::k_hidden, x, count, weights, mode == Mode::TRAIN, s, h);

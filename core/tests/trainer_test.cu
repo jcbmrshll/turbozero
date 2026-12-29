@@ -81,7 +81,7 @@ bool same(const std::vector<real_t>& a, const std::vector<real_t>& b) {
 // AdamW and the running statistics in float64 on the host, the losses and gradients straight from
 // the network and the heads
 struct Plain {
-    Network net{BATCH};
+    Network net{BATCH, Mode::TRAIN};
     std::vector<double> weights, mu, nu, mean, var, losses;
     int steps = 0;
 

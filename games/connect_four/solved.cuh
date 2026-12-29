@@ -135,6 +135,6 @@ class SolvedScore {
     static constexpr int BATCH = 1024;
     std::vector<connect_four::Solved> positions;
     ConnectFour::Input* inputs;
-    N net{BATCH};
+    N net{BATCH, Mode::PLAY};
     real_t* outputs[2] = {device<real_t>(BATCH * ConnectFour::ACTIONS), device<real_t>(BATCH)};
 };

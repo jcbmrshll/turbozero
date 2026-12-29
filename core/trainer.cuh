@@ -99,7 +99,7 @@ static __global__ void k_pooled(Statistics pooled, const real_t* spread, int siz
 template <GameLike G, NetworkLike<G> N, class H>
 class Trainer {
   public:
-    explicit Trainer(const TrainerSettings& settings) : settings(settings), net(settings.batch) {
+    explicit Trainer(const TrainerSettings& settings) : settings(settings), net(settings.batch, Mode::TRAIN) {
         std::vector<float> each(size);
         for (const Param& p : N::params())
             for (int i = 0; i < p.size(); i++) each[p.offset + i] = p.frozen ? trainer::FROZEN : p.decay;

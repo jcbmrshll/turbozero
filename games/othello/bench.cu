@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
     real_t *head_weights = device<real_t>(2), *losses = device<real_t>(batch * 2);
     const real_t each[] = {1, 1};
     to_device(gpu_outputs, outputs, 2), to_device(gpu_grads, output_grads, 2), to_device(head_weights, each, 2);
-    GameNetwork net(batch);
+    GameNetwork net(batch, Mode::TRAIN);
 
     auto forward = [&](Mode mode) { net.forward(mode, weights, statistics, inputs, batch, outputs); };
     auto time = [&](const char* what, auto step) {
