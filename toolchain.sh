@@ -19,6 +19,9 @@ compile() {
             g++ -std=c++20 "$@" -march=native -DPRECISION_FLOAT"${precision:-32}" -I. -Wall -x c++ "$source" -o "$program"
             return ;;
     esac
+    # g++ links: nvcc would first link the kernels of several files, and there is only one
     "$SITE/bin/nvcc" -std=c++20 "$@" -arch="${GPU_ARCH:-native}" -DPRECISION_"$precision" -I. -I"$SITE/include" \
-        -Xcompiler -Wall "$source" -o "$program" -Xlinker "$SITE/lib/libcublas.so.13" -Xlinker -rpath -Xlinker "$SITE/lib"
+        -Xcompiler -Wall -c "$source" -o "$program.o" &&
+        g++ "$program.o" -o "$program" -L"$SITE/lib" -lcudart_static -ldl -lrt -lpthread \
+            "$SITE/lib/libcublas.so.13" -Wl,-rpath,"$SITE/lib" && rm "$program.o"
 }

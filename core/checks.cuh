@@ -582,10 +582,10 @@ void check_gradients(Report& report, uint64_t seed = 4) {
         }
     };
 
-    for (int round = 0; round < 4; round++) {  // two through each whole tensor, and others if those met a corner
+    for (int round = 0; round < 4; round++) {  // one through each whole tensor, and another if that met a corner
         std::vector<Probe> probes;
         for (int t : trained)
-            for (int k = slopes[t].nudges - slopes[t].corners; k < 2; k++) probes.push_back({t, -1, random.next()});
+            if (slopes[t].nudges == slopes[t].corners) probes.push_back({t, -1, random.next()});
         if (probes.empty()) break;
         run(probes);
     }

@@ -26,7 +26,7 @@ void check_scan(Report& report) {
     const std::vector<real_t> ones(C, 1), zeros(C);
     std::vector<compute_t> logits;
     for (real_t v : z) logits.push_back(compute_t(v));
-    const Norm none{on_gpu(zeros), on_gpu(ones), on_gpu(ones), on_gpu(zeros), nullptr, nullptr};
+    const Norm none{on_gpu(zeros), on_gpu(ones), on_gpu(ones), on_gpu(zeros), on_gpu(zeros), on_gpu(zeros)};
     auto* out = device<compute_t>(x.size());
     LAUNCH(BOARDS, C, k_scan<C>, on_gpu(x), on_gpu(logits), none, on_gpu(w), on_gpu(zeros), out,
            device<real_t>(BOARDS * 2 * C));
