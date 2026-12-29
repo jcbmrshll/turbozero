@@ -49,10 +49,10 @@ concept NetworkLike =
 
     // `count` positions; outputs[h] is (count, head h's OUTPUTS). Every array is on the GPU
     // The trainer calls the two once, to record what they launch, and replays that every step (Graph, in
-    // gpu.h). So they only launch kernels and products, on stream(), and for the same mode and count
-    // always the same ones with the same arguments: nothing may follow from a number on the host
-    // that changes. They don't wait for the GPU, nor copy to or from the host. Pass `outputs` to kernels
-    // by value, as the toy network does
+    // gpu.h); the search does the same with forward in PLAY mode, for each count it meets. So they only
+    // launch kernels and products, on stream(), and for the same mode and count always the same ones with
+    // the same arguments: nothing may follow from a number on the host that changes. They don't wait for
+    // the GPU, nor copy to or from the host. Pass `outputs` to kernels by value, as the toy network does
     { net.forward(mode, weights, statistics, inputs, count, outputs) } -> std::same_as<void>;
     // of the last forward, a TRAIN one with the same weights and inputs: writes all of grads
     { net.backward(weights, inputs, count, output_grads, grads) } -> std::same_as<void>;
