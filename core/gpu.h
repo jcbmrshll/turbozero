@@ -16,8 +16,8 @@
 inline void cuda_failed(cudaError_t e, const char* call, const char* file, int line) {
     fprintf(stderr, "%s:%d: %s: %s\n", file, line, call, cudaGetErrorString(e));
     if (e >= cudaErrorStreamCaptureUnsupported && e <= cudaErrorStreamCaptureWrongThread)
-        fprintf(stderr, "This was while a training step was recorded. A network's forward() and backward() may not wait "
-                        "for the GPU, nor copy to or from the host, and all they do must be on stream(): see "
+        fprintf(stderr, "This was while a network's launches were recorded. Its forward() and backward() may not wait for "
+                        "the GPU, nor copy to or from the host, and all they do must be on stream(): see "
                         "core/network.h\n");
     exit(1);
 }
@@ -57,6 +57,9 @@ inline cudaStream_t stream() {
 // `batch`, which they read, is another array than before
 class Graph {
   public:
+    Graph() = default;
+    Graph(const Graph&) = delete;
+    ~Graph() { forget(); }
     template <class F>
     void run(const void* batch, F launches) {
         if (batch != recorded) record(launches), recorded = batch;
@@ -64,9 +67,13 @@ class Graph {
     }
 
   private:
+    void forget() {
+        if (graph) CHECK_CUDA(cudaGraphExecDestroy(graph));
+        graph = nullptr;
+    }
     template <class F>
     void record(F launches) {
-        if (graph) CHECK_CUDA(cudaGraphExecDestroy(graph));
+        forget();
         cudaGraph_t list;
         CHECK_CUDA(cudaStreamBeginCapture(stream(), cudaStreamCaptureModeGlobal));
         launches();

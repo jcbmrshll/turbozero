@@ -248,6 +248,27 @@ void check_repeats() {
     check("two games in one position get their own noise", memcmp(&twins[0], &twins[1], sizeof(twins[0])));
 }
 
+// a search goes by the network it has now: in the same arrays with other numbers, or in other arrays
+void check_networks() {
+    const int size = size_of(NimNetwork::params());
+    std::vector<real_t> mine = to_host(weights, size), other = mine;
+    for (real_t& w : other) w = -w;
+    real_t *here = device<real_t>(size), *there = device<real_t>(size);
+    const SearchOptions options{.visits = 20};
+    auto by = [&](Searcher& search, const real_t* w) {
+        search.set_network(w, statistics);
+        for (size_t i = 0; i < positions.size(); i++) search.start(int(i), positions[i]);
+        return search.run_all(options);
+    };
+    Searcher search, fresh;
+    to_device(here, mine.data(), size), to_device(there, other.data(), size);
+    const Results first = by(search, here), second = by(fresh, there);
+    check("another network searches otherwise", !same(first, second));
+    check("a search given other arrays goes by those", same(by(search, there), second));
+    to_device(there, mine.data(), size);
+    check("and by new weights in the same ones", same(by(search, there), first));
+}
+
 void check_priors() {
     constexpr float SHARE = 0.25f, ALPHA = 0.3f, LOGITS[] = {1, 0, -1, 0.5f, 0.2f, 2};
     constexpr int DRAWS = 20000;
@@ -314,6 +335,7 @@ int main() {
     check_formula(0), check_formula(8);
     check_counts();
     check_repeats();
+    check_networks();
     check_priors();
     check_cache();
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
