@@ -54,17 +54,6 @@ __global__ void k_cast(const real_t* in, compute_t* out, int n) {
     if (i < n) out[i] = compute(in[i]);
 }
 
-// out[row / 64, j] = the sum of 64 rows' part[row, j], j < width
-__global__ void k_reduce(const real_t* __restrict__ part, int rows, int width, real_t* __restrict__ out) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x, from = blockIdx.y * 64;
-    if (j >= width) return;
-    real_t sum = 0;
-#pragma unroll
-    for (int i = 0; i < 64; i++)
-        if (from + i < rows) sum += part[size_t(from + i) * width + j];
-    out[size_t(blockIdx.y) * width + j] = sum;
-}
-
 // y's sums around `near`, for its statistics. In this and the next ones a map may also be of one
 // value a board and channel, as pooled features are: SQUARES is then 1
 template <int K, class V = compute_t, int SQUARES = 64>
@@ -295,19 +284,10 @@ class Layers {
                                 CUBLAS_GEMM_DEFAULT));
     }
 
-    // out = the sum of the `rows` rows, `width` wide: of 64 at a time, so always in the same order
-    void reduce(const real_t* from, int rows, int width, real_t* out) {
-        for (real_t* scratch = reduced;;) {
-            const int left = blocks_of(rows, 64);
-            real_t* to = left == 1 ? out : scratch;
-            LAUNCH(dim3(blocks_of(width, 256), left), 256, k_reduce, from, rows, width, to);
-            if (left == 1) return;
-            from = to, scratch += size_t(left) * width, rows = left;
-        }
-    }
+    void reduce(const real_t* from, int rows, int width, real_t* out) { sum_rows(from, rows, width, reduced, out); }
 
   private:
     cublasHandle_t blas;
-    real_t* reduced;  // `numbers`: those of the reductions' first pass, and a few more
+    real_t* reduced;  // `numbers`, for sum_rows
 };
 }  // namespace othello

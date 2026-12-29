@@ -1,6 +1,8 @@
 // precision: float32
 // What core/checks.cuh can't know: Othello's rules by known counts and games, its random starts, all
 // its symmetries, an answer of the network, and more boards than it takes at once.
+#include <utility>
+
 #include "../../../core/checks.cuh"
 #include "../othello.cuh"
 
@@ -114,8 +116,10 @@ void check_known_answer(Report& report) {
 
 void check_tiles(Report& report) {
     constexpr int HALF = 520;
+    const int usual = std::exchange(GameNetwork::tile, 1024);
     Random random{1};
     checks::NetworkBench<Game, GameNetwork, GameHeads> bench(2 * HALF, random);
+    GameNetwork::tile = usual;
     CHECK_CUDA(cudaMemcpy(bench.inputs + HALF, bench.inputs, HALF * sizeof *bench.inputs, cudaMemcpyDeviceToDevice));
     CHECK_CUDA(cudaMemcpy(bench.samples + HALF, bench.samples, HALF * sizeof *bench.samples, cudaMemcpyDeviceToDevice));
     const checks::Answer once = bench.answer(bench.net, Mode::TRAIN, HALF);

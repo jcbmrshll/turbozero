@@ -1,6 +1,8 @@
 // precision: float64 bf16 cpu
 // The checks every game gets, and what they can't know: Connect Four's rules by known counts and by
 // a plain board, more positions than a tile, and the score on solved positions.
+#include <utility>
+
 #include "../../../core/checks.cuh"
 #include "../connect_four.cuh"
 #include "../solved.cuh"
@@ -80,9 +82,10 @@ long games(const ConnectFour::State& s, int moves) {
 // a batch of more than a tile, its second half the first again: the same means, so the same gradients
 void check_tiles(Report& report) {
     constexpr int HALF = 300;
-    static_assert(HALF < connect_four::TILE && 2 * HALF > connect_four::TILE);
+    const int usual = std::exchange(Network::tile, 512);
     Random random{9};
     checks::NetworkBench<Game, Network, GameHeads> bench(2 * HALF, random);
+    Network::tile = usual;
     CHECK_CUDA(cudaMemcpy(bench.inputs + HALF, bench.inputs, HALF * sizeof *bench.inputs, cudaMemcpyDeviceToDevice));
     CHECK_CUDA(cudaMemcpy(bench.samples + HALF, bench.samples, HALF * sizeof *bench.samples, cudaMemcpyDeviceToDevice));
     const checks::Answer once = bench.answer(bench.net, Mode::TRAIN, HALF);

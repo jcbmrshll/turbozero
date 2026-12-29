@@ -1,6 +1,8 @@
 // Memory on the GPU, launches, and errors: any failed CUDA or cuBLAS call ends the program, saying
 // where. Without nvcc, all of it on the CPU (cpu.h).
 #pragma once
+#include "real.h"
+
 #ifndef __CUDACC__
 #include "cpu.h"
 #else
@@ -90,7 +92,7 @@ __device__ bool block_sum(T& value) {
 }
 #endif
 
-inline int blocks_of(size_t n, int size) { return int((n + size - 1) / size); }
+HD inline int blocks_of(size_t n, int size) { return int((n + size - 1) / size); }
 
 template <class T>
 T* device(size_t n) {  // n zeros
@@ -108,4 +110,26 @@ std::vector<T> to_host(const T* p, size_t n) {
 template <class T>
 void to_device(T* p, const T* host, size_t n) {
     CHECK_CUDA(cudaMemcpy(p, host, n * sizeof(T), cudaMemcpyHostToDevice));
+}
+
+// out[j] = the sum of part[row, j] over the rows, j < width. Of 64 rows at a time, then of 64 of those
+// sums, so always in the same order. `scratch` has room for rows / 64 + 2 rows
+static __global__ void k_sum_rows(const real_t* __restrict__ part, int rows, int width, real_t* __restrict__ out) {
+    const int across = blocks_of(width, 256), group = blockIdx.x / across, from = group * 64;
+    const int j = blockIdx.x % across * 256 + threadIdx.x;
+    if (j >= width) return;
+    real_t sum = 0;
+#pragma unroll
+    for (int i = 0; i < 64; i++)
+        if (from + i < rows) sum += part[size_t(from + i) * width + j];
+    out[size_t(group) * width + j] = sum;
+}
+inline void sum_rows(const real_t* part, int rows, int width, real_t* scratch, real_t* out) {
+    while (true) {
+        const int left = blocks_of(rows, 64);
+        real_t* to = left == 1 ? out : scratch;
+        LAUNCH(blocks_of(width, 256) * left, 256, k_sum_rows, part, rows, width, to);
+        if (left == 1) return;
+        part = to, scratch += size_t(left) * width, rows = left;
+    }
 }
