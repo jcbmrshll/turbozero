@@ -163,6 +163,19 @@ inline std::vector<Tensor> read_weights(const std::string& path) {
     }
     return tensors;
 }
+// Fills in the values of `wanted`, found by name: the file must have those tensors and no other
+inline void read_weights(const std::string& path, std::vector<Tensor>& wanted) {
+    std::map<std::string, Tensor> found;
+    for (Tensor& t : read_weights(path)) found[t.name] = std::move(t);
+    for (Tensor& t : wanted) {
+        const auto same = found.extract(t.name);
+        if (!same) throw std::runtime_error(path + " has no " + t.name + ", which this network has");
+        if (same.mapped().shape != t.shape)
+            throw std::runtime_error(path + " has " + t.name + " in another shape than this network");
+        t.values = std::move(same.mapped().values);
+    }
+    if (!found.empty()) throw std::runtime_error(path + " has " + found.begin()->first + ", which this network hasn't");
+}
 
 using Metrics = std::map<std::string, double>;
 

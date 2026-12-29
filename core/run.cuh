@@ -80,6 +80,20 @@ class Run {
         printf("starting from %s, after its %d epochs\n", path.c_str(), epoch);
     }
 
+    // a new run, but from a file of weights
+    void start(const std::string& path) {
+        std::vector<Tensor> tensors = published();
+        read_weights(path, tensors);
+        const std::vector<Param> params = N::params();
+        for (size_t i = 0; i < params.size(); i++)
+            std::copy(tensors[i].values.begin(), tensors[i].values.end(), &average[params[i].offset]);
+        to_device(trainer.state.weights, average.data(), size);
+        to_device(gpu_average, average.data(), size);
+        for (auto [to, at] : {std::pair{statistics.mean, params.size()}, {statistics.var, params.size() + 1}})
+            to_device(to, std::vector<real_t>(tensors[at].values.begin(), tensors[at].values.end()).data(), N::STATISTICS);
+        printf("starting anew, from the weights in %s\n", path.c_str());
+    }
+
     void ended(const std::string& how) {
         replace_file(directory + "/status", how == "finished" ? how : how + " (in " + doing + ")");
     }
@@ -155,7 +169,7 @@ class Run {
         trainer.statistics_finish(statistics);
     }
 
-    void publish() {
+    std::vector<Tensor> published() const {  // the averaged weights, then their statistics
         std::vector<Tensor> tensors;
         for (const Param& p : N::params())
             tensors.push_back({p.name, p.shape, {&average[p.offset], &average[p.offset] + p.size()}});
@@ -163,9 +177,12 @@ class Run {
             const std::vector<real_t> host = to_host(values, N::STATISTICS);
             tensors.push_back({name, {N::STATISTICS}, {host.begin(), host.end()}});
         }
+        return tensors;
+    }
+    void publish() {
         char name[32];
         snprintf(name, sizeof name, "/weights/%06d.weights", epoch);
-        write_weights(directory + name, tensors);
+        write_weights(directory + name, published());
     }
 
     void log() {
@@ -315,6 +332,7 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
         }
         Run<G, N, H, C, Source> run(directory, settings, own);
         if (resumes) run.resume(state);
+        else if (settings.from.ends_with(".weights")) run.start(settings.from);
         else if (!settings.from.empty()) run.branch(settings.from + "/state");
         try {
             run.train();
