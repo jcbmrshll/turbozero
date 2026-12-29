@@ -23,9 +23,9 @@ int main() {
     double best = 1e9, positions = 0;
     Metrics metrics;
     for (int round = 0; round < 8; round++) {
-        const auto start = std::chrono::steady_clock::now();
+        const double start = seconds_now();
         const size_t made = player.play(10000).size();
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const double seconds = seconds_now() - start;
         if (seconds / made < best) best = seconds / made, positions = made, metrics = player.metrics;
     }
     const double seconds = best * positions, searched = metrics["search_seconds"], waited = metrics["gpu_wait_seconds"];

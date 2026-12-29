@@ -47,9 +47,9 @@ class SelfPlay {
                 full[g] = search.random(g).uniform() < settings.full_share;
                 options[g] = full[g] ? settings.full : settings.fast;
             }
-            const auto before = now();
+            const double before = seconds_now();
             search.run(all, options, results);
-            searched += seconds(before);
+            searched += seconds_now() - before;
             for (size_t g = 0; g < games.size(); g++) {
                 Game& game = games[g];
                 Random& random = search.random(g);
@@ -117,11 +117,6 @@ class SelfPlay {
         s.result = G::result(end, G::player(p.state));
         G::labels(p.state, end, s.labels);
         return s;
-    }
-
-    static std::chrono::steady_clock::time_point now() { return std::chrono::steady_clock::now(); }
-    static double seconds(std::chrono::steady_clock::time_point since) {
-        return std::chrono::duration<double>(now() - since).count();
     }
 
     Search<G, N, H> search;

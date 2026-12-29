@@ -1,9 +1,9 @@
 // AlphaZero's search of many games at once, their positions evaluated together on the GPU. The
 // rules of the search are in search_tree.h.
 #pragma once
-#include <chrono>
 #include <vector>
 
+#include "clock.h"
 #include "gpu.h"
 #include "heads.cuh"
 #include "network.h"
@@ -96,9 +96,9 @@ class Search {
         for (bool first = true; !batches[0].searches.empty() || !batches[1].searches.empty(); first = false)
             for (Batch& b : batches) {
                 if (b.searches.empty()) continue;
-                const auto before = std::chrono::steady_clock::now();
+                const double before = seconds_now();
                 if (!first) CHECK_CUDA(cudaEventSynchronize(b.answered));
-                waited += std::chrono::duration<double>(std::chrono::steady_clock::now() - before).count();
+                waited += seconds_now() - before;
                 threads.each(int(b.searches.size()), [&](int i) {
                     const int s = b.searches[i];
                     SearchTree<G>& tree = trees[games[s]];

@@ -2,13 +2,10 @@
 // small that nearly all of the time is the search's. Visits to finished games need no evaluation.
 //
 //     . ./toolchain.sh && compile core/tests/search_bench.cu build/search_bench && build/search_bench
-#include <chrono>
 #include <memory>
 
 #include "../search.cuh"
 #include "toy/toy.cuh"
-
-double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 int main() {
     constexpr int GAMES = 4096;
@@ -41,9 +38,9 @@ int main() {
         for (auto& t : all) {
             for (int i = 0; i < GAMES; i++) t->search.start(i, {{7, 6}, 0, 0});
             t->search.waited = 0, t->search.evaluated = 0;
-            const double start = now();
+            const double start = seconds_now();
             t->search.run(games, options, results);
-            const double seconds = now() - start;
+            const double seconds = seconds_now() - start;
             if (seconds < t->seconds) t->seconds = seconds, t->waited = t->search.waited;
         }
     for (auto& t : all)

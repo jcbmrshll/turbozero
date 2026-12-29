@@ -246,8 +246,8 @@ class Run {
         replace_file(directory + "/status", doing);
     }
     double lap() {  // seconds since the last call
-        const auto before = std::exchange(clock, std::chrono::steady_clock::now());
-        return std::chrono::duration<double>(clock - before).count();
+        const double before = std::exchange(clock, seconds_now());
+        return clock - before;
     }
 
     static inline const int size = size_of(N::params());
@@ -267,7 +267,7 @@ class Run {
     double owed = 0;  // positions to train on, for those made
     Metrics now;      // the epoch's so far; the losses summed over its steps
     std::vector<Sample<G>> made;  // by the epoch's self-play
-    std::chrono::steady_clock::time_point clock = std::chrono::steady_clock::now();
+    double clock = seconds_now();
 };
 
 // The program: starts the run in --dir, or goes on with it if it has a saved state. `C` picks
