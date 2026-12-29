@@ -45,6 +45,8 @@ NOT_TAKEN = {
 OTHER_DEFAULT = {
     "save_state_every": "a learner resumes from its states and deletes the shards they "
     "cover once saved: every 10 epochs, not train.py's never",
+    "micro_solve_empties": "distributed native self-play exact-solves leaves at <= 12 "
+    "empties by default to match FlipSight; train.py runs GPU self-play and keeps 0",
 }
 
 
@@ -367,6 +369,12 @@ def test_sim_schedule_flag_validation_and_not_inherited(tmp_path):
 
 
 def test_micro_solve_empties_flag_and_inheritance(tmp_path):
+    default_args = modal_learner.parse_learn_args(["--run-id", "ms-default"])
+    assert default_args.micro_solve_empties == 12
+    assert default_args.solve_stop_empties == (14, 12)
+    assert (default_args.value_weight, default_args.score_weight) == (0.0, 0.5)
+    assert modal_learner.search_config(default_args).micro_solve_empties == 12
+
     args = modal_learner.parse_learn_args(
         ["--run-id", "ms-parent", "--micro-solve-empties", "11"]
     )

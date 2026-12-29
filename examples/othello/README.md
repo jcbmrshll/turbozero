@@ -160,11 +160,9 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   stream grows multiplicatively with depth, and at 4x64, 68 minutes, it lost to
   BatchNorm in direct games by 49 ±12 Elo at 128 visits (`fixed` and `rms` about 110).
 
-The default, `resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3`
-(`DEFAULT_NET` in `game.py`), has both kinds of global pooling, the stem parity and orbit biases, and
-the normalized pooled value features with `eps=1e-3` (`pool_film` needs ConvNeXt blocks). The three were screened on
-the scan 2x32 bench, not at this size; the evidence below is for the earlier default,
-`resnet:6x128,pool_every=2,heads=pooled,parity=true`. Trained for 50 epochs at 64 sims a move, then searching
+The default (`DEFAULT_NET` in `game.py`) is the 12x128 score-only gated-scan ConvNeXt recommended by `pattern-survey-pico` and `lut-othello-neural`:
+`resnet:12x128,pool_every=1,heads=pooled,pool_channels=16,layout=pre,block=convnext,expand=2,scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3,value_head=none,score_head=margin,pat_stem=p32_lut,mlp=relu_glu,mlp_hidden=128,value_attn_queries=4,value_phase=6`.
+(Earlier defaults used `resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3`, and before that `resnet:6x128,pool_every=2,heads=pooled,parity=true`.) Trained for 50 epochs at 64 sims a move, then searching
 1000 iterations a move against Edax level 8 (512 games), `resnet:10x128` with the same
 pooling scored 0.73 in two seeds, where the plain `resnet:10x128` scored 0.57 to 0.61 in
 three, in the same training time (about 47 minutes). The pooled 6 × 128 scored 0.71, in
@@ -295,7 +293,7 @@ self-play waited under 0.25 s an epoch for them (`--solve-threads`, default ever
 may use; on Modal, `--cpu 16`). `solve_positions` counts every solve, and `solve_draw`
 is the fraction of solved games drawn.
 
-`--solve-stop-empties HIGH:LOW` (default 12:6) ends games early, and skips the searches of what is
+`--solve-stop-empties HIGH:LOW` (default 14:12) ends games early, and skips the searches of what is
 left of them to play more games in the same compute: each game stops past N at a depth drawn uniformly
 from LOW + 1 to HIGH empty squares, so the share of games still playing falls linearly from all
 at HIGH to none at LOW (an even HIGH − LOW stops as many games at even depths as at odd ones). A

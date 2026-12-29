@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from example_modules import load_example
 
-train = load_example("othello", "train")[0]
+train, game = load_example("othello", "train", "game")
 
 
 class BuiltTrainer(Exception):
@@ -587,12 +587,12 @@ def test_a_run_starts_one_way(monkeypatch, options):
         run_fake(monkeypatch, "--ckpt-dir", "runs/c", *options)
 
 
-def test_games_are_solved_at_20_empties_and_stop_at_12_to_6_by_default(monkeypatch):
+def test_games_are_solved_at_20_empties_and_stop_at_14_to_12_by_default(monkeypatch):
     with pytest.raises(BuiltTrainer) as built:
         run_main(monkeypatch)
     solve = built.value.kwargs["endgame_solve"]
     assert solve.solve_depth == 20
-    assert solve.stop_depths == (12, 6)
+    assert solve.stop_depths == (14, 12)
     assert solve.past_labels == "outcome" and solve.balance_parity is True
     # depth is empty squares: 44 discs on the board is 20
     observation = jnp.zeros(128).at[:44].set(1).reshape(8, 8, 2)
@@ -695,7 +695,10 @@ def test_solve_parity_and_past_label_flags(monkeypatch):
     from core.networks.azresnet import AZResnetConfig
     from core.networks.spec import network_config
 
-    default_cfg = network_config(train.make_parser().parse_args([]).net, 65)
+    default_spec, default_opts = game.network_options(
+        train.make_parser().parse_args([]).net
+    )
+    default_cfg = network_config(default_spec, 65, **default_opts)
     assert isinstance(default_cfg, AZResnetConfig) and default_cfg.parity is True
 
     with pytest.raises(BuiltTrainer) as built:
@@ -953,10 +956,27 @@ def test_default_net_and_revive_dead_defaults(monkeypatch):
     from core.networks.azresnet import AZResnetConfig
     from core.networks.spec import network_config
 
-    default_cfg = network_config(train.make_parser().parse_args([]).net, 65)
+    default_spec, default_opts = game.network_options(
+        train.make_parser().parse_args([]).net
+    )
+    default_cfg = network_config(default_spec, 65, **default_opts)
     assert isinstance(default_cfg, AZResnetConfig)
+    assert (default_cfg.num_blocks, default_cfg.num_channels) == (12, 128)
+    assert default_cfg.block == "convnext" and default_cfg.layout == "pre"
+    assert default_cfg.mlp == "relu_glu" and default_cfg.mlp_hidden == 128
+    assert default_cfg.value_head == "none"
+    assert default_cfg.score_bins == game.MARGINS
+    assert default_cfg.value_attn_queries == 4 and default_cfg.value_phase == 6
+    assert default_cfg.stem_extra is not None
     assert default_cfg.value_pool_norm is True
     assert default_cfg.value_pool_norm_eps == 1e-3
+
+    # score-only default net resolves value_weight=0.0 and score_weight=0.50 automatically
+    default_args = train.make_parser().parse_args([])
+    train.check_args(train.make_parser(), default_args)
+    assert (default_args.value_weight, default_args.score_weight) == (0.0, 0.5)
+    assert default_args.solve_stop_empties == (14, 12)
+    assert default_args.micro_solve_empties == 0
 
     # omitting value_pool_norm_eps in a spec stays at 1e-5 so older checkpoints load identically
     legacy_cfg = network_config("resnet:2x8,heads=pooled,value_pool_norm=true", 65)
