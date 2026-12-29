@@ -515,7 +515,7 @@ struct Probe {
         return ((z ^ z >> 31) * 0x94d049bb133111eb >> 63 ? 1 : -1) / sqrt(double(n));
     }
 };
-__global__ inline void k_nudge(const real_t* start, int n, Probe probe, double by, real_t* weights) {
+static __global__ void k_nudge(const real_t* start, int n, Probe probe, double by, real_t* weights) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) weights[i] = start[i] + by * probe.at(i, n);
 }
