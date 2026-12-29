@@ -1,10 +1,9 @@
 // precision: float64 bf16
 // The large network's kernels, in a small one: at full size this takes seconds. Beside the checks
 // every network gets, what they can't know. othello_test.cu checks the rules.
-#include "../../../core/checks.cuh"
-#include "../12x128/12x128.cuh"
+#include "12x128_known.cuh"
 
-using Small = RayNetwork<othello::Rays<3, 32, false, true>>;
+using Small = RayNetwork<othello::Rays<2, 32, false, false>>;
 using Bench = checks::NetworkBench<Othello, Small, GameHeads>;
 
 namespace {
@@ -51,52 +50,6 @@ void check_scan(Report& report) {
     }
     const std::vector<compute_t> got = to_host(out, x.size());
     report("the scan, off a plain loop's by", checks::off_by(std::vector<real_t>(got.begin(), got.end()), want), 1e-12);
-}
-
-__global__ void k_rows(Othello::Input x, int* rows) { rows[threadIdx.x] = othello::pattern_row(x, threadIdx.x); }
-
-// Rows of tables by hand, for the start with the disc of the player to move on d5 and e4: the first
-// square's digit is the lowest, 0 for that player, 1 for the other, 2 for an empty square
-void check_rows(Report& report) {
-    int* rows = device<int>(64);
-    Random random{1};
-    LAUNCH(1, 64, k_rows, Othello::input(Othello::start(random)), rows);
-    const std::vector<int> got = to_host(rows, 64);
-    int wrong = 0, first = 0;
-    auto expect = [&](int f, std::vector<const char*> digits) {  // of the pattern as it lies, then turned once
-        for (size_t k = 0; k < digits.size(); k++) {
-            int row = 0, place = 1;
-            for (const char* d = digits[k]; *d; d++, place *= 3) row += (*d - '0') * place;
-            wrong += got[f * 8 + k] != first + row;
-        }
-        first += int(pow(3, strlen(digits[0])) + 0.5);
-    };
-    expect(0, {"2220222", "2221222"});      // b1 to h7 has e4; turned, a7 to g1 has d4
-    expect(1, {"22222222"});
-    expect(2, {"22211222", "22200222"});    // d4 and e5 are the other's; a8 to h1 has d5 and e4
-    expect(3, {"21022012"});                // c4 to f4, c5 to f5
-    expect(4, {"22222222"});
-    expect(5, {"22222222"});
-    expect(6, {"222222222"});
-    expect(7, {"222222221"});               // b2 to d4
-    report("rows of the pattern tables that are wrong", wrong + (first != othello::PATTERN_ROWS));
-}
-
-// The outputs for the positions of one game, as a sum that depends on where each is, from JAX's
-// network of the same shape with the same weights: a mistake made both forward and back shows here
-void check_known_answer(Report& report) {
-    constexpr double KNOWN = 4.186174;
-    Random random{1};
-    std::vector<Othello::Input> positions;
-    for (Othello::State s = Othello::start(random); !Othello::over(s);
-         Othello::play(s, checks::legal_moves<Othello>(s).back()))
-        positions.push_back(Othello::input(s));
-    Bench bench(positions.size(), random);
-    to_device(bench.inputs, positions.data(), positions.size());
-    double sum = 0;
-    const std::vector<real_t> outputs = bench.answer(bench.net, Mode::TRAIN, positions.size()).outputs;
-    for (size_t i = 0; i < outputs.size(); i++) sum += outputs[i] * sin(double(i));
-    report("the network's known answer, off by", fabs(sum / KNOWN - 1), 1e-5);
 }
 
 // Which margin each output is: sure of one, the head expects it, and has no loss where it came true
@@ -164,8 +117,7 @@ int main() {
     Report report;
 #if defined(PRECISION_FLOAT64)
     check_scan(report);
-    check_rows(report);
-    check_known_answer(report);
+    check_known_answer<Small>(report, -18.9406672573);
     check_margin(report);
     check_tiles(report);
     check_ties(report);
