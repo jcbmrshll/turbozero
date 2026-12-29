@@ -88,7 +88,8 @@ class OthelloNetwork {
         tiles(count, [&](const Tile& t) {
             LAUNCH(t.boards, C, (k_apply<real_t, C, true>), trunk[BLOCKS] + t.at * C, norm.at(N::last), tile_a);
             product(TR, NO, HEADS, t.rows, C, cast + W::heads, C, tile_a, C, heads + t.at * HEADS, HEADS);
-            if (train) LAUNCH(t.boards, HEADS, k_sums<HEADS>, heads + t.at * HEADS, s.mean + N::heads, part + t.board * 2 * HEADS);
+            if (train) LAUNCH(t.boards, HEADS, k_sums<HEADS>, heads + t.at * HEADS, s.mean + N::heads,
+                              part + t.board * 2 * HEADS);
         });
         ready(N::heads, HEADS);
         if (!outputs) return;
@@ -97,7 +98,8 @@ class OthelloNetwork {
         LAUNCH(count, 2 * HEAD, k_pool, heads, n, pooled, ties);
         product(TR, NO, HEAD, count, POOLED, weights + W::pool_linear, POOLED, pooled, 2 * POOLED, bias, HEAD);
         LAUNCH(count, ACTIONS, k_logits, heads, n, bias, pooled, weights, outputs[0]);
-        product(TR, NO, HIDDEN, count, POOLED, weights + W::hidden_w, POOLED, pooled + POOLED, 2 * POOLED, hidden, HIDDEN);
+        product(TR, NO, HIDDEN, count, POOLED, weights + W::hidden_w, POOLED, pooled + POOLED, 2 * POOLED,
+                hidden, HIDDEN);
         LAUNCH(blocks_of(count, 4), 128, k_value, hidden, count, weights, outputs[1]);
     }
 
@@ -120,9 +122,11 @@ class OthelloNetwork {
         LAUNCH(count, HIDDEN, k_value_back, hidden, weights, gvalue, ghidden);
         product(NO, NO, HIDDEN, 1, count, hidden, HIDDEN, gvalue, count, grads + W::value_w, HIDDEN);
         reduce(gvalue, count, 1, grads + W::value_b);
-        product(NO, TR, POOLED, HIDDEN, count, pooled + POOLED, 2 * POOLED, ghidden, HIDDEN, grads + W::hidden_w, POOLED);
+        product(NO, TR, POOLED, HIDDEN, count, pooled + POOLED, 2 * POOLED, ghidden, HIDDEN,
+                grads + W::hidden_w, POOLED);
         reduce(ghidden, count, HIDDEN, grads + W::hidden_b);
-        product(NO, NO, POOLED, count, HIDDEN, weights + W::hidden_w, POOLED, ghidden, HIDDEN, gpooled + POOLED, 2 * POOLED);
+        product(NO, NO, POOLED, count, HIDDEN, weights + W::hidden_w, POOLED, ghidden, HIDDEN, gpooled + POOLED,
+                2 * POOLED);
 
         // the policy's, and the gradient of the heads' convolutions' output normalized
         const Norm n = norm.at(N::heads);
@@ -152,12 +156,13 @@ class OthelloNetwork {
             LAUNCH(t.boards, C, (k_apply<real_t, C, true>), x, last, tile_a);
             weights_grad(C, HEADS, t, tile_a, tile_b, grads + W::heads);
             product(NO, NO, C, t.rows, HEADS, cast + W::heads, C, tile_b, HEADS, gc + t.at * C, C);
-            LAUNCH(t.boards, C, (k_back_sums<compute_t, real_t, C, true>), gc + t.at * C, x, last, part + t.board * 2 * C);
+            LAUNCH(t.boards, C, (k_back_sums<compute_t, real_t, C, true>), gc + t.at * C, x, last,
+                   part + t.board * 2 * C);
         });
         ready(N::last, C, count);
         tiles(count, [&](const Tile& t) {
-            LAUNCH(t.boards, C, (k_back_apply<compute_t, real_t, real_t, C, true>), gc + t.at * C, trunk[BLOCKS] + t.at * C,
-                   last, gtrunk + t.at * C);
+            LAUNCH(t.boards, C, (k_back_apply<compute_t, real_t, real_t, C, true>), gc + t.at * C,
+                   trunk[BLOCKS] + t.at * C, last, gtrunk + t.at * C);
             LAUNCH(t.boards, C, (k_back_sums<real_t, compute_t, C, false>), gtrunk + t.at * C, added[BLOCKS] + t.at * C,
                    norm.at(N::added(BLOCKS)), part + t.board * 2 * C);
         });
@@ -174,7 +179,8 @@ class OthelloNetwork {
                 LAUNCH(t.boards, H, (k_apply<compute_t, H, true>), y, n2, tile_b);
                 weights_grad(H, C, t, tile_b, tile_a, grads + W::project(i));
                 product(NO, NO, H, t.rows, C, cast + W::project(i), H, tile_a, C, gh + t.at * H, H);
-                LAUNCH(t.boards, H, (k_back_sums<compute_t, compute_t, H, true>), gh + t.at * H, y, n2, part + t.board * 2 * H);
+                LAUNCH(t.boards, H, (k_back_sums<compute_t, compute_t, H, true>), gh + t.at * H, y, n2,
+                       part + t.board * 2 * H);
             });
             ready(N::expand(i), H, count);
             tiles(count, [&](const Tile& t) {
@@ -184,7 +190,8 @@ class OthelloNetwork {
                 LAUNCH(t.boards, C, (k_apply<compute_t, C, false>), y, n1, tile_a);
                 weights_grad(C, H, t, tile_a, tile_b, grads + W::expand(i));
                 product(NO, NO, C, t.rows, H, cast + W::expand(i), C, tile_b, H, gc + t.at * C, C);
-                LAUNCH(t.boards, C, (k_back_sums<compute_t, compute_t, C, false>), gc + t.at * C, y, n1, part + t.board * 2 * C);
+                LAUNCH(t.boards, C, (k_back_sums<compute_t, compute_t, C, false>), gc + t.at * C, y, n1,
+                       part + t.board * 2 * C);
             });
             ready(N::filter(i), C, count);
             LAUNCH(backs, C, k_filter_back, count, trunk[i], filtered[i], gc, weights + W::filter(i), n1, added[i], n0,
@@ -218,8 +225,9 @@ class OthelloNetwork {
     void product(cublasOperation_t op_a, cublasOperation_t op_b, int m, int n, int k, const T* a, int lda, const T* b,
                  int ldb, O* out, int ldo, real_t add = 0) {
         const real_t one = 1;
-        CHECK_BLAS(cublasGemmEx(blas, op_a, op_b, m, n, k, &one, a, TYPE<T>, lda, b, TYPE<T>, ldb, &add, out, TYPE<O>, ldo,
-                                sizeof(real_t) == 8 ? CUBLAS_COMPUTE_64F : CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        CHECK_BLAS(cublasGemmEx(blas, op_a, op_b, m, n, k, &one, a, TYPE<T>, lda, b, TYPE<T>, ldb, &add, out,
+                                TYPE<O>, ldo, sizeof(real_t) == 8 ? CUBLAS_COMPUTE_64F : CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT));
     }
 
     // out = the sum of the `rows` rows, `width` wide: of 64 at a time, so always in the same order

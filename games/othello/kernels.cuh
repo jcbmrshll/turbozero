@@ -21,7 +21,8 @@ struct Norm {
 struct Channel {
     real_t mean, rsq, scale, offset, gmean, gzmean;
     __device__ __forceinline__ Channel(const Norm& n, int c)
-        : mean(n.mean[c]), rsq(n.rsq[c]), scale(n.scale[c]), offset(n.offset[c]), gmean(n.gmean[c]), gzmean(n.gzmean[c]) {}
+        : mean(n.mean[c]), rsq(n.rsq[c]), scale(n.scale[c]), offset(n.offset[c]), gmean(n.gmean[c]),
+          gzmean(n.gzmean[c]) {}
     __device__ __forceinline__ real_t z(real_t v) const { return (v - mean) * rsq; }
     __device__ __forceinline__ real_t y(real_t v) const { return (v - mean) * scale + offset; }
     // the gradient of v, from g, that of y(v)
@@ -358,11 +359,13 @@ __global__ void k_logits(const compute_t* __restrict__ y, Norm norm, const real_
 }
 // (boards, HEAD + 1) are the gradients of the squares' weights, then of the pass's offset
 __global__ void k_logits_back(const compute_t* __restrict__ y, Norm norm, const real_t* bias, const real_t* weights,
-                              const real_t* __restrict__ glogits, real_t* __restrict__ gy, real_t* gbias, real_t* part) {
+                              const real_t* __restrict__ glogits, real_t* __restrict__ gy, real_t* gbias,
+                              real_t* part) {
     const int c = threadIdx.x, board = blockIdx.x;
     const Channel n(norm, c);
     const real_t add = bias[board * HEAD + c], w = weights[Weights::square + c];
-    y += size_t(board) * 64 * HEADS + c, gy += size_t(board) * 64 * HEADS + c, glogits += size_t(board) * Othello::ACTIONS;
+    const size_t at = size_t(board) * 64 * HEADS + c;
+    y += at, gy += at, glogits += size_t(board) * Othello::ACTIONS;
     real_t gw = 0, sum = 0;
 #pragma unroll
     for (int sq = 0; sq < 64; sq++) {
