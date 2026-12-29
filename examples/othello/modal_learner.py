@@ -191,6 +191,7 @@ def learn_parser() -> argparse.ArgumentParser:
     net.add_argument("--head-weight-decay", type=float, default=None)
     net.add_argument("--norm-weight-decay", type=float, default=0.0)
     net.add_argument("--decoupled-decay", action="store_true")
+    net.add_argument("--grad-clip", type=float, default=5.0, metavar="MAX_NORM")
     net.add_argument("--revive-dead-every", type=int, default=5, metavar="N")
     net.add_argument("--value-weight", type=float, default=None)
     net.add_argument("--score-weight", type=float, default=None)
@@ -530,6 +531,7 @@ def learn(argv: list[str]) -> None:
         ckpt_dir=str(transport.weights_local_path("checkpoints")),
         monitor=monitor,
         grad_accum_steps=args.grad_accum,
+        grad_clip=args.grad_clip or None,
         average_epochs=args.average_epochs,
         average_norm_batches=args.average_norm_batches,
         long_average_epochs=args.long_average_epochs,

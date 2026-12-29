@@ -220,17 +220,18 @@ MAX_DEPTH = 128
 PLAY_PRIOR_TEMPERATURE = 2.0
 
 # the network every script here defaults to: the 12x128 score-only gated-scan ConvNeXt
-# recommended by pattern-survey-pico and lut-othello-neural — explicit base-3 board-pattern
-# lookup tables in the stem (p32_lut), speed-matched ReLU-GLU ConvNeXt MLPs (mlp_hidden=128),
-# a 4-query attention-pooled 6-phase margin value head (value_head=none, score_head=margin),
-# parity and symmetry-orbit stem biases, per-block pooling with FiLM, and normalized pooled
-# value features with eps=1e-3 (scan_axis_gates=2 kept off for baseline CPU speed; see README.md)
+# with explicit base-3 board-pattern lookup tables in the stem (p32_lut), plain ReLU
+# ConvNeXt MLPs (expand=2; ReLU-GLU was dropped after causing 120-sigma activation outliers,
+# trunk gradient spikes, and +52-71% INT8 quantization error at 12x128), a 4-query
+# attention-pooled 6-phase margin value head (value_head=none, score_head=margin), parity
+# and symmetry-orbit stem biases, per-block pooling with FiLM, and normalized pooled value
+# features with eps=1e-3 (scan_axis_gates=2 kept off for baseline CPU speed; see README.md)
 DEFAULT_NET = (
     "resnet:12x128,pool_every=1,heads=pooled,pool_channels=16,layout=pre,"
     "block=convnext,expand=2,scan=rays,parity=true,pool_film=true,"
     "orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3,"
-    "value_head=none,score_head=margin,pat_stem=p32_lut,mlp=relu_glu,"
-    "mlp_hidden=128,value_attn_queries=4,value_phase=6"
+    "value_head=none,score_head=margin,pat_stem=p32_lut,"
+    "value_attn_queries=4,value_phase=6"
 )
 
 # Othello's lines: from a square, 7 squares each way along its row, its column and its two

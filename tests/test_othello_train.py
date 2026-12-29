@@ -963,7 +963,7 @@ def test_default_net_and_revive_dead_defaults(monkeypatch):
     assert isinstance(default_cfg, AZResnetConfig)
     assert (default_cfg.num_blocks, default_cfg.num_channels) == (12, 128)
     assert default_cfg.block == "convnext" and default_cfg.layout == "pre"
-    assert default_cfg.mlp == "relu_glu" and default_cfg.mlp_hidden == 128
+    assert default_cfg.mlp == "relu" and default_cfg.expand == 2
     assert default_cfg.value_head == "none"
     assert default_cfg.score_bins == game.MARGINS
     assert default_cfg.value_attn_queries == 4 and default_cfg.value_phase == 6

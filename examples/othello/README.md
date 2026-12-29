@@ -160,8 +160,8 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   stream grows multiplicatively with depth, and at 4x64, 68 minutes, it lost to
   BatchNorm in direct games by 49 ±12 Elo at 128 visits (`fixed` and `rms` about 110).
 
-The default (`DEFAULT_NET` in `game.py`) is the 12x128 score-only gated-scan ConvNeXt recommended by `pattern-survey-pico` and `lut-othello-neural`:
-`resnet:12x128,pool_every=1,heads=pooled,pool_channels=16,layout=pre,block=convnext,expand=2,scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3,value_head=none,score_head=margin,pat_stem=p32_lut,mlp=relu_glu,mlp_hidden=128,value_attn_queries=4,value_phase=6`.
+The default (`DEFAULT_NET` in `game.py`) is the 12x128 score-only gated-scan ConvNeXt with `p32_lut` stem and 4-query attention-phase margin head (plain ReLU `expand=2` trunk):
+`resnet:12x128,pool_every=1,heads=pooled,pool_channels=16,layout=pre,block=convnext,expand=2,scan=rays,parity=true,pool_film=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3,value_head=none,score_head=margin,pat_stem=p32_lut,value_attn_queries=4,value_phase=6`.
 (Earlier defaults used `resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3`, and before that `resnet:6x128,pool_every=2,heads=pooled,parity=true`.) Trained for 50 epochs at 64 sims a move, then searching
 1000 iterations a move against Edax level 8 (512 games), `resnet:10x128` with the same
 pooling scored 0.73 in two seeds, where the plain `resnet:10x128` scored 0.57 to 0.61 in

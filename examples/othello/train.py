@@ -640,6 +640,14 @@ def make_parser() -> argparse.ArgumentParser:
         "does, instead of adding it to the gradient (L2)",
     )
     parser.add_argument(
+        "--grad-clip",
+        type=float,
+        default=5.0,
+        metavar="MAX_NORM",
+        help="clip the global gradient L2 norm to MAX_NORM before the optimizer update (the "
+        "unclipped norm is still logged as grad_norm); 0 to disable. Default 5.0",
+    )
+    parser.add_argument(
         "--revive-dead-every",
         type=int,
         default=5,
@@ -1032,6 +1040,8 @@ def check_training_args(
         args.weight_decay = (
             SGD_WEIGHT_DECAY if args.optimizer == "sgd" else WEIGHT_DECAY
         )
+    if args.grad_clip < 0:
+        parser.error("--grad-clip can't be negative")
     if args.average_epochs < 1:
         parser.error("--average-epochs must be at least 1")
     if args.noise_probe_every < 0:
@@ -1220,6 +1230,7 @@ def make_trainer(
         env_init_fn=env_init_fn,
         state_to_nn_input_fn=state_to_nn_input,
         grad_accum_steps=args.grad_accum,
+        grad_clip=args.grad_clip or None,
         average_epochs=args.average_epochs,
         average_norm_batches=args.average_norm_batches,
         long_average_epochs=args.long_average_epochs,
