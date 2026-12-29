@@ -286,7 +286,7 @@ class RayNetwork : othello::Layers {
         LAUNCH(count, C, (k_back_apply<C, false, real_t>), gtrunk, placed, np, gc);
         product(NO, TR, WIDE, C, squares, grid, WIDE, gc, C, grads + W::patterns, WIDE);
         product(NO, NO, WIDE, squares, C, cast + W::patterns, WIDE, gc, C, ggrid, WIDE);
-        CHECK_CUDA(cudaMemsetAsync(gtable, 0, PATTERN_ROWS * WIDE * sizeof *gtable));
+        CHECK_CUDA(cudaMemsetAsync(gtable, 0, PATTERN_ROWS * WIDE * sizeof *gtable, stream()));
         const int blocks = blocks_of(count, PATTERN_BOARDS);
         LAUNCH(blocks, 256, k_patterns_back, inputs, count, weights + W::tables, weights + W::matrices, ggrid, gtable,
                tap_part);
