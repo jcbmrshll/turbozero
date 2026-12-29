@@ -84,6 +84,8 @@ class Search {
     }
 
     void set_network(const real_t* weights, Statistics statistics) {  // on the GPU; used from now on
+        if (weights != this->weights || statistics.mean != this->statistics.mean || statistics.var != this->statistics.var)
+            graphs = std::vector<Graph>(size + 1);  // the old ones read the arrays of before
         this->weights = weights, this->statistics = statistics;
     }
     void start(int game, const typename G::State& position) { trees[game].start(position); }  // forgets the game's tree
@@ -191,9 +193,13 @@ class Search {
         const int count = g.waiting;
         evaluated += count;
         CHECK_CUDA(cudaMemcpyAsync(inputs, g.inputs, count * sizeof(*inputs), cudaMemcpyHostToDevice, stream()));
-        net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs);
-        LAUNCH(blocks_of(count, 256), 256, (k_answers<G>), H{}, value_head, outputs[0], outputs[value_head], count,
-               answers);
+        auto launches = [&] {
+            net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs);
+            LAUNCH(blocks_of(count, 256), 256, (k_answers<G>), H{}, value_head, outputs[0], outputs[value_head], count,
+                   answers);
+        };
+        if (count > size - size / 8) graphs[count].run(inputs, launches);
+        else launches();
         CHECK_CUDA(cudaMemcpyAsync(g.answers, answers, count * sizeof(*answers), cudaMemcpyDeviceToHost, stream()));
         CHECK_CUDA(cudaEventRecord(g.answered, stream()));
     }
@@ -204,6 +210,10 @@ class Search {
     const int size;  // of a group, in games
     Threads threads;
     N net;
+    // Of an evaluation, one for each count of positions: few batches are quite full, and padding them would
+    // change the answers' last bits. Only for the highest eighth of the counts, where some 19 in 20 batches
+    // are, as a large network's take over half a MB each
+    std::vector<Graph> graphs;
     AnswerCache<typename G::Input, Evaluation<G>> known;
     const real_t* weights = nullptr;
     Statistics statistics{};

@@ -17,7 +17,7 @@ enum Mistake {
     COPY, NO_MEAN, NO_VARIANCE, NO_RELU, TOO_LARGE, ONE_WEIGHT, UNWRITTEN,
     // of its modes
     OWN_STATISTICS, KEEPS_STATISTICS, SAMPLE_VARIANCE, WHOLE_ROOM, NEVER_THE_SAME, MOVES_AVERAGES, NEEDS_OUTPUTS,
-    OTHER_PLAYER, WAITS, FIRST_CALL,
+    OTHER_PLAYER, WAITS, FIRST_CALL, FIRST_PLAY,
     // of a precision
     OUTPUTS_OFF, GRADIENT_OFF,
 };
@@ -104,6 +104,7 @@ struct WrongNetwork : NimNetwork {
         if (made == OTHER_PLAYER && player) LAUNCH(1, 1, k_multiply, outputs[1], count, 1.1);
         if (made == WAITS) CHECK_CUDA(cudaDeviceSynchronize());
         if (made == FIRST_CALL && !calls++) LAUNCH(1, 1, k_multiply, outputs[1], count, 1.1);
+        if (made == FIRST_PLAY && mode == Mode::PLAY && !calls++) LAUNCH(1, 1, k_multiply, outputs[1], count, 1.1);
     }
     void backward(const real_t* weights, const Nim::Input* x, int count, const real_t* const* output_grads, real_t* grads) {
         if (made < COPY || made > UNWRITTEN) {
@@ -237,7 +238,8 @@ int main() {
     caught(OTHER_PLAYER, "a network made for PLAY that answers otherwise", "made for PLAY", modes);
 #ifdef __CUDACC__
     caught(WAITS, "forward waits for the GPU", "waited", waits);
-    caught(FIRST_CALL, "forward launches more in its first call", "replayed", recording);
+    caught(FIRST_CALL, "forward launches more in its first call", "a step differs", recording);
+    caught(FIRST_PLAY, "forward launches more in its first call to play", "PLAY differs", recording);
 #endif
 
     Report copy;
