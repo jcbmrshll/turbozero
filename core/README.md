@@ -29,11 +29,13 @@ build/othello --dir runs/a --epochs 400 --learning-rate 0.001 --value-weight 0.5
 echo "learning_rate 0.0005" >> runs/a/live                    # from the next epoch
 build/othello --dir runs/a                                    # goes on after a stop, with the same bits
 build/othello --dir runs/b --from runs/a --epochs 800         # another run, from a's save
+build/othello --dir runs/c --from old.weights                 # a new run, from those weights
 ```
 
 SIGTERM or Ctrl-C ends the step, saves and exits; the same command again resumes. Without
 arguments the program lists its settings (`settings.cuh`). `files.h` describes the run's directory
-and the published weights. `--epochs` counts the epochs before `--from` too.
+and the published weights. `--epochs` counts the epochs before `--from` too. From a `.weights` file only
+the network is taken: the run starts at epoch 0, with no positions and no Adam moments.
 `--play-batch` is how many positions self-play has the network evaluate at a time: the size at which it
 evaluates most a second, which differs between GPUs. The default was measured on an RTX 5080.
 

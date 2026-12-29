@@ -247,6 +247,14 @@ int main() {
     report("a branch fails", launch_branch("9"), 0);
     report("its epochs, other than the ninth", lines(branch / "metrics.jsonl").size() != 1 ||
            field(lines(branch / "metrics.jsonl")[0], "step") != 8, 0);
+    // a new run from its last weights
+    const fs::path fresh = root / "fresh";
+    report("a run from a file of weights fails", launch(fresh, {"--from", last, "--epochs", "1"}, last), 0);
+    const std::string first = read_file(fresh / "metrics.jsonl");
+    report("its epoch, positions or loss, other than a new run's from good weights",
+           lines(fresh / "metrics.jsonl").size() != 1 || field(first, "step") != 0 ||
+               field(first, "buffer_samples") != field(first, "positions_made") ||
+               !(field(first, "value_loss") < field(rows[0], "value_loss")), 0);
     report("networks played with or measured, not the newest published", foreign, 0);
 
     // the weights file's names and shapes
@@ -256,6 +264,24 @@ int main() {
     for (size_t i = 0; !wrong && i < params.size(); i++)
         wrong += tensors[i].name != params[i].name || tensors[i].shape != params[i].shape;
     report("tensors with another name or shape", wrong, 0);
+
+    // files of other networks, which are refused by the tensor's name
+    int unnamed = 0;
+    for (const char* what : {"has no ", "shape", "hasn't"}) {
+        std::vector<Tensor> other = tensors, wanted = tensors;
+        const std::string name = other[1].name;
+        if (what[0] == 's') other[1].shape.push_back(1);
+        else (what[3] == ' ' ? other : wanted).erase((what[3] == ' ' ? other : wanted).begin() + 1);
+        write_weights(root / "other.weights", other);
+        std::string message;
+        try {
+            read_weights(root / "other.weights", wanted);
+        } catch (const std::exception& e) {
+            message = e.what();
+        }
+        unnamed += message.find(what) == std::string::npos || message.find(name) == std::string::npos;
+    }
+    report("files of other networks taken, or refused without the tensor", unnamed, 0);
 
     // refusals
     int taken = launch(whole, {"--passes", "3"}) == 0;
