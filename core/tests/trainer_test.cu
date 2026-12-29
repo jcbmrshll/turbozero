@@ -12,12 +12,13 @@ namespace {
 constexpr int BATCH = 300, BATCHES = 8, HEADS = GameHeads::COUNT, STATISTICS = GameNetwork::STATISTICS;
 constexpr bool DOUBLE = sizeof(real_t) == 8;
 
-// Nim's network with the normalization's scale frozen, which still takes no weight decay
+// Nim's network with the normalization's scale frozen, which still takes no weight decay, and the
+// outputs' weights taking a part of it
 struct Network : GameNetwork {
     using GameNetwork::GameNetwork;
     static std::vector<Param> params() {
         std::vector<Param> params = GameNetwork::params();
-        params[1].frozen = params[1].decayed = true;
+        params[1].frozen = true, params[1].decay = 1, params[3].decay = 0.3f;
         return params;
     }
 };
@@ -119,7 +120,7 @@ struct Plain {
                 mu[i] = 0.9 * mu[i] + 0.1 * g[i];
                 nu[i] = 0.999 * nu[i] + 0.001 * g[i] * g[i];
                 const double m = mu[i] / (1 - pow(0.9, steps)), v = nu[i] / (1 - pow(0.999, steps));
-                weights[i] -= learning_rate * (m / (sqrt(v) + 1e-8) + p.decayed * settings.weight_decay * weights[i]);
+                weights[i] -= learning_rate * (m / (sqrt(v) + 1e-8) + p.decay * settings.weight_decay * weights[i]);
             }
         losses[HEADS] = sqrt(losses[HEADS]);
         const std::vector<real_t> m = to_host(normal.mean, STATISTICS), v = to_host(normal.var, STATISTICS);
@@ -252,9 +253,9 @@ int main() {
                 moved += want.back() * want.back();
                 wanted += double(weights[i]) * weights[i], got += double(average[i]) * average[i];
             }
-            if (p.decayed)
+            if (p.decay)
                 for (double& v : want) v *= sqrt(wanted / moved);
-            if (p.decayed) norms = std::max(norms, fabs(sqrt(got / wanted) - 1));
+            if (p.decay) norms = std::max(norms, fabs(sqrt(got / wanted) - 1));
             off = std::max(off, off_by(std::vector<real_t>(&average[p.offset], &average[p.offset] + p.size()), want));
         }
         report("the average, off by", off, 1e-6);
