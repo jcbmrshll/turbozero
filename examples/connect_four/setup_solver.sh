@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds Pascal Pons's Connect Four solver (https://github.com/PascalPons/connect4), for
-# vs_solver.py and label_positions.py: the source at a pinned commit and its opening book,
+# label_positions.py: the source at a pinned commit and its opening book,
 # into ~/.cache/turbozero/connect_four/solver (or $SOLVER_DIR). Then labels the set of positions
 # train.py scores networks on, if there isn't one yet, with label_positions.py.
 #

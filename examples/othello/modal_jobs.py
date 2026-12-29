@@ -1,7 +1,7 @@
 """Train on Modal's GPUs, with the results ending up here as if the runs had been local.
 
     uv run examples/othello/modal_jobs.py launch --name r2-G --gpu L40S --hours 6 --commit 7b52872 \\
-        --step 'examples/othello/train.py --epochs 93 ... --monitor --ckpt-dir ~/.cache/turbozero/... > ~/.cache/turbozero/....log' \\
+        --step 'examples/othello/train.py --epochs 93 ... --ckpt-dir ~/.cache/turbozero/... > ~/.cache/turbozero/....log' \\
         --step 'examples/othello/train.py --init-from ... > ...'
     uv run examples/othello/modal_jobs.py list
     uv run examples/othello/modal_jobs.py stop r2-G    (or --all)
@@ -10,8 +10,7 @@
 A job is steps in order, each a train.py command as written here, on one GPU, at one commit that
 is on GitHub. It runs without this machine. Its checkpoints, states and logs go to the bucket as
 they're written, and `sync` brings them to the same paths here; `launch` keeps a sync running in
-tmux session modal-sync. Each --monitor run appears on slick's seaglass while it runs, tagged
-to the task that launched it ($SEAGLASS_TAGS). If Modal preempts a job it continues from its
+tmux session modal-sync. A step's --log-dir, inside its --ckpt-dir, comes with them. If Modal preempts a job it continues from its
 newest state (every --resume-every epochs): see modal_run.py. --hours limits its whole time.
 
 Setup, once, with a Modal login (`uvx modal setup`) and a service account's key for the bucket:
@@ -55,7 +54,6 @@ CONFIG = Path.home() / ".config" / "turbozero" / "modal-jobs.json"
 SYNC_STATE = Path.home() / ".local" / "state" / "turbozero-modal" / "sync.json"
 SYNC_LOCK = Path.home() / ".local" / "state" / "turbozero-modal" / "sync.lock"
 SYNC_LOG = Path.home() / ".local" / "state" / "turbozero-modal" / "sync.log"
-SEAGLASS_ROOT = Path.home() / ".local" / "state" / "slick" / "seaglass"
 # Modal's limit on one attempt
 MAX_ATTEMPT_HOURS = 24
 
@@ -143,11 +141,6 @@ def build_job(args: argparse.Namespace) -> Job:
             steps.append(parse_step(text, home))
         except ValueError as e:
             raise SystemExit(str(e)) from None
-    tags = args.tags or os.environ.get("SEAGLASS_TAGS", "")
-    if not tags and any("--monitor" in step.argv for step in steps):
-        raise SystemExit(
-            "no $SEAGLASS_TAGS: a run needs its task's tag (or pass --tags)"
-        )
     return Job(
         name=args.name,
         commit=resolve_commit(args.commit),
@@ -160,9 +153,8 @@ def build_job(args: argparse.Namespace) -> Job:
         resume_every=args.resume_every,
         follow_minutes=args.follow,
         states_in_bucket=args.states_in_bucket,
-        tags=",".join(t for t in (tags, "modal") if t),
         created=time.time(),
-        launched_from={"cwd": os.getcwd(), "task": os.environ.get("SLICK_TASK")},
+        launched_from={"cwd": os.getcwd()},
     )
 
 
@@ -511,7 +503,7 @@ def sync(args: argparse.Namespace) -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("another sync is running") from None
-        syncer = Sync(store, str(Path.home()), SEAGLASS_ROOT, SYNC_STATE)
+        syncer = Sync(store, str(Path.home()), SYNC_STATE)
         while True:
             try:
                 for line in syncer.run():
@@ -562,7 +554,6 @@ def main() -> None:
         default=Job.resume_every,
         help="epochs between saved states to continue from",
     )
-    p.add_argument("--tags", default=None, help="else $SEAGLASS_TAGS")
     p.add_argument(
         "--follow",
         type=float,
@@ -600,7 +591,6 @@ def main() -> None:
         default=Job.resume_every,
         help="epochs between saved states to continue from",
     )
-    p.add_argument("--tags", default=None, help="unused with --log-dir")
     p.add_argument("--follow", type=float, default=0.0)
     p.add_argument("--states-in-bucket", action="store_true")
     p.add_argument(

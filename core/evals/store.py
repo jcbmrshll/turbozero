@@ -130,7 +130,7 @@ class GameRecord:
         move_seconds: each move's seconds after the opening, None where moves weren't timed
             alone (games played in batches)
         move_info: what the player's search made of each of those moves' positions, None where
-            it didn't say (`clock_match.Player.info`); empty if no move's did. A network's: its
+            it didn't say; empty if no move's did. A network's: its
             root value `q`, -1 to 1, for the player to move, the root's `visits` and how many it
             `added`, and where the match asked for them, the root's legal `actions`, each one's
             `priors` as its search used them and its visit `counts`; or a solve's `margin` or
@@ -142,7 +142,7 @@ class GameRecord:
         solve_exact: whether the solve was for the exact margin; else only its sign is right
         margin: black's discs less white's at the end (or the solved margin), whatever the clock
         result: black's result counting the clock: the disc result, with the empty squares the
-            winner's, as GGS counts it, a timeout a loss (`ggs.game_result`)
+            winner's, as GGS counts it, a timeout a loss
         flagged: who ran out of time first, "b" or "w", if anyone did
         hard: who ran out of a GGS clock's extension too, ending the game
         black_seconds: black's seconds on the game, if timed alone

@@ -10,7 +10,6 @@ dependencies = [
     "equinox>=0.13.8",
     "jax>=0.11.2",
     "optax>=0.2.8",
-    "seaglass",
     "zstandard>=0.23",
 ]
 
@@ -32,7 +31,6 @@ venv = ".venv"
 # the examples' scripts import their sibling modules
 executionEnvironments = [
     { root = "examples/othello", extraPaths = ["examples/othello"] },
-    { root = "examples/hex", extraPaths = ["examples/hex"] },
     { root = "examples/connect_four", extraPaths = ["examples/connect_four"] },
     # tests of the Othello example's modules import them as its scripts do
     { root = "tests", extraPaths = ["examples/othello"] },
@@ -43,10 +41,9 @@ executionEnvironments = [
 
 [dependency-groups]
 dev = [
-    # environments + pretrained baselines used by the examples (pgx's baseline models need haiku)
-    "dm-haiku>=0.0.17",
     "google-cloud-storage>=3.17.1",
     "modal>=1.6.3",
+    # the examples' environments
     "pgx>=2.6.0",
     "pre-commit>=4.6.2",
     "pyright>=1.1.414",
@@ -61,6 +58,3 @@ testpaths = ["tests"]
 # to 8 processes (`-n0` runs them in this one, e.g. to debug with --pdb)
 addopts = "-ra -n auto --maxprocesses 8 --dist worksteal"
 xfail_strict = true
-
-[tool.uv.sources]
-seaglass = { git = "https://github.com/jcbmrshll/seaglass", rev = "v0.3.0" }

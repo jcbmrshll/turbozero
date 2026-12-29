@@ -7,16 +7,13 @@ Tree Search run on each of them, playing with a weight average of the network (s
 games start from XOT openings (see xot.py), which keeps them varied.
 
     uv run examples/othello/train.py
-    uv run examples/othello/train.py --epochs 20 --monitor
+    uv run examples/othello/train.py --epochs 20 --log-dir runs/first-log
 
 Every epoch it scores the average on the engine-labelled set, if there is one (see
 engine_set.py and --engine-set), logged as `engine_*`. Games measure strength:
-`evaluate.py` plays checkpoints against engines and each other, and the Elo league rates them.
+`evaluate.py` plays checkpoints against engines and each other.
 
-With --monitor the run logs to slick's seaglass server ($SEAGLASS_URL, set in a slick task;
---monitor URL for another, e.g. `uv run seaglass serve --dir runs` at http://localhost:8008).
-With --log-dir DIR it writes its metrics, status and config as files in DIR instead.
-The run's page shows the metrics.
+With --log-dir DIR the run writes its metrics, status and config as files in DIR.
 
 The first epoch is slow: nearly all of the training loop is JIT-compiled the first time it
 runs. The compiled programs are kept on disk (see --compile-cache), so a run's next start
@@ -82,7 +79,7 @@ from core.evaluators.mcts.action_selection import FPU, LOSS_FPU, PUCTSelector
 from core.evaluators.mcts.mcts import MCTS, PlayoutCap
 from core.evaluators.mcts.policy_targets import PrunedVisitCounts, VisitCounts
 from core.memory.replay_memory import EpisodeReplayBuffer
-from core.monitoring import DEFAULT_URL, Monitor, RunDirMonitor, RunMonitor
+from core.monitoring import RunDirMonitor, RunMonitor
 from core.training.endgame_solve import PAST_LABELS, EndgameSolve
 from core.training.exploration import Exploration, MoveTemperature
 from core.training.loss_fns import az_default_loss_fn
@@ -830,22 +827,7 @@ def make_parser() -> argparse.ArgumentParser:
         "run's epochs before the branch too",
     )
     # logging
-    parser.add_argument("--name", default=None, help="the run's name on the server")
     parser.add_argument(
-        "--notes",
-        default=None,
-        help="what the run is testing and why, shown on its seaglass page (else $SEAGLASS_NOTES)",
-    )
-    logs = parser.add_mutually_exclusive_group()
-    logs.add_argument(
-        "--monitor",
-        nargs="?",
-        const=DEFAULT_URL,
-        default=None,
-        metavar="URL",
-        help=f"log to a seaglass server (default {DEFAULT_URL}: $SEAGLASS_URL, else slick's)",
-    )
-    logs.add_argument(
         "--log-dir",
         default=None,
         metavar="DIR",
@@ -1264,7 +1246,6 @@ def make_trainer(
                     "init_from",
                     "init_without_buffers",
                     "branch_from",
-                    "notes",
                     "compile_cache",
                 ),
             )
@@ -1344,11 +1325,7 @@ def main():
         network_state,
         evaluator,
         validators,
-        RunDirMonitor(args.log_dir)
-        if args.log_dir
-        else Monitor(args.monitor, project="othello", name=args.name, notes=args.notes)
-        if args.monitor
-        else None,
+        RunDirMonitor(args.log_dir) if args.log_dir else None,
     )
     initial_state = None
     if args.resume:

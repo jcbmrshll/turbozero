@@ -1,6 +1,5 @@
-"""CPU jobs on Google Cloud, with a directory as the bucket and a stand-in for Compute Engine whose
-VMs run their slot's jobs (gcp_cpu_runner.run_slot) or get preempted, so a job's whole trip runs
-in a second."""
+"""CPU jobs with a directory as the bucket and a stand-in for the cloud whose hosts run their slot's
+jobs (cpu_runner.run_slot) or are lost, so a job's whole trip runs in a second."""
 
 import json
 import subprocess
@@ -12,8 +11,8 @@ from typing import Any
 import pytest
 from example_modules import load_example
 
-gcp_cpu_jobs, gcp_cpu_runner, modal_store = load_example(
-    "othello", "gcp_cpu_jobs", "gcp_cpu_runner", "modal_store"
+cpu_jobs, cpu_runner, modal_store = load_example(
+    "othello", "cpu_jobs", "cpu_runner", "modal_store"
 )
 
 
@@ -27,19 +26,17 @@ def job(name: str, value: int, tmp: Path | None = None) -> dict[str, Any]:
     return {"name": name, "cmd": [sys.executable, "-c", script], "outputs": [str(path)]}
 
 
-def test_jobs_are_dealt_out_in_turn_or_given_to_every_vm():
+def test_jobs_are_dealt_out_in_turn():
     jobs = [job(f"j{i}", i) for i in range(5)]
-    split = gcp_cpu_jobs.split_jobs(jobs, 2, each=False)
+    split = cpu_jobs.split_jobs(jobs, 2)
     assert {s: [j["name"] for j in js] for s, js in split.items()} == {
         "0": ["j0", "j2", "j4"],
         "1": ["j1", "j3"],
     }
-    # no idle VMs for want of jobs
-    assert list(gcp_cpu_jobs.split_jobs(jobs[:1], 3, each=False)) == ["0"]
-    each = gcp_cpu_jobs.split_jobs(jobs, 2, each=True)
-    assert [len(js) for js in each.values()] == [5, 5]
+    # no idle hosts for want of jobs
+    assert list(cpu_jobs.split_jobs(jobs[:1], 3)) == ["0"]
     with pytest.raises(SystemExit):
-        gcp_cpu_jobs.split_jobs([job("a", 1), job("a", 2)], 2, each=False)
+        cpu_jobs.split_jobs([job("a", 1), job("a", 2)], 2)
 
 
 def test_a_slot_runs_what_has_no_result_and_keeps_each_result(tmp_path):
@@ -47,12 +44,12 @@ def test_a_slot_runs_what_has_no_result_and_keeps_each_result(tmp_path):
     prefix = "cpu-jobs/t"
     slots = {"0": [job("a", 1), job("b", 2)]}
     modal_store.put_json(store, f"{prefix}/spec.json", {"slots": slots})
-    # a's result is there from a VM that was preempted after it
-    done = gcp_cpu_runner.result_key(prefix, 0, "a")
+    # a's result is there from a host that was lost after it
+    done = cpu_runner.result_key(prefix, 0, "a")
     modal_store.put_json(store, done, {"name": "a", "result": {"value": "old"}})
-    gcp_cpu_runner.run_slot(store, prefix, 0, {"vm": "vm-0", "model": "AMD"})
+    cpu_runner.run_slot(store, prefix, 0, {"vm": "vm-0", "model": "AMD"})
     assert modal_store.get_json(store, done)["result"] == {"value": "old"}
-    b = modal_store.get_json(store, gcp_cpu_runner.result_key(prefix, 0, "b"))
+    b = modal_store.get_json(store, cpu_runner.result_key(prefix, 0, "b"))
     assert b["result"] == {"value": 2}
     assert (b["returncode"], b["vm"], b["model"], b["slot"]) == (0, "vm-0", "AMD", 0)
     log = store.get_bytes(f"{prefix}/logs/0/b.log").decode()
@@ -60,57 +57,50 @@ def test_a_slot_runs_what_has_no_result_and_keeps_each_result(tmp_path):
 
 
 class FakeCloud:
-    """Compute Engine whose VMs, on the next look, have run their slot's jobs and deleted
-    themselves, or vanished half-way (preempted) when listed in `preempt`."""
+    """A cloud whose hosts, on the next look, have run their slot's jobs and ended, or vanished
+    half-way when listed in `lost`; the first `refusals` hosts asked for don't start."""
 
     poll_seconds = 20.0
-    queues = False
 
-    def __init__(self, store, prefix: str, preempt=(), no_capacity=()):
+    def __init__(self, store, prefix: str, lost=(), refusals: int = 0):
         self.store = store
         self.prefix = prefix
-        self.preempt = set(preempt)
-        self.no_capacity = set(no_capacity)
-        self.vms: dict[str, dict[str, str]] = {}
-        self.created: list[tuple[str, str]] = []
+        self.lost = set(lost)
+        self.refusals = refusals
+        self.hosts: dict[str, dict[str, str]] = {}
+        self.created: list[str] = []
         self.deleted: list[str] = []
 
-    def create(self, name, zone, labels, metadata, hours):
-        if zone in self.no_capacity:
-            return "ZONE_RESOURCE_POOL_EXHAUSTED: no Spot capacity"
+    def create(self, name, labels, metadata, hours):
+        if self.refusals:
+            self.refusals -= 1
+            return "no room for it"
         assert metadata["tz-prefix"] == self.prefix and hours == 1.0
-        self.created.append((name, zone))
-        self.vms[name] = {
-            "name": name,
-            "zone": zone,
-            "status": "RUNNING",
-            "slot": labels["tz-cpu-slot"],
-        }
+        self.created.append(name)
+        self.hosts[name] = {"name": name, "slot": labels["tz-cpu-slot"]}
         return None
 
     def instances(self, job):
-        for name, vm in list(self.vms.items()):
-            if vm.get("seen"):
-                if name not in self.preempt:
-                    gcp_cpu_runner.run_slot(
-                        self.store, self.prefix, int(vm["slot"]), {"vm": name}
+        for name, host in list(self.hosts.items()):
+            if host.get("seen"):
+                if name not in self.lost:
+                    cpu_runner.run_slot(
+                        self.store, self.prefix, int(host["slot"]), {"container": name}
                     )
-                del self.vms[name]
+                del self.hosts[name]
             else:
-                vm["seen"] = "1"
-        return [dict(vm) for vm in self.vms.values()]
+                host["seen"] = "1"
+        return [dict(host) for host in self.hosts.values()]
 
     def delete(self, names):
-        self.deleted += [name for name, _ in names]
+        self.deleted += names
 
     def close(self):
         self.closed = True
 
 
 def watch(store, cloud, spec, out, attempts=3):
-    return gcp_cpu_jobs.watch(
-        store, cloud, "t", spec, out, attempts, clock=lambda: 0.0, pause=lambda s: None
-    )
+    return cpu_jobs.watch(store, cloud, "t", spec, out, attempts, pause=lambda s: None)
 
 
 def spec(slots):
@@ -119,24 +109,20 @@ def spec(slots):
         "bucket": "b",
         "hours": 1.0,
         "inputs": ["k1", "k2"],
-        "env": "cpu-jobs/env/e.tar",
     }
 
 
-def test_a_preempted_slot_is_replaced_and_every_result_reaches_out(tmp_path):
+def test_a_lost_host_is_replaced_and_every_result_reaches_out(tmp_path):
     store = modal_store.DirStore(tmp_path / "bucket")
     prefix = "cpu-jobs/t"
     jobs = [job(f"j{i}", i, tmp_path) for i in range(3)]
-    slots = gcp_cpu_jobs.split_jobs(jobs, 2, each=False)
+    slots = cpu_jobs.split_jobs(jobs, 2)
     modal_store.put_json(store, f"{prefix}/spec.json", {"slots": slots})
-    cloud = FakeCloud(
-        store, prefix, preempt={"tz-t-1-0"}, no_capacity={"us-central1-a"}
-    )
+    # slot 0's first host never starts, and slot 1's is lost
+    cloud = FakeCloud(store, prefix, lost={"tz-t-1-0"}, refusals=1)
     out = tmp_path / "results.jsonl"
     assert watch(store, cloud, spec(slots), out) == {"0": "done", "1": "done"}
-    names = [vm for vm, _ in cloud.created]
-    assert sorted(names) == ["tz-t-0-0", "tz-t-1-0", "tz-t-1-1"]
-    assert {zone for _, zone in cloud.created} == {"us-central1-b"}
+    assert sorted(cloud.created) == ["tz-t-0-1", "tz-t-1-0", "tz-t-1-1"]
     records = [json.loads(line) for line in out.read_text().splitlines()]
     assert sorted((r["name"], r["result"]["value"]) for r in records) == [
         ("j0", 0),
@@ -150,44 +136,15 @@ def test_a_preempted_slot_is_replaced_and_every_result_reaches_out(tmp_path):
     assert len(out.read_text().splitlines()) == 3 and len(cloud.created) == 3
 
 
-def test_a_slot_fails_on_a_boot_failure_or_when_out_of_attempts(tmp_path):
+def test_a_slot_fails_when_out_of_attempts(tmp_path):
     store = modal_store.DirStore(tmp_path / "bucket")
     prefix = "cpu-jobs/t"
     slots = {"0": [job("a", 1)], "1": [job("b", 2)]}
     modal_store.put_json(store, f"{prefix}/spec.json", {"slots": slots})
-    store.put_bytes(f"{prefix}/failed/0.log", b"FAILED: boot")
-    cloud = FakeCloud(store, prefix, preempt={"tz-t-1-0", "tz-t-1-1"})
+    cloud = FakeCloud(store, prefix, lost={"tz-t-1-0", "tz-t-1-1"})
     outcome = watch(store, cloud, spec(slots), tmp_path / "out.jsonl", attempts=2)
-    assert outcome == {"0": "failed", "1": "failed"}
-    assert [vm for vm, _ in cloud.created] == ["tz-t-1-0", "tz-t-1-1"]
-
-
-class Queued(FakeCloud):
-    """A cloud whose hosts wait in its queue: each host starts only on its second look."""
-
-    queues = True
-
-
-def test_a_launch_runs_out_of_time_unless_its_hosts_wait_in_a_queue(tmp_path):
-    store = modal_store.DirStore(tmp_path / "bucket")
-    prefix = "cpu-jobs/t"
-    slots = {"0": [job("a", 1)]}
-    modal_store.put_json(store, f"{prefix}/spec.json", {"slots": slots})
-    # a clock past the launch's hours at every look after the first
-    times = iter([0.0])
-
-    def late() -> float:
-        return next(times, 1e9)
-
-    def run(cloud):
-        return gcp_cpu_jobs.watch(
-            store, cloud, "t", spec(slots), tmp_path / f"{type(cloud).__name__}.jsonl",
-            3, clock=late, pause=lambda s: None,
-        )  # fmt: skip
-
-    assert run(FakeCloud(store, prefix)) == {"0": "out of time"}
-    times = iter([0.0])
-    assert run(Queued(store, prefix)) == {"0": "done"}
+    assert outcome == {"0": "done", "1": "failed"}
+    assert cloud.created == ["tz-t-0-0", "tz-t-1-0", "tz-t-1-1"]
 
 
 def test_inputs_are_uploaded_once_until_they_change(tmp_path):
@@ -195,13 +152,13 @@ def test_inputs_are_uploaded_once_until_they_change(tmp_path):
     (cache / "engines" / "bin").mkdir(parents=True)
     (cache / "engines" / "bin" / "edax").write_text("binary")
     store = modal_store.DirStore(tmp_path / "bucket")
-    [key] = gcp_cpu_jobs.upload_inputs(store, ["engines/bin"], cache)
-    assert gcp_cpu_jobs.upload_inputs(store, ["engines/bin"], cache) == [key]
+    [key] = cpu_jobs.upload_inputs(store, ["engines/bin"], cache)
+    assert cpu_jobs.upload_inputs(store, ["engines/bin"], cache) == [key]
     (cache / "engines" / "bin" / "edax").write_text("rebuilt binary")
-    [changed] = gcp_cpu_jobs.upload_inputs(store, ["engines/bin"], cache)
+    [changed] = cpu_jobs.upload_inputs(store, ["engines/bin"], cache)
     assert changed != key and len(store.sizes("cpu-jobs/inputs/")) == 2
     with pytest.raises(SystemExit):
-        gcp_cpu_jobs.input_key("missing", cache)
+        cpu_jobs.input_key("missing", cache)
 
 
 def test_the_code_is_the_checkouts_files_as_on_disk_but_not_ignored_ones(tmp_path):
@@ -215,16 +172,10 @@ def test_the_code_is_the_checkouts_files_as_on_disk_but_not_ignored_ones(tmp_pat
     subprocess.run(["git", "add", "kept.py"], cwd=repo, check=True)
     (repo / "kept.py").write_text("v2, uncommitted")
     archive = tmp_path / "code.tar.gz"
-    archive.write_bytes(gcp_cpu_jobs.code_archive(repo))
+    archive.write_bytes(cpu_jobs.code_archive(repo))
     with tarfile.open(archive) as tar:
         assert sorted(tar.getnames()) == [".gitignore", "kept.py", "new.py"]
         assert tar.extractfile("kept.py").read() == b"v2, uncommitted"  # type: ignore[union-attr]
-
-
-def test_the_boot_script_is_valid_bash(tmp_path):
-    path = tmp_path / "boot.sh"
-    path.write_text(gcp_cpu_jobs.BOOT)
-    subprocess.run(["bash", "-n", str(path)], check=True)
 
 
 class RecordingStore:
@@ -254,7 +205,7 @@ def test_a_running_jobs_outputs_go_up_as_they_grow(tmp_path):
     )
     job = {"name": "g", "cmd": [sys.executable, "-c", script], "outputs": [str(games)]}
     modal_store.put_json(store, "p/spec.json", {"slots": {"0": [job]}})
-    gcp_cpu_runner.run_slot(store, "p", 0, {}, every=0.1)
+    cpu_runner.run_slot(store, "p", 0, {}, every=0.1)
     sent = [data for key, data in store.sent if key == "p/outputs/0/g/games.jsonl"]
     # sent while it ran, each time it grew, and whole at the end
     assert len(sent) >= 3 and sent[-1] == b"game 0\ngame 1\ngame 2\n"
@@ -266,45 +217,27 @@ def test_follow_prints_only_complete_new_lines(tmp_path):
     key = "cpu-jobs/t/outputs/1/m/games.jsonl"
     offsets: dict[str, int] = {}
     store.put_bytes(key, b"a\nb\npart")
-    assert gcp_cpu_jobs.new_lines(store, "cpu-jobs/t", offsets) == ["1/m: a", "1/m: b"]
+    assert cpu_jobs.new_lines(store, "cpu-jobs/t", offsets) == ["1/m: a", "1/m: b"]
     store.put_bytes(key, b"a\nb\npartial\nc\n")
-    assert gcp_cpu_jobs.new_lines(store, "cpu-jobs/t", offsets) == [
+    assert cpu_jobs.new_lines(store, "cpu-jobs/t", offsets) == [
         "1/m: partial",
         "1/m: c",
     ]
-    assert gcp_cpu_jobs.new_lines(store, "cpu-jobs/t", offsets) == []
+    assert cpu_jobs.new_lines(store, "cpu-jobs/t", offsets) == []
     # rewritten shorter: read again from the start
     store.put_bytes(key, b"x\n")
-    assert gcp_cpu_jobs.new_lines(store, "cpu-jobs/t", offsets) == ["1/m: x"]
+    assert cpu_jobs.new_lines(store, "cpu-jobs/t", offsets) == ["1/m: x"]
 
 
-def test_a_vm_waits_for_its_cpus_to_go_idle_but_not_forever():
+def test_a_host_waits_for_its_cpus_to_go_idle_but_not_forever():
     # idle ticks out of total, cumulative: busy for two windows, then idle
     readings = iter(
         [(0, 100), (50, 200), (50, 200), (100, 300), (100, 300), (199, 400)]
     )
-    share = gcp_cpu_runner.settle(lambda: next(readings), lambda s: None, 5.0, 100.0)
+    share = cpu_runner.settle(lambda: next(readings), lambda s: None, 5.0, 100.0)
     assert share == 0.99
-    always_busy = gcp_cpu_runner.settle(lambda: (0, 100), lambda s: None, 5.0, 20.0)
+    always_busy = cpu_runner.settle(lambda: (0, 100), lambda s: None, 5.0, 20.0)
     assert always_busy == 0.0
-
-
-def test_each_machine_gets_its_image_disk_and_threads():
-    assert gcp_cpu_jobs.machine_options("n4d-highcpu-16") == [
-        "--image-family=ubuntu-2404-lts-amd64",
-        "--boot-disk-type=hyperdisk-balanced",
-        "--threads-per-core=1",
-    ]
-    # Milan's C2D boots only from persistent disks; Axion is ARM, a thread a core already
-    assert "--boot-disk-type=pd-balanced" in gcp_cpu_jobs.machine_options(
-        "c2d-standard-16"
-    )
-    axion = gcp_cpu_jobs.machine_options("c4a-standard-8")
-    assert "--image-family=ubuntu-2404-lts-arm64" in axion
-    assert not any(o.startswith("--threads-per-core") for o in axion)
-    # an environment holds one architecture's packages and venv
-    assert gcp_cpu_jobs.env_key(machine="c4a-standard-8") != gcp_cpu_jobs.env_key()
-    assert gcp_cpu_jobs.env_key(machine="c2d-standard-16") == gcp_cpu_jobs.env_key()
 
 
 def test_a_hosts_memory_in_use_leaves_out_what_caches_hold(tmp_path):
@@ -313,13 +246,13 @@ def test_a_hosts_memory_in_use_leaves_out_what_caches_hold(tmp_path):
         "MemTotal:       8388608 kB\nMemFree:        1048576 kB\n"
         "MemAvailable:   4194304 kB\nCached:         3145728 kB\n"
     )
-    assert gcp_cpu_runner.memory_used(meminfo) == 4.0
-    assert gcp_cpu_runner.memory_used(tmp_path / "none") is None
+    assert cpu_runner.memory_used(meminfo) == 4.0
+    assert cpu_runner.memory_used(tmp_path / "none") is None
 
 
 def test_a_jobs_memory_peak_is_the_most_seen_while_it_ran():
     readings = iter([1.0, 3.5, 2.0])
-    peak = gcp_cpu_runner.MemoryPeak(lambda: next(readings, 0.5), every=0.0)
+    peak = cpu_runner.MemoryPeak(lambda: next(readings, 0.5), every=0.0)
     with peak:
         while peak.peak is None or peak.peak < 3.5:
             pass

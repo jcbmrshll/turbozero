@@ -1,10 +1,9 @@
 """Pascal Pons's Connect Four solver (https://github.com/PascalPons/connect4), which scores every
-legal move of a position exactly, and the player it makes at each level.
+legal move of a position exactly.
 
 A position is the moves that led to it, as the solver reads them: a string of columns counted
 from 1, "" for the empty board. A move's score is for the player making it: 0 for a draw,
-positive for a win, the bigger the sooner (see `plies_to_end`), negative for a loss, the more
-negative the sooner. Both players are taken to play for that, so the score of a position's best
+positive for a win, the bigger the sooner, negative for a loss, the more negative the sooner. Both players are taken to play for that, so the score of a position's best
 move says how the game ends under perfect play, and how soon.
 
 Processes run on the cores this one may use (e.g. with `taskset`). Each takes about 120 MB, most
@@ -28,8 +27,7 @@ CACHE_DIR = Path(
 ROWS, COLUMNS = 6, 7
 # the score of a move the solver says isn't legal: its column is full
 ILLEGAL = -1000
-# at this level or above, a player sees to the end of any game
-PERFECT_LEVEL = ROWS * COLUMNS
+SQUARES = ROWS * COLUMNS
 
 
 def available_cpus() -> int:
@@ -43,50 +41,7 @@ def available_cpus() -> int:
 def wins_now(score: int, ply: int) -> bool:
     """Whether a move, with this score, `ply` moves into a game, ends the game by winning it: no
     later win can score as much."""
-    return score == (PERFECT_LEVEL + 1 - ply) // 2
-
-
-def plies_to_end(scores: np.ndarray, ply: int) -> np.ndarray:
-    """How many moves a game lasts from a position `ply` moves into it, the move scored included,
-    under perfect play after it. The first player's discs end up on odd counts, the second's on
-    even ones, and a win with the board holding T discs scores (43 - T) // 2 + (T even).
-
-    Args:
-        scores: the moves' scores, for the player making them (any shape)
-        ply: moves played before them
-    """
-    # the side that wins each move's game, 0 for the first player
-    mover = ply % 2
-    winner = np.where(scores > 0, mover, 1 - mover)
-    size = np.abs(scores)
-    total = np.where(winner == 0, 43 - 2 * size, 44 - 2 * size)
-    return np.where(scores == 0, PERFECT_LEVEL, total) - ply
-
-
-def choose_move(
-    scores: np.ndarray, ply: int, level: int, rng: np.random.Generator
-) -> int:
-    """The move of a player that looks `level` moves ahead, this move included, knowing nothing
-    but how games that end within them end: the same as a full minimax search that deep, without
-    an evaluation. It takes the soonest win it sees, the latest loss if it sees nothing else, and
-    otherwise picks at random between the moves it can't tell apart. So level 0 plays at random,
-    level 1 takes a win, level 2 also stops the opponent's, and `PERFECT_LEVEL` is perfect.
-
-    Args:
-        scores: (7,) the solver's score of each column
-        ply: moves played so far
-        level: moves it looks ahead
-        rng: picks between equal moves
-    """
-    legal = scores != ILLEGAL
-    seen = np.where(plies_to_end(scores, ply) <= level, scores, 0)
-    seen = np.where(legal, seen, ILLEGAL)
-    return int(rng.choice(np.flatnonzero(seen == seen.max())))
-
-
-def sequence(moves: Sequence[int]) -> str:
-    """Actions (columns from 0) as the solver reads them."""
-    return "".join(str(int(move) + 1) for move in moves)
+    return score == (SQUARES + 1 - ply) // 2
 
 
 def actions(position: str) -> list[int]:
@@ -144,14 +99,7 @@ class SolverProcess:
 
 
 class Solver:
-    """Solver processes scoring positions in parallel, keeping every answer: the games of a match
-    share their openings' positions, and every network meets many of the same ones.
-
-    Attributes:
-        name: what results against it are logged as
-    """
-
-    name = "solver"
+    """Solver processes scoring positions in parallel, keeping every answer."""
 
     def __init__(self, directory: Path | None = None, workers: int | None = None):
         """

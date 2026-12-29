@@ -8,8 +8,7 @@ a perfect score ends up far apart rather than infinitely so.
 Ratings only mean anything relative to each other. Uncertainty is therefore reported relative
 to the mean of all the players (`Ratings.sd`) or between two of them (`Ratings.pair_sd`), and
 not relative to the player at zero, whose own few games would otherwise inflate everyone's.
-The scale's zero is the anchor, an engine's fixed configuration, once the anchor is connected
-to the rest: a value that means the same when more players join. Without one it's the mean.
+The scale's zero is their mean.
 """
 
 from collections.abc import Iterable, Sequence
@@ -17,10 +16,19 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from core.league.store import PairRecord
-
 # d(log odds)/d(Elo)
 K = np.log(10) / 400
+
+
+@dataclass(frozen=True)
+class PairRecord:
+    """All the games between two players: `wins` of the first, `draws` and `losses`."""
+
+    a: int
+    b: int
+    wins: int
+    draws: int
+    losses: int
 
 
 @dataclass(frozen=True)
@@ -87,7 +95,6 @@ def connected_components(n: int, edges: Iterable[tuple[int, int]]) -> np.ndarray
 def fit_ratings(
     ids: Sequence[int],
     records: Iterable[PairRecord],
-    anchor: int | None = None,
     prior_sd: float = 1000.0,
     pair_draws: float = 1.0,
     max_iterations: int = 100,
@@ -99,8 +106,6 @@ def fit_ratings(
         ids: the players
         records: the games between them, of any pairs (a pair with an unknown player is left
             out)
-        anchor: (optional) the player to rate 0, if it's connected to everyone else's main
-            part; otherwise the mean rating is 0
         prior_sd: the prior's standard deviation of a rating around the mean
         pair_draws: virtual draws between each pair that has played
         max_iterations: Newton steps to take at most
@@ -162,9 +167,4 @@ def fit_ratings(
     centre = np.eye(n) - np.ones((n, n)) / max(n, 1)
     cov = centre @ cov @ centre
     elo = elo - elo.mean() if n else elo
-    if anchor in index:
-        at = index[anchor]
-        counts = np.bincount(components)
-        if counts[components[at]] == counts.max():
-            elo = elo - elo[at]
     return Ratings(ids, elo, cov, components, games)

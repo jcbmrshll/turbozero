@@ -1,6 +1,6 @@
 """The conditions of program-vs-program Othello on GGS, Michael Buro's Generic Game Server
-(https://skatgame.net/mburo/ggs/), for a match driver or a client to use: its random start
-positions, its clock and its scoring. Nothing here plays a game (see `evaluate.py`).
+(https://skatgame.net/mburo/ggs/): its random start positions and its scoring. Nothing here
+plays a game.
 
 Most of its games are synchro matches, `s8r14`: two games from the same random position of 14
 discs, the colors swapped, each on its own clock, played at once; the match's result is the
@@ -19,17 +19,11 @@ and their neighbours avoided, and half `random_setup_2(N)` (`NICOLET_RANDOM`), 5
 then N - 5 random legal moves, again away from the corners, and lopsided results rejected.
 The server's random numbers are its C library's; here they're numpy's, so the positions are
 drawn the same way but aren't the same ones.
-
-The clock is `ini/inc/ext` (the server's `msg/clock`): `ini` for the whole game, `inc` added
-after each move, and, once `ini` has run out (a "soft" timeout), `ext` more to finish the game
-in. The game counts as lost by the least margin, 2 discs, at best, for whoever ran out first;
-running out of `ext` too (a "hard" timeout) is the greatest loss, 64, and ends the game.
 """
 
 import argparse
 import bz2
 import json
-import math
 import re
 from collections import Counter
 from collections.abc import Iterator, Sequence
@@ -39,10 +33,6 @@ from pathlib import Path
 import numpy as np
 from engines import Board, board_string, flips
 
-# the smallest difference of results, in discs (the server's RESULT_INCREMENT), so the least loss
-MINIMAL_LOSS = 2
-# the greatest loss, every square (the server's max_result)
-MAXIMAL_LOSS = 64
 # squares the random setups don't fill or move to: the corners and their neighbours
 CORNERS = {0, 7, 56, 63}
 AVOID = frozenset(
@@ -222,111 +212,11 @@ def load_starts(
     return [Start.parse(line) for line in Path(path).read_text().splitlines() if line]
 
 
-@dataclass(frozen=True)
-class Clock:
-    """A game's clock for each player, in seconds: `ini` for the whole game, `inc` added after
-    each move, and once `ini` has run out (a soft timeout, a loss), `ext` more to finish in.
-    With `ext` infinite, a contest's clock: the game's played out after a timeout, with no
-    time."""
-
-    ini: float
-    inc: float = 0.0
-    ext: float = 0.0
-
-    @classmethod
-    def contest(cls, seconds: float) -> "Clock":
-        return cls(seconds, 0.0, math.inf)
-
-    @classmethod
-    def parse(cls, text: str) -> "Clock":
-        """GGS's `ini/inc/ext`, each `[[HH:]MM:]SS`, e.g. "01:00//02:00" or "60/0/120"; the
-        default move counts only (",0" or nothing after a time)."""
-        parts = text.split("/")
-        if len(parts) != 3:
-            raise ValueError(f"a clock is ini/inc/ext: {text!r}")
-        seconds = []
-        for part in parts:
-            time, _, moves = part.partition(",")
-            if moves not in ("", "0"):
-                raise ValueError(f"only whole-game clocks: {text!r}")
-            value = 0.0
-            for field in time.split(":") if time else []:
-                value = 60 * value + float(field)
-            seconds.append(value)
-        return cls(*seconds)
-
-    @property
-    def is_contest(self) -> bool:
-        return math.isinf(self.ext)
-
-    def __str__(self) -> str:
-        if self.is_contest:
-            return f"{self.ini:g}s"
-
-        def mmss(seconds: float) -> str:
-            if not seconds:
-                return ""
-            whole = (
-                f"{seconds % 60:02.0f}"
-                if seconds == int(seconds)
-                else f"{seconds % 60:06.3f}"
-            )
-            return f"{int(seconds // 60):02d}:{whole}"
-
-        return f"{mmss(self.ini)}/{mmss(self.inc)}/{mmss(self.ext)}"
-
-
-class PlayerClock:
-    """One player's clock through a game, as the server keeps it (its `GAME_Clock::update`):
-    charged after each move, a timeout found then. `grace` is time past zero that doesn't count,
-    for the pipes and the operating system's share of a move."""
-
-    def __init__(self, clock: Clock, grace: float = 0.0):
-        self.clock = clock
-        self.grace = grace
-        self.left = clock.ini
-        self.used = 0.0
-        self.extended = False
-        self.soft = False
-        self.hard = False
-
-    def charge(self, seconds: float) -> None:
-        """A move that took `seconds`."""
-        self.used += seconds
-        self.left -= seconds
-        if self.left < -self.grace:
-            if self.extended or self.clock.ext == 0:
-                self.hard = self.soft = True
-            else:
-                self.soft = True
-                self.extended = True
-                self.left += self.clock.ext
-        self.left += self.clock.inc
-
-    def seconds_left(self) -> float:
-        """What to tell the player is left: none, on a contest's clock after a timeout."""
-        if self.extended and self.clock.is_contest:
-            return 0.0
-        return max(self.left, 0.0)
-
-
 def disc_result(board: Board) -> int:
     """Black's result of a finished game: discs less white's, the empty squares the winner's."""
     margin = board.margin()
     empties = 64 - (board.discs[0] | board.discs[1]).bit_count()
     return margin + (empties if margin > 0 else -empties if margin < 0 else 0)
-
-
-def game_result(board_result: int, soft: str | None, hard: str | None) -> int:
-    """Black's result after timeouts (the server's `Game::blacks_result`): the greatest loss for
-    a hard timeout; for whoever's soft timeout came first, at best the least loss."""
-    if hard is not None:
-        return -MAXIMAL_LOSS if hard == "b" else MAXIMAL_LOSS
-    if soft == "b":
-        return min(board_result, -MINIMAL_LOSS)
-    if soft == "w":
-        return max(board_result, MINIMAL_LOSS)
-    return board_result
 
 
 def start_stats(starts: Sequence[Start], values: Sequence[int] | None = None) -> dict:

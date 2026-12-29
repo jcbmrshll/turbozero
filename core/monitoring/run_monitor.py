@@ -1,6 +1,5 @@
 """What a training loop tells a monitor about its run (`RunMonitor`), so the trainer works with
-any of them: `core.monitoring.Monitor` (a seaglass server), `RunDirMonitor` (plain files in a
-directory), or one of your own."""
+any of them: `core.monitoring.RunDirMonitor` (plain files in a directory), or one of your own."""
 
 from typing import Any, Protocol
 

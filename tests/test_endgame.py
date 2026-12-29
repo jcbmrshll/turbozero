@@ -179,9 +179,9 @@ def test_solves_match_plain_minimax():
 
 
 def test_a_match_solves_exactly_with_neural_reversi():
-    from clock_match import endgame_solve
     from endgame import LIB
     from engines import NeuralReversi
+    from eval_games import endgame_solve
 
     if not NeuralReversi.installed(NeuralReversi.default_dir()):
         pytest.skip("Neural Reversi isn't built here (setup_neural_reversi.sh)")

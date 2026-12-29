@@ -1,50 +1,49 @@
 """The games of an evaluation match (`evaluate.py`), wherever they're played: each written as a
 `core.evals.store.GameRecord` as it ends.
 
-A match is two players (`eval_players.PlayerSpec`) and its games' setup: `openings` starts drawn
-by `seed` from `starts` (XOT openings, by default only those no engine-labelled set takes
-positions from; GGS's random starts; or a file's), each played with both
-colors; with `solve_at`, each game stopped at its first position with that many empties or fewer
-and solved for the result, the same for both players (`endgame.py`; for a win, a draw or a loss,
-or with `solve_exact` the margin). Start `i`'s games are numbers 2i, a black, and 2i + 1.
+A match is two players (`eval_players.PlayerSpec`), at least one a network, and its games' setup:
+`openings` XOT openings drawn by `seed` from `starts` (by default those no engine-labelled set
+takes positions from whose starts are valued even), each played with both colors; with `solve_at`,
+each game stopped at its first position with that many empties or fewer and solved for the
+result, the same for both players (for a win, a draw or a loss, or with `solve_exact` the margin).
+Start `i`'s games are numbers 2i, a black, and 2i + 1.
 
-Games are played one way or the other:
-
-- one at a time (`play_sequential`), between engines, each side charged its own moves, on its
-  own clock or at its fixed budget, by fresh players, each move timed; with `synchro`, a start's
-  two games at once on the same cores, as GGS plays them
-- in batches on the GPU (`play_batched`), when a network plays on `gpu-batched`: many games
-  moving in step, as the Elo league plays them (`core.league.match`), against engines at a level
-  (a process a game) or another such network. Moves aren't timed alone: a batch's timing is the
-  match's. A game to be solved is played out and cut where it would have stopped, which at fixed
-  budgets is the same game
+Games are played in batches on the GPU (`play_batched`): many games moving in step, only the side
+to move searching, against an engine at a level (a process a game) or another network. Each
+network has its own parameters, search trees and random keys; no cache or state passes between
+the two. Moves aren't timed alone: a batch's timing is the match's. A game to be solved is played
+out and cut where it would have stopped, which at fixed budgets is the same game.
 """
 
-import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
-from queue import Empty, Queue
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
+import jax
+import jax.numpy as jnp
 import numpy as np
-from clock_match import (
-    UNTIMED,
-    Game,
-    GameRun,
-    Solve,
-    endgame_solve,
-    play_synchro,
+from engines import ENGINES, Board, ExactSolver, GTPEngine, available_cpus
+from eval_players import CACHE_DIR, PlayerSpec
+from game import (
+    PASS,
+    env,
+    load_checkpoint,
+    make_test_evaluator,
+    metadata,
+    state_to_nn_input,
+    step_fn,
 )
-from engines import Board
-from eval_players import CACHE_DIR, PlayerSpec, maker
-from ggs import Clock, Start, disc_result, load_starts, random_start
+from ggs import disc_result
 from xot import XOT_PATH, balanced_openings, held_out_openings, load_xot
 
 from core.evals import hardware
 from core.evals.store import GameRecord, digest
+from core.evaluators.evaluation_fns import make_nn_eval_fn
 
-PASS = 64
+# (the mover's discs, the opponent's) -> the final margin for the mover
+Solve = Callable[[int, int], int]
 # XOT starts: `xot` draws from every opening, `xot-heldout` from those no engine-labelled set
 # takes positions from (see xot.SET_OPENINGS_PATH), `xot-balanced` (the default) from those of
 # them whose starts are valued even (see xot.VALUES_PATH): on today's games a start valued even
@@ -54,12 +53,27 @@ XOT_STARTS = ("xot", "xot-heldout", "xot-balanced")
 
 @dataclass(frozen=True)
 class Opening:
-    """Where a pair of games starts: `label` for the record, the opening's `moves` from `start`
-    (the standard start if None)."""
+    """Where a pair of games starts: an XOT opening's index, and its moves."""
 
-    label: str
+    index: int
     moves: tuple[int, ...]
-    start: Start | None
+
+
+@dataclass
+class Game:
+    """How a game went.
+
+    Attributes:
+        moves: every move, the opening's first, as squares (bit 0 is a1); passes aren't moves
+        margin: black's discs less white's at the end, or the solved margin
+        result: black's result: the same, with the empty squares the winner's
+        solved_at: the empties of the position solved for the result, if the game was stopped
+    """
+
+    moves: list[int] = field(default_factory=list)
+    margin: int = 0
+    result: int = 0
+    solved_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -74,35 +88,24 @@ class MatchSpec:
     seed: int = 0
     solve_at: int | None = None
     solve_exact: bool = False
-    synchro: bool = False
-    match_type: str = "s8r14"
-    since: str = ""
     tag: str = ""
 
     def __post_init__(self) -> None:
-        if self.batched:
-            for p in (self.a, self.b):
-                if p.clock is not None:
-                    raise ValueError(f"{p.label}: batched games are at fixed budgets")
-                if p.config["kind"] == "engine" and p.config["threads"] != 1:
-                    raise ValueError(f"{p.label}: batched games run an engine a thread")
-            if self.starts not in XOT_STARTS:
-                raise ValueError("batched games start from XOT openings")
-            if self.synchro:
-                raise ValueError("batched games can't be synchro")
-            dtypes = {
-                p.config["search"]["dtype"]
-                for p in (self.a, self.b)
-                if p.config["kind"] == "net"
-            }
-            if len(dtypes) > 1:
-                raise ValueError("batched networks compute in one dtype")
+        players = (self.a, self.b)
+        dtypes = {
+            p.config["search"]["dtype"] for p in players if p.config["kind"] == "net"
+        }
+        if not dtypes:
+            raise ValueError("a match needs a network")
+        if len(dtypes) > 1:
+            raise ValueError("a match's networks compute in one dtype")
+        for p in players:
+            if p.config["kind"] == "engine" and p.config["threads"] != 1:
+                raise ValueError(f"{p.label}: an engine plays a game a thread")
+        if self.starts not in XOT_STARTS:
+            raise ValueError(f"unknown starts {self.starts!r}")
         if self.solve_at is not None and not 0 < self.solve_at < 60:
             raise ValueError(f"solve_at={self.solve_at}: empties, 1 to 59")
-
-    @property
-    def batched(self) -> bool:
-        return any(p.device == "gpu-batched" for p in (self.a, self.b))
 
     @property
     def games(self) -> int:
@@ -118,9 +121,6 @@ class MatchSpec:
             "seed": self.seed,
             "solve_at": self.solve_at,
             "solve_exact": self.solve_exact if self.solve_at is not None else None,
-            "synchro": self.synchro,
-            "match_type": self.match_type if self.starts.startswith("file:") else None,
-            "since": self.since if self.starts.startswith("file:") else None,
             "tag": self.tag,
         }
 
@@ -148,38 +148,15 @@ class MatchSpec:
     def choose_openings(self) -> list[Opening]:
         """The match's starts, drawn by its seed: the same every time."""
         rng = np.random.default_rng(self.seed)
-        kind, _, value = self.starts.partition(":")
-        if kind in XOT_STARTS:
-            pool = load_xot(XOT_PATH)
-            if kind == "xot":
-                picked = rng.choice(len(pool), size=self.openings, replace=False)
-            elif kind == "xot-balanced":
-                picked = rng.choice(
-                    balanced_openings(), size=self.openings, replace=False
-                )
-            else:
-                picked = rng.choice(
-                    held_out_openings(), size=self.openings, replace=False
-                )
-            return [
-                Opening(f"xot:{i}", tuple(int(m) for m in pool[i]), None)
-                for i in picked
-            ]
-        if kind == "random":
-            starts = [
-                random_start(int(value), rng).playable() for _ in range(self.openings)
-            ]
-        elif kind == "file":
-            found = load_starts(value, self.match_type, self.since)
-            if len(found) < self.openings:
-                raise ValueError(
-                    f"{value} has {len(found)} starts, not {self.openings}"
-                )
-            picked = rng.choice(len(found), size=self.openings, replace=False)
-            starts = [found[i].playable() for i in picked]
+        pool = load_xot(XOT_PATH)
+        if self.starts == "xot":
+            among: Any = len(pool)
+        elif self.starts == "xot-balanced":
+            among = balanced_openings()
         else:
-            raise ValueError(f"unknown starts {self.starts!r}")
-        return [Opening(f"board:{s.text()}", (), s) for s in starts]
+            among = held_out_openings()
+        picked = rng.choice(among, size=self.openings, replace=False)
+        return [Opening(int(i), tuple(int(m) for m in pool[i])) for i in picked]
 
 
 def numbers_of(openings: int, slice_: tuple[int, int] = (0, 1)) -> list[int]:
@@ -195,35 +172,24 @@ def record_of(
     opening: Opening,
     game: Game,
     host: dict[str, Any],
-    timed: bool = True,
 ) -> GameRecord:
     """A finished game, number `number`, as the store keeps it."""
     a_black = number % 2 == 0
-    if game.solved_at is not None:
-        ending = "solved"
-    elif game.hard is not None:
-        ending = "timeout"
-    else:
-        ending = "end"
+    solved = game.solved_at is not None
     return GameRecord(
         match=match_id,
         number=number,
         black=(spec.a if a_black else spec.b).id,
         white=(spec.b if a_black else spec.a).id,
-        start=opening.label,
-        moves=[int(m) for m in game.moves],
+        start=f"xot:{opening.index}",
+        moves=game.moves,
         opening_moves=len(opening.moves),
-        move_seconds=[round(s, 6) if timed else None for _, _, s in game.move_seconds],
-        move_info=game.move_info if any(game.move_info) else [],
-        ending=ending,
-        margin=int(game.margin),
-        result=int(game.result),
+        move_seconds=[None] * (len(game.moves) - len(opening.moves)),
+        ending="solved" if solved else "end",
+        margin=game.margin,
+        result=game.result,
         solved_at=game.solved_at,
-        solve_exact=spec.solve_exact if game.solved_at is not None else None,
-        flagged=game.flagged,
-        hard=game.hard,
-        black_seconds=round(game.seconds[0], 6) if timed else None,
-        white_seconds=round(game.seconds[1], 6) if timed else None,
+        solve_exact=spec.solve_exact if solved else None,
         host=host,
         load=round(hardware.load(), 2),
         finished=time.time(),
@@ -233,144 +199,14 @@ def record_of(
 Emit = Callable[[GameRecord], None]
 
 
-def play_sequential(
-    spec: MatchSpec,
-    match_id: str,
-    numbers: Sequence[int],
-    emit: Emit,
-    solve: Solve | None = None,
-    make: Callable[[PlayerSpec, Clock], Callable[[], Any]] | None = None,
-) -> None:
-    """Plays the games `numbers` one at a time (with `synchro`, a start's two at once), each
-    by fresh players from `make` (`eval_players.maker` of their runtime), emitting each as it
-    ends; games stopped at a depth are scored by `solve`."""
-    openings = spec.choose_openings()
-    host = hardware.describe()
-    build = make or (lambda p, clock: maker(p.runtime, clock))
-    clocks = {p.id: p.clock or UNTIMED for p in (spec.a, spec.b)}
-    a, b = (build(p, clocks[p.id]) for p in (spec.a, spec.b))
-    wanted = set(numbers)
-    second = None
-    if spec.synchro:
-        # the pair's second game needs its own makers, as GGS's two games have their own players
-        second = (build(spec.a, clocks[spec.a.id]), build(spec.b, clocks[spec.b.id]))
+def endgame_solve(solve_at: int) -> ExactSolver:
+    """What a match's games stopped at `solve_at` empties are scored by: Neural Reversi's exact
+    solver (`engines.ExactSolver`, the fastest public one) on all the cores we may run on, for a
+    position's final margin with perfect play. One process for the match: close it after.
 
-    def run(make_a, make_b, opening: Opening, a_black: bool, made: list) -> GameRun:
-        first, other = make_a(), make_b()
-        made += [first, other]
-        black, white = (first, other) if a_black else (other, first)
-        black_spec, white_spec = (spec.a, spec.b) if a_black else (spec.b, spec.a)
-        return GameRun(
-            black,
-            white,
-            opening.moves,
-            (clocks[black_spec.id], clocks[white_spec.id]),
-            opening.start,
-            spec.solve_at,
-            solve,
-        )
-
-    for i, opening in enumerate(openings):
-        pair = [n for n in (2 * i, 2 * i + 1) if n in wanted]
-        if not pair:
-            continue
-        made: list = []
-        try:
-            if second is not None and len(pair) == 2:
-                runs = [
-                    run(a, b, opening, True, made),
-                    run(second[0], second[1], opening, False, made),
-                ]
-                for number, game in zip(pair, play_synchro(runs)):
-                    emit(record_of(match_id, number, spec, opening, game, host))
-                continue
-            for number in pair:
-                game_run = run(a, b, opening, number % 2 == 0, made)
-                while not game_run.over:
-                    game_run.step()
-                emit(
-                    record_of(match_id, number, spec, opening, game_run.finish(), host)
-                )
-                for player in made:
-                    player.close()
-                made = []
-        finally:
-            for player in made:
-                player.close()
-
-
-def play_parallel(
-    spec: MatchSpec,
-    match_id: str,
-    numbers: Sequence[int],
-    emit: Emit,
-    parallel: int,
-    make: Callable[[PlayerSpec, Clock], Callable[[], Any]] | None = None,
-    solve: Solve | None = None,
-) -> None:
-    """Plays the games `numbers` `parallel` at a time, each in a thread by fresh players, on
-    the same cores: engines, a process a game. At fixed budgets the moves are the same as one at
-    a time; on a clock, games slow each other. Games stopped at a depth are scored by `solve`,
-    which the threads share."""
-    if spec.synchro:
-        raise ValueError("synchro pairs are already two games at once")
-    openings = spec.choose_openings()
-    host = hardware.describe()
-    build = make or (lambda p, clock: maker(p.runtime, clock))
-    clocks = {p.id: p.clock or UNTIMED for p in (spec.a, spec.b)}
-    a, b = (build(p, clocks[p.id]) for p in (spec.a, spec.b))
-
-    queue = list(reversed(numbers))
-    lock = threading.Lock()
-    errors: list[BaseException] = []
-    done: Queue[GameRecord] = Queue()
-
-    def worker() -> None:
-        while not errors:
-            with lock:
-                if not queue:
-                    return
-                number = queue.pop()
-            opening = openings[number // 2]
-            a_black = number % 2 == 0
-            first, other = a(), b()
-            try:
-                black, white = (first, other) if a_black else (other, first)
-                black_spec, white_spec = (
-                    (spec.a, spec.b) if a_black else (spec.b, spec.a)
-                )
-                run = GameRun(
-                    black,
-                    white,
-                    opening.moves,
-                    (clocks[black_spec.id], clocks[white_spec.id]),
-                    opening.start,
-                    spec.solve_at,
-                    solve,
-                )
-                while not run.over:
-                    run.step()
-                done.put(record_of(match_id, number, spec, opening, run.finish(), host))
-            except BaseException as error:  # noqa: BLE001 - raised in the caller's thread
-                errors.append(error)
-            finally:
-                first.close()
-                other.close()
-
-    threads = [threading.Thread(target=worker) for _ in range(parallel)]
-    for thread in threads:
-        thread.start()
-    # games are emitted here, in the caller's thread: what keeps them (a SQLite store) may be
-    # usable only in the thread that made it
-    while any(thread.is_alive() for thread in threads) or not done.empty():
-        try:
-            emit(done.get(timeout=0.1))
-        except Empty:
-            pass
-    for thread in threads:
-        thread.join()
-    if errors:
-        raise errors[0]
+    Its hash table is cleared before each solve, which for 1 GB costs about 20 ms, as much as a
+    solve from 20 empties; up to 24 empties 64 MB solves as fast, from 28 a solve takes seconds."""
+    return ExactSolver(available_cpus(), hash_mb=64 if solve_at <= 24 else 1024)
 
 
 def replay(
@@ -379,8 +215,8 @@ def replay(
     solve_at: int | None,
     solve: Solve | None,
 ) -> Game:
-    """A game from its moves (passes left out), stopped and solved at `solve_at` empties as
-    `GameRun` would have."""
+    """A game from its moves (passes left out), stopped at its first position after the opening
+    with `solve_at` empties or fewer, and solved."""
     board = Board()
     game = Game()
     for ply, move in enumerate(moves):
@@ -394,11 +230,214 @@ def replay(
             return game
         board.play(move)
         game.moves.append(move)
-        if ply >= opening_moves:
-            game.move_seconds.append((empties, True, 0.0))
     game.margin = board.margin()
     game.result = disc_result(board)
     return game
+
+
+def select(which: np.ndarray, on_true: Any, on_false: Any) -> Any:
+    """Game by game, `on_true` where `which` is set, else `on_false`."""
+    chosen = jnp.asarray(which)
+    return jax.tree.map(
+        lambda t, f: jnp.where(chosen.reshape((-1,) + (1,) * (t.ndim - 1)), t, f),
+        on_true,
+        on_false,
+    )
+
+
+env_init = jax.jit(jax.vmap(env.init))
+env_step = jax.jit(jax.vmap(env.step))
+
+
+class Search:
+    """A network's search at a budget, compiled for a batch of games; its parameters are an
+    argument, so networks of one spec share it."""
+
+    def __init__(self, network: Any, visits: int, settings: dict[str, Any]):
+        evaluator = make_test_evaluator(
+            make_nn_eval_fn(network, state_to_nn_input), visits, noise=False, **settings
+        )
+        self.init = jax.jit(
+            jax.vmap(lambda state: evaluator.init(template_embedding=state))
+        )
+        self.evaluate = jax.jit(
+            jax.vmap(
+                lambda key, tree, state, params: evaluator.evaluate(
+                    key=key,
+                    eval_state=tree,
+                    env_state=state,
+                    root_metadata=metadata(state),
+                    params=params,
+                    env_step_fn=step_fn,
+                ),
+                in_axes=(0, 0, 0, None),
+            )
+        )
+        self.advance = jax.jit(jax.vmap(evaluator.step))
+
+
+class NetworkSide:
+    """A network's side of a batch's games: its parameters, and its own tree of each game, kept
+    between its moves."""
+
+    def __init__(self, search: Search, params: Any, key: jax.Array, states: Any):
+        self.search = search
+        self.params = params
+        self.keys = jax.random.split(key, len(states.current_player))
+        self.trees = search.init(states)
+
+    def move(self, states: Any, movers: np.ndarray) -> np.ndarray:
+        keys = jax.vmap(jax.random.fold_in)(self.keys, states._step_count)
+        out = self.search.evaluate(keys, self.trees, states, self.params)
+        moved = self.search.advance(out.eval_state, out.action)
+        self.trees = select(movers, moved, self.trees)
+        return np.asarray(out.action)
+
+    def told(self, actions: np.ndarray, movers: np.ndarray, color: str) -> None:
+        """Hears the moves `color` made in the games marked `movers`."""
+        moved = self.search.advance(self.trees, jnp.asarray(actions))
+        self.trees = select(movers, moved, self.trees)
+
+    def close(self, results: np.ndarray | None) -> None:
+        self.trees = None
+
+
+class EngineSide:
+    """An engine's side of a batch, as `color`: a process a game, on the cores this process may
+    use."""
+
+    def __init__(self, start: Callable[[], GTPEngine], games: int, color: str):
+        self.color = color
+        self.pool = ThreadPoolExecutor(max_workers=available_cpus())
+        self.processes = list(self.pool.map(lambda _: start(), range(games)))
+
+    def move(self, states: Any, movers: np.ndarray) -> np.ndarray:
+        mask = np.asarray(states.legal_action_mask)
+        moves = np.full(len(movers), PASS, dtype=np.int32)
+        # a side with no move passes without asking
+        asking = [g for g in np.flatnonzero(movers) if not mask[g, PASS]]
+        replies = self.pool.map(lambda g: self.processes[g].genmove(self.color), asking)
+        for g, move in zip(asking, replies):
+            moves[g] = move
+        return moves
+
+    def told(self, actions: np.ndarray, movers: np.ndarray, color: str) -> None:
+        """Hears the moves `color` made in the games marked `movers`."""
+        games = np.flatnonzero(movers)
+        list(
+            self.pool.map(
+                lambda g: self.processes[g].play(color, int(actions[g])), games
+            )
+        )
+
+    def close(self, results: np.ndarray | None) -> None:
+        """Ends the processes, after checking black's `results` (1, 0, -1), if the games were
+        played out, against each one's own board."""
+        try:
+            if results is not None:
+                discs = list(self.pool.map(lambda e: e.discs(), self.processes))
+                for game, (black, white) in enumerate(discs):
+                    if np.sign(black - white) != results[game]:
+                        raise RuntimeError(
+                            f"game {game}: the engine disagrees on the result"
+                        )
+        finally:
+            for process in self.processes:
+                process.close()
+            self.pool.shutdown()
+
+
+Side = NetworkSide | EngineSide
+# a side's start, from the batch's first states, its random key and its color
+MakeSide = Callable[[Any, jax.Array, str], Side]
+
+
+def play_games(
+    make_black: MakeSide, make_white: MakeSide, openings: np.ndarray, key: jax.Array
+) -> tuple[list[list[int]], dict[str, tuple[float, int]]]:
+    """Plays a game per row of `openings`, each (plies) moves played first. Each game's moves
+    from the start, passes among them; and by color, how long it took to choose its moves, and
+    how many. Games move together, so that's throughput rather than the time of one search."""
+    env_key, black_key, white_key = jax.random.split(key, 3)
+    states = env_init(jax.random.split(env_key, len(openings)))
+    black_id = np.asarray(states.current_player)
+    sides: dict[str, Side] = {}
+    moves: list[list[int]] = [[] for _ in openings]
+    clocks = {"b": (0.0, 0), "w": (0.0, 0)}
+    results = None
+
+    def play(actions: np.ndarray, movers: np.ndarray) -> None:
+        nonlocal states
+        mask = np.asarray(states.legal_action_mask)
+        if not mask[movers, actions[movers]].all():
+            raise RuntimeError("an illegal move")
+        states = select(movers, env_step(states, jnp.asarray(actions)), states)
+        for g in np.flatnonzero(movers):
+            moves[g].append(int(actions[g]))
+
+    try:
+        sides["b"] = make_black(states, black_key, "b")
+        sides["w"] = make_white(states, white_key, "w")
+        everyone = np.ones(len(openings), dtype=bool)
+        for ply, actions in enumerate(openings.T.astype(np.int32)):
+            for side in sides.values():
+                side.told(actions, everyone, "bw"[ply % 2])
+            play(actions, everyone)
+        while not (done := np.asarray(states.terminated)).all():
+            black_to_move = np.asarray(states.current_player) == black_id
+            for color, other, movers in (
+                ("b", "w", black_to_move & ~done),
+                ("w", "b", ~black_to_move & ~done),
+            ):
+                if movers.any():
+                    start = time.perf_counter()
+                    actions = sides[color].move(states, movers)
+                    seconds, count = clocks[color]
+                    seconds += time.perf_counter() - start
+                    clocks[color] = seconds, count + int(movers.sum())
+                    play(actions, movers)
+                    sides[other].told(actions, movers, color)
+        rewards = np.asarray(states.rewards)
+        results = np.sign(rewards[np.arange(len(openings)), black_id]).astype(int)
+    finally:
+        for side in sides.values():
+            side.close(results)
+    return moves, clocks
+
+
+def side_makers(players: Sequence[PlayerSpec]) -> list[MakeSide]:
+    """What starts each player's side of a batch, networks of one spec and search sharing a
+    compiled search."""
+    searches: dict[str, Search] = {}
+
+    def network_side(player: PlayerSpec) -> MakeSide:
+        found, settings = player.runtime["network"], dict(player.config["search"])
+        path = str(CACHE_DIR / found["checkpoint"])
+        network, params = load_checkpoint(path, found["net"], settings.pop("dtype"))
+        visits = player.config["budget"]["visits"]
+        kind = repr((found["net"], visits, sorted(settings.items())))
+        if kind not in searches:
+            searches[kind] = Search(network, visits, settings)
+        return lambda states, key, _color: NetworkSide(
+            searches[kind], params, key, states
+        )
+
+    def engine_side(player: PlayerSpec) -> MakeSide:
+        engine = ENGINES[player.config["engine"]]
+        root, level = (
+            CACHE_DIR / player.runtime["dir"],
+            player.config["budget"]["level"],
+        )
+        return lambda states, _key, color: EngineSide(
+            lambda: engine(root, level, args=player.config["args"]),
+            len(states.current_player),
+            color,
+        )
+
+    return [
+        network_side(p) if p.config["kind"] == "net" else engine_side(p)
+        for p in players
+    ]
 
 
 def play_batched(
@@ -410,88 +449,47 @@ def play_batched(
     games_at_once: int = 64,
     solve: Solve | None = None,
 ) -> None:
-    """Plays the games `numbers` on the GPU in batches of `games_at_once` starts (each start's
-    two games: one batch half with a black, the other b), emitting each batch's games as it
-    ends; games stopped at a depth are scored by `solve`. `record_run` gets each batch's timing
-    and the host."""
-    from elo_league import Othello
-
-    from core.league.match import Programs, play_batch
-    from core.league.store import Player
-
+    """Plays the games `numbers` in batches of `games_at_once` starts (each start's two games:
+    one batch half with a black, the other b), emitting each batch's games as it ends; games
+    stopped at a depth are scored by `solve`. `record_run` gets each batch's timing and the
+    host."""
     openings = spec.choose_openings()
     host = hardware.describe(with_gpu=True)
-    game = Othello()
-    dtype = next(
-        (
-            p.config["search"]["dtype"]
-            for p in (spec.a, spec.b)
-            if p.config["kind"] == "net"
-        ),
-        "float32",
-    )
-    programs = Programs(game, dtype)
-
-    def league_player(index: int, p: PlayerSpec) -> Player:
-        budget = p.config["budget"]
-        if p.config["kind"] == "net":
-            network = p.runtime["network"]
-            path = network["checkpoint"]
-            return Player(
-                id=index,
-                name=p.label,
-                sims=budget["visits"],
-                network=network["name"],
-                path=path if path.startswith("/") else str(CACHE_DIR / path),
-                net=network["net"],
-                settings={
-                    key: p.config["search"][key]
-                    for key in ("tree_factor", "prior_temperature", "c_init")
-                    if key in p.config["search"]
-                },
-            )
-        return Player(
-            id=index,
-            name=p.label,
-            external=p.config["engine"],
-            settings={"level": budget["level"], "args": p.config["args"]},
-        )
-
-    a, b = league_player(0, spec.a), league_player(1, spec.b)
+    make_a, make_b = side_makers((spec.a, spec.b))
     wanted = set(numbers)
-    # starts whose two games are both wanted, in batches; a start wanted only in part is played
-    # whole, its other game dropped
+    # a start wanted only in part is played whole, its other game dropped
     starts = [i for i in range(len(openings)) if {2 * i, 2 * i + 1} & wanted]
-    xot_index = {i: int(openings[i].label.split(":")[1]) for i in starts}
     for at in range(0, len(starts), games_at_once):
         chunk = starts[at : at + games_at_once]
-        indices = np.array([xot_index[i] for i in chunk])
-        result = play_batch(game, programs, a, b, indices, seed=spec.seed + at)
-        records = []
-        for played in result.games:
-            i = chunk[int(np.flatnonzero(indices == played.opening)[0])]
-            number = 2 * i + (0 if played.first == a.id else 1)
-            if number not in wanted:
-                continue
-            moves = [int(m) for m in played.moves if int(m) != PASS]
-            replayed = replay(moves, len(openings[i].moves), spec.solve_at, solve)
-            records.append(
-                record_of(
-                    match_id, number, spec, openings[i], replayed, host, timed=False
-                )
-            )
-        for record in sorted(records, key=lambda r: r.number):
-            emit(record)
+        rows = np.array([openings[i].moves for i in chunk])
+        batch_key = jax.random.PRNGKey(spec.seed + at)
+        begun = time.perf_counter()
+        # by whether a is black: the half's games, and its clocks
+        halves = [
+            play_games(black, white, rows, jax.random.fold_in(batch_key, half))
+            for half, (black, white) in enumerate(((make_a, make_b), (make_b, make_a)))
+        ]
+        seconds = time.perf_counter() - begun
+        for i, both in zip(chunk, zip(*(moves for moves, _ in halves))):
+            for number, moves in zip((2 * i, 2 * i + 1), both):
+                if number in wanted:
+                    squares = [m for m in moves if m != PASS]
+                    game = replay(squares, len(openings[i].moves), spec.solve_at, solve)
+                    emit(record_of(match_id, number, spec, openings[i], game, host))
+        (_, first), (_, second) = halves
+        spent = {
+            "a": [x + y for x, y in zip(first["b"], second["w"])],
+            "b": [x + y for x, y in zip(first["w"], second["b"])],
+        }
         record_run(
             {
                 "batch_starts": len(chunk),
-                "seconds": round(result.seconds, 3),
-                "compiled": result.compiled,
-                "a_seconds": round(result.a_clock.seconds, 3),
-                "a_moves": result.a_clock.moves,
-                "b_seconds": round(result.b_clock.seconds, 3),
-                "b_moves": result.b_clock.moves,
-                "device": result.settings.device if result.settings else None,
+                "seconds": round(seconds, 3),
+                "a_seconds": round(spent["a"][0], 3),
+                "a_moves": spent["a"][1],
+                "b_seconds": round(spent["b"][0], 3),
+                "b_moves": spent["b"][1],
+                "device": jax.devices()[0].device_kind,
             },
             host,
         )
@@ -503,24 +501,15 @@ def play(
     numbers: Sequence[int],
     emit: Emit,
     record_run: Callable[[dict[str, Any], dict[str, Any]], None] = lambda _i, _h: None,
-    parallel: int = 1,
     batch_starts: int = 64,
 ) -> None:
-    """The games `numbers`, batched on the GPU if a network plays there, `batch_starts` starts
-    at a time, else one at a time, or `parallel` at a time (`play_parallel`), games stopped at a
-    depth scored by one solver (`endgame_solve`) for them all."""
+    """The games `numbers`, `batch_starts` starts at a time, games stopped at a depth scored by
+    one solver (`endgame_solve`) for them all."""
     if not numbers:
         return
     solver = endgame_solve(spec.solve_at) if spec.solve_at is not None else None
     try:
-        if spec.batched:
-            play_batched(
-                spec, match_id, numbers, emit, record_run, batch_starts, solve=solver
-            )
-        elif parallel > 1:
-            play_parallel(spec, match_id, numbers, emit, parallel, solve=solver)
-        else:
-            play_sequential(spec, match_id, numbers, emit, solve=solver)
+        play_batched(spec, match_id, numbers, emit, record_run, batch_starts, solver)
     finally:
         if solver is not None:
             solver.close()

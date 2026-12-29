@@ -7,19 +7,16 @@ the network (--average-epochs); the network then trains on minibatches sampled f
 memory.
 
     examples/connect_four/setup_solver.sh     # once: the solver and its labelled positions
-    uv run examples/connect_four/train.py --monitor
-    uv run examples/connect_four/train.py --search weighted --monitor
+    uv run examples/connect_four/train.py --log-dir runs/first-log
+    uv run examples/connect_four/train.py --search weighted
 
 Every --validate-every epochs it scores the average on the solver-labelled set, if there is one
 (see solver_set.py and --engine-set), logged as `engine_*`, against the solver's scores,
 and `outcome_*`, against how each move's game ends: `outcome_top1_critical`, how often
 its first choice keeps the game's result where the move matters, and `engine_value_mse`, its
-value's squared error against the true result, are the ones to watch. Games against the solver
-(vs_solver.py) measure the saved weights' strength afterwards (see README.md).
+value's squared error against the true result, are the ones to watch.
 
-With --monitor the run logs to slick's seaglass server ($SEAGLASS_URL, set in a slick task;
---monitor URL for another, e.g. `uv run seaglass serve --dir runs` at http://localhost:8008).
-With --log-dir DIR it writes its metrics, status and config as files in DIR instead.
+With --log-dir DIR the run writes its metrics, status and config as files in DIR.
 
 The average's weights go to --ckpt-dir/avg<H>/<epoch>.eqx every --save-weights-every epochs. The
 hyperparameters here are only an example; tune them for your task and hardware.
@@ -64,7 +61,7 @@ from core.evaluators.mcts.action_selection import PUCTSelector
 from core.evaluators.mcts.mcts import MCTS
 from core.evaluators.mcts.weighted_mcts import WeightedMCTS
 from core.memory.replay_memory import EpisodeReplayBuffer
-from core.monitoring import DEFAULT_URL, Monitor, RunDirMonitor
+from core.monitoring import RunDirMonitor
 from core.training.exploration import Exploration
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import Trainer
@@ -310,22 +307,7 @@ def main():
         help="continue the run in --ckpt-dir from its newest saved state, exactly as if it "
         "hadn't stopped; pass the run's own arguments",
     )
-    parser.add_argument("--name", default=None, help="the run's name on the server")
     parser.add_argument(
-        "--notes",
-        default=None,
-        help="what the run is testing and why, shown on its seaglass page (else $SEAGLASS_NOTES)",
-    )
-    logs = parser.add_mutually_exclusive_group()
-    logs.add_argument(
-        "--monitor",
-        nargs="?",
-        const=DEFAULT_URL,
-        default=None,
-        metavar="URL",
-        help=f"log to a seaglass server (default {DEFAULT_URL}: $SEAGLASS_URL, else slick's)",
-    )
-    logs.add_argument(
         "--log-dir",
         default=None,
         metavar="DIR",
@@ -396,15 +378,7 @@ def main():
         else []
     )
     ckpt_dir = args.ckpt_dir or tempfile.mkdtemp(prefix="turbozero-connect-four-")
-    monitor = (
-        RunDirMonitor(args.log_dir)
-        if args.log_dir
-        else Monitor(
-            args.monitor, project="connect_four", name=args.name, notes=args.notes
-        )
-        if args.monitor
-        else None
-    )
+    monitor = RunDirMonitor(args.log_dir) if args.log_dir else None
 
     # each epoch collects `collection_steps_per_epoch` self-play steps in each of
     # `batch_size` environments, then takes `train_steps_per_epoch` training steps
@@ -446,7 +420,7 @@ def main():
             "args": {
                 k: v
                 for k, v in vars(args).items()
-                if k not in ("resume", "init_from", "init_without_buffers", "notes")
+                if k not in ("resume", "init_from", "init_without_buffers")
             }
         },
     )

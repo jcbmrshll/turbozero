@@ -1,10 +1,14 @@
-"""The league's fit of ratings to games."""
+"""The fit of ratings to games (`core.evals.ratings`)."""
 
 import numpy as np
 import pytest
 
-from core.league.ratings import connected_components, expected_score, fit_ratings
-from core.league.store import PairRecord
+from core.evals.ratings import (
+    PairRecord,
+    connected_components,
+    expected_score,
+    fit_ratings,
+)
 
 
 def even_games(a, b, games):
@@ -80,22 +84,6 @@ def test_finds_the_parts_of_the_game_graph():
 def test_a_new_player_with_no_games_is_very_uncertain():
     fit = fit_ratings(range(3), [even_games(0, 1, 512)])
     assert fit.sd[2] > 10 * fit.sd[0] or fit.sd[2] > 500
-
-
-def test_the_anchor_is_at_zero_with_uncertainty_relative_to_the_mean():
-    records = [PairRecord(0, 1, 90, 0, 10), PairRecord(1, 2, 3, 0, 1)]
-    plain = fit_ratings(range(3), records)
-    anchored = fit_ratings(range(3), records, anchor=1)
-    assert anchored.elo[1] == pytest.approx(0)
-    assert anchored.elo[0] - anchored.elo[2] == pytest.approx(
-        plain.elo[0] - plain.elo[2]
-    )
-    assert anchored.sd == pytest.approx(plain.sd)
-
-
-def test_an_anchor_outside_the_main_part_doesnt_set_the_zero():
-    fit = fit_ratings(range(3), [PairRecord(0, 1, 90, 0, 10)], anchor=2)
-    assert fit.elo.mean() == pytest.approx(0)
 
 
 def test_games_of_unknown_players_are_left_out():

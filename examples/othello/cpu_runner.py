@@ -1,9 +1,9 @@
-"""A CPU job's VM side (see gcp_cpu_jobs.py): its slot's commands in order, each one's result to
-the bucket as it ends, then the VM deletes itself. The files a job names as `outputs` go to the
-bucket while it runs too, every `STREAM_SECONDS`, for `gcp_cpu_jobs.py follow`. A replacement
-for a preempted VM runs this again, and skips what already has a result.
+"""A CPU job's side of a host (see cpu_jobs.py): its slot's commands in order, each one's result to
+the bucket as it ends. The files a job names as `outputs` go to the bucket while it runs too,
+every `STREAM_SECONDS`, for `cpu_jobs.py follow`. A host that replaces another runs this again,
+and skips what already has a result.
 
-    python examples/othello/gcp_cpu_runner.py BUCKET PREFIX SLOT
+    python examples/othello/cpu_runner.py BUCKET PREFIX SLOT
 """
 
 import json
@@ -13,21 +13,19 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Self
 
 from modal_store import GcsStore, Store, get_json, put_json
 
-METADATA = "http://metadata.google.internal/computeMetadata/v1/"
 HERE = Path(__file__).resolve().parent
 # what a log keeps of a command's output, from the end
 LOG_TAIL = 200_000
 # how often a running job's outputs are sent, if they grew
 STREAM_SECONDS = 20.0
 # before the first job: how idle the CPUs must be, over a window of seconds, and how long to wait
-# at most (a fresh VM's own startup work skewed a first timed job by 11%)
+# at most (a fresh host's own startup work skewed a first timed job by 11%)
 IDLE_SHARE = 0.97
 IDLE_WINDOW = 5.0
 SETTLE_LIMIT = 180.0
@@ -44,7 +42,7 @@ def output_key(prefix: str, slot: int, name: str, path: str) -> str:
 
 
 def cpu_model() -> dict[str, Any]:
-    """What this VM's CPU is, for the record: results only compare on the same model."""
+    """What this host's CPU is, for the record: results only compare on the same model."""
     text = Path("/proc/cpuinfo").read_text() if Path("/proc/cpuinfo").exists() else ""
     model = next(
         (
@@ -220,49 +218,14 @@ def run_slot(
     put_json(store, f"{prefix}/status/{slot}.json", {"doing": None, "at": time.time()})
 
 
-def metadata(path: str) -> str:
-    request = urllib.request.Request(
-        METADATA + path, headers={"Metadata-Flavor": "Google"}
-    )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        return response.read().decode()
-
-
-def delete_self() -> None:
-    """Deletes this VM, disk and all, by the Compute API as its own service account."""
-    token = json.loads(metadata("instance/service-accounts/default/token"))[
-        "access_token"
-    ]
-    project = metadata("project/project-id")
-    zone = metadata("instance/zone").rsplit("/", 1)[-1]
-    name = metadata("instance/name")
-    url = f"https://compute.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
-    request = urllib.request.Request(
-        url, method="DELETE", headers={"Authorization": f"Bearer {token}"}
-    )
-    urllib.request.urlopen(request, timeout=30).close()
-
-
 def main() -> None:
-    """On a VM: `BUCKET PREFIX SLOT`, the bucket by the VM's own account, deleting itself when
-    done. In a Modal container (`modal_hosts.py`): `--modal BUCKET PREFIX SLOT`, the bucket by
-    the key in its environment, the container ending by itself."""
-    modal = sys.argv[1] == "--modal"
-    bucket, prefix, slot = (
-        sys.argv[1 + modal],
-        sys.argv[2 + modal],
-        int(sys.argv[3 + modal]),
-    )
+    """In a container of `modal_hosts.py`: `BUCKET PREFIX SLOT`, the bucket by the key in its
+    environment."""
+    bucket, prefix, slot = sys.argv[1], sys.argv[2], int(sys.argv[3])
     idle = settle()
-    if modal:
-        host = {"container": os.environ.get("MODAL_TASK_ID", "modal")}
-        store = GcsStore(bucket, os.environ["GCS_KEY_JSON"])
-    else:
-        host = {"vm": metadata("instance/name")}
-        store = GcsStore(bucket, None)
+    store = GcsStore(bucket, os.environ["GCS_KEY_JSON"])
+    host = {"container": os.environ.get("MODAL_TASK_ID", "modal")}
     run_slot(store, prefix, slot, {**host, **cpu_model(), "idle_at_start": idle})
-    if not modal:
-        delete_self()
 
 
 if __name__ == "__main__":

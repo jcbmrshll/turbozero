@@ -5,29 +5,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from core.common import two_player_game
-from core.evaluators.random_evaluator import RandomEvaluator
 
 MAX_STEPS = 10
-
-
-def test_random_evaluator_plays_legal_moves_uniformly(ttt):
-    evaluator = RandomEvaluator()
-    state, meta = ttt.play([0, 4])
-    eval_state = evaluator.init()
-    keys = jax.random.split(jax.random.PRNGKey(0), 7000)
-
-    actions = jax.jit(
-        jax.vmap(
-            lambda k: (
-                evaluator.evaluate(k, eval_state, state, root_metadata=meta).action
-            )
-        )
-    )(keys)
-
-    counts = np.bincount(np.asarray(actions), minlength=ttt.num_actions)
-    assert counts[0] == counts[4] == 0
-    # 7 legal squares, 1000 picks each expected
-    np.testing.assert_allclose(counts[np.asarray(meta.action_mask)], 1000, rtol=0.1)
 
 
 def test_two_player_game_records_each_players_tree_of_each_position(ttt, make_search):
