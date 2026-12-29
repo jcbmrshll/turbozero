@@ -619,6 +619,8 @@ class Learner:
         self._override_lock = threading.Lock()
         self._applied_override_rev: int = 0
         self._pending_override: LiveOverride | None = None
+        # the last override applied without an error, saved for a resume (see `load_state`)
+        self._applied_override: LiveOverride | None = None
         self._last_save_state_seq: int = 0
         self._save_state_requested: bool = False
         if isinstance(trainer.monitor, RunDirMonitor):
@@ -1004,6 +1006,8 @@ class Learner:
                 f"epoch {self.epoch}: ignoring invalid live override rev={ov.rev}: {err}",
                 flush=True,
             )
+        else:
+            self._applied_override = ov
         finally:
             self._applied_override_rev = ov.rev
 
@@ -1185,6 +1189,9 @@ class Learner:
             "averaged": self.averaged,
             "version": self.version,
             "override_rev": self._applied_override_rev,
+            "override": self._applied_override.to_dict()
+            if self._applied_override is not None
+            else None,
             "save_state_seq": self._last_save_state_seq,
             "search": self.search.to_dict(),
             "average_epochs": self.trainer.average_epochs,
@@ -1268,13 +1275,22 @@ class Learner:
         )
 
     def load_state(self, path: str) -> dict:
-        """Loads a state `save_state` saved; returns its metadata."""
+        """Loads a state `save_state` saved; returns its metadata. The live override applied
+        when it was saved is applied again over this learner's launch settings: Modal starts a
+        preempted learner with the arguments the run was launched with."""
         with SavedState(path) as saved:
             meta = json.loads(str(saved["meta"]))
             if meta.get("format") != LEARNER_STATE_FORMAT:
                 raise ValueError(
                     f"{path} is a learner state of format {meta.get('format')}, this "
                     f"version reads {LEARNER_STATE_FORMAT}"
+                )
+            # first: whether there's a longer average to load
+            if "long_average_epochs" in meta:
+                self.trainer.long_average_epochs = (
+                    float(meta["long_average_epochs"])
+                    if meta["long_average_epochs"] is not None
+                    else None
                 )
             train_template = jax.eval_shape(self.trainer.init_train_state)
             self.train_state = self.trainer.with_fixed_hyperparams(
@@ -1298,19 +1314,18 @@ class Learner:
         self.epoch = meta["epoch"]
         self.averaged = meta["averaged"]
         self.version = meta["version"]
-        self._applied_override_rev = int(meta.get("override_rev", 0))
         self._last_save_state_seq = int(meta.get("save_state_seq", 0))
+        # states kept on request stay kept
+        self.settings = replace(
+            self.settings,
+            save_state_at=self.settings.save_state_at
+            | set(meta["config"]["distributed"]["save_state_at"]),
+        )
         if "search" in meta:
             self.search = SearchConfig.from_dict(meta["search"])
         if "average_epochs" in meta:
             self.trainer.average_epochs = float(meta["average_epochs"])
             os.makedirs(self.trainer.weights_dir, exist_ok=True)
-        if "long_average_epochs" in meta:
-            self.trainer.long_average_epochs = (
-                float(meta["long_average_epochs"])
-                if meta["long_average_epochs"] is not None
-                else None
-            )
         if "passes_per_position" in meta:
             self.settings = replace(
                 self.settings, passes_per_position=float(meta["passes_per_position"])
@@ -1318,6 +1333,23 @@ class Learner:
             self.ratio.passes_per_position = self.settings.passes_per_position
             self.ratio.max_credit_positions = self.epoch_positions
         self.ratio.restore(meta["ratio"])
+        if meta.get("override") is not None:
+            saved_override = LiveOverride.from_dict(meta["override"])
+            # not its search fields: `search` is restored above, and a --sim-schedule step
+            # may have changed it since the override
+            search_fields = SearchConfig.__dataclass_fields__
+            self._pending_override = replace(
+                saved_override,
+                **{
+                    name: None
+                    for name in LiveOverride.__dataclass_fields__
+                    if name in search_fields
+                },
+            )
+            self._applied_override_rev = 0
+            self.apply_pending_override()
+            self._applied_override = saved_override
+        self._applied_override_rev = int(meta.get("override_rev", 0))
         self.trainer.parent = meta["config"].get("parent")
         return meta
 
