@@ -68,6 +68,9 @@ Both check that the network's modes agree, and the bf16 one that outputs and gra
 float64's. `random_samples` makes positions for other tests. A tensor off by more than 1e-6 is a wrong
 gradient: don't raise the limit.
 
+None of this notices a network that never looks at part of its input, as its gradients are right. Only
+the game can say which inputs must differ in their outputs: see `check_sight` in Connect Four's test.
+
 ## Rules
 
 - Change an interface (`game.h`, `network.h`, `heads.cuh`, and the declarations in `trainer.cuh`,

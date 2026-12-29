@@ -35,7 +35,7 @@ class SelfPlay {
         const int64_t evaluated = search.evaluated;
         const double waited = search.waited;
         double searched = 0;
-        int64_t moves = 0, ended = 0, length = 0;
+        int64_t moves = 0, ended = 0, length = 0, drawn = 0;
         std::vector<Sample<G>> samples;
         std::vector<int> all(games.size());
         std::vector<char> full(games.size());
@@ -62,12 +62,13 @@ class SelfPlay {
                     continue;
                 }
                 for (const Position& p : game.positions) samples.push_back(sample(p, game.state));
-                ended++, length += game.moves;
+                ended++, length += game.moves, drawn += G::result(game.state, 0) == 0;
                 game = {G::start(random), 0, {}};
                 search.start(g, game.state);
             }
         }
-        metrics = {{"games_finished", ended}, {"game_length", double(length) / ended}, {"moves_played", moves},
+        metrics = {{"games_finished", ended}, {"game_length", double(length) / ended},
+                   {"games_drawn", double(drawn) / ended}, {"moves_played", moves},
                    {"positions_evaluated", search.evaluated - evaluated}, {"search_seconds", searched},
                    {"gpu_wait_seconds", search.waited - waited}};
         return samples;

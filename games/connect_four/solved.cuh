@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../../core/gpu.h"
+#include "../../core/heads.cuh"
 #include "../../core/network.h"
 #include "game.h"
 
@@ -125,7 +126,7 @@ class SolvedScore {
             const int count = std::min(BATCH, int(positions.size()) - at);
             net.forward(Mode::PLAY, weights, statistics, inputs + at, count, outputs);
             for (real_t l : to_host(outputs[0], count * ConnectFour::ACTIONS)) logits.push_back(l);
-            for (real_t v : to_host(outputs[1], count)) values.push_back(tanh(v));  // as heads.cuh's Value
+            for (real_t v : to_host(outputs[1], count)) values.push_back(Value<ConnectFour>::value(&v));
         }
         connect_four::score_solved(positions, logits, values, metrics);
     }

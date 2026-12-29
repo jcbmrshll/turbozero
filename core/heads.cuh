@@ -48,7 +48,7 @@ template <GameLike G>
 struct Value {
     static constexpr const char* NAME = "value";
     static constexpr int OUTPUTS = 1;
-    __device__ static real_t value(const real_t* out) { return tanh(*out); }
+    HD static real_t value(const real_t* out) { return tanh(*out); }
     __device__ static real_t loss(const real_t* out, const Sample<G>& s, real_t* grad) {
         const real_t v = value(out), off = v - s.result;
         *grad = off * (1 - v * v);
