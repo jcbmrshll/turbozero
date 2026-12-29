@@ -9,7 +9,7 @@
 #include "toy/toy.cuh"
 
 namespace {
-constexpr int BATCH = 256, BATCHES = 8, HEADS = GameHeads::COUNT, STATISTICS = GameNetwork::STATISTICS;
+constexpr int BATCH = 300, BATCHES = 8, HEADS = GameHeads::COUNT, STATISTICS = GameNetwork::STATISTICS;
 constexpr bool DOUBLE = sizeof(real_t) == 8;
 
 // Nim's network with the normalization's scale frozen, which still takes no weight decay
@@ -145,15 +145,16 @@ int main() {
     const TrainerSettings settings{BATCH, 0.01f, 0.9f, {1, 0.5f, 0.1f}};
 
     const std::vector<real_t> start = initial_weights(params, random);
-    double outside = 0, inside = 0;
+    double outside = 0, middle = 0, spread = 0;
     for (const Param& p : params)
         for (int i = p.offset; i < p.offset + p.size(); i++) {
-            const double from = fabs(start[i] - p.constant);
-            outside += from > p.uniform;
-            if (&p == &params[0]) inside += from / p.uniform / p.size();
+            const double from = start[i] - p.constant;
+            outside += fabs(from) > p.uniform;
+            if (&p == &params[0]) middle += from / p.uniform / p.size(), spread += fabs(from) / p.uniform / p.size();
         }
     report("initial weights outside their range", outside, 0);
-    report("their mean distance from the middle, off by", fabs(inside - 0.5), 0.05);
+    report("their mean, off by", fabs(middle), 0.1);
+    report("their mean distance from the middle, off by", fabs(spread - 0.5), 0.05);
 
     auto trainer = [&] {
         auto* t = new NimTrainer(settings);

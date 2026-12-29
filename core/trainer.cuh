@@ -166,6 +166,7 @@ class Trainer {
     void forward(const real_t* weights, const Sample<G>* batch, real_t* const* to) {
         LAUNCH(blocks_of(settings.batch, trainer::THREADS), trainer::THREADS, trainer::k_inputs<G>, batch,
                settings.batch, inputs);
+        // from the state alone, so that a copied one goes on with the same bits
         const double debias = state.steps ? 1 - pow(settings.momentum, state.steps) : 1;
         LAUNCH(BLOCKS, trainer::THREADS, trainer::k_debias, state.running, N::STATISTICS, debias, normal);
         net.forward(Mode::TRAIN, weights, normal, inputs, settings.batch, to);
