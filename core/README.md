@@ -39,19 +39,43 @@ The loop, `Run::train` in `run.cuh`: self-play with the averaged weights makes `
 positions, which go into the replay buffer; training steps draw from it until each new position is
 paid for `passes` times; the average moves, and its weights are published.
 
+## Without a GPU
+
+```
+./build.sh connect_four --cpu
+taskset -c 0-7 build/connect_four-cpu --dir runs/c     # on 8 CPUs; without taskset, on all
+```
+
+This needs g++ and nothing else. The kernels are the same source: `cpu.h` stands in for CUDA, and
+`LAUNCH` becomes a loop over blocks and threads. It computes in float32, and gives the same bits
+whatever the number of CPUs, but not on another kind of CPU, as it is built for the machine's own.
+The files of weights are the GPU build's.
+
+A network runs on both if its kernels use no more of CUDA than `cpu.h` has: `LAUNCH`, `block_sum`
+for a sum over a block's threads, and `Blas` (`gemm.h`) for products of matrices. One that calls
+cuBLAS or `__syncthreads` itself is for the GPU only. A kernel that is slow as a loop can have a
+second version for the CPU, as `k_around` in Connect Four does. A game that runs on both lists `cpu`
+in its test, which compares the CPU's outputs and gradients with the GPU's.
+
+It is for small networks and small settings. On 8 CPUs of a Ryzen 9900X3D, Connect Four's 4x64
+network plays 12,000 to 20,000 positions a second and trains on 3,000 to 5,000. An epoch at that
+game's defaults would take minutes. A small run, 12 epochs of 2,000 positions with 24 visits a move,
+took 88 seconds, and its first choice went from 34% to 50% right on the solved positions.
+
 ## Tests
 
 `./test.sh` builds and runs everything, `./test.sh core` or `./test.sh <game>` a part. Each
 `tests/*_test.cu` is a program, rebuilt when a file it includes changes. The whole run should stay
-under 5 seconds, and a program that runs for over a second fails. Tests need an NVIDIA GPU, but no
-reference from another framework.
+under 5 seconds, and a program that runs for over a second fails. Tests need no reference from
+another framework. They need an NVIDIA GPU, but for `./test.sh --cpu`, which builds the core's tests,
+and those of the games that run on both, with g++.
 
 ### A game's test
 
 `checks.cuh` has the checks every game gets. `games/<name>/tests/<name>_test.cu` is all of this:
 
 ```cpp
-// precision: float64 bf16
+// precision: float64 bf16 cpu
 #include "../../../core/checks.cuh"
 #include "../connect_four.cuh"
 int main() { return check_game<Game, GameNetwork, GameHeads>("connect_four"); }
@@ -64,7 +88,7 @@ int main() { return check_game<Game, GameNetwork, GameHeads>("connect_four"); }
   says how many were: a game with a fixed start tests the others itself;
 - each head's gradient, then every tensor's, against the slope of the loss.
 
-Both check that the network's modes agree, and the bf16 one that outputs and gradients are near
+All check that the network's modes agree, and the later ones that outputs and gradients are near
 float64's. `random_samples` makes positions for other tests. A tensor off by more than 1e-6 is a wrong
 gradient: don't raise the limit.
 

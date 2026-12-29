@@ -94,9 +94,11 @@ double uneven(const std::vector<int>& counts) {
     return (chi - freedom) / sqrt(2 * freedom);
 }
 
+#ifdef __CUDACC__
 __global__ void k_wait(int64_t ticks) {
     for (const int64_t from = clock64(); clock64() - from < ticks;) {}
 }
+#endif
 }  // namespace
 
 int main() {
@@ -163,6 +165,7 @@ int main() {
         add(replay, 50), added = before, add(again, 50);
         report("and another after more positions", !same(draw(replay, a, COUNT), draw(again, b, COUNT)), 0);
     }
+#ifdef __CUDACC__
     {  // a draw returns while the GPU is busy
         static auto* out = device<Sample<Wheel>>(COUNT);
         auto ms = [from = std::chrono::steady_clock::now()] {
@@ -174,6 +177,7 @@ int main() {
         CHECK_CUDA(cudaDeviceSynchronize());
         report("a draw's return, of the time the GPU was busy", returned / ms(), 0.2);
     }
+#endif
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;
 }

@@ -3,6 +3,7 @@
 #pragma once
 #include <csignal>
 #include <functional>
+#include <utility>
 
 #include "files.h"
 #include "replay.cuh"

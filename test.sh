@@ -3,14 +3,18 @@
 #
 #   ./test.sh                      all of them
 #   ./test.sh core connect_four    the core's and one game's
+#   ./test.sh --cpu [...]          the same without a GPU, or nvcc: g++ builds them for the CPU
 #
 # A test is a program, core/tests/*_test.cu or games/<name>/tests/*_test.cu, that exits 0 if it
 # passes. A line "// precision: float64 bf16" at its top picks its number types (core/real.h): it is
 # built in each, and those programs run in that order, so a later one can read what the first saved.
+# A game whose network also runs on the CPU lists `cpu` last. Only those run with --cpu.
 #
 # The whole run should stay under 5 seconds. A program is rebuilt when a file it includes changes,
 # with few optimizations as those take longer than they save, and one that runs for over a second fails.
 cd "$(dirname "$0")" || exit 1
+CPU=
+if [ "$1" = --cpu ]; then CPU=1; shift; fi
 . ./toolchain.sh
 
 # the core knows no game: it builds alone, and names none
@@ -40,9 +44,10 @@ stale() { # stale <program>: whether a file it was built from has changed, or is
     return 1
 }
 build() { # build <source> <program> <precision>
-    local from; from=$(now)
+    local from quick; from=$(now)
     touch "$2.started"
-    compile "$1" "$2" "$3" -Ofc=min -MMD -MF "$2.d" >"$2.log" 2>&1 || { echo "FAILED  ${2##*/}: build"; cat "$2.log"; rm -f "$2"; return 1; }
+    case $3 in cpu*) quick=-O1 ;; *) quick=-Ofc=min ;; esac
+    compile "$1" "$2" "$3" $quick -MMD -MF "$2.d" >"$2.log" 2>&1 || { echo "FAILED  ${2##*/}: build"; cat "$2.log"; rm -f "$2"; return 1; }
     since "$from" >"$2.built"
 }
 run() { # run <program>
@@ -61,6 +66,13 @@ run() { # run <program>
 one() { # one <source>: builds what is stale of its programs, then runs them
     local name program precision precisions build builds=() seconds
     name=$(echo "${1%.cu}" | tr / -) precisions=$(sed -n '1,3s|^// precision: ||p' "$1")
+    if [ -n "$CPU" ]; then
+        case $1:$precisions in
+            core/* | *cpu*) ;;
+            *) echo "skipped $name: for the GPU only"; return ;;
+        esac
+        case $precisions in *float64*) precisions="cpu64 cpu" ;; *) precisions=cpu ;; esac
+    fi
     for precision in ${precisions:=bf16}; do
         program=build/tests/$name-$precision
         echo 0 >"$program.built"
@@ -86,9 +98,12 @@ for dir in "${dirs[@]}"; do
     done
 done
 for pid in "${pids[@]}"; do wait "$pid" || status=1; done
-busy() { nvidia-smi pmon -c 1 -s u | awk '$4 + 0 > 10 { busy = 1 } END { exit !busy }'; } # with others' work
+busy() { # with others' work
+    if [ -n "$CPU" ]; then awk -v cpus="$(nproc)" '{ exit !($1 > cpus) }' /proc/loadavg
+    else nvidia-smi pmon -c 1 -s u | awk '$4 + 0 > 10 { busy = 1 } END { exit !busy }'; fi
+}
 for program in $(cat build/tests/slow 2>/dev/null); do
-    if busy; then echo "warning ${program##*/} ran for over 1 s, but other work is on the GPU"; continue; fi
+    if busy; then echo "warning ${program##*/} ran for over 1 s, but the machine is busy"; continue; fi
     run "$program" || { status=1; continue; } # again, as the other tests may have slowed it
     [ "${seconds%.*}" = 0 ] || { echo "FAILED  ${program##*/} ran $seconds s alone, at most 1"; status=1; }
 done
