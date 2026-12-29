@@ -531,6 +531,10 @@ def test_a_cpu_whose_name_is_hidden_is_named_by_its_vendor_family_and_model():
 
 def test_a_cpu_fits_avx512_vnni_by_its_flags_or_a_model_by_its_id():
     assert hardware.fits("GenuineIntel-6-173", GVISOR_CPUINFO)
+    assert hardware.fits(hardware.GRANITE_RAPIDS, GVISOR_CPUINFO)
+    assert not hardware.fits(
+        hardware.GRANITE_RAPIDS, GVISOR_CPUINFO.replace("173", "143")
+    )
     assert not hardware.fits("AuthenticAMD-25-17", GVISOR_CPUINFO)
     assert not hardware.fits(hardware.AVX512_VNNI, GVISOR_CPUINFO)
     v4 = " ".join(sorted(hardware.AVX512_VNNI_FLAGS))

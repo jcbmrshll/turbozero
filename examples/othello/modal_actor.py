@@ -49,9 +49,10 @@ SHARDS_VOLUME = "tz-al-shards"
 WEIGHTS_MOUNT = "/vol/weights"
 SHARDS_MOUNT = "/vol/shards"
 
-# a container's size unless the caller's `with_options` says otherwise
+# a container's size unless the caller's `with_options` says otherwise (32 threads peaked at
+# 0.7 GiB on the 12x128)
 CPUS = 16
-MEMORY_GIB = 8
+MEMORY_GIB = 4
 HOURS = 24
 
 HERE = Path(__file__).resolve().parent
