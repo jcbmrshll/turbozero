@@ -38,6 +38,28 @@ uv run examples/connect_four/train.py   # AlphaZero, scored every epoch against 
 ```
 Pass `--help` to see their options.
 
+## Training on Modal
+`cloud.py` runs the C++ and CUDA training of `core/README.md`, for any game in `games/`, on one of [Modal](https://modal.com)'s GPUs. It needs a Modal account, and no GPU or CUDA here:
+```
+./install.sh
+uv run modal setup                      # once: logs in to your account
+
+uv run cloud.py start runs/a othello/12x128 --gpu L40S --dollars 15 -- --epochs 400
+uv run cloud.py sync runs/a             # its progress, metrics and newest weights, into runs/a
+echo "learning_rate 0.0005" >> runs/a/live
+uv run cloud.py sync runs/a             # sends runs/a/live too, for the next epoch
+uv run cloud.py stop runs/a             # it saves and ends
+uv run cloud.py start runs/a            # it goes on from there; --dollars sets another limit
+uv run cloud.py sync runs/a --all       # every epoch's weights, and the save to go on from here
+```
+`start` prints the price per hour and returns once the run has begun, which needs nothing from this machine after that. What follows `--` goes to the game's program, `--from` with a file of weights or another run included.
+
+`--dollars` is for the whole run, all its starts together: it saves and ends before that is spent. The count is `cloud.py`'s own, from the prices at its top, for the GPU, 2 cores and 8 GiB of memory (`--cores`, `--memory`). Building the program, on a CPU, and storage come on top. To change the limit of a run under way, stop it and start it again.
+
+A run that Modal moves to another machine goes on by itself. One that crashed, or whose container is gone, goes on with `start`, from its last save (`--save-every`). `sync` says which it is.
+
+Runs are kept in a Modal Volume named `turbozero`, a folder each, named like the directory here. `uv run modal volume rm -r turbozero a` deletes one.
+
 ## Monitoring runs
 `--log-dir DIR` writes a training run's metrics, status and config to files in `DIR`:
 ```
