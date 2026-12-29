@@ -1,0 +1,325 @@
+// A training run: self-play makes positions, training learns from them, and the weights' average
+// plays the next games. A game's program is games/<name>/train.cu, which calls run() below.
+#pragma once
+#include <csignal>
+#include <functional>
+
+#include "files.h"
+#include "replay.cuh"
+#include "selfplay.cuh"
+#include "settings.cuh"
+#include "trainer.cuh"
+
+// A game's own metrics, if it has any: called after each epoch, it adds names and numbers to
+// `metrics`. It may run the epoch's network, in one of its own GameNetworks in PLAY mode
+template <class G>
+struct EpochEnd {
+    int epoch;
+    const std::vector<Sample<G>>& made;  // the epoch's new positions
+    const real_t* weights;               // averaged, as published, and their statistics; on the GPU
+    Statistics statistics;
+};
+template <class G>
+using OwnMetrics = std::function<void(const EpochEnd<G>& end, Metrics& metrics)>;
+
+inline volatile std::sig_atomic_t stop_asked = 0;  // by a signal
+
+// the first head the search can take a position's value from
+template <class... H>
+constexpr int value_head(Heads<H...>) {
+    int h = 0;
+    (void)((HasValue<H> || (h++, false)) || ...);
+    return h;
+}
+
+template <GameLike G, NetworkLike<G> N, class H, class Source>
+class Run {
+    static_assert(value_head(H{}) < H::COUNT, "no head has a value for the search");
+
+  public:
+    Run(const std::string& directory, const Settings<H>& settings, const OwnMetrics<G>& own)
+        : directory(directory), started(settings), settings(settings), own(own), random{uint64_t(settings.seed)},
+          trainer(settings.trainer), replay(settings.buffer), source(settings.selfplay, value_head(H{}), random.next()) {
+        average = initial_weights(N::params(), random);
+        to_device(trainer.state.weights, average.data(), size);
+        to_device(gpu_average, average.data(), size);
+        to_device(statistics.var, std::vector<real_t>(N::STATISTICS, 1).data(), N::STATISTICS);
+    }
+
+    void train() {
+        while (true) {
+            if (!training()) {  // a stopped run may go on from between two steps
+                if (stop_asked) break;
+                change_settings();
+                if (epoch >= settings.epochs) break;
+                if (epoch > saved && epoch % settings.save_every == 0) save();
+                play();
+            }
+            take_steps();
+            if (training()) break;  // asked to stop
+            move_the_average();
+            publish();
+            log();
+            epoch++;
+        }
+        save();
+        ended(stop_asked ? "stopped" : "finished");
+    }
+
+    // goes on where the run that saved `path` was
+    void resume(const std::string& path) {
+        StateFile file(path, false);
+        keep(file), source.keep(file);
+        saved = epoch;
+        printf("resuming at epoch %d of %d\n", epoch, settings.epochs);
+    }
+    // starts from its networks, positions and epoch, with this run's settings and new games
+    void branch(const std::string& path) {
+        const Settings<H> given = settings;
+        StateFile file(path, false);
+        keep(file);
+        settings = started = given, random = {uint64_t(settings.seed)}, owed = 0, now.clear(), made.clear();
+        if (epoch >= settings.epochs)
+            throw std::runtime_error("epochs must be over " + std::to_string(epoch) + ", those " + path + " has had");
+        printf("starting from %s, after its %d epochs\n", path.c_str(), epoch);
+    }
+
+    void ended(const std::string& how) {
+        replace_file(directory + "/status", how == "finished" ? how : how + " (in " + doing + ")");
+    }
+
+  private:
+    // The parts of an epoch, in order
+
+    void change_settings() {
+        const std::string text = read_file(directory + "/live");
+        if (text == live) return;
+        live = text;
+        try {
+            Settings<H> next = settings.changed(text, true);
+            const auto changes = next.json(&settings);
+            if (changes.empty()) return;
+            append_row(directory + "/changes.jsonl", epoch, changes);
+            for (const auto& [name, value] : changes) printf("epoch %d: %s is now %s\n", epoch, name.c_str(), value.c_str());
+            settings = next;
+        } catch (const std::exception& e) {
+            printf("epoch %d: nothing in %s/live was taken: %s\n", epoch, directory.c_str(), e.what());
+        }
+    }
+
+    void play() {
+        activity("self-play");
+        source.settings = settings.selfplay;
+        source.set_network(gpu_average, statistics);
+        made = source.play(settings.positions);
+        replay.add(made.data(), made.size());
+        owed += made.size() * double(settings.passes);
+        now["positions_made"] += made.size();
+        now["selfplay_seconds"] += lap();
+    }
+
+    bool training() const { return owed >= settings.trainer.batch; }  // a step at least is still to do
+    void take_steps() {
+        activity("training");
+        trainer.settings = settings.trainer;
+        int steps = 0;
+        for (; training() && !stop_asked; steps++) {
+            replay.draw(random, settings.trainer.batch, batch);
+            trainer.step(batch, settings.learning_rate);
+            owed -= settings.trainer.batch;
+        }
+        if (steps) {
+            now["steps"] += steps;
+            const std::vector<float> means = trainer.read_losses();
+            for (int h = 0; h <= H::COUNT; h++) {
+                if (!std::isfinite(means[h])) throw std::runtime_error("a loss or the gradient isn't finite");
+                now[h < H::COUNT ? std::string(H::NAMES[h]) + "_loss" : "grad_norm"] += double(means[h]) * steps;
+            }
+        }
+        now["train_seconds"] += lap();
+    }
+
+    // and takes the statistics of the averaged weights, which none of the training steps used
+    void move_the_average() {
+        const float share = 1 / std::min(settings.average_epochs, 1 + epoch / 10.f);  // looks back less at first
+        move_average(N::params(), average, to_host(trainer.state.weights, size), share);
+        to_device(gpu_average, average.data(), size);
+        trainer.statistics_begin(gpu_average);
+        for (int i = 0; i < settings.statistics_batches; i++) {
+            replay.draw(random, settings.trainer.batch, batch);
+            trainer.statistics_add(batch);
+        }
+        trainer.statistics_finish(statistics);
+    }
+
+    void publish() {
+        std::vector<Tensor> tensors;
+        for (const Param& p : N::params())
+            tensors.push_back({p.name, p.shape, {&average[p.offset], &average[p.offset] + p.size()}});
+        for (auto [name, values] : {std::pair{"statistics.mean", statistics.mean}, {"statistics.var", statistics.var}}) {
+            const std::vector<real_t> host = to_host(values, N::STATISTICS);
+            tensors.push_back({name, {N::STATISTICS}, {host.begin(), host.end()}});
+        }
+        char name[32];
+        snprintf(name, sizeof name, "/weights/%06d.weights", epoch);
+        write_weights(directory + name, tensors);
+    }
+
+    void log() {
+        now["other_seconds"] += lap();
+        Metrics owned;
+        if (own) {
+            own({epoch, made, gpu_average, statistics}, owned);
+            now["own_metrics_seconds"] = lap();  // a part of the others
+            now["other_seconds"] += now["own_metrics_seconds"];
+        }
+        const double steps = now["steps"];
+        now.erase("steps");
+        for (int h = 0; h < H::COUNT; h++) {
+            double& loss = now[std::string(H::NAMES[h]) + "_loss"];
+            loss /= steps;
+            now["loss"] += loss * settings.trainer.head_weights[h];
+        }
+        now["grad_norm"] /= steps;
+        now["learning_rate"] = settings.learning_rate;
+        now["buffer_samples"] = replay.size();
+        now["positions_trained"] = steps * settings.trainer.batch;
+        now["epoch_seconds"] = now["selfplay_seconds"] + now["train_seconds"] + now["other_seconds"];
+        now["positions_per_second"] = now["positions_made"] / now["epoch_seconds"];
+        now.insert(owned.begin(), owned.end());
+        std::map<std::string, std::string> fields;
+        for (const auto& [name, value] : now) fields[name] = std::isfinite(value) ? shortest(float(value)) : "null";
+        append_row(directory + "/metrics.jsonl", epoch, fields);
+        printf("epoch %d:", epoch);
+        for (const auto& [name, value] : now) printf(" %s %.4g", name.c_str(), value);
+        printf("\n");
+        now.clear(), made.clear();
+    }
+
+    void save() {
+        replace_file(directory + "/status", doing + ", saving");
+        now["other_seconds"] += lap();
+        StateFile file(directory + "/state", true);
+        keep(file), source.keep(file);
+        file.place();
+        saved = epoch;
+        const double seconds = lap();
+        now["other_seconds"] += seconds;
+        printf("saved at epoch %d, in %.2f s\n", epoch, seconds);
+    }
+
+    // everything a run goes on from but self-play's, which a branch leaves behind
+    void keep(StateFile& file) {
+        std::string first = started.text(), text = settings.text(), metrics;
+        for (const auto& [name, value] : now) metrics += name + " " + shortest(value) + "\n";
+        file.text("the settings it started with", first);  // first: main reads it alone
+        file.text("the settings", text);
+        file.text("the epoch's metrics so far", metrics);
+        file("epoch", &epoch, 1), file("owed", &owed, 1), file("random", &random, 1);
+        size_t count = made.size();
+        file("the epoch's new positions", &count, 1);
+        made.resize(count);
+        file("them", made.data(), count);
+        file("trainer's steps", &trainer.state.steps, 1);
+        file.on_gpu("weights", trainer.state.weights, size);
+        file.on_gpu("mean gradients", trainer.state.mu, size);
+        file.on_gpu("mean squares", trainer.state.nu, size);
+        file.on_gpu("running means", trainer.state.running.mean, N::STATISTICS);
+        file.on_gpu("running variances", trainer.state.running.var, N::STATISTICS);
+        file("average", average.data(), size);
+        file.on_gpu("average's means", statistics.mean, N::STATISTICS);
+        file.on_gpu("average's variances", statistics.var, N::STATISTICS);
+        replay.keep(file);
+        if (file.saving) return;
+        settings = settings.changed(text, false);
+        to_device(gpu_average, average.data(), size);
+        std::istringstream lines(metrics);
+        for (std::string name, value; lines >> name >> value;) now[name] = std::stod(value);
+    }
+
+    void activity(const char* what) {
+        doing = "epoch " + std::to_string(epoch) + "/" + std::to_string(settings.epochs) + ": " + what;
+        replace_file(directory + "/status", doing);
+    }
+    double lap() {  // seconds since the last call
+        const auto before = std::exchange(clock, std::chrono::steady_clock::now());
+        return std::chrono::duration<double>(clock - before).count();
+    }
+
+    static inline const int size = size_of(N::params());
+    const std::string directory;
+    Settings<H> started, settings;
+    std::string live, doing = "starting";  // the file as last read; the status
+    const OwnMetrics<G> own;
+    Random random;
+    Trainer<G, N, H> trainer;
+    Replay<G> replay;
+    Source source;
+    Sample<G>* batch = device<Sample<G>>(settings.trainer.batch);
+    std::vector<real_t> average;
+    real_t* gpu_average = device<real_t>(size);
+    Statistics statistics{device<real_t>(N::STATISTICS), device<real_t>(N::STATISTICS)};  // the average's
+    int epoch = 0, saved = 0;
+    double owed = 0;  // positions to train on, for those made
+    Metrics now;      // the epoch's so far; the losses summed over its steps
+    std::vector<Sample<G>> made;  // by the epoch's self-play
+    std::chrono::steady_clock::time_point clock = std::chrono::steady_clock::now();
+};
+
+// The program: starts the run in --dir, or goes on with it if it has a saved state
+template <GameLike G, NetworkLike<G> N, class H, class Source = SelfPlay<G, N, H>>
+int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetrics<G>& own = nullptr) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    stop_asked = 0;
+    for (int s : {SIGTERM, SIGINT}) std::signal(s, [](int) { stop_asked = 1; });
+    Settings<H> settings(defaults);
+    std::string directory, flags;
+    try {
+        for (int i = 1; i < argc || argc == 1; i += 2) {
+            std::string name = argc == 1 ? "" : argv[i];
+            if (!name.starts_with("--") || i + 1 == argc) {
+                printf("usage: %s --dir DIRECTORY [--NAME VALUE ...]\n\nThe settings and their defaults:\n%s", argv[0],
+                       settings.text().c_str());
+                return 2;
+            }
+            name.erase(0, 2);
+            std::replace(name.begin(), name.end(), '-', '_');
+            if (name == "dir") directory = argv[i + 1];
+            else flags += name + " " + argv[i + 1] + "\n";
+        }
+        if (directory.empty()) throw std::runtime_error("--dir is needed: the run's directory");
+        const std::string state = directory + "/state";
+        const bool resumes = std::filesystem::exists(state);
+        if (resumes) {
+            std::string text;
+            StateFile(state, false).text("the settings it started with", text);
+            settings = settings.changed(text, false);
+            Settings<H> asked = settings.changed(flags, false);
+            for (const auto& [name, value] : asked.json(&settings))
+                throw std::runtime_error(name + " can't be " + value + ": the run in " + directory + " started with " +
+                                         settings.json()[name] + ". " + directory +
+                                         "/live changes what can change; --from starts another run");
+        } else {
+            settings = settings.changed(flags, false);
+            settings.check();
+            std::filesystem::create_directories(directory + "/weights");
+            std::string config;
+            for (const auto& [name, value] : settings.json())
+                config += (config.empty() ? "{\n \"" : ",\n \"") + name + "\": " + value;
+            replace_file(directory + "/config.json", config + "\n}\n");
+        }
+        Run<G, N, H, Source> run(directory, settings, own);
+        if (resumes) run.resume(state);
+        else if (!settings.from.empty()) run.branch(settings.from + "/state");
+        try {
+            run.train();
+        } catch (...) {
+            run.ended("crashed");
+            throw;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "%s: %s\n", argv[0], e.what());
+        return 1;
+    }
+}

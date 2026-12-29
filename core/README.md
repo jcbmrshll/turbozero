@@ -16,6 +16,29 @@ in `core/` includes a file from `games/` or names one, and `test.sh` fails if it
 `tests/toy/` is a complete one. A loss lives in the game's folder if it needs to know the game,
 and in `heads.cuh` if it doesn't.
 
+## Running
+
+`games/<name>/train.cu` includes `run.cuh` and the game, and its `main` returns
+`run<Game, GameNetwork, GameHeads>(argc, argv)`. It may also give the game's own default settings,
+and a function that adds the game's own metrics after each epoch, from its new positions and its
+network (`tests/toy/train.cu` does both).
+
+```
+./build.sh othello
+build/othello --dir runs/a --epochs 400 --learning-rate 0.001 --value-weight 0.5
+echo "learning_rate 0.0005" >> runs/a/live                    # from the next epoch
+build/othello --dir runs/a                                    # goes on after a stop, with the same bits
+build/othello --dir runs/b --from runs/a --epochs 800         # another run, from a's save
+```
+
+SIGTERM or Ctrl-C ends the step, saves and exits; the same command again resumes. Without
+arguments the program lists its settings (`settings.cuh`). `files.h` describes the run's directory
+and the published weights. `--epochs` counts the epochs before `--from` too.
+
+The loop, `Run::train` in `run.cuh`: self-play with the averaged weights makes `positions` new
+positions, which go into the replay buffer; training steps draw from it until each new position is
+paid for `passes` times; the average moves, and its weights are published.
+
 ## Tests
 
 `./test.sh` builds and runs everything, `./test.sh core` or `./test.sh <game>` a part. Each

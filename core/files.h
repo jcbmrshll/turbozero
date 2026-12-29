@@ -1,0 +1,180 @@
+// A run's files: the directory a dashboard reads, the weights each epoch publishes, and the state
+// a run resumes from. All but the logs are written aside, then renamed: a reader never sees half.
+//
+//     config.json     the settings the run was started with
+//     status          what it is doing ("epoch 3/200: training"), or how it ended ("finished")
+//     metrics.jsonl   a line an epoch: {"step": 3, "time": 1765700000.2, "loss": 2.64, ...}
+//     live            yours to write: settings to change at the next epoch, "name value" a line
+//     changes.jsonl   what `live` changed, and when
+//     state           the newest save
+//     weights/        000003.weights: the averaged weights after epoch 3
+//
+// A .weights file is a line of text for each tensor, "name dim dim ...", an empty line, then every
+// tensor's numbers in that order, as little-endian float32. In Python:
+//
+//     head, data = open(path, "rb").read().split(b"\n\n", 1)
+//     data, at, tensors = np.frombuffer(data, "<f4"), 0, {}
+//     for name, *shape in map(str.split, head.decode().split("\n")):
+//         shape = [int(d) for d in shape]
+//         tensors[name] = data[at : at + math.prod(shape)].reshape(shape)
+//         at += math.prod(shape)
+#pragma once
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "gpu.h"
+
+// the shortest text that reads back as the same number
+template <class T>
+std::string shortest(T value) {
+    char text[64];
+    return {text, std::to_chars(text, text + sizeof text, value).ptr};
+}
+
+inline std::string read_file(const std::string& path) {  // empty if there is none
+    std::string text;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char piece[1 << 16];
+        while (const size_t n = fread(piece, 1, sizeof piece, f)) text.append(piece, n);
+        fclose(f);
+    }
+    return text;
+}
+
+// A file that takes its place, and its name, once it is whole
+class NewFile {
+  public:
+    explicit NewFile(const std::string& path) : path(path), file(fopen((path + ".part").c_str(), "wb")) {
+        if (!file) throw std::runtime_error("can't write " + path + ".part");
+    }
+    NewFile(const NewFile&) = delete;
+    ~NewFile() {
+        if (file) fclose(file);
+    }
+    void write(const void* data, size_t size) { whole &= fwrite(data, 1, size, file) == size; }
+    void place() {
+        whole &= !fclose(file);
+        file = nullptr;
+        if (!whole) throw std::runtime_error("can't write all of " + path + ".part");
+        std::filesystem::rename(path + ".part", path);
+    }
+
+  private:
+    const std::string path;
+    FILE* file;
+    bool whole = true;
+};
+inline void replace_file(const std::string& path, const std::string& text) {
+    NewFile file(path);
+    file.write(text.data(), text.size());
+    file.place();
+}
+
+// What a run goes on from. The same calls save it and load it, so that nothing is saved and then
+// forgotten. Each array follows its name and size, which must be those asked for
+class StateFile {
+  public:
+    StateFile(const std::string& path, bool saving) : saving(saving), path(path) {
+        if (saving) to = std::make_unique<NewFile>(path);
+        else if (!(from = fopen(path.c_str(), "rb"))) throw std::runtime_error("can't read " + path);
+    }
+    StateFile(const StateFile&) = delete;
+    ~StateFile() {
+        if (from) fclose(from);
+    }
+    const bool saving;
+
+    template <class T>
+    void operator()(const char* name, T* values, size_t n) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        char label[64] = {}, found[64] = {};
+        snprintf(label, sizeof label, "%s, %zu bytes", name, n * sizeof(T));
+        if (saving) return to->write(label, sizeof label), to->write(values, n * sizeof(T));
+        if (fread(found, 1, sizeof found, from) != sizeof found || memcmp(label, found, sizeof label))
+            throw std::runtime_error(path + " doesn't fit: it has \"" + std::string(found, strnlen(found, 63)) +
+                                     "\" where this program keeps \"" + label + "\"");
+        if (fread(values, sizeof(T), n, from) != n) throw std::runtime_error(path + " is cut short");
+    }
+    template <class T>
+    void on_gpu(const char* name, T* values, size_t n) {
+        std::vector<T> host = saving ? to_host(values, n) : std::vector<T>(n);
+        (*this)(name, host.data(), n);
+        if (!saving) to_device(values, host.data(), n);
+    }
+    void text(const char* name, std::string& text) {
+        size_t size = text.size();
+        (*this)("size of a text", &size, 1);
+        text.resize(size);
+        (*this)(name, text.data(), size);
+    }
+    void place() { to->place(); }  // a saved one is there from now on
+
+  private:
+    const std::string path;
+    std::unique_ptr<NewFile> to;
+    FILE* from = nullptr;
+};
+
+struct Tensor {
+    std::string name;
+    std::vector<int> shape;
+    std::vector<float> values;
+};
+inline void write_weights(const std::string& path, const std::vector<Tensor>& tensors) {
+    std::string head;
+    for (const Tensor& t : tensors) {
+        head += t.name;
+        for (int d : t.shape) head += " " + std::to_string(d);
+        head += "\n";
+    }
+    NewFile file(path);
+    file.write((head + "\n").data(), head.size() + 1);
+    for (const Tensor& t : tensors) file.write(t.values.data(), t.values.size() * sizeof(float));
+    file.place();
+}
+inline std::vector<Tensor> read_weights(const std::string& path) {
+    const std::string file = read_file(path);
+    const size_t head = file.find("\n\n");
+    if (head == std::string::npos) throw std::runtime_error(path + " isn't a file of weights");
+    std::vector<Tensor> tensors;
+    std::istringstream lines(file.substr(0, head));
+    size_t at = head + 2;
+    for (std::string line; std::getline(lines, line);) {
+        std::istringstream words(line);
+        Tensor t;
+        words >> t.name;
+        size_t size = 1;
+        for (int d; words >> d; size *= d) t.shape.push_back(d);
+        if (at + size * sizeof(float) > file.size()) throw std::runtime_error(path + " is cut short");
+        t.values.resize(size);
+        memcpy(t.values.data(), &file[at], size * sizeof(float));
+        at += size * sizeof(float);
+        tensors.push_back(std::move(t));
+    }
+    return tensors;
+}
+
+using Metrics = std::map<std::string, double>;
+
+// a line of a .jsonl file: `fields` are JSON already
+inline void append_row(const std::string& path, int step, const std::map<std::string, std::string>& fields) {
+    const double time = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    char start[64];
+    snprintf(start, sizeof start, "{\"step\": %d, \"time\": %.3f", step, time);
+    std::string row = start;
+    for (const auto& [name, value] : fields) row += ", \"" + name + "\": " + value;
+    FILE* f = fopen(path.c_str(), "a");
+    if (!f) throw std::runtime_error("can't write " + path);
+    fputs((row + "}\n").c_str(), f);
+    fclose(f);
+}
