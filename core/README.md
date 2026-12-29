@@ -23,20 +23,6 @@ and in `heads.cuh` if it doesn't.
 and a function that adds the game's own metrics after each epoch, from its new positions and its
 network (`tests/toy/train.cu` does both).
 
-## What a game may add
-
-- **Search by another value**, such as the margin in points. The search uses the first head with a
-  `value()`. Give that head `outcome(end, player)` too, what a finished game was worth in the same
-  units, and set `--full-value-scale` and `--fast-value-scale`: a move about one scale better than the
-  position scores near the top. A win, draw or loss stays what `Game::result` says, in the metrics
-  and for the `Value` head. See `HasOutcome` in `heads.cuh`.
-- **How self-play picks its moves.** `run<Game, GameNetwork, GameHeads, SampleThenBest>` draws the
-  first `--sampled-moves` moves by their visits, then plays the most visited one, ties drawn evenly.
-  The default, `ByTemperature`, fades from one to the other. A game can bring its own, a struct with a
-  list of settings and `choose()`: see `move_choice.h`. `run`'s last argument gives its defaults.
-- **A network that tends its own weights**: `between_epochs()`, called after each epoch's training
-  steps and before the average moves. See `network.h`.
-
 ```
 ./build.sh othello
 build/othello --dir runs/a --epochs 400 --learning-rate 0.001 --value-weight 0.5
@@ -52,6 +38,20 @@ and the published weights. `--epochs` counts the epochs before `--from` too.
 The loop, `Run::train` in `run.cuh`: self-play with the averaged weights makes `positions` new
 positions, which go into the replay buffer; training steps draw from it until each new position is
 paid for `passes` times; the average moves, and its weights are published.
+
+## What a game may add
+
+- **Search by another value**, such as the margin in points. The search uses the first head with a
+  `value()`. Give that head `outcome(end, player)` too, what a finished game was worth in the same
+  units, and set `--full-value-scale` and `--fast-value-scale`: a move about one scale better than the
+  position scores near the top. A win, draw or loss stays what `Game::result` says, in the metrics
+  and for the `Value` head. See `HasOutcome` in `heads.cuh`.
+- **How self-play picks its moves.** `run<Game, GameNetwork, GameHeads, SampleThenBest>` draws the
+  first `--sampled-moves` moves by their visits, then plays the most visited one, ties drawn evenly.
+  The default, `ByTemperature`, fades from one to the other. A game can bring its own, a struct with a
+  list of settings and `choose()`: see `move_choice.h`. `run`'s last argument gives its defaults.
+- **A network that tends its own weights**: `between_epochs()`, called after each epoch's training
+  steps and before the average moves. See `network.h`.
 
 ## Tests
 
@@ -88,7 +88,8 @@ the game can say which inputs must differ in their outputs: see `check_sight` in
 ## Rules
 
 - Change an interface (`game.h`, `network.h`, `heads.cuh`, and the declarations in `trainer.cuh`,
-  `replay.cuh`, `search.cuh`, `selfplay.cuh`, `move_choice.h`) only with the lead's agreement: others build on it.
+  `replay.cuh`, `search.cuh`, `selfplay.cuh`, `move_choice.h`) only with the lead's agreement: others
+  build on it.
 - Every gradient written by hand has a float64 check, and a new check is shown to fail on a
   mistake made on purpose.
 - The same seed gives the same bits. No atomics on floating-point sums.
