@@ -140,6 +140,7 @@ int main() {
     check_heads<Othello>(report, GameHeads{});
     check_gradients<Othello, Small, GameHeads>(report, 5);
 #endif
+    check_names<Small>(report);
     check_modes<Othello, Small, GameHeads>(report);
     check_waits<Othello, Small, GameHeads>(report);
     check_precision<Othello, Small, GameHeads>(report, "othello_12x128");

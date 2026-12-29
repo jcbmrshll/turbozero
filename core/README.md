@@ -35,9 +35,11 @@ build/othello --dir runs/c --from old.weights                 # a new run, from 
 SIGTERM or Ctrl-C saves and exits; the same command again resumes. It ends the training step first, or
 the searches under way: an epoch's self-play begins again when the run goes on. A change to `live` during
 an epoch is for the next one, also if the run stops in between. After a crash the run goes on from the
-last save, and what it logged since is dropped, as those epochs come again. Without arguments the program lists its settings (`settings.cuh`). `files.h` describes the run's directory
-and the published weights. `--epochs` counts the epochs before `--from` too. From a `.weights` file only
-the network is taken: the run starts at epoch 0, with no positions and no Adam moments.
+last save, and what it logged since is dropped, as those epochs come again. Without arguments the program
+lists its settings (`settings.cuh`). `files.h` describes the run's directory and the published weights,
+where a normalization's statistics are named beside its scale and offset: `stem.mean` and `stem.var`.
+`--epochs` counts the epochs before `--from` too. From a `.weights` file only the network is taken: the
+run starts at epoch 0, with no positions and no Adam moments.
 
 ### Sizes that depend on the GPU
 
@@ -125,10 +127,10 @@ int main() { return check_game<Game, GameNetwork, GameHeads>("connect_four"); }
   says how many were: the game's own tests check the others;
 - each head's gradient, then every tensor's, against the slope of the loss.
 
-All check that the network's modes agree, and the later ones that outputs and gradients are near
-float64's. `random_samples` makes positions for other tests. A tensor off by more than 1e-6 is a wrong
-gradient: don't raise the limit. A weight that none of its 16 positions uses has no gradient there, and
-isn't checked.
+All check that the network's modes agree and that its files of weights name every number once, and the
+later ones that outputs and gradients are near float64's. `random_samples` makes positions for other
+tests. A tensor off by more than 1e-6 is a wrong gradient: don't raise the limit. A weight that none of
+its 16 positions uses has no gradient there, and isn't checked.
 
 None of this notices a network that never looks at part of its input, as its gradients are right. Only
 the game can say which inputs must differ in their outputs: see `check_sight` in Connect Four's test.

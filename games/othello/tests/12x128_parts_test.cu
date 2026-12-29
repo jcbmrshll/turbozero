@@ -64,6 +64,7 @@ int main() {
     check_sharpest(report);
     check_gradients<Othello, Small, GameHeads>(report);
 #endif
+    check_names<Small>(report);
     check_modes<Othello, Small, GameHeads>(report);
     check_precision<Othello, Small, GameHeads>(report, "othello_12x128_parts");
     if (report.failures.empty()) puts("all checks passed");

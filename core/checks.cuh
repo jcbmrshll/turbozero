@@ -602,6 +602,24 @@ void check_gradients(Report& report, uint64_t seed = 4) {
     all.finish(report, "network: gradient");
 }
 
+// A file of weights has all of the network's numbers and statistics once, each tensor by a name of its own
+template <class N>
+void check_names(Report& report) {
+    const std::vector<Param> params = N::params();
+    std::vector<int> times(size_of(params) + 2 * N::STATISTICS);  // in the file
+    std::map<std::string, int> names;
+    int wrong = 0, outside = 0;
+    for (const Param& p : file_tensors(params, N::STATISTICS)) {
+        names[p.name]++;
+        for (int i = p.offset; i < p.offset + p.size(); i++) i >= 0 && i < int(times.size()) ? times[i]++ : outside++;
+    }
+    for (int n : times) wrong += n != 1;
+    report("names: numbers of the network or its statistics not in one tensor", wrong + outside);
+    wrong = 0;
+    for (const auto& [name, n] : names) wrong += n - 1;
+    report("names: tensors with another's name", wrong);
+}
+
 template <GameLike G, NetworkLike<G> N, class H>
 void check_modes(Report& report) {
     using namespace checks;
@@ -737,6 +755,7 @@ int check_game(const std::string& name) {
     }
 #endif
     if (report.failures.empty()) {
+        check_names<N>(report);
         check_modes<G, N, H>(report);
 #ifdef __CUDACC__
         check_waits<G, N, H>(report);

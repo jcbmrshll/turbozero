@@ -18,6 +18,8 @@ enum Mistake {
     // of its modes
     OWN_STATISTICS, KEEPS_STATISTICS, SAMPLE_VARIANCE, WHOLE_ROOM, NEVER_THE_SAME, MOVES_AVERAGES, NEEDS_OUTPUTS,
     OTHER_PLAYER, WAITS, FIRST_CALL, FIRST_PLAY,
+    // of the names in its files
+    NO_NAME, SAME_CHANNELS, SAME_NAME,
     // of a precision
     OUTPUTS_OFF, GRADIENT_OFF,
 };
@@ -85,6 +87,13 @@ __global__ void k_wrong_back(const Nim::Input* x, int count, const compute_t* h,
 }
 
 struct WrongNetwork : NimNetwork {
+    static std::vector<Param> params() {
+        std::vector<Param> all = NimNetwork::params();
+        if (made == NO_NAME) all[1].statistics = -1;
+        if (made == SAME_CHANNELS) all[1].statistics = 1;
+        if (made == SAME_NAME) all[4].name = "norm.mean";
+        return all;
+    }
     WrongNetwork(int room, Mode mode)
         : NimNetwork(room, mode), room(room), player(mode == Mode::PLAY), h(device<compute_t>(room * nim::HIDDEN)) {}
 
@@ -192,6 +201,7 @@ struct WrongNim : Nim {
 [[maybe_unused]] void waits(Report& report) { check_waits<Nim, WrongNetwork, WrongHeads>(report); }
 [[maybe_unused]] void recording(Report& report) { check_recording<Nim, WrongNetwork, WrongHeads>(report); }
 #endif
+[[maybe_unused]] void names(Report& report) { check_names<WrongNetwork>(report); }
 [[maybe_unused]] void precision(Report& report) { check_precision<Nim, WrongNetwork, WrongHeads>(report, "toy"); }
 }  // namespace
 
@@ -228,6 +238,10 @@ int main() {
     caught(TOO_LARGE, "one tensor's gradient 0.01% too large", "of norm.offset", gradients);
     caught(ONE_WEIGHT, "one weight of 512 without a gradient", "of hidden.w", gradients);
     caught(UNWRITTEN, "a gradient never written", "of out.b", gradients);
+
+    caught(NO_NAME, "a normalization's statistics without a name", "not in one tensor", names);
+    caught(SAME_CHANNELS, "statistics one channel further on", "not in one tensor", names);
+    caught(SAME_NAME, "a tensor named as another's means", "another's name", names);
 
     caught(OWN_STATISTICS, "PLAY normalizes by its own batch", "PLAY of fewer", modes);
     caught(KEEPS_STATISTICS, "PLAY writes the statistics", "PLAY changed", modes);

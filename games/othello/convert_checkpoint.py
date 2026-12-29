@@ -180,7 +180,6 @@ def convert(arrays: list[np.ndarray]) -> tuple[str, dict[str, np.ndarray]]:
 
     # the running statistics start at 0, so they fall short by momentum^batches
     norms = [name.removesuffix(".a") for name in tensors if name.endswith(".a")]
-    statistics = {}
     if len(arrays) != end + 3 * len(norms):
         raise ValueError(
             f"{len(arrays) - end} arrays follow the weights, where {len(norms)} normalizations "
@@ -193,19 +192,15 @@ def convert(arrays: list[np.ndarray]) -> tuple[str, dict[str, np.ndarray]]:
             raise ValueError(
                 f"the running statistics of {name} aren't what was expected"
             )
-        statistics[name] = np.array(running) / (1 - MOMENTUM ** int(batches))
-    if patterned:  # last here
-        for name in ("patterns", "patterns.grid"):
-            statistics[name] = statistics.pop(name)
-    mean, var = np.concatenate(list(statistics.values()), axis=1)
+        mean, var = np.array(running) / (1 - MOMENTUM ** int(batches))
+        tensors |= {f"{name}.mean": mean, f"{name}.var": var}
 
     if rays:  # the pooled channels' offsets are trained, the others' are 0
         for i in range(blocks):
-            for s in "ab":
+            for s in ("a", "b", "mean", "var"):
                 both = tensors.pop(f"b{i}.rays.{s}")
                 tensors[f"b{i}.rays.{s}"] = both[:-MIXED]
                 tensors[f"b{i}.rays.pooled.{s}"] = both[-MIXED:]
-    tensors |= {"statistics.mean": mean, "statistics.var": var}
     for name, values in tensors.items():
         if not np.isfinite(values).all():
             raise ValueError(f"{name} has numbers that aren't finite")

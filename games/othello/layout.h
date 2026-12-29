@@ -67,7 +67,7 @@ inline std::vector<Param> params() {
     for (const bool offsets : {false, true}) {
         auto norm = [&](const std::string& name, int at, int channels, float scale = 1, bool frozen = false) {
             all.push_back({name + (offsets ? ".b" : ".a"), W::norms + offsets * N::size + at, {channels}, 0,
-                           offsets ? 0 : scale, 0, offsets && frozen});
+                           offsets ? 0 : scale, 0, offsets && frozen, offsets ? -1 : at});
         };
         norm("stem", N::added(0), C);
         for (int i = 0; i < BLOCKS; i++) {

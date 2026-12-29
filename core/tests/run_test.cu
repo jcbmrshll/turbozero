@@ -380,6 +380,9 @@ int main() {
     int wrong = tensors.size() != params.size() + 2;
     for (size_t i = 0; !wrong && i < params.size(); i++)
         wrong += tensors[i].name != params[i].name || tensors[i].shape != params[i].shape;
+    for (size_t i : {0, 1})
+        wrong += !wrong && (tensors[params.size() + i].name != (i ? "norm.var" : "norm.mean") ||
+                            tensors[params.size() + i].shape != std::vector{nim::HIDDEN});
     report("tensors with another name or shape", wrong, 0);
 
     // files of other networks, which are refused by the tensor's name

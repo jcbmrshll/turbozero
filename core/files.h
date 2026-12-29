@@ -10,7 +10,8 @@
 //     weights/        000003.weights: the averaged weights after epoch 3
 //
 // A .weights file is a line of text for each tensor, "name dim dim ...", an empty line, then every
-// tensor's numbers in that order, as little-endian float32. In Python:
+// tensor's numbers in that order, as little-endian float32. A normalization's statistics are named as
+// its scale and offset are: stem.mean and stem.var beside stem.a and stem.b. In Python:
 //
 //     head, data = open(path, "rb").read().split(b"\n\n", 1)
 //     data, at, tensors = np.frombuffer(data, "<f4"), 0, {}
