@@ -39,6 +39,11 @@ void launch(int blocks, int threads, Kernel kernel, Args... args) {
 #define LAUNCH(blocks, threads, kernel, ...) \
     launch(blocks, threads, [](auto... args) { kernel(args...); }, __VA_ARGS__)
 
+struct Graph {  // nothing to gain from recording
+    template <class F>
+    void run(const void*, F launches) { launches(); }
+};
+
 template <int THREADS, class T>
 bool block_sum(T& value) {
     static thread_local T values[THREADS];

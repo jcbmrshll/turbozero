@@ -1,10 +1,31 @@
 // A training run of the toy, through its command line: it learns, `live` changes it, and one that
 // is stopped and resumed ends with the very bytes of one that isn't.
-#include "../run.cuh"
+#include "../gpu.h"
+#include "../real.h"
 
 #include <cmath>
 #include <functional>
 
+// The test looks on as each training step launches the optimizer: the launch with these arguments
+namespace {
+void launches_step(real_t*, real_t*, real_t*, const real_t* grads, const float*, int, float learning_rate, float, double,
+                   double, real_t*);
+void launches_step(...) {}  // any other
+}  // namespace
+#undef LAUNCH
+#ifdef __CUDACC__
+#define LAUNCH(blocks, threads, kernel, ...)                                       \
+    do {                                                                           \
+        launches_step(__VA_ARGS__);                                                \
+        kernel<<<(blocks), (threads), 0, stream()>>>(__VA_ARGS__);                 \
+        CHECK_CUDA(cudaPeekAtLastError());                                         \
+    } while (0)
+#else
+#define LAUNCH(blocks, threads, kernel, ...) \
+    (launches_step(__VA_ARGS__), launch(blocks, threads, [](auto... args) { kernel(args...); }, __VA_ARGS__))
+#endif
+
+#include "../run.cuh"
 #include "toy/random_play.cuh"
 
 namespace fs = std::filesystem;
@@ -20,15 +41,17 @@ void report(const char* what, double off, double most) {
 int plays;        // calls of play
 int stop_in = 0;  // training steps until a signal
 int unweighed;    // steps whose length head had another weight than `live` gave it: none from epoch 3
+int unhurried;    // steps by another learning rate than its
+void launches_step(real_t*, real_t*, real_t*, const real_t* grads, const float*, int, float learning_rate, float, double,
+                   double, real_t*) {
+    bool none = true;  // of the gradients of the length's own weights
+    for (real_t g : to_host(grads + nim::W2 + 7 * nim::HIDDEN, nim::HIDDEN)) none &= g == 0;
+    unweighed += none != (plays > 3);
+    unhurried += learning_rate != (plays > 3 ? 0.003f : 0.02f);
+    if (--stop_in == 0) raise(SIGTERM);
+}
 struct Network : GameNetwork {
     using GameNetwork::GameNetwork;
-    void backward(const real_t* weights, const Nim::Input* x, int count, const real_t* const* output_grads, real_t* grads) {
-        GameNetwork::backward(weights, x, count, output_grads, grads);
-        bool none = true;
-        for (real_t g : to_host(output_grads[2], count)) none &= g == 0;
-        unweighed += none != (plays > 3);
-        if (--stop_in == 0) raise(SIGTERM);
-    }
     // a hidden unit starts afresh
     void between_epochs(const TrainerState& state, int epoch, Random& random, Metrics& metrics) {
         const int unit = random.below(nim::HIDDEN);
@@ -187,6 +210,7 @@ int main() {
     report("epochs with another learning rate", rates, 0);
     report("the loss isn't its heads' by weight, by", sums, 1e-5);
     report("steps with another weight of the length head", unweighed, 0);
+    report("steps by another learning rate", unhurried, 0);
     report("epochs whose self-play had other settings", unseen, 0);
     const std::vector<std::string> changes = lines(whole / "changes.jsonl");
     report("changes recorded, other than one at epoch 3", changes.size() != 1 || field(changes[0], "step") != 3 ||

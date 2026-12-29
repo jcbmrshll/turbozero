@@ -113,10 +113,13 @@ class Trainer {
             head_weights = settings.head_weights;
             to_device(gpu_head_weights, std::vector<real_t>(head_weights.begin(), head_weights.end()).data(), H::COUNT);
         }
-        forward(state.weights, batch, outputs);
-        LAUNCH(blocks_of(count, trainer::THREADS), trainer::THREADS, k_head_losses, batch, count, H{}, gpu_outputs,
-               gpu_head_weights, gpu_output_grads, losses);
-        net.backward(state.weights, inputs, count, output_grads, grads);
+        debias();
+        graph.run(batch, [&] {
+            forward(state.weights, batch, outputs);
+            LAUNCH(blocks_of(count, trainer::THREADS), trainer::THREADS, k_head_losses, batch, count, H{}, gpu_outputs,
+                   gpu_head_weights, gpu_output_grads, losses);
+            net.backward(state.weights, inputs, count, output_grads, grads);
+        });
         LAUNCH(BLOCKS, trainer::THREADS, trainer::k_running, normal, N::STATISTICS, settings.momentum, state.running);
         state.steps++;
         LAUNCH(parts, trainer::THREADS, trainer::k_adamw, state.weights, state.mu, state.nu, grads, decays, size,
@@ -144,6 +147,7 @@ class Trainer {
         for (real_t* a : {pooled.mean, pooled.var, spread}) CHECK_CUDA(cudaMemset(a, 0, N::STATISTICS * sizeof(real_t)));
     }
     void statistics_add(const Sample<G>* batch) {
+        debias();
         forward(pooled_weights, batch, nullptr);
         LAUNCH(BLOCKS, trainer::THREADS, trainer::k_pool, normal, N::STATISTICS, ++pooled_batches, pooled, spread);
     }
@@ -155,16 +159,19 @@ class Trainer {
     static constexpr int BLOCKS = N::STATISTICS / trainer::THREADS + 1;  // of a kernel over the statistics
     static Statistics statistics() { return {device<real_t>(N::STATISTICS), device<real_t>(N::STATISTICS)}; }
 
-    void forward(const real_t* weights, const Sample<G>* batch, real_t* const* to) {
-        LAUNCH(blocks_of(settings.batch, trainer::THREADS), trainer::THREADS, trainer::k_inputs<G>, batch,
-               settings.batch, inputs);
+    void debias() {  // the running statistics, to `normal`: what forward starts from
         // from the state alone, so that a copied one goes on with the same bits
         const double debias = state.steps ? 1 - pow(settings.momentum, state.steps) : 1;
         LAUNCH(BLOCKS, trainer::THREADS, trainer::k_debias, state.running, N::STATISTICS, debias, normal);
+    }
+    void forward(const real_t* weights, const Sample<G>* batch, real_t* const* to) {
+        LAUNCH(blocks_of(settings.batch, trainer::THREADS), trainer::THREADS, trainer::k_inputs<G>, batch,
+               settings.batch, inputs);
         net.forward(Mode::TRAIN, weights, normal, inputs, settings.batch, to);
     }
 
     N net;
+    Graph graph;  // of a step, from the inputs to the gradients
     float* decays = device<float>(size);  // each weight's share of the decay, or FROZEN
     typename G::Input* inputs = device<typename G::Input>(settings.batch);
     Statistics normal = statistics();  // the batch's
