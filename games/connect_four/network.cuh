@@ -22,8 +22,6 @@ constexpr int TAPS = 9;     // squares a convolution reads for one: tap / 3 - 1 
 constexpr int PLANES = 2;   // of the input: whether the player to move has a disc there, and the other
 constexpr int HEAD = 4;     // channels of the last convolution, which both heads read whole
 constexpr int FEATURES = HEAD * SQUARES, HIDDEN = 256;
-constexpr int TILE = 512;   // positions convolved at a time: their copies of neighbours stay in the GPU's cache
-constexpr int PART = 16;    // positions whose sums a block takes
 
 // the square that tap `t` reads for `square`, or -1 past the edge
 HD constexpr int tapped(int square, int t) {
@@ -96,31 +94,29 @@ struct Channel {  // a thread's of them
     __device__ real_t z(compute_t y) const { return (real(y) - mean) * rsq; }
 };
 
-// Sums over the batch are of a block's PART positions, then of the blocks, in a fixed order: the
-// same bits every time. parts is (blocks, 2, C)
-template <int C>
-__device__ void total(const real_t* parts, int blocks, real_t& a, real_t& b) {
-    a = b = 0;
-    for (int i = 0; i < blocks; i++) a += parts[(2 * i) * C + threadIdx.x], b += parts[(2 * i + 1) * C + threadIdx.x];
-}
+// Sums over the batch are of a position's squares, then of the positions (sum_rows), in a fixed order:
+// the same bits every time. parts is (positions, 2, C)
 
 // y less the running mean, which loses little to rounding, and its square
 template <int C>
-__global__ void k_sums(const compute_t* __restrict__ y, int rows, const real_t* near, real_t* parts) {
-    const int c = threadIdx.x, from = blockIdx.x * PART * SQUARES;
+__global__ void k_sums(const compute_t* __restrict__ y, const real_t* near, real_t* __restrict__ parts) {
+    const int c = threadIdx.x;
+    const real_t m = near[c];
+    y += size_t(blockIdx.x) * SQUARES * C + c;
     real_t sum = 0, square = 0;
-    for (int r = from; r < min(from + PART * SQUARES, rows); r++) {
-        const real_t v = real(y[size_t(r) * C + c]) - near[c];
+#pragma unroll
+    for (int s = 0; s < SQUARES; s++) {
+        const real_t v = real(y[s * C]) - m;
         sum += v, square += v * v;
     }
-    parts[(2 * blockIdx.x) * C + c] = sum, parts[(2 * blockIdx.x + 1) * C + c] = square;
+    parts += size_t(blockIdx.x) * 2 * C + c;
+    parts[0] = sum, parts[C] = square;
 }
 template <int C>
-__global__ void k_statistics(const real_t* parts, int blocks, int rows, real_t* mean, real_t* var) {
-    real_t sum, square;
-    total<C>(parts, blocks, sum, square);
-    const real_t off = sum / rows;
-    mean[threadIdx.x] += off, var[threadIdx.x] = fmax(square / rows - off * off, real_t(0));
+__global__ void k_statistics(const real_t* sums, int rows, real_t* mean, real_t* var) {
+    const int c = threadIdx.x;
+    const real_t off = sums[c] / rows;
+    mean[c] += off, var[c] = fmax(sums[C + c] / rows - off * off, real_t(0));
 }
 
 // out = relu(y normalized + skip), a block a position; skip may be null
@@ -142,27 +138,30 @@ __global__ void k_normalize(const compute_t* __restrict__ y, Norm norm, const co
 // place, and is summed: the offset's gradient, and by z, the scale's
 template <int C, class T>
 __global__ void k_back_sums(real_t* __restrict__ g, const T* __restrict__ out, const compute_t* __restrict__ y,
-                            Norm norm, int rows, real_t* parts) {
+                            Norm norm, real_t* __restrict__ parts) {
     const Channel c(norm, threadIdx.x);
-    const int from = blockIdx.x * PART * SQUARES;
+    const size_t at = size_t(blockIdx.x) * SQUARES * C + threadIdx.x;
+    g += at, out += at, y += at;
     real_t sum = 0, product = 0;
-    for (int r = from; r < min(from + PART * SQUARES, rows); r++) {
-        const size_t i = size_t(r) * C + threadIdx.x;
-        const real_t v = real(out[i]) > 0 ? g[i] : 0;
-        g[i] = v, sum += v, product += v * c.z(y[i]);
+#pragma unroll
+    for (int s = 0; s < SQUARES; s++) {
+        const real_t v = real(out[s * C]) > 0 ? g[s * C] : real_t(0);
+        g[s * C] = v;
+        sum += v, product += v * c.z(y[s * C]);
     }
-    parts[(2 * blockIdx.x) * C + threadIdx.x] = sum, parts[(2 * blockIdx.x + 1) * C + threadIdx.x] = product;
+    parts += size_t(blockIdx.x) * 2 * C + threadIdx.x;
+    parts[0] = sum, parts[C] = product;
 }
 template <int C>
-__global__ void k_back_totals(const real_t* parts, int blocks, real_t* offset_grad, real_t* scale_grad) {
-    total<C>(parts, blocks, offset_grad[threadIdx.x], scale_grad[threadIdx.x]);
+__global__ void k_back_totals(const real_t* sums, real_t* offset_grad, real_t* scale_grad) {
+    offset_grad[threadIdx.x] = sums[threadIdx.x], scale_grad[threadIdx.x] = sums[C + threadIdx.x];
 }
 // Then y's gradient: each y also moves the mean and the variance, which the sums above pay for
 template <int C>
 __global__ void k_back_normalize(const real_t* __restrict__ g, const compute_t* __restrict__ y, Norm norm, int rows,
-                                 const real_t* offset_grad, const real_t* scale_grad, compute_t* __restrict__ y_grad) {
+                                 const real_t* sums, compute_t* __restrict__ y_grad) {
     const Channel c(norm, threadIdx.x);
-    const real_t sum = offset_grad[threadIdx.x] / rows, product = scale_grad[threadIdx.x] / rows;
+    const real_t sum = sums[threadIdx.x] / rows, product = sums[C + threadIdx.x] / rows;
     for (int s = 0; s < SQUARES; s++) {
         const size_t i = (size_t(blockIdx.x) * SQUARES + s) * C + threadIdx.x;
         y_grad[i] = compute(c.scale * c.rsq * (g[i] - sum - c.z(y[i]) * product));
@@ -202,6 +201,14 @@ class ResidualNetwork {
 
   public:
     static constexpr int STATISTICS = LAST * C + HEAD;
+    // Positions convolved at a time, so that their copies of neighbours stay in the cache: one of 64 MB on
+    // the GPU, 96 MB on the CPU, whose numbers are twice as large. Read when a network is made. The
+    // gradients' last bits depend on it
+#ifdef __CUDACC__
+    static inline int tile = 640;
+#else
+    static inline int tile = 128;
+#endif
 
     static std::vector<Param> params() {
         std::vector<Param> all;
@@ -234,9 +241,10 @@ class ResidualNetwork {
         const size_t rows = size_t(batch) * SQUARES;
         for (int i = 0; i <= LAST; i++) y[i] = device<compute_t>(rows * channels(i));
         for (int i = 0; i < LAST; i++) x[i] = device<compute_t>(rows * C);
-        around = device<compute_t>(size_t(std::min(batch, connect_four::TILE)) * SQUARES * TAPS * C);
-        parts = device<real_t>(size_t(blocks_of(batch, connect_four::PART)) * 2 * std::max(C, HEAD));
-        y_grad = device<compute_t>(rows * std::max(C, HEAD));
+        const size_t rows_a_tile = size_t(std::min(batch, tile)) * SQUARES;
+        around = device<compute_t>(rows_a_tile * TAPS * C), y_grad = device<compute_t>(rows_a_tile * std::max(C, HEAD));
+        parts = device<real_t>(size_t(batch) * 2 * std::max(C, HEAD)), sums = device<real_t>(2 * std::max(C, HEAD));
+        scratch = device<real_t>(size_t(batch / 64 + 2) * 2 * std::max(C, HEAD));
         trunk_grad = device<real_t>(rows * C), inner_grad = device<real_t>(rows * C);
         for (real_t** a : {&features, &features_grad}) *a = device<real_t>(size_t(batch) * FEATURES);
         for (real_t** a : {&hidden, &hidden_grad}) *a = device<real_t>(size_t(batch) * HIDDEN);
@@ -248,19 +256,34 @@ class ResidualNetwork {
                  real_t* const* outputs) {
         using namespace connect_four;
         normal = statistics;
+        const bool train = mode == Mode::TRAIN;
         LAUNCH(blocks_of(POLICY, 256), 256, k_to_compute, weights, POLICY, w);
-        convolve<PLANES, C>(count, w, y[0], [&](int first, int positions) {
-            LAUNCH(positions, TAPS * PLANES, k_input_around, inputs + first, around);
+        auto normalize = [&](int i) {  // to x[i], after the ReLU
+            if (train) take_statistics<C>(i, count);
+            LAUNCH(count, C, (k_normalize<C>), y[i], norm(weights, i), i && i % 2 == 0 ? x[i - 2] : nullptr, x[i]);
+        };
+        // convolution i's, of what is in `around`, and its sums
+        auto convolve = [&](int i, int inputs, const Tile& t) {
+            blas.gemm('T', 'N', C, t.rows, inputs, w + conv(i), inputs, around, inputs, y[i] + t.at * C);
+            if (train) sum<C>(i, t);
+        };
+        tiles(count, [&](const Tile& t) {
+            LAUNCH(t.positions, TAPS * PLANES, k_input_around, inputs + t.first, around);
+            convolve(0, TAPS * PLANES, t);
         });
-        if (mode == Mode::TRAIN) take_statistics<C>(0, count);
-        LAUNCH(count, C, (k_normalize<C>), y[0], norm(weights, 0), nullptr, x[0]);
+        normalize(0);
         for (int i = 1; i < LAST; i++) {
-            convolve(count, w + conv(i), x[i - 1], y[i]);
-            if (mode == Mode::TRAIN) take_statistics<C>(i, count);
-            LAUNCH(count, C, (k_normalize<C>), y[i], norm(weights, i), i % 2 ? nullptr : x[i - 2], x[i]);
+            tiles(count, [&](const Tile& t) {
+                copy_around(x[i - 1] + t.at * C, t);
+                convolve(i, TAPS * C, t);
+            });
+            normalize(i);
         }
-        blas.gemm('T', 'N', HEAD, count * SQUARES, C, w + conv(LAST), C, x[LAST - 1], C, y[LAST]);
-        if (mode == Mode::TRAIN) take_statistics<HEAD>(LAST, count);
+        tiles(count, [&](const Tile& t) {
+            blas.gemm('T', 'N', HEAD, t.rows, C, w + conv(LAST), C, x[LAST - 1] + t.at * C, C, y[LAST] + t.at * HEAD);
+            if (train) sum<HEAD>(LAST, t);
+        });
+        if (train) take_statistics<HEAD>(LAST, count);
         if (!outputs) return;
         LAUNCH(count, HEAD, (k_normalize<HEAD>), y[LAST], norm(weights, LAST), nullptr, features);
 
@@ -281,21 +304,29 @@ class ResidualNetwork {
         blas.gemm('N', 'N', FEATURES, count, ConnectFour::ACTIONS, weights + POLICY, FEATURES, output_grads[0],
                   ConnectFour::ACTIONS, features_grad, 1);
 
-        normalize_back<HEAD>(LAST, count, weights, features_grad, features, grads);
-        blas.gemm('N', 'T', C, HEAD, count * SQUARES, x[LAST - 1], C, y_grad, HEAD, grads + conv(LAST));
-        blas.gemm('N', 'N', C, count * SQUARES, HEAD, w + conv(LAST), C, y_grad, HEAD, trunk_grad);
-
-        // trunk_grad is the gradient of x[2b + 2]; its part from before the ReLU is also x[2b]'s,
-        // to which the block's own is added
-        for (int b = BLOCKS - 1; b >= 0; b--) {
-            normalize_back<C>(2 * b + 2, count, weights, trunk_grad, x[2 * b + 2], grads);
-            convolve_back(count, 2 * b + 2, x[2 * b + 1], grads, inner_grad, 0);
-            normalize_back<C>(2 * b + 1, count, weights, inner_grad, x[2 * b + 1], grads);
-            convolve_back(count, 2 * b + 1, x[2 * b], grads, trunk_grad, 1);
+        // Each pass goes back through a normalization to y_grad, the gradient of its convolution's
+        // output; from that, to the convolution's weights' and its input's; and sums that for the
+        // normalization below, which can go on once every tile has
+        tiles(count, [&](const Tile& t) { sum_back<HEAD>(LAST, t, weights, features_grad, features); });
+        take_sums_back<HEAD>(LAST, count, grads);
+        tiles(count, [&](const Tile& t) {
+            normalize_back<HEAD>(LAST, count, t, weights, features_grad);
+            const compute_t* from = x[LAST - 1] + t.at * C;
+            blas.gemm('N', 'T', C, HEAD, t.rows, from, C, y_grad, HEAD, grads + conv(LAST), t.first ? 1 : 0);
+            blas.gemm('N', 'N', C, t.rows, HEAD, w + conv(LAST), C, y_grad, HEAD, trunk_grad + t.at * C);
+            sum_back<C>(LAST - 1, t, weights, trunk_grad, x[LAST - 1]);
+        });
+        take_sums_back<C>(LAST - 1, count, grads);
+        // trunk_grad is the gradient of a block's output; its part from before the ReLU is also the
+        // block's input's, to which the block's own is added
+        for (int i = LAST - 1; i > 0; i -= 2) {
+            convolve_back(i, count, weights, trunk_grad, inner_grad, grads, 0);
+            convolve_back(i - 1, count, weights, inner_grad, trunk_grad, grads, 1);
         }
-        normalize_back<C>(0, count, weights, trunk_grad, x[0], grads);
-        weights_grad<PLANES>(count, grads, [&](int first, int positions) {
-            LAUNCH(positions, TAPS * PLANES, k_input_around, inputs + first, around);
+        tiles(count, [&](const Tile& t) {
+            normalize_back<C>(0, count, t, weights, trunk_grad);
+            LAUNCH(t.positions, TAPS * PLANES, k_input_around, inputs + t.first, around);
+            weights_grad(TAPS * PLANES, t, grads);
         });
     }
 
@@ -311,72 +342,82 @@ class ResidualNetwork {
         blas.gemm('N', 'N', out, 1, count, to_grad, out, ones, count, b_grad);
     }
 
+    struct Tile {
+        int first, positions, rows;  // the first position, how many, and how many squares
+        size_t at;                   // the first square
+    };
     template <class F>
-    static void tiles(int count, F each) {  // each(first position, how many)
-        for (int first = 0; first < count; first += connect_four::TILE)
-            each(first, std::min(count - first, connect_four::TILE));
+    void tiles(int count, F each) const {
+        const int even = blocks_of(count, blocks_of(count, at_once));  // so that no small one is left at the end
+        for (int first = 0; first < count; first += even) {
+            const int positions = std::min(count - first, even);
+            each(Tile{first, positions, positions * SQUARES, size_t(first) * SQUARES});
+        }
     }
-    // to = the convolution of what `fill` puts in `around`
-    template <int IN, int OUT, class T, class F>
-    void convolve(int count, const compute_t* w, T* to, F fill, real_t keep = 0) {
-        tiles(count, [&](int first, int positions) {
-            fill(first, positions);
-            blas.gemm('T', 'N', OUT, positions * SQUARES, TAPS * IN, w, TAPS * IN, around, TAPS * IN,
-                      to + size_t(first) * SQUARES * OUT, keep);
-        });
+    void copy_around(const compute_t* from, const Tile& t) {
+        LAUNCH(t.positions, connect_four::AROUND_THREADS<C>, connect_four::k_around<C>, from, around);
     }
-    template <class T>
-    void convolve(int count, const compute_t* w, const compute_t* from, T* to, real_t keep = 0) {
-        convolve<C, C>(count, w, to, [&](int first, int positions) { copy_around(from, first, positions); }, keep);
+    // a convolution's weights' gradient, from `around` and y_grad; a tile's is added to those before
+    void weights_grad(int inputs, const Tile& t, real_t* grad) {
+        blas.gemm('N', 'T', inputs, C, t.rows, around, inputs, y_grad, C, grad, t.first ? 1 : 0);
     }
-    void copy_around(const compute_t* from, int first, int positions) {
-        LAUNCH(positions, connect_four::AROUND_THREADS<C>, connect_four::k_around<C>,
-               from + size_t(first) * SQUARES * C, around);
-    }
-
-    // from y_grad, the gradient of a convolution's output: its weights', and its input's
-    template <int IN, class F>
-    void weights_grad(int count, real_t* grad, F fill) {
-        tiles(count, [&](int first, int positions) {
-            fill(first, positions);
-            blas.gemm('N', 'T', TAPS * IN, C, positions * SQUARES, around, TAPS * IN,
-                      y_grad + size_t(first) * SQUARES * C, C, grad, first ? 1 : 0);
-        });
-    }
-    void convolve_back(int count, int i, const compute_t* from, real_t* grads, real_t* from_grad, real_t keep) {
-        weights_grad<C>(count, grads + conv(i), [&](int first, int positions) { copy_around(from, first, positions); });
+    // back through normalization and convolution i, from g to the gradient of x[i - 1], which is
+    // added to `keep` times what `to` has
+    void convolve_back(int i, int count, const real_t* weights, const real_t* g, real_t* to, real_t* grads,
+                       real_t keep) {
         LAUNCH(C, C, (connect_four::k_turn_round<C, C>), w + conv(i), turned);
-        convolve(count, turned, y_grad, from_grad, keep);
+        tiles(count, [&](const Tile& t) {
+            normalize_back<C>(i, count, t, weights, g);
+            copy_around(x[i - 1] + t.at * C, t);
+            weights_grad(TAPS * C, t, grads + conv(i));
+            copy_around(y_grad, t);
+            blas.gemm('T', 'N', C, t.rows, TAPS * C, turned, TAPS * C, around, TAPS * C, to + t.at * C, keep);
+            sum_back<C>(i - 1, t, weights, to, x[i - 1]);
+        });
+        take_sums_back<C>(i - 1, count, grads);
     }
 
     connect_four::Norm norm(const real_t* weights, int i) const {
         return {normal.mean + i * C, normal.var + i * C, weights + scale(i), weights + offset(i)};
     }
+    // Normalization i's sums over a tile, which go to `parts`, and from all of them the batch's
+    // statistics. K channels
+    template <int K>
+    void sum(int i, const Tile& t) {
+        LAUNCH(t.positions, K, connect_four::k_sums<K>, y[i] + t.at * K, normal.mean + i * C, parts + t.first * 2 * K);
+    }
     template <int K>
     void take_statistics(int i, int count) {
-        const int blocks = blocks_of(count, connect_four::PART), rows = count * SQUARES;
-        LAUNCH(blocks, K, connect_four::k_sums<K>, y[i], rows, normal.mean + i * C, parts);
-        LAUNCH(1, K, connect_four::k_statistics<K>, parts, blocks, rows, normal.mean + i * C, normal.var + i * C);
+        sum_rows(parts, count, 2 * K, scratch, sums);
+        LAUNCH(1, K, connect_four::k_statistics<K>, sums, count * SQUARES, normal.mean + i * C, normal.var + i * C);
     }
-    // from g, the gradient of normalization i's output `out`: g before its ReLU, y_grad, and the
-    // scale's and offset's gradients
+    // The same backward, from g, the gradient of its output `out` after the ReLU: g becomes that
+    // before it, and the sums are the scale's and the offset's gradients
     template <int K, class T>
-    void normalize_back(int i, int count, const real_t* weights, real_t* g, const T* out, real_t* grads) {
-        const int blocks = blocks_of(count, connect_four::PART), rows = count * SQUARES;
-        const connect_four::Norm n = norm(weights, i);
-        LAUNCH(blocks, K, connect_four::k_back_sums<K>, g, out, y[i], n, rows, parts);
-        LAUNCH(1, K, connect_four::k_back_totals<K>, parts, blocks, grads + offset(i), grads + scale(i));
-        LAUNCH(count, K, connect_four::k_back_normalize<K>, g, y[i], n, rows, grads + offset(i), grads + scale(i),
-               y_grad);
+    void sum_back(int i, const Tile& t, const real_t* weights, real_t* g, const T* out) {
+        LAUNCH(t.positions, K, connect_four::k_back_sums<K>, g + t.at * K, out + t.at * K, y[i] + t.at * K,
+               norm(weights, i), parts + t.first * 2 * K);
+    }
+    template <int K>
+    void take_sums_back(int i, int count, real_t* grads) {
+        sum_rows(parts, count, 2 * K, scratch, sums);
+        LAUNCH(1, K, connect_four::k_back_totals<K>, sums, grads + offset(i), grads + scale(i));
+    }
+    template <int K>  // then to the gradient of y[i], in y_grad
+    void normalize_back(int i, int count, const Tile& t, const real_t* weights, const real_t* g) {
+        LAUNCH(t.positions, K, connect_four::k_back_normalize<K>, g + t.at * K, y[i] + t.at * K, norm(weights, i),
+               count * SQUARES, sums, y_grad);
     }
 
+    const int at_once = tile;  // as it was when this one was made
     Blas blas;
     Statistics normal{};                                     // of the last forward
     compute_t* w = device<compute_t>(POLICY);                // the convolutions' weights
     compute_t* turned = device<compute_t>(C * TAPS * C);
     compute_t *y[LAST + 1], *x[LAST];                        // each convolution's output; normalized, after the ReLU
-    compute_t *around, *y_grad;                              // a tile's neighbours; the last y's gradient taken
-    real_t *parts, *trunk_grad, *inner_grad;                 // sums; the gradients of a block's output and middle
+    compute_t *around, *y_grad;                              // a tile's neighbours; its gradient of a y
+    real_t *parts, *sums, *scratch;                          // each position's sums, the batch's, and sum_rows'
+    real_t *trunk_grad, *inner_grad;                         // the gradients of a block's output and middle
     real_t *features, *features_grad, *hidden, *hidden_grad;  // what the heads read; the value's hidden layer
     real_t* ones;                                            // the biases' input
 };
