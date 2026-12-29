@@ -16,7 +16,6 @@ engines, chiefly [Edax](https://github.com/abulmo/edax-reversi) and
 | `export_native.py` | Exports a network as the int8 -native.npz that donnager plays with, quantized in JAX on the training device |
 | `endgame.py`, `endgame.cpp` | The endgame solved exactly in C++, in batches for labels |
 | `engine_set.py`, `label_positions.py`, `score_engine_set.py` | The engine-labelled set: fixed positions with every legal move scored by a strong engine, to build, and to score checkpoints on (train.py validates the weight average on it every epoch) |
-| `bench_nets.py` | Times networks on their own: a forward pass at self-play's batch, a training step at training's |
 | `game.py` | What the scripts share: the environment, board symmetries, network, evaluators |
 | `xot.py`, `xot-openings.txt` | The XOT opening list |
 
@@ -113,8 +112,7 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   back up, which cost under a third of a basic block.
 - `norm=`: the normalization. `batch`, BatchNorm, is the default. The others treat each
   position on its own, so the network has no state and training and play compute the
-  same function: `channel` normalizes each square's channels (a transformer's per-token
-  LayerNorm), `layer`, `group` (`norm_groups`) and `rms` the channels and the board
+  same function: `channel` normalizes each square's channels, `layer`, `group` (`norm_groups`) and `rms` the channels and the board
   together; `fixed` (KataGo's fixed variance initialization) and `ws` (weight
   standardization) don't normalize, but scale each convolution to unit variance at
   initialization, and fold into the convolutions as BatchNorm does.
@@ -143,7 +141,7 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
   stem output. It tells apart squares that the convolutions see alike away from the edges,
   without breaking the symmetries. A constant map, so it folds into the stem.
 
-  On the scan 2x32 bench (`rapid_experiments.md`), `pool_every=1` with all three against
+  On a scan 2x32, 120 epochs of about 9 s, `pool_every=1` with all three against
   `pool_every=2` with none, paired by seed over two seeds: engine top1 +0.7 points, value MSE
   -0.014, value sign +1.3 points, expected regret -0.09. CPU search and ONNX export don't
   support these three options yet.
@@ -159,25 +157,13 @@ from the AlphaZero paper with 6 blocks of 128 channels. Its variants
 The default, `resnet:6x128,pool_every=1,heads=pooled,parity=true,orbit_bias=true,value_pool_norm=true,value_pool_norm_eps=1e-3`
 (`DEFAULT_NET` in `game.py`), has both kinds of global pooling, the stem parity and orbit biases, and
 the normalized pooled value features with `eps=1e-3` (`pool_film` needs ConvNeXt blocks). The three were screened on
-the scan 2x32 bench, not at this size; the evidence below is for the earlier default,
+that scan 2x32, not at this size; the evidence below is for the earlier default,
 `resnet:6x128,pool_every=2,heads=pooled,parity=true`. Trained for 50 epochs at 64 sims a move, then searching
 1000 iterations a move against Edax level 8 (512 games), `resnet:10x128` with the same
 pooling scored 0.73 in two seeds, where the plain `resnet:10x128` scored 0.57 to 0.61 in
 three, in the same training time (about 47 minutes). The pooled 6 × 128 scored 0.71, in
 64% of that time. On the engine-labelled set (below) the pooled networks' regret was
 1.85 to 1.93 discs, the plain ones' 2.07 to 2.12.
-
-`transformer:LAYERSxWIDTH` is a transformer with a token per square, after Leela Chess
-Zero's (`BoardTransformerConfig`): learned attention biases, optionally smolgen. On
-the GPU it is much slower per FLOP than the convolutions: `transformer:8x256` takes
-1.4 times the FLOPs of `resnet:10x128` and 2.9 times the forward time, and needs
-`--remat` to train at the default batch.
-
-`bench_nets.py` times networks as named here:
-
-```
-uv run examples/othello/bench_nets.py resnet:10x128 resnet:10x128,pool_every=3,heads=pooled
-```
 
 ### Training memory
 
@@ -216,61 +202,6 @@ alike):
 Try `--remat` first, since it doesn't change training; `--grad-accum` is for
 networks too big even with it.
 
-### Picking `--envs`, `--advance-every` and `--traversal-steps`
-
-`tune_selfplay.py` picks the three for the fastest run of a configuration: it
-takes train.py's arguments (and `--ckpt`, the network to play with: a trained network's trees
-are deeper than a new one's).
-
-    uv run --extra cuda examples/othello/tune_selfplay.py --net NET --ckpt CKPT.eqx \
-        --sims 64 --playout-cap 0.25:16 --solve-threads 12
-
-Self-play is chunks of `--advance-every` search cycles, each followed by an advance that
-plays the moves whose searches are done, so it times those alone: at each environment count
-(1024, 2048 and 4096 by default, `--env-counts`), a few calls of the loop at a few
-advance_every give a cycle's time, an advance's and each 32 moves' it plays; a model of when
-moves finish (a search starts only at an advance) then gives the fastest advance_every. Each
-count's loop is compiled at each of a few `--traversal-steps` (4, 8 and 16 by default,
-`--traversal-step-counts`), whose best moves with the network and the trees' depth; the search
-is the same at any, so a count's programs take turns on one state. Counts
-whose estimated peak memory doesn't fit are left out: the collection state from its shapes,
-then the largest of training's, self-play's and the headroom probe's temporaries, from their
-compiled programs.
-
-Counts are then compared over whole epochs of the run: self-play's time, then training's (its
-step, timed), or with `--solve-empties` the exact solver's if that's longer, since it solves an
-epoch's games while the next epoch plays and trains, and self-play waits for it. The solver is
-timed on games like self-play's, from the engine-labelled set's positions nearest the solve
-point. Other counts keep the run's epoch: as many positions (`--selfplay-cycles` scaled down,
-to a multiple of the advance_every picked, which train.py requires), replay buffer positions
-and held-out share, so training's steps, reuse and weight average are
-the same; games then take more epochs each. A saved state forks into another count only with
-`--init-without-buffers`, so it's for new runs.
-
-On the RTX 5080 (scan 9x64 at 512 sims, playout cap 0.25:128), it took 67 s with its
-compilation cache warm and 89 s cold. There, and at 64 sims (0.25:16), traversal steps 4 and 8
-tied within the timings' noise at every count and 16 was 1-2% slower. Timing one traversal
-steps count at 64 sims, its self-play predictions (with `--solve-empties off`) came within 3% of
-`bench_selfplay.py`'s measurements:
-
-| envs | advance every | measured moves/s | predicted |
-|---|---|---|---|
-| 1024 | 17 | 12,909 | 12,705-12,832 |
-| 1024 | 5 | 11,640 | 11,356-11,518 |
-| 2048 | 17 | 13,688 | 13,985-14,046 |
-| 2048 | 5 | 12,113 | 12,050-12,100 |
-| 4096 | 17 | 14,201 | 14,247-14,306 |
-| 4096 | 5 | 13,266 | 13,206-13,262 |
-
-The best advance_every there is the fast searches' length, 17 cycles: every fast move plays as
-soon as it can, and a full search waits 3 cycles. With that run's settings (solve from 20,
-played to the end, 12 solver threads, 68 train steps) it put the solver at 27.2 s an epoch at
-1024 environments, against the run's logged 28.2: about as long as self-play and training
-(26.8 s), so more environments don't help until the solver gets more threads (with 24, 4096
-environments made the run about 9% faster). Validation, probes and saves aren't counted: about
-2-3 s of that run's 29-30 s epochs. Counts within 2% of the best are listed beside it, as good
-within the timings' noise.
-
 ### Exact endgame labels
 
 By default every self-play position with 20 or fewer empty squares gets an exact value
@@ -305,7 +236,7 @@ stop position's exact result, or its played result if it ends before its stop. L
 the positions before N, these include the game's own mistakes from there; they take two solves a
 game at most.
 
-On the 2x32 bench (rapid_experiments.md, N = 18, 120 epochs, one seed each, 2026-12-01), against
+On a scan 2x32 (N = 18, 120 epochs, one seed each, 2026-12-01), against
 playing to the end with exact labels: 12:6 played 21% more games an epoch in the same compute and,
 with outcome labels, solved 55% fewer positions. Exact labels from N on sat about +0.035 above the
 labels before N for the player to move; outcome labels matched them at every depth. Engine-set

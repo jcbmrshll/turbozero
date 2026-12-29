@@ -3,6 +3,7 @@
 #include <cmath>
 #include <vector>
 
+#include "files.h"
 #include "heads.cuh"
 #include "network.h"
 
@@ -131,6 +132,10 @@ class Trainer {
         CHECK_CUDA(cudaMemset(totals, 0, (H::COUNT + 1) * sizeof(double)));
         tallied = 0;
         return means;
+    }
+
+    void between_epochs(int epoch, Random& random, Metrics& metrics) {  // the network's own, if it has it
+        if constexpr (requires { &N::between_epochs; }) net.between_epochs(state, epoch, random, metrics);
     }
 
     // The statistics of `weights`, not the trainer's own, over batches: begin, add each, finish

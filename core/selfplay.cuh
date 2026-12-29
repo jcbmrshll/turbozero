@@ -1,17 +1,16 @@
 // Self-play: games the network plays against itself, as training positions.
 #pragma once
 #include "files.h"
+#include "move_choice.h"
 #include "search.cuh"
 
 struct SelfPlaySettings {
     int games = 4096;  // at once
     SearchOptions full, fast;
-    float full_share = 0.25f;     // of moves searched in full; only those become positions
-    float temperature_start = 1, temperature_end = 0;  // of the move played, by its visits
-    float temperature_halflife = 8;                    // in moves
+    float full_share = 0.25f;  // of moves searched in full; only those become positions
 };
 
-template <GameLike G, NetworkLike<G> N, class H>
+template <GameLike G, NetworkLike<G> N, class H, MoveChoice<G> C = ByTemperature>
 class SelfPlay {
   public:
     // the same seed gives the same games, whatever the number of threads
@@ -21,6 +20,7 @@ class SelfPlay {
     }
 
     SelfPlaySettings settings;  // may change between calls, but for `games`
+    C choice;                   // of the moves played; may change too
     Metrics metrics;            // of the last play()
 
     void set_network(const real_t* weights, Statistics statistics) { search.set_network(weights, statistics); }
@@ -54,7 +54,7 @@ class SelfPlay {
                 Game& game = games[g];
                 Random& random = search.random(g);
                 if (full[g]) game.positions.push_back(position(game.state, results[g]));
-                const int action = choose(results[g].visits, game.moves++, random);
+                const int action = choice.choose(results[g], game.moves++, game.state, random);
                 G::play(game.state, action);
                 moves++;
                 if (!G::over(game.state)) {
@@ -117,17 +117,6 @@ class SelfPlay {
         s.result = G::result(end, G::player(p.state));
         G::labels(p.state, end, s.labels);
         return s;
-    }
-
-    // Draws a move by visits^(1 / temperature). At 0 the power is infinite: 1 for the most visited
-    // moves, as many as there are, and 0 for the others
-    int choose(const int* visits, int moves, Random& random) const {
-        const double temperature = settings.temperature_end + (settings.temperature_start - settings.temperature_end) *
-                                                                  exp2(-moves / double(settings.temperature_halflife));
-        const double most = *std::max_element(visits, visits + G::ACTIONS);
-        double total = 0, up_to[G::ACTIONS];
-        for (int a = 0; a < G::ACTIONS; a++) up_to[a] = total += pow(visits[a] / most, 1 / temperature);
-        return int(std::upper_bound(up_to, up_to + G::ACTIONS, random.uniform() * total) - up_to);
     }
 
     static std::chrono::steady_clock::time_point now() { return std::chrono::steady_clock::now(); }

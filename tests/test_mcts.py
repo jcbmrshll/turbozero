@@ -16,13 +16,8 @@ from core.evaluators.alphazero import AlphaZero
 from core.evaluators.mcts.action_selection import FPU, MCTSActionSelector, PUCTSelector
 from core.evaluators.mcts.mcts import MARGIN_VALUE_SCALE, MCTS, PlayoutCap
 from core.evaluators.mcts.policy_targets import CompletedQ, PrunedVisitCounts
-from core.evaluators.mcts.weighted_mcts import WeightedMCTS, WeightedMCTSNode
 
 AZ_MCTS = AlphaZero(MCTS)
-AZ_WEIGHTED = AlphaZero(WeightedMCTS)
-
-# the two ways of backing values up
-BACKUPS = [pytest.param(MCTS, id="MCTS"), pytest.param(WeightedMCTS, id="WeightedMCTS")]
 
 NULL = -1
 
@@ -165,10 +160,9 @@ def assert_trees_equal(a, b):
 # the root
 
 
-@pytest.mark.parametrize("cls", BACKUPS)
-def test_update_root_evaluates_an_empty_root_with_a_masked_prior(fixed_length_env, cls):
+def test_update_root_evaluates_an_empty_root_with_a_masked_prior(fixed_length_env):
     env = fixed_length_env(length=10, num_actions=3, action_mask=(True, False, True))
-    search = make_mcts(cls, logits=[1.0, 5.0, 0.0], value=0.3)
+    search = make_mcts(logits=[1.0, 5.0, 0.0], value=0.3)
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = search.init(template_embedding=state)
 
@@ -187,9 +181,8 @@ def test_update_root_evaluates_an_empty_root_with_a_masked_prior(fixed_length_en
     assert float(tree.root_value) == pytest.approx(0.3)
 
 
-@pytest.mark.parametrize("cls", BACKUPS)
-def test_update_root_keeps_a_reused_roots_visits_and_value(env, cls):
-    search = make_mcts(cls, logits=[0.0, 1.0, 2.0], value=0.9)
+def test_update_root_keeps_a_reused_roots_visits_and_value(env):
+    search = make_mcts(logits=[0.0, 1.0, 2.0], value=0.9)
     tree = build_tree(search, env, [(None, None, 5, -0.2), (0, 1, 4, 0.1)])
     state, meta = env.init_fn(jax.random.PRNGKey(0))
 
@@ -199,9 +192,6 @@ def test_update_root_keeps_a_reused_roots_visits_and_value(env, cls):
     assert int(node.n) == 5 and float(node.q) == pytest.approx(-0.2)
     # while the network's value kept for the policy target is the new evaluation's
     assert float(tree.root_value) == pytest.approx(0.9)
-    if isinstance(node, WeightedMCTSNode):
-        # the network's value too
-        assert float(node.r) == pytest.approx(-0.2)
     # the prior is the new evaluation's
     np.testing.assert_allclose(node.p, jax.nn.softmax(jnp.array([0.0, 1.0, 2.0])))
 
@@ -296,16 +286,15 @@ def test_the_root_keeps_the_networks_policy_without_the_noise(fixed_length_env):
     )
 
 
-@pytest.mark.parametrize("cls", BACKUPS)
 @pytest.mark.parametrize("temperature", [0.5, 2.0])
 def test_the_prior_is_the_policys_softmax_at_its_temperature_at_every_node(
-    fixed_length_env, cls, temperature
+    fixed_length_env, temperature
 ):
     mask = (True, False, True)
     env = fixed_length_env(length=10, num_actions=3, action_mask=mask)
     logits = jnp.array([1.0, 5.0, 0.0])
     search = make_mcts(
-        cls, logits=logits, selector=FirstAction(), prior_temperature=temperature
+        logits=logits, selector=FirstAction(), prior_temperature=temperature
     )
     state, meta = env.init_fn(jax.random.PRNGKey(0))
     tree = search.update_root(
@@ -718,11 +707,10 @@ def iterations(search, env, num):
     return run
 
 
-@pytest.mark.parametrize("cls", BACKUPS)
-def test_batched_iterations_match_iterating_each_tree_alone(env, cls):
-    # under vmap, WeightedMCTS's backpropagation loops until the longest path in the batch is done,
-    # and the trees on shorter paths must come out exactly as if iterated alone
-    search = make_mcts(cls, max_nodes=16, eval_fn=varying_eval_fn)
+def test_batched_iterations_match_iterating_each_tree_alone(env):
+    # under vmap, traversals go on until the batch's deepest is done, and the trees on shorter
+    # paths must come out exactly as if iterated alone
+    search = make_mcts(max_nodes=16, eval_fn=varying_eval_fn)
     trees = [build_tree(search, env, nodes) for nodes in SHAPES]
     keys = jax.random.split(jax.random.PRNGKey(0), len(trees))
     run = iterations(search, env, 4)
@@ -766,13 +754,10 @@ def test_traversal_steps_is_at_least_1():
         make_mcts(traversal_steps=0)
 
 
-@pytest.mark.parametrize("cls", BACKUPS)
-def test_iterations_do_not_depend_on_the_trees_capacity(env, cls):
+def test_iterations_do_not_depend_on_the_trees_capacity(env):
     # with room to spare, a larger tree changes nothing: arrays of the tree's capacity (e.g. the path
     # to the root) mustn't change the results, e.g. by XLA fusing the arithmetic differently
-    small, large = (
-        make_mcts(cls, max_nodes=m, eval_fn=varying_eval_fn) for m in (24, 40)
-    )
+    small, large = (make_mcts(max_nodes=m, eval_fn=varying_eval_fn) for m in (24, 40))
 
     def search_step_search(search):
         run = iterations(search, env, 6)
@@ -841,13 +826,6 @@ def search_until_done(search, env):
     return run
 
 
-@pytest.mark.parametrize(
-    "cls",
-    [
-        pytest.param(AZ_MCTS, id="AlphaZero(MCTS)"),
-        pytest.param(AZ_WEIGHTED, id="AlphaZero(WeightedMCTS)"),
-    ],
-)
 @pytest.mark.parametrize("reused", [False, True], ids=["empty", "reused"])
 @pytest.mark.parametrize(
     "budget",
@@ -869,13 +847,13 @@ def search_until_done(search, env):
         "playout-cap-fast-visits",
     ],
 )
-def test_a_search_a_cycle_at_a_time_is_evaluate(env, cls, reused, budget):
+def test_a_search_a_cycle_at_a_time_is_evaluate(env, reused, budget):
     # with the root's evaluation first, the same keys, a tree too small for every iteration, and
     # searches that stop early
     budget = dict(budget)
     key = jax.random.PRNGKey(budget.pop("key", 3))
     search = make_mcts(
-        cls, max_nodes=8, eval_fn=state_eval_fn, num_iterations=6, **budget
+        AZ_MCTS, max_nodes=8, eval_fn=state_eval_fn, num_iterations=6, **budget
     )
     root_state, root_meta = env.init_fn(jax.random.PRNGKey(0))
     tree = (
@@ -966,11 +944,10 @@ def test_min_iterations_is_at_most_num_iterations():
         make_mcts(num_iterations=2, count_reused_visits=True, min_iterations=3)
 
 
-@pytest.mark.parametrize("cls", BACKUPS)
-def test_a_search_past_its_iterations_goes_on_iterating(env, cls):
+def test_a_search_past_its_iterations_goes_on_iterating(env):
     # as self-play's does, until its move is played: each cycle past the 4th iteration visits
     # the tree once more
-    search = make_mcts(cls, max_nodes=12, eval_fn=state_eval_fn, num_iterations=4)
+    search = make_mcts(max_nodes=12, eval_fn=state_eval_fn, num_iterations=4)
     root_state, _ = env.init_fn(jax.random.PRNGKey(0))
     tree = search.init(template_embedding=root_state)
     run = jax.jit(
@@ -986,11 +963,10 @@ def test_a_search_past_its_iterations_goes_on_iterating(env, cls):
     assert_consistent(on)
 
 
-@pytest.mark.parametrize("cls", BACKUPS)
-def test_batched_cycles_match_each_trees_cycle_alone(env, cls):
+def test_batched_cycles_match_each_trees_cycle_alone(env):
     # under vmap the root's evaluation and the iteration are both computed, and each tree must
     # take only its own; past its iterations, a search goes on
-    search = make_mcts(cls, max_nodes=8, eval_fn=state_eval_fn, num_iterations=4)
+    search = make_mcts(max_nodes=8, eval_fn=state_eval_fn, num_iterations=4)
     trees = [build_tree(search, env, nodes) for nodes in SHAPES]
     cycles = jnp.array([0, 1, 6])
     keys = jax.random.split(jax.random.PRNGKey(0), len(trees))
@@ -1047,21 +1023,14 @@ def open_loops_in_loop(hlo: str) -> int:
     )
 
 
-@pytest.mark.parametrize(
-    "cls",
-    [
-        pytest.param(AZ_MCTS, id="AlphaZero(MCTS)"),
-        pytest.param(AZ_WEIGHTED, id="AlphaZero(WeightedMCTS)"),
-    ],
-)
-def test_search_cycles_write_the_trees_in_place(env, cls):
+def test_search_cycles_write_the_trees_in_place(env):
     # a copy of an array of the trees' nodes in a cycle makes each cycle's cost grow with the
     # trees' capacity: e.g. where the root's update reads what the iteration writes (or the other
     # way round) and XLA doesn't order the reads first, it copies the arrays to read from.
-    # (WeightedMCTS's backpropagation is a loop within the cycle's, which under vmap selects its
-    # statistics every step, see `backprop_stats`)
     batch, capacity = 5, 24
-    search = make_mcts(cls, max_nodes=capacity, eval_fn=state_eval_fn, num_iterations=6)
+    search = make_mcts(
+        AZ_MCTS, max_nodes=capacity, eval_fn=state_eval_fn, num_iterations=6
+    )
     trees = jax.vmap(lambda _: search.init(template_embedding=env.init_fn(None)[0]))(
         jnp.arange(batch)
     )
@@ -1074,17 +1043,9 @@ def test_search_cycles_write_the_trees_in_place(env, cls):
     assert copies_in_loop(hlo, f"{batch},{capacity}") == []
 
 
-@pytest.mark.parametrize(
-    "cls, loops",
-    [
-        pytest.param(AZ_MCTS, 1, id="AlphaZero(MCTS)"),
-        # and its backpropagation
-        pytest.param(AZ_WEIGHTED, 2, id="AlphaZero(WeightedMCTS)"),
-    ],
-)
-def test_a_search_cycle_loops_only_to_traverse(env, cls, loops):
+def test_a_search_cycle_loops_only_to_traverse(env):
     # the root's noise is drawn once, before the cycles
-    search = make_mcts(cls, max_nodes=24, eval_fn=state_eval_fn, num_iterations=6)
+    search = make_mcts(AZ_MCTS, max_nodes=24, eval_fn=state_eval_fn, num_iterations=6)
     trees = jax.vmap(lambda _: search.init(template_embedding=env.init_fn(None)[0]))(
         jnp.arange(5)
     )
@@ -1094,7 +1055,7 @@ def test_a_search_cycle_loops_only_to_traverse(env, cls, loops):
     hlo = jax.jit(run).lower(keys, trees).compile().as_text()
 
     assert hlo is not None
-    assert open_loops_in_loop(hlo) == loops
+    assert open_loops_in_loop(hlo) == 1
 
 
 # whole searches, on tic-tac-toe
@@ -1109,20 +1070,14 @@ MIDGAME_MOVES = [4, 0, 8, 2]
 # one instance, so that its searches share a compiled function
 COMPLETED_Q = CompletedQ()
 
-SEARCHES = [
-    pytest.param(AZ_MCTS, id="AlphaZero(MCTS)"),
-    pytest.param(AZ_WEIGHTED, id="AlphaZero(WeightedMCTS)"),
-]
-
 
 def run_search(search, key, moves, ttt, key_init=None):
     state, meta = ttt.play(moves, key_init)
     return search.evaluate(key, search.init(), state, meta), meta
 
 
-@pytest.mark.parametrize("cls", SEARCHES)
-def test_a_search_and_the_next_one_from_its_subtree(make_search, ttt, cls):
-    search = make_search(cls)
+def test_a_search_and_the_next_one_from_its_subtree(make_search, ttt):
+    search = make_search(AZ_MCTS)
     k = search.evaluator.num_iterations
     state, meta = ttt.play(MIDGAME_MOVES)
 
@@ -1154,10 +1109,9 @@ def test_a_search_and_the_next_one_from_its_subtree(make_search, ttt, cls):
 
 
 @pytest.mark.parametrize("first_player", [0, 1])
-@pytest.mark.parametrize("cls", SEARCHES)
-def test_finds_forced_win(make_search, ttt, cls, first_player):
+def test_finds_forced_win(make_search, ttt, first_player):
     out, _ = run_search(
-        make_search(cls),
+        make_search(AZ_MCTS),
         jax.random.PRNGKey(0),
         WIN_MOVES,
         ttt,
@@ -1185,10 +1139,9 @@ def test_the_completed_q_target_finds_forced_win(make_search, ttt, first_player)
 
 
 @pytest.mark.parametrize("first_player", [0, 1])
-@pytest.mark.parametrize("cls", SEARCHES)
-def test_blocks_forced_loss(make_search, ttt, cls, first_player):
+def test_blocks_forced_loss(make_search, ttt, first_player):
     out, _ = run_search(
-        make_search(cls),
+        make_search(AZ_MCTS),
         jax.random.PRNGKey(0),
         BLOCK_MOVES,
         ttt,
@@ -1198,10 +1151,9 @@ def test_blocks_forced_loss(make_search, ttt, cls, first_player):
     assert out.action == BLOCKING_ACTION
 
 
-@pytest.mark.parametrize("cls", SEARCHES)
-def test_searches_in_a_tree_too_small_for_them(make_search, ttt, cls):
+def test_searches_in_a_tree_too_small_for_them(make_search, ttt):
     # 10 nodes for 32 iterations: room for the root's 5 children and deeper leaves to evict
-    search = make_search(cls, max_nodes=10)
+    search = make_search(AZ_MCTS, max_nodes=10)
     k = search.evaluator.num_iterations
     state, meta = ttt.play(MIDGAME_MOVES)
 
@@ -1307,10 +1259,9 @@ SELECTORS["parent-0.2 root parent"] = PUCTSelector(
 
 @pytest.mark.parametrize("selector", SELECTORS, ids=str)
 @pytest.mark.parametrize("eval_fn", ["uniform", "sparse-lost"])
-@pytest.mark.parametrize("cls", SEARCHES)
-def test_searches_never_visit_illegal_moves(make_search, ttt, cls, eval_fn, selector):
+def test_searches_never_visit_illegal_moves(make_search, ttt, eval_fn, selector):
     kwargs = {} if eval_fn == "uniform" else {"eval_fn": sparse_lost_eval_fn}
-    search = make_search(cls, action_selector=SELECTORS[selector], **kwargs)
+    search = make_search(AZ_MCTS, action_selector=SELECTORS[selector], **kwargs)
     state, meta = ttt.play(MIDGAME_MOVES)
 
     out = search.evaluate(jax.random.PRNGKey(0), search.init(), state, meta)

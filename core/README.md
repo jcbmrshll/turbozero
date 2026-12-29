@@ -39,6 +39,20 @@ The loop, `Run::train` in `run.cuh`: self-play with the averaged weights makes `
 positions, which go into the replay buffer; training steps draw from it until each new position is
 paid for `passes` times; the average moves, and its weights are published.
 
+## What a game may add
+
+- **Search by another value**, such as the margin in points. The search uses the first head with a
+  `value()`. Give that head `outcome(end, player)` too, what a finished game was worth in the same
+  units, and set `--full-value-scale` and `--fast-value-scale`: a move about one scale better than the
+  position scores near the top. A win, draw or loss stays what `Game::result` says, in the metrics
+  and for the `Value` head. See `HasOutcome` in `heads.cuh`.
+- **How self-play picks its moves.** `run<Game, GameNetwork, GameHeads, SampleThenBest>` draws the
+  first `--sampled-moves` moves by their visits, then plays the most visited one, ties drawn evenly.
+  The default, `ByTemperature`, fades from one to the other. A game can bring its own, a struct with a
+  list of settings and `choose()`: see `move_choice.h`. `run`'s last argument gives its defaults.
+- **A network that tends its own weights**: `between_epochs()`, called after each epoch's training
+  steps and before the average moves. See `network.h`.
+
 ## Without a GPU
 
 ```
@@ -58,7 +72,7 @@ second version for the CPU, as `k_around` in Connect Four does. A game that runs
 in its test, which compares the CPU's outputs and gradients with the GPU's.
 
 It is for small networks and small settings. On 8 CPUs of a Ryzen 9900X3D, Connect Four's 4x64
-network plays 12,000 to 20,000 positions a second and trains on 3,000 to 5,000. An epoch at that
+network plays 12,000 to 20,000 positions a second and trains on 3,000 to 5,500. An epoch at that
 game's defaults would take minutes. A small run, 12 epochs of 2,000 positions with 24 visits a move,
 took 88 seconds, and its first choice went from 34% to 50% right on the solved positions.
 
@@ -98,7 +112,8 @@ the game can say which inputs must differ in their outputs: see `check_sight` in
 ## Rules
 
 - Change an interface (`game.h`, `network.h`, `heads.cuh`, and the declarations in `trainer.cuh`,
-  `replay.cuh`, `search.cuh`, `selfplay.cuh`) only with the lead's agreement: others build on it.
+  `replay.cuh`, `search.cuh`, `selfplay.cuh`, `move_choice.h`) only with the lead's agreement: others
+  build on it.
 - Every gradient written by hand has a float64 check, and a new check is shown to fail on a
   mistake made on purpose.
 - The same seed gives the same bits. No atomics on floating-point sums.

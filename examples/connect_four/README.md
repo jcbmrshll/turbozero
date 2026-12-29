@@ -38,15 +38,6 @@ A run is tracked by the solver-labelled set: every `--validate-every` epochs (1 
 of self-play games drawn, which `game.py`'s `episode_metrics` reports through the Trainer's
 `episode_metrics_fn`.
 
-`--search weighted` searches with weighted MCTS
-([core/evaluators/mcts/weighted_mcts.py](../../core/evaluators/mcts/weighted_mcts.py)) instead of
-AlphaZero's PUCT MCTS in self-play: it backs up a softmax-weighted
-sum of child Q-values, with its temperature set by `--q-temperature`, instead of a plain average.
-
-```
-uv run examples/connect_four/train.py --search weighted --log-dir runs/weighted
-```
-
 The rest of the flags are the Othello example's, and work the same: see [its
 README](../othello/README.md) for `--traversal-steps`, `--buffer`, `--lr` (constant),
 `--average-epochs`, `--inference-dtype`, `--remat`, `--grad-accum`, `--save-weights-every`, and for

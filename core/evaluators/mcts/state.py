@@ -109,32 +109,11 @@ class Leaf:
     metadata: StepMetadata
 
 
-@jax.tree_util.register_dataclass
-@dataclass(frozen=True)
-class BackpropState:
-    """State used during backpropagation step of MCTS.
-
-    Attributes:
-        node_idx: current node
-        value: value to backpropagate
-        stats: the search tree's node data without the fields backpropagation never changes
-            (see `backprop_stats`)
-    """
-
-    node_idx: ArrayLike
-    value: ArrayLike
-    stats: MCTSNode
-
-
 def backprop_stats(tree: MCTSTree) -> MCTSNode:
     """The node data backpropagation reads and updates: everything but the policies and embeddings.
 
     These statistics are a few numbers per node, while the policies and embeddings (a whole environment
-    state per node) are most of the tree, so backpropagation should touch only them. Where it's a
-    while_loop up the path to the root (`WeightedMCTS`), this matters most: under vmap, a while_loop whose
-    condition differs across the batch selects between the old and the new loop state at every
-    iteration, for every tree in the batch. The loop reads everything it doesn't change (structure
-    included) from the tree outside it.
+    state per node) are most of the tree, so backpropagation should touch only them.
 
     Returns:
         MCTSNode: the tree's node data, with `p` and `embedding` set to None

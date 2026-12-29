@@ -21,6 +21,27 @@ constexpr bool has_value(Heads<H...>, int head) {
     return head >= 0 && head < int(sizeof...(H)) && each[head];
 }
 
+// the first head the search can take a position's value from
+template <class... H>
+constexpr int value_head(Heads<H...>) {
+    int h = 0;
+    (void)((HasValue<H> || (h++, false)) || ...);
+    return h;
+}
+
+// the tree's values are head `head`'s: those of games that are over too, if it has them
+template <GameLike G, class... H>
+void set_outcome(SearchTree<G>& tree, Heads<H...>, int head) {
+    int h = 0;
+    auto one = [&]<class Head>() {
+        if constexpr (HasOutcome<Head>)
+            if (h == head)
+                tree.outcome = [](const typename G::State& end, int player) { return Head::outcome(end, player); };
+        h++;
+    };
+    (one.template operator()<H>(), ...);
+}
+
 // a thread a position. `value` is the output of head `value_head`
 template <class G, class... H>
 __global__ void k_answers(Heads<H...>, int value_head, const real_t* policy, const real_t* value, int count,
@@ -45,7 +66,7 @@ class Search {
         : value_head(value_head), trees(games), threads(threads), net((games + 1) / 2, Mode::PLAY) {
         if (!has_value(H{}, value_head)) fprintf(stderr, "head %d has no value to search by\n", value_head), exit(1);
         Random seeds{seed};
-        for (auto& tree : trees) tree.random.state = seeds.next();
+        for (auto& tree : trees) tree.random.state = seeds.next(), set_outcome(tree, H{}, value_head);
         const int half = (games + 1) / 2;
         inputs = device<typename G::Input>(half), answers = device<Evaluation<G>>(half);
         for (int h = 0; h < H::COUNT; h++) outputs[h] = device<real_t>(size_t(half) * H::OUTPUTS[h]);
