@@ -209,6 +209,7 @@ class ResidualNetwork {
 #else
     static inline int tile = 128;
 #endif
+    static std::vector<Size> sizes() { return {{"tile", &tile, {128, 256, 384, 512, 640, 768, 1024, 2048}}}; }
 
     static std::vector<Param> params() {
         std::vector<Param> all;

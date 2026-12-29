@@ -24,6 +24,9 @@ class RayNetwork : othello::Layers {
     static inline int tile = 512;       // boards whose maps stay in the cache together: for one of 64 MB, where
                                         // 384 is as fast, 256 and 768 take 6% longer. PLAY goes by it too
     static inline int back_boards = 4;  // that a block takes in the scan's backward pass: 2 to 8 are within 2%
+    static std::vector<Size> sizes() {
+        return {{"tile", &tile, {128, 256, 384, 512, 768, 1024, 2048}}, {"back_boards", &back_boards, {2, 4, 8, 16}}};
+    }
     static std::vector<Param> params() { return S::params(); }
 
     RayNetwork(int batch, Mode mode) : Layers((batch / 64 + 2) * size_t(C) * othello::TAPS) {

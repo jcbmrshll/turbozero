@@ -17,6 +17,8 @@ class Blas {
         CHECK_BLAS(cublasCreate(&handle));
         CHECK_BLAS(cublasSetStream(handle, stream()));
     }
+    Blas(const Blas&) = delete;
+    ~Blas() { CHECK_BLAS(cublasDestroy(handle)); }
     template <class In, class Out>
     void gemm(char op_a, char op_b, int m, int n, int k, const In* a, int lda, const In* b, int ldb, Out* c,
               real_t keep = 0) {

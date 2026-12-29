@@ -36,8 +36,18 @@ SIGTERM or Ctrl-C ends the step, saves and exits; the same command again resumes
 arguments the program lists its settings (`settings.cuh`). `files.h` describes the run's directory
 and the published weights. `--epochs` counts the epochs before `--from` too. From a `.weights` file only
 the network is taken: the run starts at epoch 0, with no positions and no Adam moments.
-`--play-batch` is how many positions self-play has the network evaluate at a time: the size at which it
-evaluates most a second, which differs between GPUs. The default was measured on an RTX 5080.
+
+### Sizes that depend on the GPU
+
+`--play-batch` is how many positions self-play has the network evaluate at a time. A network can list more
+such sizes (`Size` in `network.h`): `--tile` in those of `games/`, the positions whose maps stay in the GPU's
+cache together, and `--back-boards` in Othello's. A new run times a few values of each that isn't on the
+command line, prints the speeds, and leaves the default only for one that is clearly faster (`sizes.cuh`).
+That takes 0.3 to 3 s. The run keeps what it chose, on another GPU too, while one started `--from` it chooses
+its own. The CPU build doesn't time them: it takes the defaults.
+
+They change the last bits of the results, so a seed repeats a run exactly only with the same sizes. To
+have the same bits elsewhere, pass those in the run's `config.json`.
 
 The loop, `Run::train` in `run.cuh`: self-play with the averaged weights makes `positions` new
 positions, which go into the replay buffer; training steps draw from it until each new position is

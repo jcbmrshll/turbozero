@@ -101,10 +101,27 @@ __device__ bool block_sum(T& value) {
 
 HD inline int blocks_of(size_t n, int size) { return int((n + size - 1) / size); }
 
+// Networks and trainers keep what device() gives them for good. A Scope frees, at its end, all that was
+// given since it began: make it before them, so that it ends after them
+class Scope {
+  public:
+    Scope() : first(given.size()) {}
+    Scope(const Scope&) = delete;
+    ~Scope() {
+        CHECK_CUDA(cudaDeviceSynchronize());
+        for (; given.size() > first; given.pop_back()) CHECK_CUDA(cudaFree(given.back()));
+    }
+    static inline std::vector<void*> given;
+
+  private:
+    const size_t first;
+};
+
 template <class T>
 T* device(size_t n) {  // n zeros
     void* p;
     CHECK_CUDA(cudaMalloc(&p, n * sizeof(T)));
+    Scope::given.push_back(p);
     CHECK_CUDA(cudaMemset(p, 0, n * sizeof(T)));
     return static_cast<T*>(p);
 }

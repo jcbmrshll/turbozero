@@ -268,6 +268,8 @@ class Layers {
         CHECK_BLAS(cublasCreate(&blas));
         CHECK_BLAS(cublasSetStream(blas, stream()));  // as in gemm.h
     }
+    Layers(const Layers&) = delete;
+    ~Layers() { CHECK_BLAS(cublasDestroy(blas)); }
 
     template <class T>
     static constexpr cudaDataType TYPE = sizeof(T) == 2 ? CUDA_R_16BF : sizeof(T) == 4 ? CUDA_R_32F : CUDA_R_64F;

@@ -27,6 +27,15 @@ struct Statistics {
     real_t *mean, *var;
 };
 
+// A size whose best value depends on the GPU, such as how many positions fit its cache together. It is
+// a setting of the run, and a new run times `values` to choose it (sizes.cuh)
+struct Size {
+    std::string name;
+    int* at;                  // where the network reads it when it is made; its default is there at first
+    std::vector<int> values;  // worth trying: for small caches and large ones
+    int value = *at;          // the run's
+};
+
 enum class Mode {
     // Normalize by the batch's own statistics. On entry `statistics` has the running averages (a
     // point near the means to sum around, which loses less to rounding); on return, the batch's.
@@ -63,6 +72,8 @@ concept NetworkLike =
     // the arrays in `state` (trainer.cuh), on the GPU, and add to the epoch's metrics. What it does
     // must follow from its arguments alone, so that a resumed run has the same bits. `random` is
     // another one for each seed and epoch
+    //
+    // And one that lists its sizes that depend on the GPU, if it has any: static std::vector<Size> sizes()
 };
 // clang-format on
 

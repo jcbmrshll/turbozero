@@ -52,7 +52,9 @@ void launches_step(real_t*, real_t*, real_t*, const real_t* grads, const float*,
     if (--stop_in == 0) raise(SIGTERM);
 }
 struct Network : GameNetwork {
-    using GameNetwork::GameNetwork;
+    static inline int tile = 64, made_with = 0;
+    static std::vector<Size> sizes() { return {{"tile", &tile, {16, 32, 64, 128}}}; }
+    Network(int batch, Mode mode) : GameNetwork(batch, mode) { made_with = tile; }
     // a hidden unit starts afresh
     void between_epochs(const TrainerState& state, int epoch, Random& random, Metrics& metrics) {
         const int unit = random.below(nim::HIDDEN);
@@ -62,6 +64,15 @@ struct Network : GameNetwork {
         to_device(state.weights + at, in.data(), in.size());
         for (real_t* moment : {state.mu, state.nu}) to_device(moment + at, zeros.data(), zeros.size());
         metrics["tended"] = epoch, metrics["fresh_weight"] = in[0];
+    }
+};
+
+std::map<int, double> tile_speeds;  // made up, 100 for the others
+int timings;
+struct MadeUp {
+    double operator()(const std::string& name, const RunSettings&, double) {
+        timings++;
+        return name == "tile" && tile_speeds.count(Network::tile) ? tile_speeds[Network::tile] : 100;
     }
 };
 
@@ -113,8 +124,9 @@ int launch(const fs::path& dir, std::vector<std::string> flags = {}, const std::
         metrics["calls"] = ++calls;
         for (const auto& s : end.made) metrics["moves_left"] += s.labels[0];
     };
-    return run<Game, Network, GameHeads, ByTemperature, Play>(argv.size(), argv.data(), defaults(), own,
-                                                              ByTemperature{.halflife = 3});
+    Network::tile = 64;  // as when a program starts
+    return run<Game, Network, GameHeads, ByTemperature, Play, MadeUp>(argv.size(), argv.data(), defaults(), own,
+                                                                      ByTemperature{.halflife = 3});
 }
 
 std::vector<std::string> lines(const fs::path& path) {
@@ -133,6 +145,82 @@ struct Points {  // a value in other units
     HD static real_t value(const real_t* out) { return *out; }
     static float outcome(const Nim::State& end, int player) { return 5 * Nim::result(end, player); }
 };
+// what is chosen for a size of 64 by default, of 16, 32, 64 and 128, by their speeds, one list a round
+int chosen(const std::vector<std::map<int, double>>& rounds, const std::set<std::string>& given = {}) {
+    RunSettings s = defaults();
+    int tile = 64;
+    s.sizes = {{"tile", &tile, {16, 32, 64, 128}}};
+    std::map<int, int> times;
+    choose_sizes(s, given, [&](const std::string& name, const RunSettings&, double) {
+        if (name != "tile") return 1.;
+        const auto& speeds = rounds[std::min<size_t>(times[tile]++, rounds.size() - 1)];
+        return speeds.count(tile) ? speeds.at(tile) : 100;
+    });
+    return s.sizes[0].value == tile ? tile : -1;
+}
+void check_choice() {
+    report("a size 1.9% faster than the default is taken", chosen({{{32, 101.9}}}) != 64, 0);
+    report("one 2.1% faster isn't", chosen({{{32, 102.1}}}) != 32, 0);
+    report("nor the fastest of three", chosen({{{16, 103}, {32, 110}, {128, 105}}}) != 32, 0);
+    report("one that is faster only once is taken", chosen({{{32, 110}}, {{32, 101}}}) != 64, 0);
+    report("a given size is timed or changed", chosen({{{32, 110}}}, {"tile"}) != 64, 0);
+
+    // batches: only those that make other groups of the 1024 games, two at least
+    auto batches = [](double speed_of_256) {
+        RunSettings s;
+        s.selfplay.games = 1024;
+        std::vector<int> tried;
+        choose_sizes(s, {}, [&](const std::string&, const RunSettings& s, double) {
+            tried.push_back(s.selfplay.play_batch);
+            return s.selfplay.play_batch == 256 ? speed_of_256 : 100;
+        });
+        return std::pair{s.selfplay.play_batch, tried};
+    };
+    report("batches tried, other than 1024, 256 and 384", batches(109).second != std::vector{1024, 256, 384}, 0);
+    report("a batch 9% faster is taken, or one 11% faster isn't", batches(109).first != 1024 || batches(111).first != 256, 0);
+}
+// a new run chooses and one that resumes keeps that, whatever is faster by then
+void check_sizes(const fs::path& root) {
+    const fs::path run = root / "sized", next = root / "next";
+    auto start = [&](const fs::path& dir, std::map<int, double> speeds, std::vector<std::string> flags, int want,
+                     bool times, const std::string& from = "") {
+        tile_speeds = speeds, timings = 0;
+        const bool fine = !launch(dir, flags, from) && Network::made_with == want && (timings > 0) == times;
+        tile_speeds.clear();
+        return !fine || read_file(dir / "config.json").find("\"tile\": " + std::to_string(want)) == std::string::npos;
+    };
+    report("a new run goes by another size than the fastest", start(run, {{32, 120}}, {"--epochs", "1"}, 32, true), 0);
+    report("resumed, it chooses again", start(run, {{128, 120}}, {}, 32, false), 0);
+    report("it takes another size", launch(run, {"--tile", "128"}) == 0, 0);
+    const std::string last = run / "weights/000000.weights";
+    report("a run from it keeps its size", start(next, {{128, 120}}, {"--from", run, "--epochs", "2"}, 128, true, last), 0);
+    report("a given size isn't taken as it is",
+           start(root / "given", {{32, 120}}, {"--epochs", "1", "--tile", "16", "--play-batch", "512"}, 16, false), 0);
+}
+#ifdef __CUDACC__
+// The timing itself, once each, leaves nothing on the GPU, and what was there before stays
+void check_scope() {
+    auto on_gpu = [](const void* p) {
+        cudaPointerAttributes a;
+        CHECK_CUDA(cudaPointerGetAttributes(&a, p));
+        return a.type == cudaMemoryTypeDevice;
+    };
+    RunSettings s = defaults();
+    s.trainer.head_weights = {1, 1, 1};
+    const char* before = device<char>(1000);
+    const size_t count = Scope::given.size();
+    for (const char* name : {"tile", "play_batch"})
+        report("no speed is found", !(Speeds<Game, Network, GameHeads>()(name, s, INFINITY) > 0), 0);
+    report("arrays kept after timing", Scope::given.size() - count, 0);
+    const char* within;
+    {
+        Scope scope;
+        within = device<char>(1 << 26);
+        report("an array isn't there", !on_gpu(within), 0);
+    }
+    report("it is still there after its scope, or one from before isn't", on_gpu(within) + !on_gpu(before), 0);
+}
+#endif
 template <class H = GameHeads>
 std::string refusal(const std::string& text, bool running) {  // the message, empty if there is none
     try {
@@ -299,6 +387,12 @@ int main() {
         taken += refusal<Heads<Policy<Nim>, Points>>("full_value_scale 8", running).find("points") == std::string::npos;
     taken += !refusal<Heads<Policy<Nim>, Points>>(scales, false).empty();
     report("settings wrongly taken or refused", taken, 0);
+
+    check_choice();
+    check_sizes(root);
+#ifdef __CUDACC__
+    check_scope();
+#endif
 
     fs::remove_all(root);
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);

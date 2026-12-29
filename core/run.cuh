@@ -9,6 +9,7 @@
 #include "replay.cuh"
 #include "selfplay.cuh"
 #include "settings.cuh"
+#include "sizes.cuh"
 #include "trainer.cuh"
 
 // A game's own metrics, if it has any: called after each epoch, it adds names and numbers to
@@ -288,15 +289,19 @@ class Run {
 };
 
 // The program: starts the run in --dir, or goes on with it if it has a saved state. `C` picks
-// self-play's moves (move_choice.h), by the settings in `choice` unless the command line has others
-template <GameLike G, NetworkLike<G> N, class H, class C = ByTemperature, class Source = SelfPlay<G, N, H, C>>
+// self-play's moves (move_choice.h), by the settings in `choice` unless the command line has others.
+// `Speed` times the sizes that depend on the GPU: a test's own makes the speeds up
+template <GameLike G, NetworkLike<G> N, class H, class C = ByTemperature, class Source = SelfPlay<G, N, H, C>,
+          class Speed = Speeds<G, N, H>>
 int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetrics<G>& own = nullptr,
         const C& choice = {}) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     stop_asked = 0;
     for (int s : {SIGTERM, SIGINT}) std::signal(s, [](int) { stop_asked = 1; });
     Settings<H, C> settings(defaults, choice);
+    if constexpr (requires { N::sizes(); }) settings.sizes = N::sizes();
     std::string directory, flags;
+    std::set<std::string> given;
     try {
         for (int i = 1; i < argc || argc == 1; i += 2) {
             std::string name = argc == 1 ? "" : argv[i];
@@ -308,7 +313,7 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
             name.erase(0, 2);
             std::replace(name.begin(), name.end(), '-', '_');
             if (name == "dir") directory = argv[i + 1];
-            else flags += name + " " + argv[i + 1] + "\n";
+            else flags += name + " " + argv[i + 1] + "\n", given.insert(name);
         }
         if (directory.empty()) throw std::runtime_error("--dir is needed: the run's directory");
         const std::string state = directory + "/state";
@@ -324,12 +329,14 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
                                          "/live changes what can change; --from starts another run");
         } else {
             settings = settings.changed(flags, false);
+            if constexpr (!std::is_void_v<Speed>) choose_sizes(settings, given, Speed());
             std::filesystem::create_directories(directory + "/weights");
             std::string config;
             for (const auto& [name, value] : settings.json())
                 config += (config.empty() ? "{\n \"" : ",\n \"") + name + "\": " + value;
             replace_file(directory + "/config.json", config + "\n}\n");
         }
+        settings.place_sizes();
         Run<G, N, H, C, Source> run(directory, settings, own);
         if (resumes) run.resume(state);
         else if (settings.from.ends_with(".weights")) run.start(settings.from);

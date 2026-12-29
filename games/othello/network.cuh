@@ -23,6 +23,9 @@ class OthelloNetwork : othello::Layers {
     static inline int tile = 1024;      // boards whose maps stay in the cache together: for one of 64 MB
     static inline int back_boards = 4;  // that a block takes in the filters' backward pass: more leave fewer
                                         // partial sums of their many weights to add up, and fewer blocks
+    static std::vector<Size> sizes() {
+        return {{"tile", &tile, {128, 256, 512, 768, 1024, 1536, 2048}}, {"back_boards", &back_boards, {2, 4, 8, 16}}};
+    }
     static std::vector<Param> params() { return othello::params(); }
 
     OthelloNetwork(int batch, Mode) : Layers((batch / 64 + 2) * size_t(C) * othello::TAPS) {
