@@ -799,10 +799,10 @@ class SearchTargetValidator:
     changes them); `<name>_kl_<first>_repeat`, of the first's from a second search of its own
     with other noise (the floor those differences sit on); and `<name>_kl_<first>_prior`, of the
     first's from the network's prior (how far search moves the policy). Each KL spreads 0.1% of
-    the second distribution over the legal actions (see `floored_kl`). Each difference and KL comes with `..._se`, its
-    standard error over the positions, clustered by `positions.clusters` (see
-    `clustered_means`): how much it would move on another sample of the positions, so a gap
-    between budgets can be read against it. With them, `constants` as they are: e.g. the
+    the second distribution over the legal actions (see `floored_kl`). Each difference and KL
+    comes with `..._se`, its standard error over the positions, clustered by
+    `positions.clusters` (see `clustered_means`): how much it would move on another sample of
+    the positions, so a gap between budgets can be read against it. With them, `constants` as they are: e.g. the
     budget that evaluators named relative to it stand for.
 
     The searches' keys are drawn once from `seed`, so calls differ only by the weights."""
