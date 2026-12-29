@@ -1083,3 +1083,176 @@ def test_learner_advances_search_schedule_and_restores_on_resume(tmp_path):
     assert by_epoch2[4]["selfplay_pcr_fast_sims"] == 128
     ctrl2 = transport.get_control()
     assert ctrl2 is not None and ctrl2.search == s3
+
+
+def test_learner_applies_live_hot_config_override_without_recompile(tmp_path):
+    """Writing `override.json` on `shards_vol` hot-updates optimizer lr/weight_decay in place
+    (zero XLA recompile), average_epochs, passes_per_position, num_epochs, and actor search
+    config (publishing control.json immediately) — and persists across resume."""
+    import equinox as eqx
+    import optax
+
+    from core.distributed.contract import SearchConfig, merge_override
+    from core.training.train import injected_hyperparams
+
+    transport = LocalDirTransport("hot", tmp_path / "weights", tmp_path / "shards")
+    monitor = FakeMonitor()
+    learner, _ = make_learner(transport, 3, monitor, FakeValidator())
+    # Give trainer an optax.inject_hyperparams optimizer (like train.py's make_optimizer).
+    learner.trainer.optimizer = optax.inject_hyperparams(optax.adamw)(
+        learning_rate=1e-3, weight_decay=0.5
+    )
+    init_opt = learner.trainer.optimizer.init(
+        eqx.filter(learner.trainer.nn, eqx.is_inexact_array)
+    )
+    learner.trainer.hyperparams = injected_hyperparams(init_opt)
+    learner.settings = replace(
+        learner.settings,
+        publish_early_epochs=0,
+        publish_every_epochs=10,
+        ingest_poll_seconds=0.05,
+    )
+    learner._base_search = SearchConfig(sims=128, pcr_prob=0.25, pcr_fast_sims=32)
+    learner.search = learner._base_search
+
+    compiled_seen: list[object] = []
+    orig_log = learner.trainer.log_metrics
+
+    def on_log(metrics, epoch):
+        orig_log(metrics, epoch)
+        compiled_seen.append(learner._compiled_train_epoch)
+        if epoch == 0:
+            # Hot-drop LR/WD, widen average_epochs, bump sims -> 256/64 + micro_solve=11,
+            # and extend num_epochs from 3 -> 4 mid-run.
+            ov = merge_override(
+                None,
+                lr=5e-4,
+                weight_decay=0.25,
+                average_epochs=8.0,
+                passes_per_position=8.0,
+                num_epochs=4,
+                save_state_every=50,
+                save_state_seq=1,
+                sims=256,
+                micro_solve_empties=11,
+            )
+            transport.put_override(ov)
+            learner._poll_override()
+
+    learner.trainer.log_metrics = on_log  # type: ignore[method-assign]
+    actor = FakeActor(transport, seed=0)
+    actor.start()
+    try:
+        learner.run()
+    finally:
+        actor.done.set()
+        actor.join()
+
+    by_epoch = monitor.metrics()
+    assert sorted(by_epoch) == [0, 1, 2, 3]
+    assert by_epoch[0]["lr"] == pytest.approx(1e-3)
+    assert by_epoch[0]["weight_decay"] == pytest.approx(0.5)
+    assert by_epoch[0]["selfplay_sims"] == 128
+    assert by_epoch[0]["override_rev"] == 0
+    # Applied cleanly before epoch 1 with the exact same compiled train_epoch object.
+    assert by_epoch[1]["lr"] == pytest.approx(5e-4)
+    assert by_epoch[1]["weight_decay"] == pytest.approx(0.25)
+    assert by_epoch[1]["average_epochs"] == pytest.approx(8.0)
+    assert by_epoch[1]["selfplay_sims"] == 256
+    assert by_epoch[1]["selfplay_pcr_fast_sims"] == 64
+    assert by_epoch[1]["override_rev"] == 1
+    assert len({id(c) for c in compiled_seen}) == 1
+    ctrl = transport.get_control()
+    assert ctrl is not None
+    assert (
+        ctrl.search.sims,
+        ctrl.search.pcr_fast_sims,
+        ctrl.search.micro_solve_empties,
+    ) == (
+        256,
+        64,
+        11,
+    )
+    # On-demand remote save_state_seq=1 saved and kept state-2.npz (after epoch 1).
+    assert (tmp_path / "weights" / "hot" / "checkpoints" / "state-2.npz").is_file()
+    assert 2 in learner.settings.save_state_at
+    assert learner.settings.save_state_every == 50
+
+
+def test_a_resumed_learner_keeps_its_live_override(tmp_path):
+    """A learner restarted with its launch settings (as Modal restarts a preempted one) goes on
+    with the live override its saved state had applied, not with those settings; a search
+    schedule's later step stays, and so do states kept on request."""
+    import equinox as eqx
+    import optax
+
+    from core.distributed.contract import merge_override
+    from core.training.train import injected_hyperparams
+
+    transport = LocalDirTransport("hot", tmp_path / "weights", tmp_path / "shards")
+
+    def launch():
+        learner, _ = make_learner(transport, 3, FakeMonitor(), FakeValidator())
+        trainer = learner.trainer
+        trainer.optimizer = optax.inject_hyperparams(optax.adamw)(
+            learning_rate=1e-3, weight_decay=0.5
+        )
+        trainer.hyperparams = injected_hyperparams(
+            trainer.optimizer.init(eqx.filter(trainer.nn, eqx.is_inexact_array))
+        )
+        learner.start()
+        return learner
+
+    def settings(learner):
+        hyperparams = injected_hyperparams(learner.train_state.opt_state)
+        return {
+            "lr": float(hyperparams["learning_rate"]),
+            "weight_decay": float(hyperparams["weight_decay"]),
+            "average_epochs": learner.trainer.average_epochs,
+            "long_average_epochs": learner.trainer.long_average_epochs,
+            "passes_per_position": learner.settings.passes_per_position,
+            "num_epochs": learner.settings.num_epochs,
+            "save_state_every": learner.settings.save_state_every,
+            "sims": learner.search.sims,
+            "rev": learner._applied_override_rev,
+        }
+
+    learner = launch()
+    override = merge_override(
+        None,
+        lr=5e-4,
+        weight_decay=0.25,
+        average_epochs=8.0,
+        long_average_epochs=16.0,
+        passes_per_position=8.0,
+        num_epochs=9,
+        save_state_every=50,
+        save_state_seq=1,
+        sims=256,
+    )
+    transport.put_override(override)
+    learner._poll_override()
+    learner.apply_pending_override()
+    applied = settings(learner)
+    assert applied["lr"] == pytest.approx(5e-4) and applied["num_epochs"] == 9
+    # a --sim-schedule step after the override, and the state it asked for
+    learner.search = replace(learner.search, sims=512)
+    learner.epoch = 2
+    learner.settings = replace(learner.settings, save_state_at=frozenset({2}))
+    learner.save_state()
+    learner.wait_for_save()
+
+    resumed = launch()
+    assert settings(resumed) == {**applied, "sims": 512}
+    assert resumed.long_average is not None
+    assert 2 in resumed.settings.save_state_at
+    assert not resumed._save_state_requested
+
+    # a state saved by the resumed learner carries the override on, and a newer one is taken up
+    resumed.epoch = 4
+    resumed.save_state()
+    resumed.wait_for_save()
+    transport.put_override(merge_override(override, lr=1e-4))
+    again = settings(launch())
+    assert again["lr"] == pytest.approx(1e-4)
+    assert (again["num_epochs"], again["rev"]) == (9, 2)
