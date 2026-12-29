@@ -3,7 +3,6 @@
 #include "12x128.cuh"
 
 int main(int argc, char** argv) {
-    constexpr float VALUE_SCALE = 6.5f;  // discs
     RunSettings defaults;  // the core's, but for:
     defaults.buffer = 2'211'840;
     defaults.statistics_batches = 64;
@@ -11,7 +10,8 @@ int main(int argc, char** argv) {
     defaults.selfplay.full.noise = 0.25f;
     defaults.selfplay.fast.visits = 32;
     for (SearchOptions* search : {&defaults.selfplay.full, &defaults.selfplay.fast})
-        search->prior_temperature = 1.5f, search->value_scale = VALUE_SCALE;
+        search->prior_temperature = 1.5f, search->value_scale = 6;  // discs
+    // 6.5 is what the JAX runs' engine_value_mse squashes the margin by
     return run<Game, GameNetwork, GameHeads, SampleThenBest>(
-        argc, argv, defaults, othello::engine_score<GameNetwork, GameHeads>(VALUE_SCALE), SampleThenBest{22});
+        argc, argv, defaults, othello::engine_score<GameNetwork, GameHeads>(6.5f), SampleThenBest{22});
 }
