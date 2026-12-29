@@ -67,7 +67,7 @@ __global__ void k_reduce(const real_t* __restrict__ part, int rows, int width, r
 
 // y's sums around `near`, for its statistics. In this and the next ones a map may also be of one
 // value a board and channel, as pooled features are: SQUARES is then 1
-template <class V, int K, int SQUARES = 64>
+template <int K, class V = compute_t, int SQUARES = 64>
 __global__ void k_sums(const V* __restrict__ y, const real_t* near, real_t* __restrict__ part) {
     const int c = threadIdx.x;
     y += size_t(blockIdx.x) * SQUARES * K + c;
@@ -99,7 +99,7 @@ __global__ void k_norm(const real_t* sums, int channels, int rows, Statistics s,
 }
 
 // y normalized (then through a ReLU)
-template <class V, class O, int K, bool RELU, int SQUARES = 64>
+template <int K, bool RELU, class V = compute_t, class O = compute_t, int SQUARES = 64>
 __global__ void k_apply(const V* __restrict__ y, Norm norm, O* __restrict__ out) {
     const int c = threadIdx.x;
     const size_t at = size_t(blockIdx.x) * SQUARES * K + c;
@@ -114,7 +114,7 @@ __global__ void k_apply(const V* __restrict__ y, Norm norm, O* __restrict__ out)
 
 // A normalization's backward pass, first half: the sums of its output's gradient g, and of g * z.
 // With RELU, g is that of the ReLU after it
-template <class G, class V, int K, bool RELU, int SQUARES = 64>
+template <int K, bool RELU, class G = compute_t, class V = compute_t, int SQUARES = 64>
 __global__ void k_back_sums(const G* __restrict__ g, const V* __restrict__ y, Norm norm, real_t* __restrict__ part) {
     const int c = threadIdx.x;
     const size_t at = size_t(blockIdx.x) * SQUARES * K + c;
@@ -138,7 +138,7 @@ __global__ void k_norm_back(const real_t* sums, int channels, int rows, Norm nor
     norm.gzmean[c] = sums[channels + c] / rows;
 }
 // its second half: y's gradient
-template <class G, class V, class O, int K, bool RELU, int SQUARES = 64>
+template <int K, bool RELU, class G = compute_t, class V = compute_t, class O = compute_t, int SQUARES = 64>
 __global__ void k_back_apply(const G* __restrict__ g, const V* __restrict__ y, Norm norm, O* __restrict__ out) {
     const int c = threadIdx.x;
     const size_t at = size_t(blockIdx.x) * SQUARES * K + c;

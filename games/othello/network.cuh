@@ -21,7 +21,7 @@ class OthelloNetwork : othello::Layers {
     static constexpr int STATISTICS = N::size;
     static std::vector<Param> params() { return othello::params(); }
 
-    explicit OthelloNetwork(int batch) : Layers((batch / 64 + 2) * size_t(C) * othello::TAPS) {
+    OthelloNetwork(int batch, Mode) : Layers((batch / 64 + 2) * size_t(C) * othello::TAPS) {
         const size_t boards = batch, squares = boards * 64, tile = std::min(batch, othello::TILE) * size_t(64);
         const size_t backs = blocks_of(batch, othello::BACK_BOARDS);
         cast = device<compute_t>(W::size);
@@ -49,8 +49,8 @@ class OthelloNetwork : othello::Layers {
         const bool train = mode == Mode::TRAIN;
         auto normalize = [&](const real_t* sums, int at, int channels) {
             LAUNCH(blocks_of(channels, 256), 256, k_norm, sums, channels, count * 64,
-                   Statistics{s.mean + at, s.var + at}, weights + W::norms + at, weights + W::norms + N::size + at, 1e-5,
-                   norm.at(at));
+                   Statistics{s.mean + at, s.var + at}, weights + W::norms + at, weights + W::norms + N::size + at,
+                   1e-5, norm.at(at));
         };
         // makes a normalization ready for the next kernel to apply, from the sums in `part`
         auto ready = [&](int at, int channels) {
@@ -69,15 +69,15 @@ class OthelloNetwork : othello::Layers {
                    weights + W::filter(i), s.mean + n1, trunk[i], filtered[i], part);
             ready(n1, C);
             tiles(count, [&](const Tile& t) {
-                LAUNCH(t.boards, C, (k_apply<compute_t, compute_t, C, false>), filtered[i] + t.at * C, norm.at(n1), tile_a);
+                LAUNCH(t.boards, C, (k_apply<C, false>), filtered[i] + t.at * C, norm.at(n1), tile_a);
                 product(TR, NO, H, t.rows, C, cast + W::expand(i), C, tile_a, C, expanded[i] + t.at * H, H);
-                if (train) LAUNCH(t.boards, H, (k_sums<compute_t, H>), expanded[i] + t.at * H, s.mean + n2, part + t.board * 2 * H);
+                if (train) LAUNCH(t.boards, H, k_sums<H>, expanded[i] + t.at * H, s.mean + n2, part + t.board * 2 * H);
             });
             ready(n2, H);
             tiles(count, [&](const Tile& t) {
-                LAUNCH(t.boards, H, (k_apply<compute_t, compute_t, H, true>), expanded[i] + t.at * H, norm.at(n2), tile_b);
+                LAUNCH(t.boards, H, (k_apply<H, true>), expanded[i] + t.at * H, norm.at(n2), tile_b);
                 product(TR, NO, C, t.rows, H, cast + W::project(i), H, tile_b, H, added[i + 1] + t.at * C, C);
-                if (train) LAUNCH(t.boards, C, (k_sums<compute_t, C>), added[i + 1] + t.at * C, s.mean + n3, part + t.board * 2 * C);
+                if (train) LAUNCH(t.boards, C, k_sums<C>, added[i + 1] + t.at * C, s.mean + n3, part + t.board * 2 * C);
             });
             ready(n3, C);
         }
@@ -85,9 +85,9 @@ class OthelloNetwork : othello::Layers {
                trunk[BLOCKS], part);
         ready(N::last, C);
         tiles(count, [&](const Tile& t) {
-            LAUNCH(t.boards, C, (k_apply<real_t, compute_t, C, true>), trunk[BLOCKS] + t.at * C, norm.at(N::last), tile_a);
+            LAUNCH(t.boards, C, (k_apply<C, true, real_t>), trunk[BLOCKS] + t.at * C, norm.at(N::last), tile_a);
             product(TR, NO, HEADS, t.rows, C, cast + W::heads, C, tile_a, C, heads + t.at * HEADS, HEADS);
-            if (train) LAUNCH(t.boards, HEADS, (k_sums<compute_t, HEADS>), heads + t.at * HEADS, s.mean + N::heads,
+            if (train) LAUNCH(t.boards, HEADS, k_sums<HEADS>, heads + t.at * HEADS, s.mean + N::heads,
                               part + t.board * 2 * HEADS);
         });
         ready(N::heads, HEADS);
@@ -134,13 +134,13 @@ class OthelloNetwork : othello::Layers {
             const size_t row = t.board;
             const compute_t* y = heads + t.at * HEADS;
             real_t *g = gheads + t.at * HEADS, *gpool = gpooled + row * 2 * POOLED, *gb = gbias + row * HEAD;
-            LAUNCH(t.boards, HEAD, k_logits_back, y, n, bias + row * HEAD, weights + W::square, glogits + row * ACTIONS, g, gb,
-                   tap_part + row * (HEAD + 1));
+            LAUNCH(t.boards, HEAD, k_logits_back, y, n, bias + row * HEAD, weights + W::square, glogits + row * ACTIONS, g,
+                   gb, tap_part + row * (HEAD + 1));
             product(NO, NO, POOLED, t.boards, HEAD, weights + W::pool_linear, POOLED, gb, HEAD, gpool, 2 * POOLED);
             product(NO, NO, POOLED, t.boards, 1, weights + W::pass_w, POOLED, glogits + row * ACTIONS + PASS, ACTIONS,
                     gpool, 2 * POOLED, 1);
             LAUNCH(t.boards, 2 * HEAD, k_pool_back, y, n, pooled + row * 2 * POOLED, ties + row * 2 * HEAD, gpool, g);
-            LAUNCH(t.boards, HEADS, (k_back_sums<real_t, compute_t, HEADS, false>), g, y, n, part + row * 2 * HEADS);
+            LAUNCH(t.boards, HEADS, (k_back_sums<HEADS, false, real_t>), g, y, n, part + row * 2 * HEADS);
         });
         reduce(tap_part, count, HEAD + 1, grads + W::square);
         product(NO, TR, POOLED, HEAD, count, pooled, 2 * POOLED, gbias, HEAD, grads + W::pool_linear, POOLED);
@@ -151,19 +151,19 @@ class OthelloNetwork : othello::Layers {
         const Norm last = norm.at(N::last);
         tiles(count, [&](const Tile& t) {
             const real_t* x = trunk[BLOCKS] + t.at * C;
-            LAUNCH(t.boards, HEADS, (k_back_apply<real_t, compute_t, compute_t, HEADS, false>), gheads + t.at * HEADS,
+            LAUNCH(t.boards, HEADS, (k_back_apply<HEADS, false, real_t>), gheads + t.at * HEADS,
                    heads + t.at * HEADS, n, tile_b);
-            LAUNCH(t.boards, C, (k_apply<real_t, compute_t, C, true>), x, last, tile_a);
+            LAUNCH(t.boards, C, (k_apply<C, true, real_t>), x, last, tile_a);
             weights_grad(C, HEADS, t, tile_a, tile_b, grads + W::heads);
             product(NO, NO, C, t.rows, HEADS, cast + W::heads, C, tile_b, HEADS, gc + t.at * C, C);
-            LAUNCH(t.boards, C, (k_back_sums<compute_t, real_t, C, true>), gc + t.at * C, x, last,
+            LAUNCH(t.boards, C, (k_back_sums<C, true, compute_t, real_t>), gc + t.at * C, x, last,
                    part + t.board * 2 * C);
         });
         ready(N::last, C, count);
         tiles(count, [&](const Tile& t) {
-            LAUNCH(t.boards, C, (k_back_apply<compute_t, real_t, real_t, C, true>), gc + t.at * C,
+            LAUNCH(t.boards, C, (k_back_apply<C, true, compute_t, real_t, real_t>), gc + t.at * C,
                    trunk[BLOCKS] + t.at * C, last, gtrunk + t.at * C);
-            LAUNCH(t.boards, C, (k_back_sums<real_t, compute_t, C, false>), gtrunk + t.at * C, added[BLOCKS] + t.at * C,
+            LAUNCH(t.boards, C, (k_back_sums<C, false, real_t>), gtrunk + t.at * C, added[BLOCKS] + t.at * C,
                    norm.at(N::added(BLOCKS)), part + t.board * 2 * C);
         });
         ready(N::added(BLOCKS), C, count);
@@ -174,23 +174,23 @@ class OthelloNetwork : othello::Layers {
             const Norm n3 = norm.at(N::added(i + 1));
             tiles(count, [&](const Tile& t) {
                 const compute_t* y = expanded[i] + t.at * H;
-                LAUNCH(t.boards, C, (k_back_apply<real_t, compute_t, compute_t, C, false>), gtrunk + t.at * C,
+                LAUNCH(t.boards, C, (k_back_apply<C, false, real_t>), gtrunk + t.at * C,
                        added[i + 1] + t.at * C, n3, tile_a);
-                LAUNCH(t.boards, H, (k_apply<compute_t, compute_t, H, true>), y, n2, tile_b);
+                LAUNCH(t.boards, H, (k_apply<H, true>), y, n2, tile_b);
                 weights_grad(H, C, t, tile_b, tile_a, grads + W::project(i));
                 product(NO, NO, H, t.rows, C, cast + W::project(i), H, tile_a, C, gh + t.at * H, H);
-                LAUNCH(t.boards, H, (k_back_sums<compute_t, compute_t, H, true>), gh + t.at * H, y, n2,
+                LAUNCH(t.boards, H, (k_back_sums<H, true>), gh + t.at * H, y, n2,
                        part + t.board * 2 * H);
             });
             ready(N::expand(i), H, count);
             tiles(count, [&](const Tile& t) {
                 const compute_t* y = filtered[i] + t.at * C;
-                LAUNCH(t.boards, H, (k_back_apply<compute_t, compute_t, compute_t, H, true>), gh + t.at * H,
+                LAUNCH(t.boards, H, (k_back_apply<H, true>), gh + t.at * H,
                        expanded[i] + t.at * H, n2, tile_b);
-                LAUNCH(t.boards, C, (k_apply<compute_t, compute_t, C, false>), y, n1, tile_a);
+                LAUNCH(t.boards, C, (k_apply<C, false>), y, n1, tile_a);
                 weights_grad(C, H, t, tile_a, tile_b, grads + W::expand(i));
                 product(NO, NO, C, t.rows, H, cast + W::expand(i), C, tile_b, H, gc + t.at * C, C);
-                LAUNCH(t.boards, C, (k_back_sums<compute_t, compute_t, C, false>), gc + t.at * C, y, n1,
+                LAUNCH(t.boards, C, (k_back_sums<C, false>), gc + t.at * C, y, n1,
                        part + t.board * 2 * C);
             });
             ready(N::filter(i), C, count);

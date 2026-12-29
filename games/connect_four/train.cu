@@ -16,10 +16,6 @@ int main(int argc, char** argv) {
     auto own = [](const EpochEnd<Game>& end, Metrics& metrics) {
         static SolvedScore<GameNetwork> solved("games/connect_four/solved.txt");
         solved(end.weights, end.statistics, metrics);
-        double games = 0, draws = 0;
-        for (const auto& s : end.made)
-            if (!(s.input.me | s.input.opp)) games++, draws += s.result == 0;  // a game's first position
-        metrics["episode_draw"] = draws / games;
     };
     return run<Game, GameNetwork, GameHeads>(argc, argv, defaults, own);
 }

@@ -42,7 +42,7 @@ class Search {
   public:
     // the value comes from head `value_head`, which must have one (HasValue)
     Search(int games, int value_head, uint64_t seed, int threads = 8)
-        : value_head(value_head), trees(games), threads(threads), net((games + 1) / 2) {
+        : value_head(value_head), trees(games), threads(threads), net((games + 1) / 2, Mode::PLAY) {
         if (!has_value(H{}, value_head)) fprintf(stderr, "head %d has no value to search by\n", value_head), exit(1);
         Random seeds{seed};
         for (auto& tree : trees) tree.random.state = seeds.next();

@@ -460,7 +460,7 @@ struct NetworkBench : Bench<G, H> {
     N net;
     int beyond = 0;  // outputs written past the positions asked for
 
-    NetworkBench(int count, Random& random) : Bench<G, H>(count, random), net(count) {
+    NetworkBench(int count, Random& random) : Bench<G, H>(count, random), net(count, Mode::TRAIN) {
         // Wider than a network starts: a scale that starts at 0 would hide what is behind it
         for (const Param& p : params)
             for (int i = 0; i < p.size(); i++)
@@ -599,7 +599,7 @@ void check_modes(Report& report) {
     Random random{5};
     NetworkBench<G, N, H> bench(COUNT, random);
     N& net = bench.net;
-    N small(FEW);
+    N small(FEW, Mode::TRAIN), player(FEW, Mode::PLAY);
     const Answer train = bench.answer(net, Mode::TRAIN, COUNT);
     const Answer play = bench.answer(net, Mode::PLAY, COUNT, train.statistics);
     report("modes: PLAY by the batch's statistics, off TRAIN's outputs by", off_by(play.outputs, train.outputs), NEAR);
@@ -610,6 +610,8 @@ void check_modes(Report& report) {
     for (size_t h = 0, at = 0; h < size_t(H::COUNT); at += COUNT * H::OUTPUTS[h++])
         first.insert(first.end(), &play.outputs[at], &play.outputs[at] + FEW * H::OUTPUTS[h]);
     report("modes: PLAY of fewer positions, off by", off_by(few.outputs, first), NEAR);
+    report("modes: a network made for PLAY, off by",
+           off_by(bench.answer(player, Mode::PLAY, FEW, train.statistics).outputs, few.outputs), NEAR);
     compare(report, "modes: TRAIN of fewer positions", bench.answer(net, Mode::TRAIN, FEW),
             bench.answer(small, Mode::TRAIN, FEW));
     report("modes: heads written past the positions asked for", bench.beyond);
