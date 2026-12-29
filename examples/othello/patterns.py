@@ -104,7 +104,6 @@ class LengthGroup:
     """All oriented pattern instances of one square count `length`, batched together."""
 
     length: int
-    family_names: tuple[str, ...]
     num_families: int
     # (num_instances, length) int32 board square indices in 0..63
     squares: np.ndarray
@@ -144,21 +143,20 @@ def pattern_layout(name: str = "p32") -> PatternLayout:
     """Builds and caches the `PatternLayout` for a named pattern set."""
     if name != "p32":
         raise ValueError(f"pattern set is 'p32', not {name!r}")
-    by_len: dict[int, list[tuple[str, tuple[tuple[int, ...], ...], int]]] = {}
-    for fname, canonical in PAT32_FAMILIES:
+    by_len: dict[int, list[tuple[tuple[tuple[int, ...], ...], int]]] = {}
+    for _, canonical in PAT32_FAMILIES:
         instances, mult = d4_orbit(canonical)
-        by_len.setdefault(len(canonical), []).append((fname, instances, mult))
+        by_len.setdefault(len(canonical), []).append((instances, mult))
 
     groups: list[LengthGroup] = []
     slot_squares: list[int] = []
     slot_weights: list[float] = []
     for length in sorted(by_len):
         entries = by_len[length]
-        fnames = tuple(e[0] for e in entries)
         sq_rows = []
         fids = []
         iweights = []
-        for fid, (_, instances, mult) in enumerate(entries):
+        for fid, (instances, mult) in enumerate(entries):
             w = mult / 8.0
             for inst in instances:
                 sq_rows.append(inst)
@@ -170,7 +168,6 @@ def pattern_layout(name: str = "p32") -> PatternLayout:
         groups.append(
             LengthGroup(
                 length=length,
-                family_names=fnames,
                 num_families=len(entries),
                 squares=np.asarray(sq_rows, dtype=np.int32),
                 family_ids=np.asarray(fids, dtype=np.int32),

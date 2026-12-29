@@ -107,11 +107,10 @@ def inputs_to_upload(job: Job) -> list[str]:
     out = [engine_set_path(job.home)]
     made = {step.ckpt_dir for step in job.steps}
     for step in job.steps:
-        paths = [
+        for path in [
             flag(step.argv, "--engine-set"),
-            flag(step.argv, "--openings-file"),
-        ]
-        for path in [*paths, *(path for _, path in start_states(step.argv))]:
+            *(path for _, path in start_states(step.argv)),
+        ]:
             if path is not None and os.path.dirname(path) not in made:
                 out.append(path)
     return out

@@ -30,16 +30,6 @@ GPU_PER_SECOND = {
 }
 CORE_PER_SECOND = 0.0000131
 GIB_PER_SECOND = 0.00000222
-# the cores a container may use above its request, unless it sets a limit of its own
-CORES_OVER_REQUEST = 16
-
-
-def billed_cores(requested: float, threads: int) -> float:
-    """The cores Modal bills a container that keeps `threads` threads busy: the larger of its
-    request and its use. A busy thread uses a whole core, though Modal's cores are said to be
-    physical ones of two hardware threads each: actors of 32 threads on 16 requested cores
-    were billed 32."""
-    return max(requested, min(threads, requested + CORES_OVER_REQUEST))
 
 
 def flag(argv: list[str], name: str) -> str | None:
@@ -191,6 +181,8 @@ class Job:
         return asdict(self)
 
     def dollars_per_hour(self) -> float:
+        """At list prices, for the cores asked for. Modal bills a whole core for each busy thread
+        beyond them, so a job that keeps more threads busy costs more than this."""
         return 3600 * (
             GPU_PER_SECOND[self.gpu]
             + self.cpu * CORE_PER_SECOND

@@ -14,7 +14,6 @@ from core.evaluators.evaluator import Evaluator
 from core.evaluators.mcts.mcts import MARGIN_VALUE_SCALE
 from core.networks.utils import apply_nn, apply_nn_with_outputs
 from core.training.calibration import outcome_calibration
-from core.training.selfplay_data import floored_kl
 from core.types import EnvInitFn, EnvStepFn, StepMetadata
 
 # what `scored_position_metrics` reports, for all positions and for each group
@@ -44,6 +43,20 @@ BETTER = {
 assert set(BETTER) == (
     set(METRICS) | set(SCORE_HEAD_METRICS) | set(CHILD_MARGIN_METRICS) | {"margin_r"}
 )
+
+# the share of probability spread over the legal actions before a KL divergence's log, so that an
+# action the second distribution gives no weight to costs a finite amount
+KL_FLOOR = 1e-3
+
+
+def floored_kl(p: jax.Array, q: jax.Array, mask: jax.Array) -> jax.Array:
+    """(N,) KL(p || q') of each row, over the actions `mask` marks, q' being q with `KL_FLOOR` of
+    its probability spread uniformly over them (a search can visit an action its prior all but
+    rules out)."""
+    legal = mask.sum(-1, keepdims=True)
+    q = (1 - KL_FLOOR) * q + KL_FLOOR * mask / jnp.maximum(legal, 1)
+    terms = p * (jnp.log(jnp.where(p > 0, p, 1)) - jnp.log(jnp.where(mask, q, 1)))
+    return jnp.sum(jnp.where(mask & (p > 0), terms, 0), -1)
 
 
 @dataclass(frozen=True)
@@ -786,11 +799,10 @@ class SearchTargetValidator:
     changes them); `<name>_kl_<first>_repeat`, of the first's from a second search of its own
     with other noise (the floor those differences sit on); and `<name>_kl_<first>_prior`, of the
     first's from the network's prior (how far search moves the policy). Each KL spreads 0.1% of
-    the second distribution over the legal actions (see
-    `core.training.selfplay_data.floored_kl`). Each difference and KL comes with `..._se`, its
-    standard error over the positions, clustered by `positions.clusters` (see
-    `clustered_means`): how much it would move on another sample of the positions, so a gap
-    between budgets can be read against it. With them, `constants` as they are: e.g. the
+    the second distribution over the legal actions (see `floored_kl`). Each difference and KL
+    comes with `..._se`, its standard error over the positions, clustered by
+    `positions.clusters` (see `clustered_means`): how much it would move on another sample of
+    the positions, so a gap between budgets can be read against it. With them, `constants` as they are: e.g. the
     budget that evaluators named relative to it stand for.
 
     The searches' keys are drawn once from `seed`, so calls differ only by the weights."""
