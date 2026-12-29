@@ -156,7 +156,7 @@ int main() {
             sums += fabs(sum / field(row, "loss") - 1);
         }
         for (const char* m : {"loss", "policy_loss", "value_loss", "length_loss", "grad_norm", "positions_made",
-                              "positions_trained", "buffer_samples", "moves_left"})
+                              "positions_trained", "buffer_samples", "moves_left", "games_finished"})
             metrics += fabs(field(rows[e], m) / field(others[e], m) - 1);
     }
     report("published weights that differ", weights, 0);

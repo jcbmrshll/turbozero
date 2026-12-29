@@ -62,6 +62,7 @@ class Search {
     }
     void start(int game, const typename G::State& position) { trees[game].start(position); }  // forgets the game's tree
     void advance(int game, int action) { trees[game].advance(action); }  // keeps what is below the move
+    Random& random(int game) { return trees[game].random; }  // the game's own; a saved run keeps it
 
     // Searches games[i] by options[i]; results in the same order. The same seed, calls and network
     // give the same results, whatever the number of threads

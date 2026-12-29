@@ -10,9 +10,11 @@ class RandomPlay {
     RandomPlay(const SelfPlaySettings& settings, int, uint64_t seed) : settings(settings), random{seed} {}
 
     SelfPlaySettings settings;
+    Metrics metrics;
     void set_network(const real_t*, Statistics) {}
     std::vector<Sample<Nim>> play(int positions) {
         std::vector<Sample<Nim>> samples;
+        metrics = {{"games_finished", 0}};
         while (int(samples.size()) < positions) {
             std::vector<Nim::State> game{Nim::start(random)};
             while (!Nim::over(game.back())) {
@@ -38,6 +40,7 @@ class RandomPlay {
                 Nim::labels(game[i], game.back(), s.labels);
                 samples.push_back(s);
             }
+            metrics["games_finished"]++;
         }
         return samples;
     }
