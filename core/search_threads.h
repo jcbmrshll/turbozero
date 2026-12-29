@@ -57,10 +57,10 @@ class Threads {
     void work() {
         for (unsigned seen = 0;; seen = round) {
             share();
+            if (ending) return;  // before the wait: `seen` may be the last round there is
             // the next loop is usually microseconds away, and waking from sleep takes tens
             for (int i = 0; i < SPINS && round == seen; i++) pause();
             round.wait(seen);
-            if (ending) return;
         }
     }
     static constexpr int SPINS = 2000;
