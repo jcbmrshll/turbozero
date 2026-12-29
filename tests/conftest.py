@@ -11,6 +11,7 @@ if "PYTEST_XDIST_WORKER" in os.environ:
     ).strip()
 
 import json
+import signal
 import threading
 import urllib.request
 from dataclasses import dataclass, replace
@@ -34,6 +35,10 @@ from core.memory.replay_memory import EpisodeReplayBuffer
 from core.training.loss_fns import az_default_loss_fn
 from core.training.train import Trainer
 from core.types import StepMetadata
+
+# a shell script's background jobs start with Ctrl-C ignored, and so would the processes that tests
+# start and then interrupt
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 # compiling dominates the suite's runtime, so compiled programs persist across runs (and
 # worktrees); JAX_COMPILATION_CACHE_DIR overrides where
