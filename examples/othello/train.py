@@ -35,10 +35,9 @@ settings with --branch-from (e.g. a lower --lr), or to fork new runs from with -
 import argparse
 import tempfile
 import warnings
-from collections.abc import Callable, Collection
+from collections.abc import Collection
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
 
 import jax
 import numpy as np
@@ -64,7 +63,6 @@ from game import (
     episode_metrics,
     make_network,
     make_optimizer,
-    make_position_groups,
     metadata,
     position_states,
     state_to_nn_input,
@@ -203,10 +201,7 @@ def load_engine_set(
 
 def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
     """Adds the self-play settings to `parser`: the search, the moves played, the starts and the
-    exact endgame labels. modal_learner.py's distributed learner takes the same ones and
-    publishes them to its actors (see `modal_learner.search_config`), so one run's flags mean
-    the same self-play on either (other than the GPU-only --tree-factor, --advance-every...).
-    Checked by `check_selfplay_args`."""
+    exact endgame labels. Checked by `check_selfplay_args`."""
     parser.add_argument(
         "--sims", type=int, default=128, help="MCTS iterations per self-play move"
     )
@@ -347,14 +342,6 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
         help="fraction of non-standard self-play starts drawn on the fly from GGS s8r12 "
         "random 12-disc starts (0.0 keeps pure XOT, 1.0 uses pure s8r12)",
     )
-    parser.add_argument(
-        "--openings-file",
-        default=None,
-        metavar="PATH",
-        help="optional .npz bitboard opening pool (me: uint64, opp: uint64, ply: uint8) "
-        "used in place of XOT for the (1 - --s8r12-starts) non-standard share in distributed "
-        "self-play",
-    )
     # exact endgame labels
     parser.add_argument(
         "--solve-empties",
@@ -406,20 +393,11 @@ def add_selfplay_args(parser: argparse.ArgumentParser) -> None:
         "a score head's targets (score_head=margin in --net) for solved positions, unknown "
         "otherwise. Several times slower at 20 empties",
     )
-    parser.add_argument(
-        "--micro-solve-empties",
-        type=int,
-        default=0,
-        metavar="N",
-        help="in distributed native self-play MCTS, exact-solve non-root leaves at <= N empties "
-        "with the bitboard solver instead of evaluating the network (0..12, default 0: off)",
-    )
 
 
 def add_validation_args(parser: argparse.ArgumentParser) -> None:
     """Adds the settings of what's scored each epoch besides training's own metrics, all forward
-    passes of the network: the engine-labelled set, the average probe and the self-play data's
-    metrics. modal_learner.py's distributed learner takes the same ones. Checked by
+    passes of the network: the engine-labelled set and the average probe. Checked by
     `check_training_args`."""
     parser.add_argument(
         "--noise-probe-every",
@@ -444,15 +422,6 @@ def add_validation_args(parser: argparse.ArgumentParser) -> None:
         help="epochs between scoring the average on the engine-labelled set (0 for never). "
         "A forward pass over its positions: a fraction of a second",
     )
-    parser.add_argument(
-        "--data-positions",
-        type=int,
-        default=4096,
-        metavar="N",
-        help="every epoch, score N of the positions self-play stored, and N of the last two "
-        "epochs' with outcomes, for what its data is like: data_* by phase and side to move "
-        "(see Trainer.data_metrics). 0 for none",
-    )
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -476,7 +445,7 @@ def make_parser() -> argparse.ArgumentParser:
         "replay memory. A saved state forks "
         "into another count only with --init-without-buffers",
     )
-    # what self-play plays: the settings distributed actors take too (see add_selfplay_args)
+    # what self-play plays
     add_selfplay_args(parser)
     parser.add_argument(
         "--tree-factor",
@@ -721,7 +690,7 @@ def make_parser() -> argparse.ArgumentParser:
         "32768 adds about 5%% to training at the defaults",
     )
     add_validation_args(parser)
-    # the search headroom probe, which the distributed learner leaves out
+    # the search headroom probe
     parser.add_argument(
         "--headroom-every",
         type=int,
@@ -982,8 +951,6 @@ def check_selfplay_args(
         parser.error("--margin-tau must be positive")
     if not 0 <= args.s8r12_starts <= 1:
         parser.error("--s8r12-starts must be between 0 and 1")
-    if not 0 <= args.micro_solve_empties <= 12:
-        parser.error("--micro-solve-empties must be between 0 and 12")
     if (
         args.search_value == "margin"
         and args.solve_empties is not None
@@ -998,8 +965,8 @@ def check_selfplay_args(
 def check_training_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> None:
-    """Checks the training, average, validation and save arguments train.py shares with
-    modal_learner.py's distributed learner, filling in those whose defaults depend on others."""
+    """Checks the training, average, validation and save arguments, filling in those whose
+    defaults depend on others."""
     if args.optimizer != "sgd" and args.decoupled_decay:
         parser.error("--decoupled-decay goes with --optimizer sgd")
     if args.optimizer == "sgd" and (
@@ -1024,8 +991,6 @@ def check_training_args(
         parser.error("--long-average-epochs must be 0 or at least 1")
     if args.save_weights_every < 1:
         parser.error("--save-weights-every must be positive")
-    if args.data_positions < 0:
-        parser.error("--data-positions can't be negative")
     if args.save_raw_every is not None and args.save_raw_every < 1:
         parser.error("--save-raw-every must be positive")
     if args.value_weight < 0:
@@ -1076,7 +1041,7 @@ def check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
 
 def record_args(args: argparse.Namespace, skip: Collection[str] = ()) -> dict:
     """`args` but `skip` as a run's config records them, as JSON: a playout cap or move
-    temperature as its config, an FPU as its text. `recorded_defaults` reads them back."""
+    temperature as its config, an FPU as its text."""
     return {
         k: v.get_config()
         if isinstance(v, PlayoutCap | MoveTemperature)
@@ -1086,27 +1051,6 @@ def record_args(args: argparse.Namespace, skip: Collection[str] = ()) -> dict:
         for k, v in vars(args).items()
         if k not in skip
     }
-
-
-def recorded_defaults(parser: argparse.ArgumentParser, recorded: dict) -> dict:
-    """The arguments `record_args` recorded that `parser` takes, as `parser` would parse them:
-    e.g. a run's to be another's defaults (`parser.set_defaults`)."""
-    kinds = {"playout_cap": PlayoutCap, "move_temperature": MoveTemperature}
-    actions = {a.dest: a for a in parser._actions}
-    defaults = {}
-    for name, value in recorded.items():
-        action = actions.get(name)
-        if action is None:
-            continue
-        if isinstance(value, dict):
-            value = kinds[name](**value)
-        elif isinstance(value, list) and action.nargs is None:
-            # a tuple-typed argument, e.g. --solve-stop-empties
-            value = tuple(value)
-        elif isinstance(value, str) and action.type not in (None, str):
-            value = cast(Callable[[str], Any], action.type)(value)
-        defaults[name] = value
-    return defaults
 
 
 def make_trainer(
@@ -1225,8 +1169,6 @@ def make_trainer(
         score_thresholds=SCORE_THRESHOLDS,
         # how often self-play games are drawn
         episode_metrics_fn=episode_metrics,
-        data_positions=args.data_positions,
-        position_groups=make_position_groups(),
         # training maps each sample through one of the board's 8 symmetries, at random
         data_transform_fns=SYMMETRY_TRANSFORM_FNS,
         advance_every=args.advance_every,
@@ -1275,14 +1217,6 @@ def main():
         )
     if args.tail_weight != 1.0 and getattr(network, "score_bins", None) is None:
         parser.error("--tail-weight requires a network with score_head=margin in --net")
-    if args.openings_file is not None:
-        parser.error(
-            "--openings-file is supported only by the distributed learner (modal_learner.py)"
-        )
-    if args.micro_solve_empties > 0:
-        parser.error(
-            "--micro-solve-empties is supported only by the distributed learner (modal_learner.py)"
-        )
     if getattr(network, "value_head", None) == "none" and args.value_weight > 0:
         parser.error("value_head=none has no value head; pass --value-weight 0")
     evaluator = make_evaluator(args, network)

@@ -4,12 +4,13 @@
 
 namespace othello {
 // the stem's weights' gradients, (blocks, C, 18) partial sums, from gx, that of its output y normalized
-__global__ void k_stem_back(const Othello::Input* inputs, int count, const real_t* __restrict__ gx,
+// of `boards` boards a block
+__global__ void k_stem_back(const Othello::Input* inputs, int count, int boards, const real_t* __restrict__ gx,
                             const compute_t* __restrict__ y, Norm norm, real_t* part) {
     const int c = threadIdx.x;
     const Channel n(norm, c);
     real_t k[18] = {};
-    for (int board = blockIdx.x * BACK_BOARDS; board < min(count, int(blockIdx.x + 1) * BACK_BOARDS); board++) {
+    for (int board = blockIdx.x * boards; board < min(count, int(blockIdx.x + 1) * boards); board++) {
         const Othello::Input x = inputs[board];
         for (int sq = 0; sq < 64; sq++) {
             const size_t at = (size_t(board) * 64 + sq) * C + c;
@@ -81,8 +82,8 @@ __global__ void k_filter(const real_t* __restrict__ before, const compute_t* __r
 // Its backward pass, merged with the second half of the normalization after the filters: from g,
 // that one's output's gradient, the filters' weights' ((blocks, C, TAPS) partial sums, tap_part)
 // and their input x's, added to the trunk's gx. That is then the gradient of `below` normalized,
-// which the trunk last added: so also the first half of that normalization
-__global__ void k_filter_back(int count, const real_t* __restrict__ x, const compute_t* __restrict__ y,
+// which the trunk last added: so also the first half of that normalization. A block takes `boards` boards
+__global__ void k_filter_back(int count, int boards, const real_t* __restrict__ x, const compute_t* __restrict__ y,
                               const compute_t* __restrict__ g, const real_t* w, Norm norm,
                               const compute_t* __restrict__ below, Norm below_norm, real_t* __restrict__ gx,
                               real_t* __restrict__ tap_part, real_t* __restrict__ part) {
@@ -90,7 +91,7 @@ __global__ void k_filter_back(int count, const real_t* __restrict__ x, const com
     const Channel n(norm, c), under(below_norm, c);
     real_t gk[TAPS] = {};
     Sums sums;
-    for (int board = blockIdx.x * BACK_BOARDS; board < min(count, int(blockIdx.x + 1) * BACK_BOARDS); board++) {
+    for (int board = blockIdx.x * boards; board < min(count, int(blockIdx.x + 1) * boards); board++) {
         const size_t at = size_t(board) * 64 * C + c;
         real_t gy[64];
 #pragma unroll

@@ -365,6 +365,23 @@ def test_sgd_takes_its_momentum_and_its_own_weight_decay(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "options, horizon",
+    [
+        (("--average-epochs", "3"), 12),
+        (("--long-average-epochs", "5"), 5),
+        (("--long-average-epochs", "0"), None),
+        (("--noise-probe-every", "0"), None),
+    ],
+)
+def test_the_long_average_is_four_times_the_average_by_default(
+    monkeypatch, options, horizon
+):
+    with pytest.raises(BuiltTrainer) as built:
+        run_main(monkeypatch, *options)
+    assert built.value.kwargs["long_average_epochs"] == horizon
+
+
 def test_the_engine_set_validates_the_average(monkeypatch, tmp_path):
     from test_engine_set import tiny_set
 
@@ -487,20 +504,6 @@ def test_headroom_metric_names_dont_change_with_sims(monkeypatch, tmp_path):
 def test_headroom_multiples_are_positive(monkeypatch, tmp_path, multiples):
     with pytest.raises(SystemExit):
         headroom_probe(monkeypatch, tmp_path, "--headroom-multiples", *multiples)
-
-
-def test_self_play_data_is_scored_by_phase_and_side_to_move(monkeypatch):
-    with pytest.raises(BuiltTrainer) as built:
-        run_main(monkeypatch, "--data-positions", "2048")
-    assert built.value.kwargs["data_positions"] == 2048
-    assert list(built.value.kwargs["position_groups"]) == [
-        "opening",
-        "midgame",
-        "late",
-        "endgame",
-        "black",
-        "white",
-    ]
 
 
 def test_without_an_engine_set_nothing_is_validated(monkeypatch):

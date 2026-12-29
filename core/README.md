@@ -59,7 +59,7 @@ paid for `passes` times; the average moves, and its weights are published.
 
 ```
 ./build.sh connect_four --cpu
-taskset -c 0-7 build/connect_four-cpu --dir runs/c     # on 8 CPUs; without taskset, on all
+taskset -c 0-5 build/connect_four-cpu --dir runs/c     # on 6 CPUs; without taskset, on all
 ```
 
 This needs g++ and nothing else. The kernels are the same source: `cpu.h` stands in for CUDA, and
@@ -73,10 +73,14 @@ cuBLAS or `__syncthreads` itself is for the GPU only. A kernel that is slow as a
 second version for the CPU, as `k_around` in Connect Four does. A game that runs on both lists `cpu`
 in its test, which compares the CPU's outputs and gradients with the GPU's.
 
-It is for small networks and small settings. On 8 CPUs of a Ryzen 9900X3D, Connect Four's 4x64
-network plays 12,000 to 20,000 positions a second and trains on 3,000 to 5,500. An epoch at that
-game's defaults would take minutes. A small run, 12 epochs of 2,000 positions with 24 visits a move,
-took 88 seconds, and its first choice went from 34% to 50% right on the solved positions.
+Pick CPUs that share their last cache (`lscpu -e` lists it as L3): on a Ryzen 9900X3D, whose 12 cores
+have two, 6 on one side train faster than 8 across both.
+
+It is for small networks and small settings. On those 6, Connect Four's 4x64 network goes through
+36,000 positions a second forward and trains on 11,900, or 25,000 and 8,000 without AVX-512. An epoch
+at that game's defaults would take minutes. A small run, 12 epochs of 2,000 positions with 24 visits a
+move, took under a minute and a half, and its first choice went from 34% to 50% right on the solved
+positions.
 
 ## Tests
 

@@ -116,40 +116,6 @@ def position_states(observations: np.ndarray, legal: np.ndarray):
     )
 
 
-# the groups of stored positions the training loop's self-play data metrics also report on
-# (see `Trainer`'s `position_groups`), by empty squares: an XOT opening has 52 (a standard
-# start 60), the exact solver labels positions with 20 or fewer; and by the parity of the empty
-# squares, which is all the network sees of the side to move: even is Black's and odd White's,
-# swapped after an odd number of passes (so "black" and "white" mislabel only positions after a
-# pass, nearly all in the endgame)
-DATA_PHASES = {
-    "opening": (40, 60),
-    "midgame": (30, 39),
-    "late": (21, 29),
-    "endgame": (0, 20),
-}
-
-
-def empties(experience: BaseExperience) -> jax.Array:
-    """A stored position's empty squares."""
-    return 64 - experience.observation_nn.astype(jnp.int32).sum()
-
-
-def make_position_groups() -> dict:
-    """Othello's `position_groups`: `DATA_PHASES`, then "black" and "white", the positions with
-    an even and an odd number of empty squares: the side to move unless the game has had an odd
-    number of passes."""
-
-    def phase(low: int, high: int):
-        return lambda e: (empties(e) >= low) & (empties(e) <= high)
-
-    return {
-        **{name: phase(low, high) for name, (low, high) in DATA_PHASES.items()},
-        "black": lambda e: empties(e) % 2 == 0,
-        "white": lambda e: empties(e) % 2 == 1,
-    }
-
-
 def symmetry_actions(quarter_turns: int, transpose: bool) -> np.ndarray:
     """(65,) the action each action of a symmetry's image comes from: under an optional
     transpose, then `quarter_turns` quarter turns, image[..., a] = original[..., result[a]]

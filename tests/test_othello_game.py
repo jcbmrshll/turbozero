@@ -22,7 +22,6 @@ from game import (
     load_checkpoint,
     make_network,
     make_optimizer,
-    make_position_groups,
     metadata,
     position_states,
 )
@@ -395,32 +394,6 @@ def test_position_states_play_on_as_the_positions_would():
     np.testing.assert_array_equal(
         after_built.legal_action_mask, after_real.legal_action_mask
     )
-
-
-def test_position_groups_split_by_empties_and_side_to_move():
-    groups = make_position_groups()
-
-    def experience(discs):
-        observation = np.zeros((8, 8, 2), bool)
-        observation.reshape(-1)[:discs] = True
-        return BaseExperience(
-            reward=jnp.zeros(2),
-            policy_weights=jnp.zeros(65),
-            policy_mask=jnp.ones(65, bool),
-            observation_nn=jnp.asarray(observation),
-            cur_player_id=jnp.zeros((), jnp.int32),
-            search_value=jnp.zeros(()),
-        )
-
-    def members(discs):
-        e = experience(discs)
-        return {name for name, fn in groups.items() if bool(fn(e))}
-
-    # an XOT opening: 12 discs, 52 empty squares, Black to move
-    assert members(12) == {"opening", "black"}
-    assert members(31) == {"midgame", "white"}
-    assert members(40) == {"late", "black"}
-    assert members(44) == {"endgame", "black"}
 
 
 BENCH_COMBO = (

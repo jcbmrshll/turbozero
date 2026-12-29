@@ -19,11 +19,15 @@ class OthelloNetwork : othello::Layers {
 
   public:
     static constexpr int STATISTICS = N::size;
+    // Sizes that fit the GPU, read when a network is made. The gradients' last bits depend on both
+    static inline int tile = 1024;      // boards whose maps stay in the cache together: for one of 64 MB
+    static inline int back_boards = 4;  // that a block takes in the filters' backward pass: more leave fewer
+                                        // partial sums of their many weights to add up, and fewer blocks
     static std::vector<Param> params() { return othello::params(); }
 
     OthelloNetwork(int batch, Mode) : Layers((batch / 64 + 2) * size_t(C) * othello::TAPS) {
-        const size_t boards = batch, squares = boards * 64, tile = std::min(batch, othello::TILE) * size_t(64);
-        const size_t backs = blocks_of(batch, othello::BACK_BOARDS);
+        const size_t boards = batch, squares = boards * 64, tiled = std::min(batch, tile) * size_t(64);
+        const size_t backs = blocks_of(batch, back_boards);
         cast = device<compute_t>(W::size);
         for (auto& map : trunk) map = device<real_t>(squares * C);
         for (auto& map : added) map = device<compute_t>(squares * C);
@@ -32,7 +36,7 @@ class OthelloNetwork : othello::Layers {
         heads = device<compute_t>(squares * HEADS);
         gtrunk = device<real_t>(squares * C), gheads = device<real_t>(squares * HEADS);
         gc = device<compute_t>(squares * C), gh = device<compute_t>(squares * H);
-        tile_a = device<compute_t>(tile * H), tile_b = device<compute_t>(tile * H);
+        tile_a = device<compute_t>(tiled * H), tile_b = device<compute_t>(tiled * H);
         for (auto* a : {&norm.mean, &norm.rsq, &norm.scale, &norm.offset, &norm.gmean, &norm.gzmean})
             *a = device<real_t>(N::size);
         pooled = device<real_t>(boards * 2 * POOLED), gpooled = device<real_t>(boards * 2 * POOLED);
@@ -168,7 +172,7 @@ class OthelloNetwork : othello::Layers {
         });
         ready(N::added(BLOCKS), C, count);
 
-        const int backs = blocks_of(count, BACK_BOARDS);
+        const int backs = blocks_of(count, backs_a_block);
         for (int i = BLOCKS - 1; i >= 0; i--) {
             const Norm n0 = norm.at(N::added(i)), n1 = norm.at(N::filter(i)), n2 = norm.at(N::expand(i));
             const Norm n3 = norm.at(N::added(i + 1));
@@ -194,16 +198,20 @@ class OthelloNetwork : othello::Layers {
                        part + t.board * 2 * C);
             });
             ready(N::filter(i), C, count);
-            LAUNCH(backs, C, k_filter_back, count, trunk[i], filtered[i], gc, weights + W::filter(i), n1, added[i], n0,
-                   gtrunk, tap_part, part);
+            LAUNCH(backs, C, k_filter_back, count, backs_a_block, trunk[i], filtered[i], gc, weights + W::filter(i), n1,
+                   added[i], n0, gtrunk, tap_part, part);
             reduce(tap_part, backs, C * TAPS, grads + W::filter(i));
             ready(N::added(i), C, backs);
         }
-        LAUNCH(backs, C, k_stem_back, inputs, count, gtrunk, added[0], norm.at(N::added(0)), tap_part);
+        LAUNCH(backs, C, k_stem_back, inputs, count, backs_a_block, gtrunk, added[0], norm.at(N::added(0)), tap_part);
         reduce(tap_part, backs, C * 18, grads + W::stem);
     }
 
   private:
+    template <class F>
+    void tiles(int count, F each) const { othello::tiles(count, each, boards_a_tile); }
+
+    const int boards_a_tile = tile, backs_a_block = back_boards;  // as they were when it was made
     compute_t* cast;  // the weights
     // Kept for backward: the trunk before each block and after the last; what the stem and each block
     // added to it, before its normalization; each block's filters' output, and its first convolution's;

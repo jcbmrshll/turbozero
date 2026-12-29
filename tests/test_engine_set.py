@@ -1,4 +1,5 @@
 import argparse
+import dataclasses
 import json
 import random
 import sqlite3
@@ -73,6 +74,34 @@ def test_a_set_saves_and_loads_unchanged(tmp_path):
         },
     }
     assert not list((tmp_path / "sets").glob("*.tmp*"))
+
+
+def test_child_positions_are_each_legal_move_played():
+    # Black to move: at the standard start, then where either move leaves White none but to pass
+    start, passes = np.zeros((2, 8, 8, 2), bool)
+    start[3, 4, 0] = start[4, 3, 0] = start[3, 3, 1] = start[4, 4, 1] = True
+    passes[0, 0, 0] = passes[0, 1, 1] = passes[7, 0, 0] = passes[7, 1, 1] = True
+    s = tiny_set(np.random.default_rng(0), 2)
+    legal = np.stack([legal_mask([19, 26, 37, 44]), legal_mask([2, 58])])
+    s = dataclasses.replace(
+        s,
+        obs=np.stack([start, passes]),
+        legal=legal,
+        scores=np.where(legal, 3, ILLEGAL).astype(np.int16),
+    )
+
+    children = s.child_positions(symmetrize=False)
+
+    assert children.pos_index.tolist() == [0, 0, 0, 0, 1, 1]
+    assert children.act_index.tolist() == [19, 26, 37, 44, 2, 58]
+    # after d3 White is to move, with 1 disc against Black's 4
+    assert children.sign[0] == -1
+    assert children.observations[0].sum(axis=(0, 1)).tolist() == [1, 4]
+    # after c1 one white disc is left; the pass is a move of its own, so it's White's turn
+    assert children.sign[4] == -1
+    assert children.observations[4].sum(axis=(0, 1)).tolist() == [1, 4]
+    np.testing.assert_array_equal(children.legal, legal)
+    np.testing.assert_array_equal(children.scores, s.scores)
 
 
 def test_a_subset_keeps_its_positions_with_every_source():

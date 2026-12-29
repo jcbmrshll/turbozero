@@ -309,50 +309,6 @@ class EpisodeReplayBuffer:
         )
         return resized, [copy(x) for x in entry_data]
 
-    def merged(self, state: ReplayBufferState) -> ReplayBufferState:
-        """Copies the finished entries of every environment of a replay buffer state, held in
-        numpy arrays, into one environment of this buffer's capacity, on the host: e.g. a
-        synchronous run's per-environment buffers into a distributed learner's single one.
-
-        Entries go in by age, oldest first, so the next one written overwrites the oldest:
-        the k-th newest of every environment before the (k-1)-th newest of any (environments
-        that store a position a move are about in step, so that's about the order they were
-        played in). With more entries than fit, the newest are kept. Entries of episodes in
-        progress, or set aside without a reward (see `set_aside`), are left out.
-
-        Args:
-            state: replay buffer state, with a batch dimension in front of the capacity dimension
-
-        Returns:
-            ReplayBufferState: one environment's state, batch dimension 1
-        """
-        finished = np.asarray(state.populated) & np.asarray(state.has_reward)
-        old_capacity = finished.shape[1]
-        next_idx = np.asarray(state.next_idx)
-        # the entry just before `next_idx` is the newest, age 0
-        age = (next_idx[:, None] - 1 - np.arange(old_capacity)) % old_capacity
-        envs, places = np.nonzero(finished)
-        # oldest first, environments in order within an age
-        order = np.lexsort((envs, -age[envs, places]))[-self.capacity :]
-        envs, places = envs[order], places[order]
-        count = len(order)
-
-        def copy(x, empty=0):
-            x = np.asarray(x)
-            out = np.full((1, self.capacity, *x.shape[2:]), empty, x.dtype)
-            out[0, :count] = x[envs, places]
-            return out
-
-        next_place = np.full((1,), count % self.capacity, next_idx.dtype)
-        return replace(
-            state,
-            next_idx=next_place,
-            episode_start_idx=next_place.copy(),
-            buffer=jax.tree.map(copy, state.buffer),
-            populated=(np.arange(self.capacity) < count)[None],
-            has_reward=np.ones((1, self.capacity), bool),
-        )
-
     def sample_mask(self, state: ReplayBufferState) -> jax.Array:
         """Marks the buffer entries that can be sampled: populated, from a finished episode, and
         with a `window`, among the environment's newest `window` entries (an episode in
@@ -402,37 +358,26 @@ class EpisodeReplayBuffer:
             )
 
     def sample_indices(
-        self, key: jax.Array, mask: jax.Array, sample_size: int, replace: bool = False
+        self, key: jax.Array, mask: jax.Array, sample_size: int
     ) -> jax.Array:
-        """Samples entries uniformly (by default without replacement) from those marked in `mask`.
+        """Samples entries uniformly, without replacement, from those marked in `mask`.
 
-        Compatible with `jax.jit`. Without replacement, `mask` must mark at least `sample_size` entries,
-        else unmarked ones fill the rest of the sample; use `check_can_sample` to check. With
-        replacement, it must mark at least one.
-
-        With replacement, a draw picks the marked entries by their count, in integers: drawn from
-        float32 cumulative probabilities, about one in 10,000 draws over 1024 x 2250 entries
-        landed on an unmarked one.
+        Compatible with `jax.jit`. `mask` must mark at least `sample_size` entries, else unmarked
+        ones fill the rest of the sample; use `check_can_sample` to check.
 
         Args:
             key: rng
             mask: mask of entries that can be sampled (see `sample_mask`), any shape
             sample_size: number of entries to sample
-            replace: sample with replacement instead (default: False)
 
         Returns:
             jax.Array: indices into the flattened `mask`, shape (sample_size,)
         """
         mask = mask.reshape(-1)
-        if not replace:
-            # Gumbel top-k: every marked entry has the same log-probability, unmarked ones -inf
-            return jax.random.choice(
-                key, mask.size, shape=(sample_size,), replace=False, p=mask / mask.sum()
-            )
-        # the draw-th marked entry is the first with more than `draw` marked up to it
-        marked = jnp.cumsum(mask, dtype=jnp.int32)
-        draws = jax.random.randint(key, (sample_size,), 0, marked[-1])
-        return jnp.searchsorted(marked, draws, side="right")
+        # Gumbel top-k: every marked entry has the same log-probability, unmarked ones -inf
+        return jax.random.choice(
+            key, mask.size, shape=(sample_size,), replace=False, p=mask / mask.sum()
+        )
 
     def sample(
         self,
