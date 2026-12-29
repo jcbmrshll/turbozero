@@ -76,7 +76,7 @@ __global__ void k_wrong_back(const Nim::Input* x, int count, const compute_t* h,
         in[x[n].piles[0]] += v, in[8 + x[n].piles[1]] += v;
     }
     g[SCALE + c] = product, g[OFFSET + c] = made == TOO_LARGE ? sum * real_t(1.0001) : sum;
-    for (int i = 0; i < INPUTS; i++) g[W1 + c * INPUTS + i] = made == ONE_WEIGHT && c == 5 && i == 3 ? 0 : in[i];
+    for (int i = 0; i < INPUTS; i++) g[W1 + c * INPUTS + i] = made == ONE_WEIGHT && c == 5 && i == x[0].piles[0] ? 0 : in[i];
     for (int j = 0; j < OUT; j++) g[W2 + j * HIDDEN + c] = out[j];
     if (c >= OUT || made == UNWRITTEN) return;
     real_t offset = 0;
