@@ -16,11 +16,60 @@ in `core/` includes a file from `games/` or names one, and `test.sh` fails if it
 `tests/toy/` is a complete one. A loss lives in the game's folder if it needs to know the game,
 and in `heads.cuh` if it doesn't.
 
+## Running
+
+`games/<name>/train.cu` includes `run.cuh` and the game, and its `main` returns
+`run<Game, GameNetwork, GameHeads>(argc, argv)`. It may also give the game's own default settings,
+and a function that adds the game's own metrics after each epoch, from its new positions and its
+network (`tests/toy/train.cu` does both).
+
+```
+./build.sh othello
+build/othello --dir runs/a --epochs 400 --learning-rate 0.001 --value-weight 0.5
+echo "learning_rate 0.0005" >> runs/a/live                    # from the next epoch
+build/othello --dir runs/a                                    # goes on after a stop, with the same bits
+build/othello --dir runs/b --from runs/a --epochs 800         # another run, from a's save
+```
+
+SIGTERM or Ctrl-C ends the step, saves and exits; the same command again resumes. Without
+arguments the program lists its settings (`settings.cuh`). `files.h` describes the run's directory
+and the published weights. `--epochs` counts the epochs before `--from` too.
+
+The loop, `Run::train` in `run.cuh`: self-play with the averaged weights makes `positions` new
+positions, which go into the replay buffer; training steps draw from it until each new position is
+paid for `passes` times; the average moves, and its weights are published.
+
 ## Tests
 
 `./test.sh` builds and runs everything, `./test.sh core` or `./test.sh <game>` a part. Each
-`tests/*_test.cu` is a program. Tests need an NVIDIA GPU, but no reference from another framework.
-Gradients are checked against the slope of the loss in float64 (`// precision: float64`).
+`tests/*_test.cu` is a program, rebuilt when a file it includes changes. The whole run should stay
+under 5 seconds, and a program that runs for over a second fails. Tests need an NVIDIA GPU, but no
+reference from another framework.
+
+### A game's test
+
+`checks.cuh` has the checks every game gets. `games/<name>/tests/<name>_test.cu` is all of this:
+
+```cpp
+// precision: float64 bf16
+#include "../../../core/checks.cuh"
+#include "../connect_four.cuh"
+int main() { return check_game<Game, GameNetwork, GameHeads>("connect_four"); }
+```
+
+`test.sh` builds it in each precision and runs the programs in that order. The float64 one checks
+
+- the rules, over random games;
+- the symmetries, against the rules wherever a turned position is itself met in play. The last line
+  says how many were: a game with a fixed start tests the others itself;
+- each head's gradient, then every tensor's, against the slope of the loss.
+
+Both check that the network's modes agree, and the bf16 one that outputs and gradients are near
+float64's. `random_samples` makes positions for other tests. A tensor off by more than 1e-6 is a wrong
+gradient: don't raise the limit.
+
+None of this notices a network that never looks at part of its input, as its gradients are right. Only
+the game can say which inputs must differ in their outputs: see `check_sight` in Connect Four's test.
 
 ## Rules
 

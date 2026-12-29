@@ -96,10 +96,10 @@ struct NimNetwork {
     static std::vector<Param> params() {
         using namespace nim;
         return {{"hidden.w", W1, {HIDDEN, INPUTS}, 0.7f},
-                {"norm.scale", SCALE, {HIDDEN}, 0, 1, false},
-                {"norm.offset", OFFSET, {HIDDEN}, 0, 0, false},
+                {"norm.scale", SCALE, {HIDDEN}, 0, 1, 0},
+                {"norm.offset", OFFSET, {HIDDEN}, 0, 0, 0},
                 {"out.w", W2, {OUT, HIDDEN}, 0.18f},
-                {"out.b", B2, {OUT}, 0, 0, false}};
+                {"out.b", B2, {OUT}, 0, 0, 0}};
     }
 
     explicit NimNetwork(int batch) : h(device<compute_t>(size_t(batch) * nim::HIDDEN)) {}

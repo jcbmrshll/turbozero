@@ -5,7 +5,11 @@
 #   ./test.sh core connect_four    the core's and one game's
 #
 # A test is a program, core/tests/*_test.cu or games/<name>/tests/*_test.cu, that exits 0 if it
-# passes. A line "// precision: float64" at its top picks its number type (core/real.h).
+# passes. A line "// precision: float64 bf16" at its top picks its number types (core/real.h): it is
+# built in each, and those programs run in that order, so a later one can read what the first saved.
+#
+# The whole run should stay under 5 seconds. A program is rebuilt when a file it includes changes,
+# with few optimizations as those take longer than they save, and one that runs for over a second fails.
 cd "$(dirname "$0")" || exit 1
 . ./toolchain.sh
 
@@ -25,26 +29,68 @@ for part in "${@:-all}"; do
 done
 
 mkdir -p build/tests
-one() { # one <directory> <source>: builds it if anything it may include is newer, then runs it
-    local name program precision
-    name=$(echo "${2%.cu}" | tr / -) program=build/tests/$(echo "${2%.cu}" | tr / -)
-    precision=$(sed -n '1,3s|^// precision: ||p' "$2")
-    if [ ! -x "$program" ] || [ -n "$(find toolchain.sh core "$1" -newer "$program" \
-        \( -name '*.cu' -o -name '*.cuh' -o -name '*.h' -o -name '*.cpp' -o -name toolchain.sh \) -print -quit)" ]; then
-        compile "$2" "$program" "$precision" >"$program.log" 2>&1 || { echo "FAILED  $name: build"; cat "$program.log"; return 1; }
+now() { date +%s%N; }
+since() { local tenths=$((($(now) - $1) / 100000000)); echo "$((tenths / 10)).$((tenths % 10))"; }
+stale() { # stale <program>: whether a file it was built from has changed, or is gone
+    local file
+    [ -x "$1" ] || return 0
+    for file in test.sh toolchain.sh $(sed 's/^[^:]*://; s/\\$//' "$1.d"); do
+        [ -e "$file" ] && [ ! "$file" -nt "$1.started" ] || return 0
+    done
+    return 1
+}
+build() { # build <source> <program> <precision>
+    local from; from=$(now)
+    touch "$2.started"
+    compile "$1" "$2" "$3" -Ofc=min -MMD -MF "$2.d" >"$2.log" 2>&1 || { echo "FAILED  ${2##*/}: build"; cat "$2.log"; rm -f "$2"; return 1; }
+    since "$from" >"$2.built"
+}
+run() { # run <program>
+    local from ok=1; from=$(now)
+    "$1" >"$1.log" 2>&1 || ok=0
+    seconds=$(since "$from")
+    [ $ok = 0 ] || return 0
+    echo "FAILED  ${1##*/}, ran $seconds s"
+    cat "$1.log"
+    if grep -q 'out of memory' "$1.log"; then
+        echo "        The GPU's memory is full. Other programs' share of it:"
+        nvidia-smi --query-compute-apps=used_memory,pid,name --format=csv,noheader
     fi
-    if "$program" >"$program.log" 2>&1; then echo "ok      $name: $(tail -n 1 "$program.log")"
-    else echo "FAILED  $name"; cat "$program.log"; return 1; fi
+    return 1
+}
+one() { # one <source>: builds what is stale of its programs, then runs them
+    local name program precision precisions build builds=() seconds
+    name=$(echo "${1%.cu}" | tr / -) precisions=$(sed -n '1,3s|^// precision: ||p' "$1")
+    for precision in ${precisions:=bf16}; do
+        program=build/tests/$name-$precision
+        echo 0 >"$program.built"
+        if stale "$program"; then build "$1" "$program" "$precision" & builds+=($!); fi
+    done
+    for build in "${builds[@]}"; do wait "$build" || return 1; done
+    for precision in $precisions; do
+        program=build/tests/$name-$precision
+        run "$program" || return 1
+        echo "ok      $name $precision, built $(cat "$program.built") s, ran $seconds s: $(tail -n 1 "$program.log")"
+        [ "${seconds%.*}" = 0 ] || echo "$program" >>build/tests/slow
+    done
 }
 
-pids=() status=0
+from=$(now) pids=() status=0
+rm -f build/tests/slow
 for dir in "${dirs[@]}"; do
     for source in "$dir"/tests/*_test.cu; do
         [ -e "$source" ] || continue
-        while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-6}" ]; do sleep 0.05; done
-        one "$dir" "$source" &
+        while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-8}" ]; do sleep 0.05; done
+        one "$source" &
         pids+=($!)
     done
 done
 for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+busy() { nvidia-smi pmon -c 1 -s u | awk '$4 + 0 > 10 { busy = 1 } END { exit !busy }'; } # with others' work
+for program in $(cat build/tests/slow 2>/dev/null); do
+    if busy; then echo "warning ${program##*/} ran for over 1 s, but other work is on the GPU"; continue; fi
+    run "$program" || { status=1; continue; } # again, as the other tests may have slowed it
+    [ "${seconds%.*}" = 0 ] || { echo "FAILED  ${program##*/} ran $seconds s alone, at most 1"; status=1; }
+done
+echo "$(since "$from") s in all"
 exit $status

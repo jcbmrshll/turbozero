@@ -1,0 +1,380 @@
+// AlphaZero's residual network for Connect Four: a 3x3 convolution, BLOCKS blocks of two more, and
+// the policy's and the value's layers. A normalization and a ReLU follow each convolution; a block
+// adds its input before its last ReLU.
+//
+// Feature maps are (rows, channels), a position's 42 squares being 42 rows. A 3x3 convolution copies
+// the 9 squares around each square side by side, 9 * channels numbers a row, and is then one matrix
+// product, which cuBLAS does well. Its backward pass is two more: the weights' gradient, and the
+// input's, which is the same convolution with the weights turned round.
+//
+// For another board, change the squares and what k_stem_taps reads; for other heads, dense layers.
+#pragma once
+#include <algorithm>
+
+#include "../../core/gpu.h"
+#include "../../core/network.h"
+#include "game.h"
+
+namespace connect_four {
+constexpr int COLUMNS = ConnectFour::COLUMNS, ROWS = ConnectFour::ROWS, SQUARES = ConnectFour::SQUARES;
+constexpr int TAPS = 9;     // squares a convolution reads for one: tap / 3 - 1 rows on, tap % 3 - 1 columns
+constexpr int PLANES = 2;   // of the input: whether the player to move has a disc there, and the other
+constexpr int HEAD = 4;     // channels of the last convolution, which both heads read whole
+constexpr int FEATURES = HEAD * SQUARES, HIDDEN = 256;
+constexpr int TILE = 512;   // positions convolved at a time: their copies of neighbours stay in the GPU's cache
+constexpr int PART = 16;    // positions whose sums a block takes
+
+// the square that tap `t` reads for `square`, or -1 past the edge
+HD constexpr int tapped(int square, int t) {
+    const int row = square / COLUMNS + t / 3 - 1, column = square % COLUMNS + t % 3 - 1;
+    return row < 0 || row >= ROWS || column < 0 || column >= COLUMNS ? -1 : row * COLUMNS + column;
+}
+
+// ---- convolutions ----
+static __global__ void k_to_compute(const real_t* in, int size, compute_t* out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) out[i] = compute(in[i]);
+}
+
+// weights (OUT, TAPS, IN) as (IN, TAPS, OUT), each tap the opposite one. A block an input channel
+template <int IN, int OUT>
+__global__ void k_turn_round(const compute_t* __restrict__ w, compute_t* __restrict__ turned) {
+    const int in = blockIdx.x, out = threadIdx.x;
+    for (int t = 0; t < TAPS; t++) turned[(in * TAPS + t) * OUT + out] = w[(out * TAPS + TAPS - 1 - t) * IN + in];
+}
+
+// The squares around each square, (rows, TAPS, C). A block a position, a thread 8 bytes of a tap
+template <int C>
+__global__ void k_around(const compute_t* __restrict__ x, compute_t* __restrict__ around) {
+    constexpr int WORDS = C * sizeof(compute_t) / 8;
+    const int t = threadIdx.x / WORDS, word = threadIdx.x % WORDS;
+    const uint64_t* from = reinterpret_cast<const uint64_t*>(x + size_t(blockIdx.x) * SQUARES * C) + word;
+    uint64_t* to = reinterpret_cast<uint64_t*>(around + size_t(blockIdx.x) * SQUARES * TAPS * C) + threadIdx.x;
+    for (int s = 0; s < SQUARES; s++) {
+        const int at = tapped(s, t);
+        to[s * TAPS * WORDS] = at < 0 ? 0 : from[at * WORDS];
+    }
+}
+// the same of the input's planes, (rows, TAPS, PLANES)
+static __global__ void k_input_around(const ConnectFour::Input* x, compute_t* around) {
+    const int n = blockIdx.x, t = threadIdx.x / PLANES, plane = threadIdx.x % PLANES;
+    const uint64_t discs = plane ? x[n].opp : x[n].me;
+    for (int s = 0; s < SQUARES; s++) {
+        const int at = tapped(s, t);
+        const bool disc = at >= 0 && discs >> ConnectFour::bit(at / COLUMNS, at % COLUMNS) & 1;
+        around[(size_t(n) * SQUARES + s) * TAPS * PLANES + threadIdx.x] = compute(disc);
+    }
+}
+
+// ---- normalizations: a thread a channel ----
+struct Norm {  // a normalization's arrays, a number a channel
+    const real_t *mean, *var, *scale, *offset;
+};
+struct Channel {  // a thread's of them
+    real_t mean, rsq, scale, offset;
+    __device__ Channel(const Norm& n, int c)
+        : mean(n.mean[c]), rsq(1 / sqrt(n.var[c] + real_t(1e-5))), scale(n.scale[c]), offset(n.offset[c]) {}
+    __device__ real_t z(compute_t y) const { return (real(y) - mean) * rsq; }
+};
+
+// Sums over the batch are of a block's PART positions, then of the blocks, in a fixed order: the
+// same bits every time. parts is (blocks, 2, C)
+template <int C>
+__device__ void total(const real_t* parts, int blocks, real_t& a, real_t& b) {
+    a = b = 0;
+    for (int i = 0; i < blocks; i++) a += parts[(2 * i) * C + threadIdx.x], b += parts[(2 * i + 1) * C + threadIdx.x];
+}
+
+// y less the running mean, which loses little to rounding, and its square
+template <int C>
+__global__ void k_sums(const compute_t* __restrict__ y, int rows, const real_t* near, real_t* parts) {
+    const int c = threadIdx.x, from = blockIdx.x * PART * SQUARES;
+    real_t sum = 0, square = 0;
+    for (int r = from; r < min(from + PART * SQUARES, rows); r++) {
+        const real_t v = real(y[size_t(r) * C + c]) - near[c];
+        sum += v, square += v * v;
+    }
+    parts[(2 * blockIdx.x) * C + c] = sum, parts[(2 * blockIdx.x + 1) * C + c] = square;
+}
+template <int C>
+__global__ void k_statistics(const real_t* parts, int blocks, int rows, real_t* mean, real_t* var) {
+    real_t sum, square;
+    total<C>(parts, blocks, sum, square);
+    const real_t off = sum / rows;
+    mean[threadIdx.x] += off, var[threadIdx.x] = fmax(square / rows - off * off, real_t(0));
+}
+
+// out = relu(y normalized + skip), a block a position; skip may be null
+template <int C, class T>
+__global__ void k_normalize(const compute_t* __restrict__ y, Norm norm, const compute_t* __restrict__ skip,
+                            T* __restrict__ out) {
+    const Channel c(norm, threadIdx.x);
+    for (int s = 0; s < SQUARES; s++) {
+        const size_t i = (size_t(blockIdx.x) * SQUARES + s) * C + threadIdx.x;
+        real_t v = c.z(y[i]) * c.scale + c.offset;
+        if (skip) v += real(skip[i]);
+        v = fmax(v, real_t(0));
+        if constexpr (std::is_same_v<T, real_t>) out[i] = v;
+        else out[i] = compute(v);
+    }
+}
+
+// Back through k_normalize. First g, the gradient of its `out`, goes back through the ReLU, in
+// place, and is summed: the offset's gradient, and by z, the scale's
+template <int C, class T>
+__global__ void k_back_sums(real_t* __restrict__ g, const T* __restrict__ out, const compute_t* __restrict__ y,
+                            Norm norm, int rows, real_t* parts) {
+    const Channel c(norm, threadIdx.x);
+    const int from = blockIdx.x * PART * SQUARES;
+    real_t sum = 0, product = 0;
+    for (int r = from; r < min(from + PART * SQUARES, rows); r++) {
+        const size_t i = size_t(r) * C + threadIdx.x;
+        const real_t v = real(out[i]) > 0 ? g[i] : 0;
+        g[i] = v, sum += v, product += v * c.z(y[i]);
+    }
+    parts[(2 * blockIdx.x) * C + threadIdx.x] = sum, parts[(2 * blockIdx.x + 1) * C + threadIdx.x] = product;
+}
+template <int C>
+__global__ void k_back_totals(const real_t* parts, int blocks, real_t* offset_grad, real_t* scale_grad) {
+    total<C>(parts, blocks, offset_grad[threadIdx.x], scale_grad[threadIdx.x]);
+}
+// Then y's gradient: each y also moves the mean and the variance, which the sums above pay for
+template <int C>
+__global__ void k_back_normalize(const real_t* __restrict__ g, const compute_t* __restrict__ y, Norm norm, int rows,
+                                 const real_t* offset_grad, const real_t* scale_grad, compute_t* __restrict__ y_grad) {
+    const Channel c(norm, threadIdx.x);
+    const real_t sum = offset_grad[threadIdx.x] / rows, product = scale_grad[threadIdx.x] / rows;
+    for (int s = 0; s < SQUARES; s++) {
+        const size_t i = (size_t(blockIdx.x) * SQUARES + s) * C + threadIdx.x;
+        y_grad[i] = compute(c.scale * c.rsq * (g[i] - sum - c.z(y[i]) * product));
+    }
+}
+
+// ---- the value's hidden layer ----
+static __global__ void k_relu(real_t* x, int size) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) x[i] = fmax(x[i], real_t(0));
+}
+// the gradient of the hidden units before the ReLU; a block a position
+static __global__ void k_hidden_back(const real_t* hidden, const real_t* w, const real_t* value_grad, real_t* grad) {
+    const int i = blockIdx.x * HIDDEN + threadIdx.x;
+    grad[i] = hidden[i] > 0 ? value_grad[blockIdx.x] * w[threadIdx.x] : 0;
+}
+}  // namespace connect_four
+
+template <int BLOCKS, int C>  // C channels
+class ResidualNetwork {
+    static_assert(C % 4 == 0, "k_around copies 8 bytes at a time");
+    static constexpr int TAPS = connect_four::TAPS, PLANES = connect_four::PLANES, HEAD = connect_four::HEAD;
+    static constexpr int FEATURES = connect_four::FEATURES, HIDDEN = connect_four::HIDDEN;
+    static constexpr int SQUARES = connect_four::SQUARES;
+
+    // Where each tensor starts. Convolution 0 is the stem, 2b + 1 and 2b + 2 are block b's, and
+    // LAST is the heads', of single squares
+    static constexpr int LAST = 2 * BLOCKS + 1;
+    static constexpr int channels(int i) { return i < LAST ? C : HEAD; }
+    static constexpr int conv(int i) { return i ? C * TAPS * PLANES + 2 * C + (i - 1) * (C * TAPS * C + 2 * C) : 0; }
+    static constexpr int conv_size(int i) { return i == LAST ? HEAD * C : C * TAPS * (i ? C : PLANES); }
+    static constexpr int scale(int i) { return conv(i) + conv_size(i); }
+    static constexpr int offset(int i) { return scale(i) + channels(i); }
+    static constexpr int POLICY = offset(LAST) + HEAD, POLICY_B = POLICY + ConnectFour::ACTIONS * FEATURES;
+    static constexpr int HIDDEN_W = POLICY_B + ConnectFour::ACTIONS, HIDDEN_B = HIDDEN_W + HIDDEN * FEATURES;
+    static constexpr int VALUE = HIDDEN_B + HIDDEN, VALUE_B = VALUE + HIDDEN;
+
+  public:
+    static constexpr int STATISTICS = LAST * C + HEAD;
+
+    static std::vector<Param> params() {
+        std::vector<Param> all;
+        auto weights = [&](const std::string& name, int at, std::vector<int> shape) {
+            int inputs = 1;
+            for (size_t i = 1; i < shape.size(); i++) inputs *= shape[i];
+            all.push_back({name, at, shape, 1 / sqrtf(inputs)});
+        };
+        auto undecayed = [&](const std::string& name, int at, int size, float start) {
+            all.push_back({name, at, {size}, 0, start, 0});
+        };
+        for (int i = 0; i <= LAST; i++) {
+            std::string name = i ? "heads" : "stem";
+            if (i && i < LAST) name = "block" + std::to_string((i - 1) / 2) + ".conv" + std::to_string((i - 1) % 2);
+            if (i == LAST) weights(name + ".w", conv(i), {HEAD, C});
+            else weights(name + ".w", conv(i), {C, 3, 3, i ? C : PLANES});
+            undecayed(name + ".scale", scale(i), channels(i), 1);
+            undecayed(name + ".offset", offset(i), channels(i), 0);
+        }
+        weights("policy.w", POLICY, {ConnectFour::ACTIONS, FEATURES});
+        undecayed("policy.b", POLICY_B, ConnectFour::ACTIONS, 0);
+        weights("hidden.w", HIDDEN_W, {HIDDEN, FEATURES});
+        undecayed("hidden.b", HIDDEN_B, HIDDEN, 0);
+        weights("value.w", VALUE, {1, HIDDEN});
+        undecayed("value.b", VALUE_B, 1, 0);
+        return all;
+    }
+
+    explicit ResidualNetwork(int batch) {
+        CHECK_BLAS(cublasCreate(&blas));
+        const size_t rows = size_t(batch) * SQUARES;
+        for (int i = 0; i <= LAST; i++) y[i] = device<compute_t>(rows * channels(i));
+        for (int i = 0; i < LAST; i++) x[i] = device<compute_t>(rows * C);
+        around = device<compute_t>(size_t(std::min(batch, connect_four::TILE)) * SQUARES * TAPS * C);
+        parts = device<real_t>(size_t(blocks_of(batch, connect_four::PART)) * 2 * std::max(C, HEAD));
+        y_grad = device<compute_t>(rows * std::max(C, HEAD));
+        trunk_grad = device<real_t>(rows * C), inner_grad = device<real_t>(rows * C);
+        for (real_t** a : {&features, &features_grad}) *a = device<real_t>(size_t(batch) * FEATURES);
+        for (real_t** a : {&hidden, &hidden_grad}) *a = device<real_t>(size_t(batch) * HIDDEN);
+        ones = device<real_t>(batch);
+        to_device(ones, std::vector<real_t>(batch, 1).data(), batch);
+    }
+
+    void forward(Mode mode, const real_t* weights, Statistics statistics, const ConnectFour::Input* inputs, int count,
+                 real_t* const* outputs) {
+        using namespace connect_four;
+        normal = statistics;
+        LAUNCH(blocks_of(POLICY, 256), 256, k_to_compute, weights, POLICY, w);
+        convolve<PLANES, C>(count, w, y[0], [&](int first, int positions) {
+            LAUNCH(positions, TAPS * PLANES, k_input_around, inputs + first, around);
+        });
+        if (mode == Mode::TRAIN) take_statistics<C>(0, count);
+        LAUNCH(count, C, (k_normalize<C>), y[0], norm(weights, 0), nullptr, x[0]);
+        for (int i = 1; i < LAST; i++) {
+            convolve(count, w + conv(i), x[i - 1], y[i]);
+            if (mode == Mode::TRAIN) take_statistics<C>(i, count);
+            LAUNCH(count, C, (k_normalize<C>), y[i], norm(weights, i), i % 2 ? nullptr : x[i - 2], x[i]);
+        }
+        gemm(CUBLAS_OP_T, CUBLAS_OP_N, HEAD, count * SQUARES, C, w + conv(LAST), C, x[LAST - 1], C, y[LAST]);
+        if (mode == Mode::TRAIN) take_statistics<HEAD>(LAST, count);
+        if (!outputs) return;
+        LAUNCH(count, HEAD, (k_normalize<HEAD>), y[LAST], norm(weights, LAST), nullptr, features);
+
+        dense(count, FEATURES, ConnectFour::ACTIONS, weights + POLICY, weights + POLICY_B, features, outputs[0]);
+        dense(count, FEATURES, HIDDEN, weights + HIDDEN_W, weights + HIDDEN_B, features, hidden);
+        LAUNCH(blocks_of(count * HIDDEN, 256), 256, k_relu, hidden, count * HIDDEN);
+        dense(count, HIDDEN, 1, weights + VALUE, weights + VALUE_B, hidden, outputs[1]);
+    }
+
+    void backward(const real_t* weights, const ConnectFour::Input* inputs, int count, const real_t* const* output_grads,
+                  real_t* grads) {
+        using namespace connect_four;
+        dense_back(count, HIDDEN, 1, hidden, output_grads[1], grads + VALUE, grads + VALUE_B);
+        LAUNCH(count, HIDDEN, k_hidden_back, hidden, weights + VALUE, output_grads[1], hidden_grad);
+        dense_back(count, FEATURES, HIDDEN, features, hidden_grad, grads + HIDDEN_W, grads + HIDDEN_B);
+        dense_back(count, FEATURES, ConnectFour::ACTIONS, features, output_grads[0], grads + POLICY, grads + POLICY_B);
+        gemm(CUBLAS_OP_N, CUBLAS_OP_N, FEATURES, count, HIDDEN, weights + HIDDEN_W, FEATURES, hidden_grad, HIDDEN,
+             features_grad);
+        gemm(CUBLAS_OP_N, CUBLAS_OP_N, FEATURES, count, ConnectFour::ACTIONS, weights + POLICY, FEATURES,
+             output_grads[0], ConnectFour::ACTIONS, features_grad, 1);
+
+        normalize_back<HEAD>(LAST, count, weights, features_grad, features, grads);
+        gemm(CUBLAS_OP_N, CUBLAS_OP_T, C, HEAD, count * SQUARES, x[LAST - 1], C, y_grad, HEAD, grads + conv(LAST));
+        gemm(CUBLAS_OP_N, CUBLAS_OP_N, C, count * SQUARES, HEAD, w + conv(LAST), C, y_grad, HEAD, trunk_grad);
+
+        // trunk_grad is the gradient of x[2b + 2]; its part from before the ReLU is also x[2b]'s,
+        // to which the block's own is added
+        for (int b = BLOCKS - 1; b >= 0; b--) {
+            normalize_back<C>(2 * b + 2, count, weights, trunk_grad, x[2 * b + 2], grads);
+            convolve_back(count, 2 * b + 2, x[2 * b + 1], grads, inner_grad, 0);
+            normalize_back<C>(2 * b + 1, count, weights, inner_grad, x[2 * b + 1], grads);
+            convolve_back(count, 2 * b + 1, x[2 * b], grads, trunk_grad, 1);
+        }
+        normalize_back<C>(0, count, weights, trunk_grad, x[0], grads);
+        weights_grad<PLANES>(count, grads, [&](int first, int positions) {
+            LAUNCH(positions, TAPS * PLANES, k_input_around, inputs + first, around);
+        });
+    }
+
+  private:
+    // c = op_a(a) op_b(b) + keep * c. BLAS counts a matrix's columns first: our (rows, channels) is its
+    // channels x rows, and c is m x n
+    template <class In, class Out>
+    void gemm(cublasOperation_t op_a, cublasOperation_t op_b, int m, int n, int k, const In* a, int lda, const In* b,
+              int ldb, Out* c, real_t keep = 0) {
+        constexpr auto type = []<class T>(T*) {
+            return sizeof(T) == 2 ? CUDA_R_16BF : sizeof(T) == 4 ? CUDA_R_32F : CUDA_R_64F;
+        };
+        const real_t one = 1;
+        CHECK_BLAS(cublasGemmEx(blas, op_a, op_b, m, n, k, &one, a, type((In*)0), lda, b, type((In*)0), ldb, &keep, c,
+                                type((Out*)0), m, sizeof(real_t) == 8 ? CUBLAS_COMPUTE_64F : CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT));
+    }
+
+    // out = in w + b, w (OUT, IN); and the gradients of w and b
+    void dense(int count, int in, int out, const real_t* w, const real_t* b, const real_t* from, real_t* to) {
+        gemm(CUBLAS_OP_T, CUBLAS_OP_N, out, count, in, w, in, from, in, to);
+        gemm(CUBLAS_OP_N, CUBLAS_OP_N, out, count, 1, b, out, ones, 1, to, 1);
+    }
+    void dense_back(int count, int in, int out, const real_t* from, const real_t* to_grad, real_t* w_grad,
+                    real_t* b_grad) {
+        gemm(CUBLAS_OP_N, CUBLAS_OP_T, in, out, count, from, in, to_grad, out, w_grad);
+        gemm(CUBLAS_OP_N, CUBLAS_OP_N, out, 1, count, to_grad, out, ones, count, b_grad);
+    }
+
+    template <class F>
+    static void tiles(int count, F each) {  // each(first position, how many)
+        for (int first = 0; first < count; first += connect_four::TILE)
+            each(first, std::min(count - first, connect_four::TILE));
+    }
+    // to = the convolution of what `fill` puts in `around`
+    template <int IN, int OUT, class T, class F>
+    void convolve(int count, const compute_t* w, T* to, F fill, real_t keep = 0) {
+        tiles(count, [&](int first, int positions) {
+            fill(first, positions);
+            gemm(CUBLAS_OP_T, CUBLAS_OP_N, OUT, positions * SQUARES, TAPS * IN, w, TAPS * IN, around, TAPS * IN,
+                 to + size_t(first) * SQUARES * OUT, keep);
+        });
+    }
+    template <class T>
+    void convolve(int count, const compute_t* w, const compute_t* from, T* to, real_t keep = 0) {
+        convolve<C, C>(count, w, to, [&](int first, int positions) { copy_around(from, first, positions); }, keep);
+    }
+    void copy_around(const compute_t* from, int first, int positions) {
+        LAUNCH(positions, TAPS * C * sizeof(compute_t) / 8, connect_four::k_around<C>,
+               from + size_t(first) * SQUARES * C, around);
+    }
+
+    // from y_grad, the gradient of a convolution's output: its weights', and its input's
+    template <int IN, class F>
+    void weights_grad(int count, real_t* grad, F fill) {
+        tiles(count, [&](int first, int positions) {
+            fill(first, positions);
+            gemm(CUBLAS_OP_N, CUBLAS_OP_T, TAPS * IN, C, positions * SQUARES, around, TAPS * IN,
+                 y_grad + size_t(first) * SQUARES * C, C, grad, first ? 1 : 0);
+        });
+    }
+    void convolve_back(int count, int i, const compute_t* from, real_t* grads, real_t* from_grad, real_t keep) {
+        weights_grad<C>(count, grads + conv(i), [&](int first, int positions) { copy_around(from, first, positions); });
+        LAUNCH(C, C, (connect_four::k_turn_round<C, C>), w + conv(i), turned);
+        convolve(count, turned, y_grad, from_grad, keep);
+    }
+
+    connect_four::Norm norm(const real_t* weights, int i) const {
+        return {normal.mean + i * C, normal.var + i * C, weights + scale(i), weights + offset(i)};
+    }
+    template <int K>
+    void take_statistics(int i, int count) {
+        const int blocks = blocks_of(count, connect_four::PART), rows = count * SQUARES;
+        LAUNCH(blocks, K, connect_four::k_sums<K>, y[i], rows, normal.mean + i * C, parts);
+        LAUNCH(1, K, connect_four::k_statistics<K>, parts, blocks, rows, normal.mean + i * C, normal.var + i * C);
+    }
+    // from g, the gradient of normalization i's output `out`: g before its ReLU, y_grad, and the
+    // scale's and offset's gradients
+    template <int K, class T>
+    void normalize_back(int i, int count, const real_t* weights, real_t* g, const T* out, real_t* grads) {
+        const int blocks = blocks_of(count, connect_four::PART), rows = count * SQUARES;
+        const connect_four::Norm n = norm(weights, i);
+        LAUNCH(blocks, K, connect_four::k_back_sums<K>, g, out, y[i], n, rows, parts);
+        LAUNCH(1, K, connect_four::k_back_totals<K>, parts, blocks, grads + offset(i), grads + scale(i));
+        LAUNCH(count, K, connect_four::k_back_normalize<K>, g, y[i], n, rows, grads + offset(i), grads + scale(i),
+               y_grad);
+    }
+
+    cublasHandle_t blas;
+    Statistics normal{};                                     // of the last forward
+    compute_t* w = device<compute_t>(POLICY);                // the convolutions' weights
+    compute_t* turned = device<compute_t>(C * TAPS * C);
+    compute_t *y[LAST + 1], *x[LAST];                        // each convolution's output; normalized, after the ReLU
+    compute_t *around, *y_grad;                              // a tile's neighbours; the last y's gradient taken
+    real_t *parts, *trunk_grad, *inner_grad;                 // sums; the gradients of a block's output and middle
+    real_t *features, *features_grad, *hidden, *hidden_grad;  // what the heads read; the value's hidden layer
+    real_t* ones;                                            // the biases' input
+};
+static_assert(NetworkLike<ResidualNetwork<4, 64>, ConnectFour>);

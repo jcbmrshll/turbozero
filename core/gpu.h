@@ -17,7 +17,8 @@
 #define CHECK_BLAS(call)                                                                            \
     do {                                                                                            \
         if (const cublasStatus_t e_ = (call); e_ != CUBLAS_STATUS_SUCCESS) {                        \
-            fprintf(stderr, "%s:%d: %s: cuBLAS status %d\n", __FILE__, __LINE__, #call, int(e_));   \
+            const char* why = e_ == CUBLAS_STATUS_ALLOC_FAILED ? "out of memory, " : "";            \
+            fprintf(stderr, "%s:%d: %s: %scuBLAS status %d\n", __FILE__, __LINE__, #call, why, e_); \
             exit(1);                                                                                \
         }                                                                                           \
     } while (0)
