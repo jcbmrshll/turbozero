@@ -21,10 +21,12 @@ __device__ __forceinline__ real_t parity(const Othello::Input& x) {  // of the d
 }
 
 // The trunk before the first block: the stem's y normalized, and each channel's own values for the
-// parity of the discs and for a square's orbit, less those' mean over the board
+// parity of the discs and for a square's orbit, less those' mean over the board. And what the patterns
+// give, normalized, unless null
 template <int C>
 __global__ void k_start(const Othello::Input* inputs, const compute_t* __restrict__ y, Norm norm, const real_t* parities,
-                        const real_t* orbits, real_t* __restrict__ x, compute_t* __restrict__ cast) {
+                        const real_t* orbits, const compute_t* __restrict__ patterns, Norm patterns_norm,
+                        real_t* __restrict__ x, compute_t* __restrict__ cast) {
     const int c = threadIdx.x;
     const size_t at = size_t(blockIdx.x) * 64 * C + c;
     y += at, x += at, cast += at;
@@ -34,7 +36,8 @@ __global__ void k_start(const Othello::Input* inputs, const compute_t* __restric
     for (int i = 0; i < ORBITS; i++) o[i] = orbits[i * C + c], all -= o[i] * orbit_size(i) / 64;
 #pragma unroll
     for (int sq = 0; sq < 64; sq++) {
-        const real_t v = n.y(real(y[sq * C])) + all + o[orbit(sq)];
+        real_t v = n.y(real(y[sq * C])) + all + o[orbit(sq)];
+        if (patterns) v += Channel(patterns_norm, c).y(real(patterns[at + sq * C]));
         x[sq * C] = v, cast[sq * C] = compute(v);
     }
 }

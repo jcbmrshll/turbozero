@@ -1,6 +1,6 @@
 // The ray network's sizes, and where its weights and its normalizations' channels are.
 #pragma once
-#include "../shared.cuh"
+#include "patterns.cuh"
 
 namespace othello {
 constexpr int GATES = 8;      // gate channels, each for C / GATES channels in a row
@@ -10,11 +10,12 @@ constexpr int HIDDEN = 256;   // the margin's hidden layer
 constexpr int MARGINS = 65;   // -64, -62 .. 64
 
 // GATED: a block's MLP multiplies relu(u) by v, two halves of its first layer's output, in place of
-// the ReLU of the whole. The tests check a small network: BLOCKS and C are 12 and 128 in training
-template <int BLOCKS_, int C_, bool GATED_>
+// the ReLU of the whole. PATTERNED: the stem adds the pattern tables. The tests check a small network:
+// BLOCKS and C are 12 and 128 in training
+template <int BLOCKS_, int C_, bool GATED_, bool PATTERNED_>
 struct Rays {
     static constexpr int BLOCKS = BLOCKS_, C = C_;
-    static constexpr bool GATED = GATED_;
+    static constexpr bool GATED = GATED_, PATTERNED = PATTERNED_;
     static constexpr int H = 2 * C;              // channels of a block's first layer
     static constexpr int U = GATED ? C : 2 * C;  // and those its second takes
 
@@ -27,7 +28,8 @@ struct Rays {
         static constexpr int expand(int i) { return filter(i) + C; }
         static constexpr int last = added(BLOCKS) + C, heads = last + C;
         static constexpr int features = heads + HEADS;  // the margin's, one a board
-        static constexpr int size = features + POOLED;
+        static constexpr int patterns = features + POOLED;  // what the tables add to the trunk
+        static constexpr int size = patterns + (PATTERNED ? C : 0);
     };
 
     // Offsets into the weights. Matrices are (outputs, inputs), row by row
@@ -38,7 +40,8 @@ struct Rays {
         static constexpr int expand(int i) { return gates(i) + GATES * C; }   // (H, C)
         static constexpr int project(int i) { return expand(i) + H * C; }     // (C, U)
         static constexpr int heads = BLOCKS * block_size;                     // (HEADS, C)
-        static constexpr int cast = heads + HEADS * C;
+        static constexpr int patterns = heads + HEADS * C;                    // (C, WIDE)
+        static constexpr int cast = patterns + (PATTERNED ? C * WIDE : 0);
         // the others
         static constexpr int filter(int i) { return cast + i * (C * TAPS + 2 * U * 2 * MIXED); }  // (C, TAPS)
         // (2 U, 2 MIXED): what a block's pooled channels add to its U, and what they scale them by
@@ -54,7 +57,9 @@ struct Rays {
         static constexpr int hidden_b = hidden_w + HIDDEN * POOLED;
         static constexpr int margin_w = hidden_b + HIDDEN;     // (MARGINS, HIDDEN)
         static constexpr int margin_b = margin_w + MARGINS * HIDDEN;
-        static constexpr int scales = margin_b + MARGINS, offsets = scales + Norms::size;
+        static constexpr int matrices = margin_b + MARGINS;   // (SLOTS, WIDE, WIDE)
+        static constexpr int tables = matrices + (PATTERNED ? SLOTS * WIDE * WIDE : 0);  // (PATTERN_ROWS, WIDE)
+        static constexpr int scales = tables + (PATTERNED ? PATTERN_ROWS * WIDE : 0), offsets = scales + Norms::size;
         static constexpr int size = offsets + Norms::size;
     };
 
@@ -79,6 +84,7 @@ struct Rays {
         }
         const char* heads[] = {"policy", "pool", "value"};
         for (int h = 0; h < 3; h++) linear(heads[h] + std::string(".w"), W::heads + h * HEAD * C, {HEAD, C}, C);
+        if (PATTERNED) linear("patterns.w", W::patterns, {C, WIDE}, WIDE);
         for (int i = 0; i < BLOCKS; i++) {
             linear(block(i) + ".rays.w", W::filter(i), {C, TAPS}, TAPS);
             linear(block(i) + ".pool_add.w", W::film(i), {U, 2 * MIXED}, 2 * MIXED, HEAD_DECAY);
@@ -95,6 +101,15 @@ struct Rays {
         linear("hidden.b", W::hidden_b, {HIDDEN}, POOLED, 0);
         linear("margin.w", W::margin_w, {MARGINS, HIDDEN}, HIDDEN, HEAD_DECAY);
         linear("margin.b", W::margin_b, {MARGINS}, HIDDEN, 0);
+        if (PATTERNED) {
+            const Patterns& p = HOST_PATTERNS;
+            for (int f = 0; f < FAMILIES; f++)
+                linear(std::string("patterns.") + p.NAMES[f] + ".w", W::matrices + p.slots[f] * WIDE * WIDE,
+                       {p.SIZES[f] * WIDE, WIDE}, WIDE, HEAD_DECAY);
+            for (int f = 0; f < FAMILIES; f++)  // no decay: most rows are met in few batches
+                all.push_back({std::string("patterns.") + p.NAMES[f] + ".table", W::tables + p.rows[f] * WIDE,
+                               {p.rows[f + 1] - p.rows[f], WIDE}, 0.087f, 0, 0});
+        }
 
         for (const bool offsets : {false, true}) {
             auto norm = [&](const std::string& name, int at, int channels, float start, bool frozen = false) {
@@ -116,6 +131,7 @@ struct Rays {
             norm("final", N::last, C, one);
             for (int h = 0; h < 3; h++) norm(heads[h], N::heads + h * HEAD, HEAD, one);
             norm("features", N::features, POOLED, one);
+            if (PATTERNED) norm("patterns", N::patterns, C, 0);
         }
         return all;
     }

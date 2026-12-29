@@ -28,6 +28,6 @@ struct Margin {
 };
 
 using Game = Othello;
-using GameNetwork = RayNetwork<othello::Rays<12, 128, false>>;
+using GameNetwork = RayNetwork<othello::Rays<12, 128, false, false>>;
 using GameHeads = Heads<Policy<Othello>, Margin>;
 static_assert(NetworkLike<GameNetwork, Othello>);
