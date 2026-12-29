@@ -1,6 +1,5 @@
-// How fast self-play is on the toy game, and how much of its time is neither search nor network:
-// 4096 games, 1 move in 4 with 128 visits and the rest with 32. The toy's network is so small that
-// the search is nearly all of the time; a real one makes the rest a smaller share still.
+// How fast the CPU's part of self-play is: 4096 games of the toy, 1 move in 4 with 128 visits and the
+// rest with 32. The toy has so few positions that nearly every answer is known already.
 //
 //     . ./toolchain.sh && compile core/tests/selfplay_bench.cu build/selfplay_bench && build/selfplay_bench
 #include "../selfplay.cuh"
@@ -28,9 +27,9 @@ int main() {
         const double seconds = seconds_now() - start;
         if (seconds / made < best) best = seconds / made, positions = made, metrics = player.metrics;
     }
-    const double seconds = best * positions, searched = metrics["search_seconds"], waited = metrics["gpu_wait_seconds"];
-    printf("%.0f moves/s, %.0f positions/s, %.1f M evaluations/s\n", metrics["moves_played"] / seconds,
-           positions / seconds, metrics["positions_evaluated"] / seconds / 1e6);
-    printf("search %.1f%% of the time, waiting for the GPU %.1f%%, all else %.1f%%\n",
-           100 * (searched - waited) / seconds, 100 * waited / seconds, 100 * (1 - searched / seconds));
+    const double seconds = best * positions;
+    printf("%.0f moves/s, %.0f positions/s, %.1f M answers/s; waiting for the GPU %.1f%% of the time\n",
+           metrics["moves_played"] / seconds, positions / seconds,
+           (metrics["positions_evaluated"] + metrics["evaluations_reused"]) / seconds / 1e6,
+           100 * metrics["gpu_wait_seconds"] / seconds);
 }

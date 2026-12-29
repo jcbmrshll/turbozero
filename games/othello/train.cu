@@ -6,6 +6,7 @@ int main(int argc, char** argv) {
     RunSettings defaults;  // the core's, but for:
     defaults.buffer = 2'211'840;
     defaults.statistics_batches = 64;
+    defaults.selfplay.play_batch = 768;
     defaults.selfplay.full.noise = 0.25f;
     defaults.selfplay.fast.visits = 32;
     for (SearchOptions* search : {&defaults.selfplay.full, &defaults.selfplay.fast}) search->prior_temperature = 1.5f;

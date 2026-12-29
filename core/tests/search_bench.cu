@@ -1,5 +1,5 @@
-// How long the search itself takes: 4096 games at 128 visits on the toy game, whose network is so
-// small that nearly all of the time is the search's. Visits to finished games need no evaluation.
+// How long the search itself takes: 4096 games at 128 visits on the toy game. It has so few positions
+// that nearly every answer is known already, so the GPU has little to do.
 //
 //     . ./toolchain.sh && compile core/tests/search_bench.cu build/search_bench && build/search_bench
 #include <memory>
@@ -18,16 +18,13 @@ int main() {
     const Statistics statistics{device<real_t>(NimNetwork::STATISTICS), device<real_t>(NimNetwork::STATISTICS)};
     const std::vector<real_t> ones(NimNetwork::STATISTICS, 1);
     to_device(statistics.var, ones.data(), ones.size());
-    std::vector<int> games(GAMES);
-    for (int i = 0; i < GAMES; i++) games[i] = i;
-    const std::vector<SearchOptions> options(GAMES, {.visits = 128, .noise = 0.25f});
-    std::vector<SearchResult<Nim>> results;
+    const SearchOptions options{.visits = 128, .noise = 0.25f};
     // the GPU and the machine are shared: rounds of every thread count in turn, the best of each
     struct Timed {
         int threads;
         Search<Nim, NimNetwork, NimHeads> search;
         double seconds = 1e9, waited = 0;
-        Timed(int threads) : threads(threads), search(GAMES, 1, 1, threads) {}
+        Timed(int threads) : threads(threads), search(GAMES, 1024, 1, 1, threads) {}
     };
     std::vector<std::unique_ptr<Timed>> all;
     for (int threads : {1, 2, 4, 8}) {
@@ -37,13 +34,13 @@ int main() {
     for (int round = 0; round < 12; round++)
         for (auto& t : all) {
             for (int i = 0; i < GAMES; i++) t->search.start(i, {{7, 6}, 0, 0});
-            t->search.waited = 0, t->search.evaluated = 0;
+            t->search.waited = 0, t->search.evaluated = t->search.reused = 0;
             const double start = seconds_now();
-            t->search.run(games, options, results);
+            t->search.run([&](int, const SearchResult<Nim>* result) { return result ? nullptr : &options; });
             const double seconds = seconds_now() - start;
             if (seconds < t->seconds) t->seconds = seconds, t->waited = t->search.waited;
         }
     for (auto& t : all)
         printf("%d threads: %5.1f ms, %4.1f of them waiting for the GPU; %.1f M positions/s\n", t->threads,
-               t->seconds * 1e3, t->waited * 1e3, t->search.evaluated / t->seconds / 1e6);
+               t->seconds * 1e3, t->waited * 1e3, (t->search.evaluated + t->search.reused) / t->seconds / 1e6);
 }
