@@ -39,8 +39,8 @@ void check_blas(cublasStatus_t e, const char* what, const char* file, int line) 
 
 namespace {
 constexpr int ROWS = 64;        // squares a thread block takes: a board
-constexpr int BACK_BOARDS = 4;  // but the kernels that sum the filters' weights' gradients: fewer
-                                // partial sums of so many weights
+constexpr int BACK_BOARDS = 4;  // and boards, in the kernels that sum the filters' weights' gradients:
+                                // fewer partial sums of so many weights
 
 __device__ __forceinline__ float f(float v) { return v; }
 __device__ __forceinline__ float f(bf16 v) { return __bfloat162float(v); }
@@ -398,23 +398,21 @@ __global__ void k_pool(const T* __restrict__ y, const float* mean, const float* 
                        float* ppool, float* vpool, uint8_t* pties, uint8_t* vties) {
     const int k = threadIdx.x % HEAD, value = threadIdx.x / HEAD, c = HEAD * (1 + value);
     const float m = mean[c + k], s = scale[c + k], o = offset[c + k];
-    for (int b = 0; b < 1; b++) {
-        const int n = blockIdx.x;
-        const T* v = y + size_t(n) * 64 * HEADS + c + k;
-        float sum = 0, most = 0;
-        int ties = 0;
+    const int n = blockIdx.x;
+    const T* v = y + size_t(n) * 64 * HEADS + c + k;
+    float sum = 0, most = 0;
+    int ties = 0;
 #pragma unroll
-        for (int sq = 0; sq < 64; sq++) {
-            const float r = relu((f(v[sq * HEADS]) - m) * s + o);
-            sum += r;
-            ties = r > most ? 1 : ties + (r == most);
-            most = r > most ? r : most;
-        }
-        float* pool = (value ? vpool : ppool) + n * POOLED;
-        pool[k] = sum / 64;
-        pool[HEAD + k] = most;
-        (value ? vties : pties)[n * HEAD + k] = ties;
+    for (int sq = 0; sq < 64; sq++) {
+        const float r = relu((f(v[sq * HEADS]) - m) * s + o);
+        sum += r;
+        ties = r > most ? 1 : ties + (r == most);
+        most = r > most ? r : most;
     }
+    float* pool = (value ? vpool : ppool) + n * POOLED;
+    pool[k] = sum / 64;
+    pool[HEAD + k] = most;
+    (value ? vties : pties)[n * HEAD + k] = ties;
 }
 
 // each square's logit, from the policy channels, biased by the board's pooled features; and
@@ -499,21 +497,19 @@ __global__ void k_logits_back(const T* __restrict__ y, const float* mean, const 
                               const float* glogits, float* __restrict__ g96, float* gbias, float* part) {
     const int c = threadIdx.x;
     float gsquare = 0;
-    for (int b = 0; b < 1; b++) {
-        const int n = blockIdx.x;
-        const float add = offset[c] + bias[n * HEAD + c];
-        float sum = 0;
+    const int n = blockIdx.x;
+    const float add = offset[c] + bias[n * HEAD + c];
+    float sum = 0;
 #pragma unroll
-        for (int sq = 0; sq < 64; sq++) {
-            const size_t at = (size_t(n) * 64 + sq) * HEADS + c;
-            const float v = (f(y[at]) - mean[c]) * scale[c] + add, gl = glogits[n * 64 + sq];
-            const float g = v > 0 ? gl * square[c] : 0.f;
-            gsquare += gl * relu(v);
-            g96[at] = g;
-            sum += g;
-        }
-        gbias[n * HEAD + c] = sum;
+    for (int sq = 0; sq < 64; sq++) {
+        const size_t at = (size_t(n) * 64 + sq) * HEADS + c;
+        const float v = (f(y[at]) - mean[c]) * scale[c] + add, gl = glogits[n * 64 + sq];
+        const float g = v > 0 ? gl * square[c] : 0.f;
+        gsquare += gl * relu(v);
+        g96[at] = g;
+        sum += g;
     }
+    gbias[n * HEAD + c] = sum;
     part[blockIdx.x * HEAD + c] = gsquare;
 }
 
@@ -524,17 +520,15 @@ __global__ void k_pool_back(const T* __restrict__ y, const float* mean, const fl
                             const float* gppool, const float* gvpool, float* __restrict__ g96) {
     const int k = threadIdx.x % HEAD, value = threadIdx.x / HEAD, c = HEAD * (1 + value) + k;
     const float m = mean[c], s = scale[c], o = offset[c];
-    for (int b = 0; b < 1; b++) {
-        const int n = blockIdx.x;
-        const float* g = (value ? gvpool : gppool) + n * POOLED;
-        const float most = (value ? vpool : ppool)[n * POOLED + HEAD + k];
-        const float each = g[k] / 64, tied = g[HEAD + k] / (value ? vties : pties)[n * HEAD + k];
+    const int n = blockIdx.x;
+    const float* g = (value ? gvpool : gppool) + n * POOLED;
+    const float most = (value ? vpool : ppool)[n * POOLED + HEAD + k];
+    const float each = g[k] / 64, tied = g[HEAD + k] / (value ? vties : pties)[n * HEAD + k];
 #pragma unroll
-        for (int sq = 0; sq < 64; sq++) {
-            const size_t at = (size_t(n) * 64 + sq) * HEADS + c;
-            const float v = (f(y[at]) - m) * s + o;
-            g96[at] = v > 0 ? each + (v == most ? tied : 0.f) : 0.f;
-        }
+    for (int sq = 0; sq < 64; sq++) {
+        const size_t at = (size_t(n) * 64 + sq) * HEADS + c;
+        const float v = (f(y[at]) - m) * s + o;
+        g96[at] = v > 0 ? each + (v == most ? tied : 0.f) : 0.f;
     }
 }
 
@@ -787,12 +781,14 @@ std::pair<int, int> affine_of(int at) {
 
 // the sum of part's `rows` rows of `width`, to out
 void Trainer::reduce(const float* rows_of, int rows, int width, float* out) {
-    for (float* scratch = reduced; rows > 1; rows = blocks_of(rows, 64)) {
+    float* scratch = reduced;
+    do {
         float* to = rows <= 64 ? out : scratch;
         LAUNCH(dim3(blocks_of(width, 256), blocks_of(rows, 64)), 256, k_reduce, rows_of, rows, width, to);
         rows_of = to;
         scratch += size_t(blocks_of(rows, 64)) * width;
-    }
+        rows = blocks_of(rows, 64);
+    } while (rows > 1);
 }
 
 void Trainer::norm_stats(int at, int channels) {

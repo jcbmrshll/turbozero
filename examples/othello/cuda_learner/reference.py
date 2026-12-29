@@ -257,12 +257,6 @@ def main() -> None:
     np.savez_compressed(out / "common.npz", **common)
     network = eqx.nn.inference_mode(eqx.combine(ts.params, t.nn_static))
     (out / "native.npz").write_bytes(export(network, ts.nn_state, boards))
-    (logits, value), _ = apply_nn(network, ts.nn_state, jnp.asarray(boards))
-    np.savez_compressed(
-        out / "inference.npz",
-        logits=np.asarray(logits),
-        values=np.asarray(value).reshape(-1),
-    )
 
 
 if __name__ == "__main__":

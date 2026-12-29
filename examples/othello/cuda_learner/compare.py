@@ -28,10 +28,14 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path[:0] = [str(HERE.parent), str(ROOT)]
 
+import numpy as np
+
 from core.distributed.contract import (
     Control,
     SearchConfig,
+    ShardMeta,
     decode_shard,
+    encode_shard,
 )
 
 NET = "resnet:4x64,block=convnext,layout=pre,expand=2,dw_taps=rays,heads=pooled"
@@ -165,24 +169,22 @@ class Feeder(threading.Thread):
     """Gives a run an epoch's shards whenever it publishes, 3 epochs' at first, and records when
     each version was published. The recorded shards go round again and again under new names."""
 
-    def __init__(self, out: Path, shards: list[bytes], sizes: list[int], epoch: int):
+    def __init__(self, out: Path, shards: list[bytes]):
         super().__init__(daemon=True)
         self.control = out / "weights" / RUN / "control.json"
         self.directory = out / "shards" / RUN / "shards" / "w0"
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.shards, self.sizes, self.epoch = shards, sizes, epoch
-        self.fed = self.given = self.written = 0
+        self.shards = shards
+        self.fed = 0
         self.published: dict[int, float] = {}
         self.done = False
 
     def give(self, epochs: int) -> None:
-        self.given += epochs * self.epoch
-        while self.written < self.given:
-            i = self.fed % len(self.shards)
+        for _ in range(8 * epochs):
             path = self.directory / f"{self.fed:06d}.tzs.zst"
-            path.with_name("." + path.name).write_bytes(self.shards[i])
-            path.with_name("." + path.name).rename(path)
-            self.written += self.sizes[i]
+            hidden = path.with_name("." + path.name)
+            hidden.write_bytes(self.shards[self.fed % len(self.shards)])
+            hidden.rename(path)
             self.fed += 1
 
     def run(self) -> None:
@@ -210,10 +212,10 @@ def gpu_memory(pid: int) -> int:
     return int(found[0]) if found else 0
 
 
-def timed(side: str, out: Path, args: argparse.Namespace, shards, sizes, **env) -> dict:
+def timed(side: str, out: Path, args: argparse.Namespace, shards, **env) -> dict:
     launched = time.time()
     learner = start(side, out, args, **env)
-    feeder = Feeder(out, shards, sizes, args.steps * 4096 // 8)
+    feeder = Feeder(out, shards)
     peak = 0
     try:
         feeder.start()
@@ -245,7 +247,7 @@ def timed(side: str, out: Path, args: argparse.Namespace, shards, sizes, **env) 
         "epoch_s_range": [min(epochs), max(epochs)],
         "first_weights_s": at[1] - launched,
         "first_trained_weights_s": at[2] - launched,
-        "waited_s": statistics.mean(r["learner_wait_seconds"] for r in rows[3:]),
+        "intake_s": statistics.mean(r["learner_wait_seconds"] for r in rows[3:]),
         "publish_s": statistics.mean(r["publish_seconds"] for r in rows[3:]),
         "positions_an_epoch": statistics.mean(r["positions_taken"] for r in rows[3:]),
         "peak_mib": peak,
@@ -255,15 +257,22 @@ def timed(side: str, out: Path, args: argparse.Namespace, shards, sizes, **env) 
 
 def speed(args: argparse.Namespace) -> None:
     paths = sorted(Path(args.shards).glob("*.tzs.zst"))
-    shards = [p.read_bytes() for p in paths]
-    sizes = [decode_shard(s)[0].num_samples for s in shards]
-    print(f"{len(shards)} shards of {sum(sizes)} positions", flush=True)
+    # cut again into equal shards, 8 to an epoch
+    samples = np.concatenate([decode_shard(p.read_bytes())[1] for p in paths])
+    size = args.steps * 4096 // 8 // 8
+    shards = [
+        encode_shard(ShardMeta("w0", i, size, 0, size, 0, 1.0), part)
+        for i, part in enumerate(
+            np.split(samples[: len(samples) // size * size], len(samples) // size)
+        )
+    ]
+    print(f"{len(shards)} shards of {size} positions", flush=True)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
     def one(name: str, side: str, **env: str) -> None:
         load = os.getloadavg()[0]
-        r = timed(side, out / name, args, shards, sizes, **env)
+        r = timed(side, out / name, args, shards, **env)
         line = json.dumps({"run": name, "load_before": load, **r})
         print(line, flush=True)
         with open(out / "results.jsonl", "a") as results:
@@ -274,9 +283,12 @@ def speed(args: argparse.Namespace) -> None:
         for side in ("cuda", "jax") if i % 2 == 0 else ("jax", "cuda"):
             one(f"{side}-{i}", side)
     if args.memory:
-        # JAX takes most of the GPU at once unless told not to; it then grows as it needs
+        # JAX takes most of the GPU at once unless told not to; it then grows as it needs.
+        # This one starts with nothing compiled before, too
+        env = {"XLA_PYTHON_CLIENT_PREALLOCATE": "false"}
+        env["JAX_COMPILATION_CACHE_DIR"] = str(out / "empty-cache")
         for side in ("cuda", "jax"):
-            one(f"{side}-memory", side, XLA_PYTHON_CLIENT_PREALLOCATE="false")
+            one(f"{side}-memory", side, **env)
 
 
 def main() -> None:
