@@ -189,11 +189,12 @@ HD constexpr int turned(int sq, int quarters = 1) {  // the square that comes to
     return quarters % 4 > 1 ? 63 - by_one : by_one;
 }
 __device__ __forceinline__ void turn(real_t* v) {
-    real_t old[64];
 #pragma unroll
-    for (int sq = 0; sq < 64; sq++) old[sq] = v[sq];
-#pragma unroll
-    for (int sq = 0; sq < 64; sq++) v[sq] = old[turned(sq)];
+    for (int i = 0; i < 16; i++) {  // the squares of a corner, each with the 3 it comes to
+        const int a = i / 4 * 8 + i % 4, b = turned(a), c = turned(b), d = turned(c);
+        const real_t old = v[a];
+        v[a] = v[b], v[b] = v[c], v[c] = v[d], v[d] = old;
+    }
 }
 
 // Merged with the second half of the normalization after it: from g, that one's output's gradient, its
@@ -202,8 +203,8 @@ __device__ __forceinline__ void turn(real_t* v) {
 //
 // Three boards, `in`, `gy` and `gin`, are nearly all the registers a thread can have. With more it
 // spills, a block's spills are more than the L1 cache holds, and it took 1.7 times as long. So the rest
-// is in shared memory: the gates as each turn lays them, their gradient, summed over a gate's channels
-// after each line of squares, and the weights'
+// is in shared memory: the gates as each turn lays them; their gradient, summed over a gate's channels
+// after each line of squares; and the weights'
 template <int C>
 __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compute_t* __restrict__ gates,
                             Norm gate_norm, const compute_t* __restrict__ y, const compute_t* __restrict__ g,
@@ -249,8 +250,6 @@ __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compu
                     const int last = ray ? 7 - start / 8 - start % 8 : 7;
                     if (!last) continue;
                     real_t gopen[8] = {};
-                    int to = gate * 64 + turned(start, quarter);
-                    const int onward = turned(start + step, quarter) - turned(start, quarter);
 #pragma unroll
                     for (int s = 0; s < last; s++) {
                         const int sq = start + s * step, reach = last - s;
@@ -274,13 +273,14 @@ __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compu
                     for (int s = 1; s < last; s++) {
 #pragma unroll
                         for (int o = GROUP / 2; o; o /= 2) gopen[s] += __shfl_xor_sync(0xffffffff, gopen[s], o);
-                        if (c % GROUP == 0) gopened[to += onward] += gopen[s];
+                        if (c % GROUP == 0) gopened[gate * 64 + start + s * step] += gopen[s];
                     }
                 }
 #pragma unroll
                 for (int i = 1; i < 8; i++) gw[tap + i][c] += gk[i];
             }
             turn(in), turn(gy), turn(gin);
+            if (c % GROUP == 0) turn(gopened + gate * 64);
         }
 #pragma unroll
         for (int sq = 0; sq < 64; sq++) gx[at + sq * C] += gin[sq];
