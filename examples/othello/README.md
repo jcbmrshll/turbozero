@@ -13,7 +13,6 @@ engines, chiefly [Edax](https://github.com/abulmo/edax-reversi) and
 | `setup_edax.sh`, `setup_egaroucid.sh`, `setup_neural_reversi.sh` | Build the engines |
 | `ggs.py` | GGS's random starts, its archive's, and its scoring |
 | `cpu_jobs.py`, `cpu_runner.py`, `modal_hosts.py` | Many commands on Modal containers, e.g. to label positions |
-| `export_native.py` | Exports a network as the int8 -native.npz that donnager plays with, quantized in JAX on the training device |
 | `endgame.py`, `endgame.cpp` | The endgame solved exactly in C++, in batches for labels |
 | `engine_set.py`, `label_positions.py`, `score_engine_set.py` | The engine-labelled set: fixed positions with every legal move scored by a strong engine, to build, and to score checkpoints on (train.py validates the weight average on it every epoch) |
 | `game.py` | What the scripts share: the environment, board symmetries, network, evaluators |
@@ -376,31 +375,6 @@ Training is unchanged apart from training on 3% fewer games. A train loop starts
 buffers empty, since a saved state's may hold positions trained on, so a fork or resume measures
 again from its start.
 
-### What self-play's data is like
-
-Every epoch, before training, `train.py` scores `--data-positions` (default 4096) of the
-positions self-play just stored with the average that played them, and as many of the last two
-epochs' positions whose games have outcomes. It logs `data_*` for all of them and for each phase
-(`opening`, 40-60 empty squares; `midgame`, 30-39; `late`, 21-29; `endgame`, 20 or fewer) and
-side to move (`black`, `white`, from the discs' parity, which is all the network sees of it):
-
-- `data_target_entropy`, `data_prior_entropy`: how sharp the stored targets and the network's
-  prior are
-- `data_target_prior_kl`: KL(target || prior), how far search moved the policy, which is what a
-  position can still teach it; `data_top_move_change`: how often search changed the top move
-- `data_decided_share`: positions whose search value is past ±0.9. Late random moves (sampling
-  to move 40 or later) flood the late phase with them and cost value strength
-- `data_label_value_mse`: the search value's squared error against the game's outcome, label
-  noise included
-- `data_value_bias`: the network's value minus the outcome. A gap between `_black` and `_white`
-  is an offset by side to move that the outcomes don't support; `data_outcome_black` is Black's
-  real edge
-- `data_pair_distance`, `data_collision`: how far apart pairs of 512 of a group's positions are
-  (entries of the network's input that differ, at the closest symmetry: a disc that changes
-  colour counts 2), and how often two are the same
-  position: self-play collapsing into the same games shows here first
-- `data_stored`: positions the epoch stored
-
 ### Training on Modal
 
 `modal_jobs.py` runs train.py on Modal's GPUs, several at once, and brings the results to the
@@ -661,8 +635,7 @@ call runs about an eighth of the search cycles of an epoch's self-play.
 ## Playing on CPU
 
 A network's single-game play on CPU (its MCTS in C++, the int8 forward pass, the endgame solve
-within a game, the GGS client) lives in donnager. `export_native.py` writes the int8 network it
-loads.
+within a game, the GGS client) lives in donnager.
 
 ### The endgame solver
 

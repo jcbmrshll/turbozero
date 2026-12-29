@@ -37,16 +37,25 @@ std::map<std::pair<int, int>, float> counters;           // its other value
 
 struct Searcher : Search<Nim, NimNetwork, TwoValues> {  // game i starts at position i
     explicit Searcher(int threads = 4, uint64_t seed = 1, int value_head = 1)
-        : Search(int(positions.size()), value_head, seed, threads) {
+        : Search(int(positions.size()), 10, value_head, seed, threads) {
         set_network(::weights, ::statistics);
         for (size_t i = 0; i < positions.size(); i++) start(int(i), positions[i]);
+    }
+    // a search of some games, each by its own options
+    Results run_some(const std::vector<int>& games, const std::vector<SearchOptions>& options) {
+        Results results(games.size());
+        run([&](int game, const SearchResult<Nim>* result) -> const SearchOptions* {
+            const size_t i = std::find(games.begin(), games.end(), game) - games.begin();
+            if (i == games.size()) return nullptr;
+            if (result) results[i] = *result;
+            return result ? nullptr : &options[i];
+        });
+        return results;
     }
     Results run_all(const SearchOptions& options) {
         std::vector<int> games(positions.size());
         std::iota(games.begin(), games.end(), 0);
-        Results results;
-        run(games, std::vector<SearchOptions>(games.size(), options), results);
-        return results;
+        return run_some(games, std::vector<SearchOptions>(games.size(), options));
     }
 };
 
@@ -211,7 +220,7 @@ std::vector<Results> play(int threads, uint64_t seed, const std::vector<int>& ga
     for (Results& results : all) {
         std::vector<SearchOptions> options;
         for (int g : games) options.push_back({.visits = 10 + 5 * (g % 7), .noise = 0.25f});
-        search.run(games, options, results);
+        results = search.run_some(games, options);
         for (size_t i = 0; i < games.size(); i++)
             if (total(results[i])) search.advance(games[i], most_visited(results[i]));
     }
@@ -278,6 +287,22 @@ void check_priors() {
     }
     check("each of six equal moves is tried first about as often", *std::min_element(first, first + 6) > 60);
 }
+void check_cache() {
+    AnswerCache<Nim::Input, int> one(1), many(64);  // one place, and 64
+    const Nim::Input a{{1, 2}}, b{{2, 1}};
+    one.put(one.place(a), a, 5);
+    bool right = !one.find(one.place(b), b) && *one.find(one.place(a), a) == 5;
+    one.put(one.place(b), b, 6);
+    right &= !one.find(one.place(a), a) && *one.find(one.place(b), b) == 6;
+    check("an answer is found for its own position only, until another takes its place", right);
+    for (const auto& s : positions) many.put(many.place(Nim::input(s)), Nim::input(s), s.piles[0] * 8 + s.piles[1]);
+    int found = 0, wrong = 0;
+    for (const auto& s : positions)
+        if (const int* answer = many.find(many.place(Nim::input(s)), Nim::input(s)))
+            found++, wrong += *answer != s.piles[0] * 8 + s.piles[1];
+    one.forget();
+    check("and none once they are forgotten", found > 32 && !wrong && !one.find(one.place(b), b));
+}
 }  // namespace
 
 int main() {
@@ -290,6 +315,7 @@ int main() {
     check_counts();
     check_repeats();
     check_priors();
+    check_cache();
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;
 }

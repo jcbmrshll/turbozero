@@ -7,6 +7,7 @@
 #include "gpu.h"
 #include "heads.cuh"
 #include "network.h"
+#include "search_cache.h"
 #include "search_threads.h"
 #include "search_tree.h"
 
@@ -61,21 +62,25 @@ __global__ void k_answers(Heads<H...>, int value_head, const real_t* policy, con
 template <GameLike G, NetworkLike<G> N, class H>
 class Search {
   public:
-    // the value comes from head `value_head`, which must have one (HasValue)
-    Search(int games, int value_head, uint64_t seed, int threads = cpus())
-        : value_head(value_head), trees(games), threads(threads), net((games + 1) / 2, Mode::PLAY) {
+    // `batch` is the most positions evaluated together: the games are in groups of up to as many, but
+    // two at least, as the CPU searches one while the GPU evaluates another.
+    // The value comes from head `value_head`, which must have one (HasValue)
+    Search(int games, int batch, int value_head, uint64_t seed, int threads = cpus())
+        : value_head(value_head), trees(games), groups(std::max(2, blocks_of(games, batch))),
+          size(blocks_of(games, groups.size())), threads(threads), net(size, Mode::PLAY),
+          known(KNOWN) {
         if (!has_value(H{}, value_head)) fprintf(stderr, "head %d has no value to search by\n", value_head), exit(1);
         Random seeds{seed};
         for (auto& tree : trees) tree.random.state = seeds.next(), set_outcome(tree, H{}, value_head);
-        const int half = (games + 1) / 2;
-        inputs = device<typename G::Input>(half), answers = device<Evaluation<G>>(half);
-        for (int h = 0; h < H::COUNT; h++) outputs[h] = device<real_t>(size_t(half) * H::OUTPUTS[h]);
-        for (Batch& b : batches) {
-            CHECK_CUDA(cudaMallocHost(&b.inputs, half * sizeof(*b.inputs)));
-            CHECK_CUDA(cudaMallocHost(&b.answers, half * sizeof(*b.answers)));
-            CHECK_CUDA(cudaEventCreate(&b.answered));
-            b.waiting.resize(half);
+        inputs = device<typename G::Input>(size), answers = device<Evaluation<G>>(size);
+        for (int h = 0; h < H::COUNT; h++) outputs[h] = device<real_t>(size_t(size) * H::OUTPUTS[h]);
+        for (Group& g : groups) {
+            CHECK_CUDA(cudaMallocHost(&g.inputs, size * sizeof(*g.inputs)));
+            CHECK_CUDA(cudaMallocHost(&g.answers, size * sizeof(*g.answers)));
+            CHECK_CUDA(cudaEventCreate(&g.answered));
+            g.places.resize(size);
         }
+        waits.resize(size), results.resize(size);
     }
 
     void set_network(const real_t* weights, Statistics statistics) {  // on the GPU; used from now on
@@ -85,65 +90,125 @@ class Search {
     void advance(int game, int action) { trees[game].advance(action); }  // keeps what is below the move
     Random& random(int game) { return trees[game].random; }  // the game's own; a saved run keeps it
 
-    // Searches games[i] by options[i]; results in the same order. The same seed, calls and network
-    // give the same results, whatever the number of threads
-    void run(const std::vector<int>& games, const std::vector<SearchOptions>& options,
-             std::vector<SearchResult<G>>& results) {
-        results.resize(games.size());
-        // two batches take turns: the GPU evaluates one while the CPU searches the other's games
-        for (Batch& b : batches) b.searches.clear();
-        for (size_t i = 0; i < games.size(); i++) batches[i >= (games.size() + 1) / 2].searches.push_back(int(i));
-        for (bool first = true; !batches[0].searches.empty() || !batches[1].searches.empty(); first = false)
-            for (Batch& b : batches) {
-                if (b.searches.empty()) continue;
+    // Searches every game, again and again: next(game, result) takes the result of a game's last
+    // search, null at first, and returns the options of its next, or null for none. Between the two
+    // it may start or advance the game. It is called on this thread, in an order that is always the
+    // same. A game doesn't wait for the slowest of the others, so batches stay nearly full.
+    //
+    // The same seed, calls and network give the same results, whatever the number of threads
+    template <class Next>
+    void run(const Next& next) {
+        known.forget();  // the weights may have changed, and a resumed run has none of them
+        for (size_t k = 0; k < groups.size(); k++) {
+            Group& g = groups[k];
+            g.searches.clear();
+            for (int game = int(k) * size; game < std::min(int(k + 1) * size, int(trees.size())); game++)
+                if (const SearchOptions* options = next(game, nullptr)) g.searches.push_back({game, options});
+            step(g, next);
+        }
+        for (bool more = true; more;) {
+            more = false;
+            for (Group& g : groups) {
+                if (g.searches.empty()) continue;
                 const double before = seconds_now();
-                if (!first) CHECK_CUDA(cudaEventSynchronize(b.answered));
+                CHECK_CUDA(cudaEventSynchronize(g.answered));
                 waited += seconds_now() - before;
-                threads.each(int(b.searches.size()), [&](int i) {
-                    const int s = b.searches[i];
-                    SearchTree<G>& tree = trees[games[s]];
-                    if (first) tree.begin(options[s]);
-                    else tree.evaluated(b.answers[i].value, b.answers[i].logits);
-                    b.waiting[i] = tree.next_leaf(b.inputs[i]);
-                    if (!b.waiting[i]) results[s] = tree.result();
-                });
-                // each game has one leaf at a time, so its search doesn't depend on the others
-                int count = 0;
-                for (size_t i = 0; i < b.searches.size(); i++)
-                    if (b.waiting[i]) b.inputs[count] = b.inputs[i], b.searches[count++] = b.searches[i];
-                b.searches.resize(count);
-                if (count) evaluate(b, count), evaluated += count;
+                keep_answers(g);
+                step(g, next);
+                more = true;
             }
+        }
     }
 
     int64_t evaluated = 0;  // positions, by the network
+    int64_t reused = 0;     // and those whose answer was known
     double waited = 0;      // seconds in which run() had nothing to do until the GPU was done
 
   private:
-    struct Batch {
-        std::vector<int> searches;  // whose leaves these are, as indices of `games`
-        std::vector<char> waiting;
-        typename G::Input* inputs;  // these two in memory the GPU copies from and to by itself
+    static constexpr int KNOWN = 1 << 20;  // answers kept at most
+
+    struct Searching {
+        int game;
+        const SearchOptions* begins;  // by these options at the next step; null if it is under way
+    };
+    struct Group {
+        std::vector<Searching> searches;  // the first `waiting` of them wait for the network
+        int waiting;
+        std::vector<size_t> places;  // of the answers in `known`
+        typename G::Input* inputs;   // each search's leaf. These two in memory the GPU copies from and to by itself
         Evaluation<G>* answers;
         cudaEvent_t answered;
     };
 
-    void evaluate(Batch& b, int count) {  // doesn't wait
-        CHECK_CUDA(cudaMemcpyAsync(inputs, b.inputs, count * sizeof(*inputs), cudaMemcpyHostToDevice));
+    // Goes on with each of a group's searches until it waits for the network or is done. The next of
+    // a game whose search is done begins at the next step: a game with only known positions, which
+    // never waits, would otherwise run far ahead of the others
+    template <class Next>
+    void step(Group& g, const Next& next) {
+        std::atomic<int64_t> found = 0;
+        threads.each(int(g.searches.size()), [&](int i) {
+            const Searching& s = g.searches[i];
+            SearchTree<G>& tree = trees[s.game];
+            if (s.begins) tree.begin(*s.begins);
+            else tree.evaluated(g.answers[i].value, g.answers[i].logits);
+            int hits = 0;
+            while ((waits[i] = tree.next_leaf(g.inputs[i]))) {
+                g.places[i] = known.place(g.inputs[i]);
+                const Evaluation<G>* answer = known.find(g.places[i], g.inputs[i]);
+                if (!answer) break;
+                tree.evaluated(answer->value, answer->logits), hits++;
+            }
+            if (hits) found += hits;
+            if (!waits[i]) results[i] = tree.result();
+        });
+        reused += found;
+        // each game has one leaf at a time, so its search doesn't depend on the others
+        std::vector<Searching> begin;
+        g.waiting = 0;
+        for (int i = 0; i < int(g.searches.size()); i++) {
+            const int game = g.searches[i].game;
+            if (waits[i]) {
+                g.inputs[g.waiting] = g.inputs[i], g.places[g.waiting] = g.places[i];
+                g.searches[g.waiting++] = {game, nullptr};
+            } else if (const SearchOptions* options = next(game, &results[i])) begin.push_back({game, options});
+        }
+        g.searches.resize(g.waiting);
+        g.searches.insert(g.searches.end(), begin.begin(), begin.end());
+        if (g.waiting) evaluate(g);
+    }
+
+    // Each part of the cache is written by one thread, in the batch's order: of two positions with
+    // the same place the same one stays every time
+    void keep_answers(const Group& g) {
+        constexpr int PARTS = 16;
+        threads.each(PARTS, [&](int part) {
+            for (int i = 0; i < g.waiting; i++)
+                if (g.places[i] % PARTS == size_t(part)) known.put(g.places[i], g.inputs[i], g.answers[i]);
+        }, 1);
+    }
+
+    void evaluate(Group& g) {  // doesn't wait
+        const int count = g.waiting;
+        evaluated += count;
+        CHECK_CUDA(cudaMemcpyAsync(inputs, g.inputs, count * sizeof(*inputs), cudaMemcpyHostToDevice, stream()));
         net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs);
         LAUNCH(blocks_of(count, 256), 256, (k_answers<G>), H{}, value_head, outputs[0], outputs[value_head], count,
                answers);
-        CHECK_CUDA(cudaMemcpyAsync(b.answers, answers, count * sizeof(*answers), cudaMemcpyDeviceToHost));
-        CHECK_CUDA(cudaEventRecord(b.answered));
+        CHECK_CUDA(cudaMemcpyAsync(g.answers, answers, count * sizeof(*answers), cudaMemcpyDeviceToHost, stream()));
+        CHECK_CUDA(cudaEventRecord(g.answered, stream()));
     }
 
     const int value_head;
     std::vector<SearchTree<G>> trees;
+    std::vector<Group> groups;
+    const int size;  // of a group, in games
     Threads threads;
     N net;
+    AnswerCache<typename G::Input, Evaluation<G>> known;
     const real_t* weights = nullptr;
     Statistics statistics{};
-    Batch batches[2];
+    std::vector<char> waits;  // of the group being searched, as the results
+    std::vector<SearchResult<G>> results;
     typename G::Input* inputs;  // on the GPU, as the next two
     real_t* outputs[H::COUNT];
     Evaluation<G>* answers;

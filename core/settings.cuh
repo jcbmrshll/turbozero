@@ -50,6 +50,7 @@ struct Settings : RunSettings {
             {"seed", &seed, 0, MANY},
             {"from", &from},
             {"games", &selfplay.games, 1, MANY},
+            {"play_batch", &selfplay.play_batch, 1, MANY},
             {"full_share", &selfplay.full_share, 0.001, 1, LIVE},
         };
         for (const Setting& s : choice.list()) all.push_back(s);

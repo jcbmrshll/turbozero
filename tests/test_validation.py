@@ -6,8 +6,8 @@ import pytest
 
 from core.evaluators.evaluator import EvalOutput, Evaluator
 from core.training.calibration import score_cdf_calibration, wdl_calibration
-from core.training.selfplay_data import KL_FLOOR
 from core.training.validation import (
+    KL_FLOOR,
     METRICS,
     ChildPositions,
     ScoredPositions,
@@ -16,6 +16,7 @@ from core.training.validation import (
     TwoPlayerValidator,
     cluster_index,
     clustered_means,
+    floored_kl,
     scored_position_metrics,
 )
 from core.types import StepMetadata
@@ -24,6 +25,14 @@ from core.types import StepMetadata
 def softmax(x):
     e = np.exp(np.asarray(x, dtype=np.float64) - np.max(x))
     return e / e.sum()
+
+
+def test_floored_kl_is_zero_for_equal_distributions_and_finite_off_support():
+    mask = jnp.array([[True, True, True]])
+    p = jnp.array([[0.2, 0.8, 0.0]])
+
+    assert float(floored_kl(p, p, mask)[0]) == pytest.approx(0, abs=1e-3)
+    assert np.isfinite(float(floored_kl(p, jnp.array([[1.0, 0.0, 0.0]]), mask)[0]))
 
 
 def test_metrics_measure_the_policy_and_value_against_the_engine():
