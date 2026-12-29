@@ -184,7 +184,10 @@ __global__ void k_scan(const real_t* __restrict__ x, const compute_t* __restrict
 // cache holds, and ran many times as long. So two rays are, one right and one down to the right, and the
 // board takes 4 quarter turns under them. The weights of the square at distance 1, by turn and ray:
 __device__ constexpr uint8_t TURNED_TAPS[4][2] = {{29, 50}, {43, 36}, {22, 1}, {8, 15}};
-HD constexpr int turned(int sq) { return sq % 8 * 8 + 7 - sq / 8; }  // the square that comes to sq
+HD constexpr int turned(int sq, int quarters = 1) {  // the square that comes to sq
+    const int by_one = quarters % 2 ? sq % 8 * 8 + 7 - sq / 8 : sq;
+    return quarters % 4 > 1 ? 63 - by_one : by_one;
+}
 __device__ __forceinline__ void turn(real_t* v) {
     real_t old[64];
 #pragma unroll
@@ -195,7 +198,12 @@ __device__ __forceinline__ void turn(real_t* v) {
 
 // Merged with the second half of the normalization after it: from g, that one's output's gradient, its
 // input's, added to the trunk's gx; the filters' weights', (blocks, C, TAPS) partial sums; and the
-// gates' before their sigmoid, (boards, 64, GATES)
+// gates' before their sigmoid, (boards, 64, GATES).
+//
+// Three boards, `in`, `gy` and `gin`, are nearly all the registers a thread can have. With more it
+// spills, a block's spills are more than the L1 cache holds, and it took 1.7 times as long. So the rest
+// is in shared memory: the gates as each turn lays them, their gradient, summed over a gate's channels
+// after each line of squares, and the weights'
 template <int C>
 __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compute_t* __restrict__ gates,
                             Norm gate_norm, const compute_t* __restrict__ y, const compute_t* __restrict__ g,
@@ -203,29 +211,32 @@ __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compu
                             real_t* __restrict__ tap_part) {
     constexpr int GROUP = C / GATES;
     static_assert(GROUP <= 32 && C % 32 == 0);
-    __shared__ real_t opened[GATES * 64], slope[GATES * 64];
+    __shared__ real_t opened[4][GATES * 64], gopened[GATES * 64], slope[GATES * 64], gw[TAPS][C];
     const int c = threadIdx.x, gate = c / GROUP;
     const Channel n(norm, c);
     w += c * TAPS;
-    real_t gw[TAPS] = {};
+    for (int t = 0; t < TAPS; t++) gw[t][c] = 0;
     for (int board = blockIdx.x * BACK_BOARDS; board < min(count, int(blockIdx.x + 1) * BACK_BOARDS); board++) {
         __syncthreads();
         for (int i = c; i < GATES * 64; i += C) {
             const real_t v = Channel(gate_norm, i / 64).y(real(gates[(size_t(board) * 64 + i % 64) * GATES + i / 64]));
-            opened[i] = sigmoid(v), slope[i] = opened[i] * sigmoid(-v);  // 1 - opened loses digits near 1
+            const real_t open = sigmoid(v);
+            slope[i] = open * sigmoid(-v), gopened[i] = 0;  // 1 - open loses digits near 1
+            for (int quarter = 0; quarter < 4; quarter++)
+                opened[quarter][i / 64 * 64 + turned(i % 64, 4 - quarter)] = open;
         }
         __syncthreads();
         const size_t at = size_t(board) * 64 * C + c;
-        real_t in[64], open[64], gy[64], gin[64], gopen[64] = {}, centre = 0;
+        real_t in[64], gy[64], gin[64], centre = 0;
 #pragma unroll
         for (int sq = 0; sq < 64; sq++) {
-            in[sq] = x[at + sq * C], open[sq] = opened[gate * 64 + sq];
-            gy[sq] = n.back(real(g[at + sq * C]), real(y[at + sq * C]));
+            in[sq] = x[at + sq * C], gy[sq] = n.back(real(g[at + sq * C]), real(y[at + sq * C]));
             gin[sq] = w[0] * gy[sq], centre += gy[sq] * in[sq];
         }
-        gw[0] += centre;
+        gw[0][c] += centre;
 #pragma unroll 1
         for (int quarter = 0; quarter < 4; quarter++) {
+            const real_t* open = opened[quarter] + gate * 64;
 #pragma unroll
             for (int ray = 0; ray < 2; ray++) {
                 const int step = ray ? 9 : 1, tap = TURNED_TAPS[quarter][ray] - 1;
@@ -233,41 +244,51 @@ __global__ void k_scan_back(int count, const real_t* __restrict__ x, const compu
 #pragma unroll
                 for (int i = 1; i < 8; i++) k[i] = w[tap + i];
 #pragma unroll
-                for (int sq = 0; sq < 64; sq++) {
-                    const int reach = ray && sq / 8 > sq % 8 ? 7 - sq / 8 : 7 - sq % 8;
-                    // h[i]: what lies i or more out, as seen from there; e: the gradient that reaches it
-                    real_t h[9], e = gy[sq];
+                for (int start = 0; start < 64; start++) {
+                    if (start % 8 && !(ray && start < 8)) continue;  // a line starts at the board's edge
+                    const int last = ray ? 7 - start / 8 - start % 8 : 7;
+                    if (!last) continue;
+                    real_t gopen[8] = {};
+                    int to = gate * 64 + turned(start, quarter);
+                    const int onward = turned(start + step, quarter) - turned(start, quarter);
 #pragma unroll
-                    for (int i = 7; i > 1; i--) {
-                        const int from = sq + i * step;
-                        if (i == reach) h[i] = k[i] * in[from];
-                        else if (i < reach) h[i] = k[i] * in[from] + open[from] * h[i + 1];
+                    for (int s = 0; s < last; s++) {
+                        const int sq = start + s * step, reach = last - s;
+                        // h[i]: what lies i or more out, as seen from there; e: the gradient that reaches it
+                        real_t h[9], e = gy[sq];
+#pragma unroll
+                        for (int i = 7; i > 1; i--) {
+                            const int from = sq + i * step;
+                            if (i == reach) h[i] = k[i] * in[from];
+                            else if (i < reach) h[i] = k[i] * in[from] + open[from] * h[i + 1];
+                        }
+#pragma unroll
+                        for (int i = 1; i < 8; i++) {
+                            const int from = sq + i * step;
+                            if (i > reach) continue;
+                            gk[i] += e * in[from], gin[from] += e * k[i];
+                            if (i < reach) gopen[s + i] += e * h[i + 1], e *= open[from];
+                        }
                     }
 #pragma unroll
-                    for (int i = 1; i < 8; i++) {
-                        const int from = sq + i * step;
-                        if (i > reach) continue;
-                        gk[i] += e * in[from], gin[from] += e * k[i];
-                        if (i < reach) gopen[from] += e * h[i + 1], e *= open[from];
+                    for (int s = 1; s < last; s++) {
+#pragma unroll
+                        for (int o = GROUP / 2; o; o /= 2) gopen[s] += __shfl_xor_sync(0xffffffff, gopen[s], o);
+                        if (c % GROUP == 0) gopened[to += onward] += gopen[s];
                     }
                 }
 #pragma unroll
-                for (int i = 1; i < 8; i++) gw[tap + i] += gk[i];
+                for (int i = 1; i < 8; i++) gw[tap + i][c] += gk[i];
             }
-            turn(in), turn(open), turn(gy), turn(gin), turn(gopen);
+            turn(in), turn(gy), turn(gin);
         }
 #pragma unroll
-        for (int sq = 0; sq < 64; sq++) {
-            gx[at + sq * C] += gin[sq];
-#pragma unroll
-            for (int o = GROUP / 2; o; o /= 2) gopen[sq] += __shfl_xor_sync(0xffffffff, gopen[sq], o);
-        }
-        if (c % GROUP == 0)
-#pragma unroll
-            for (int sq = 0; sq < 64; sq++)
-                ggates[(size_t(board) * 64 + sq) * GATES + gate] = gopen[sq] * slope[gate * 64 + sq];
+        for (int sq = 0; sq < 64; sq++) gx[at + sq * C] += gin[sq];
+        if (c % GROUP) continue;
+        for (int sq = 0; sq < 64; sq++)
+            ggates[(size_t(board) * 64 + sq) * GATES + gate] = gopened[gate * 64 + sq] * slope[gate * 64 + sq];
     }
-    for (int t = 0; t < TAPS; t++) tap_part[(size_t(blockIdx.x) * C + c) * TAPS + t] = gw[t];
+    for (int t = 0; t < TAPS; t++) tap_part[(size_t(blockIdx.x) * C + c) * TAPS + t] = gw[t][c];
 }
 
 // A block's filters' output y normalized; and the means, then the maxima, of its last channels over
