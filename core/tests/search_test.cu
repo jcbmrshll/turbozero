@@ -1,6 +1,7 @@
 // The search on Nim, where every position's right answer is known, with an untrained network.
 #include <cstring>
 #include <map>
+#include <memory>
 #include <numeric>
 
 #include "../search.cuh"
@@ -77,48 +78,51 @@ void make_network() {
     }
 }
 
-// The search again, as plainly as it can be written: a position is the moves that led to it
+// The search again, as plainly as it can be written
+struct Node {
+    int visits = 0;
+    double sum = 0;  // of their values
+    std::unique_ptr<Node> below[6];
+    Node& after(int a) {
+        if (!below[a]) below[a] = std::make_unique<Node>();
+        return *below[a];
+    }
+};
 struct Plain {
     double temperature, scale;  // with a scale, by the value in counters
-    std::map<std::vector<int>, std::pair<int, double>> seen;  // visits, and the sum of their values
+    Node root;
 
-    double visit(const Nim::State& s, const std::vector<int>& moves) {
-        const auto [visits, sum] = seen[moves];
+    double visit(const Nim::State& s, Node& node) {
+        const int visits = node.visits;
+        const double sum = node.sum;
         double value;
-        if (Nim::over(s)) value = scale ? moves.size() - 20. : -1;
+        if (Nim::over(s)) value = scale ? s.moves - 20. : -1;
         else if (!visits) value = scale ? counters.at({s.piles[0], s.piles[1]}) : answers.at({s.piles[0], s.piles[1]}).value;
         else {
             const Evaluation<Nim>& answer = answers.at({s.piles[0], s.piles[1]});
             double all = 0, most = -1;
             for (int a = 0; a < 6; a++)
                 if (Nim::legal(s, a)) all += exp(answer.logits[a] / temperature);
-            std::vector<int> next;
+            int next = 0;
             for (int a = 0; a < 6; a++) {
                 if (!Nim::legal(s, a)) continue;
-                std::vector<int> then = moves;
-                then.push_back(a);
-                const auto [n, w] = seen[then];
+                const int n = node.after(a).visits;
+                const double w = node.after(a).sum;
                 const double q = !n ? -1 : scale ? tanh((-w / n - sum / visits) / scale) : -w / n;
                 const double c = 1.25 + log((visits + 19652 + 1) / 19652.);
                 const double score = (q + 1) / 2 + c * exp(answer.logits[a] / temperature) / all * sqrt(visits) / (1 + n);
-                if (score > most) most = score, next = then;
+                if (score > most) most = score, next = a;
             }
             Nim::State after = s;
-            Nim::play(after, next.back());
-            value = -visit(after, next);
+            Nim::play(after, next);
+            value = -visit(after, node.after(next));
         }
-        seen[moves] = {visits + 1, sum + value};
+        node.visits++, node.sum += value;
         return value;
     }
-    // whether `r` is what this found below `moves`
-    bool agrees(const SearchResult<Nim>& r, std::vector<int> moves) {
-        const auto [visits, sum] = seen[moves];
-        bool ok = fabs(r.value - sum / visits) < 1e-4;
-        for (int a = 0; a < 6; a++) {
-            moves.push_back(a);
-            ok &= r.visits[a] == seen[moves].first;
-            moves.pop_back();
-        }
+    static bool agrees(const SearchResult<Nim>& r, Node& node) {  // whether `r` is what this found there
+        bool ok = fabs(r.value - node.sum / node.visits) < 1e-4;
+        for (int a = 0; a < 6; a++) ok &= r.visits[a] == node.after(a).visits;
         return ok;
     }
 };
@@ -143,22 +147,24 @@ void check_formula(float scale) {
     Searcher search(4, 1, scale ? 2 : 1);
     const SearchOptions options{.visits = scale ? 50 : 200, .prior_temperature = 1.5f, .value_scale = scale};
     const Results first = search.run_all(options);
-    std::vector<Plain> plain(positions.size(), {options.prior_temperature, scale, {}});
+    std::vector<Plain> plain(positions.size());
     bool fresh = true, kept = true, longer = true;
     for (size_t i = 0; i < positions.size(); i++) {
-        for (int v = 0; v < 1 + options.visits; v++) plain[i].visit(positions[i], {});
-        fresh &= plain[i].agrees(first[i], {});
+        plain[i].temperature = options.prior_temperature, plain[i].scale = scale;
+        for (int v = 0; v < 1 + options.visits; v++) plain[i].visit(positions[i], plain[i].root);
+        fresh &= Plain::agrees(first[i], plain[i].root);
         search.advance(int(i), most_visited(first[i]));
     }
     check("a tree is the plain formula's: visits and value", fresh);
     const Results below = search.run_all({.visits = 0}), second = search.run_all(options);
     for (size_t i = 0; i < positions.size(); i++) {
         const int move = most_visited(first[i]);
-        kept &= plain[i].agrees(below[i], {move});
+        Node& node = plain[i].root.after(move);
+        kept &= Plain::agrees(below[i], node);
         Nim::State after = positions[i];
         Nim::play(after, move);
-        for (int v = 0; v < options.visits; v++) plain[i].visit(after, {move});
-        longer &= plain[i].agrees(second[i], {move});
+        for (int v = 0; v < options.visits; v++) plain[i].visit(after, node);
+        longer &= Plain::agrees(second[i], node);
     }
     check("advance keeps what the plain formula found below the move", kept);
     check("and a search from there goes on as the plain formula does", longer);

@@ -2,7 +2,6 @@
 #include "../trainer.cuh"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -168,12 +167,12 @@ int main() {
         NimTrainer& t = *trainer();
         t.step(batch(0), 0.01f);
         const std::vector<float> first = t.read_losses();
-        for (int i = 1; i < 1000; i++) t.step(batch(i), 0.01f);
+        for (int i = 1; i < 300; i++) t.step(batch(i), 0.01f);
         t.read_losses();
         for (int i = 0; i < BATCHES; i++) t.step(batch(i), 0.001f);
         const std::vector<float> last = t.read_losses();
         for (int h = 0; h < HEADS; h++)
-            report((std::string(GameHeads::NAMES[h]) + "'s loss after 1000 steps, of the first").c_str(), last[h] / first[h], 0.1);
+            report((std::string(GameHeads::NAMES[h]) + "'s loss after 300 steps, of the first").c_str(), last[h] / first[h], 0.1);
         const std::vector<real_t> w = to_host(t.state.weights, t.size);
         double moved = 0;
         for (int i = params[1].offset; i < params[1].offset + params[1].size(); i++) moved += w[i] != start[i];
@@ -267,14 +266,12 @@ int main() {
     {  // a step returns while the GPU is busy with what came before
         NimTrainer& t = *trainer();
         t.step(batch(0), 0.01f), t.read_losses();
-        auto ms = [from = std::chrono::steady_clock::now()] {
-            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
-        };
+        const double from = seconds_now();
         LAUNCH(1, 1, k_wait, 100'000'000);
         t.step(batch(1), 0.01f);
-        const double returned = ms();
+        const double returned = seconds_now() - from;
         t.read_losses();
-        report("a step's return, of the time the GPU was busy", returned / ms(), 0.2);
+        report("a step's return, of the time the GPU was busy", returned / (seconds_now() - from), 0.2);
     }
 #endif
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
