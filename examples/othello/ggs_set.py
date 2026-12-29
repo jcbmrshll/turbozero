@@ -26,11 +26,11 @@ import zlib
 from pathlib import Path
 
 import numpy as np
+from engine_set import SYMMETRY_ACTIONS
 from engines import CACHE_DIR, Board, NeuralReversi
 from game import PASS, action
 from ggs import Start, random_setup, random_setup_2
 from label_positions import save_positions
-from s8r14_probe import CENTRAL_BOX4, canonical_key
 
 GGS_ARCHIVE = Path.home() / ".cache" / "obench" / "ggs-archive.sqlite"
 SOURCES = ("s8r14-rs1", "s8r14-rs2", "s8r12-rs1", "s8r12-rs2")
@@ -48,6 +48,15 @@ SINCE = 1735689600  # 2025-01-01 UTC
 MIN_RATING = 2600
 S8R12_GAMES = 10**9
 NR_LEVEL = 16
+# the 16 squares of the central 4x4 box, c3 to f6
+CENTRAL_BOX4 = sum(1 << (r * 8 + c) for r in range(2, 6) for c in range(2, 6))
+
+
+def canonical_key(me: int, opp: int) -> bytes:
+    """What a position (the mover's discs, the opponent's) shares with its images under the
+    board's symmetries, and with no other."""
+    bits = np.array([[me >> i & 1, opp >> i & 1] for i in range(64)], dtype=np.uint8)
+    return min(np.packbits(bits[s[:64]]).tobytes() for s in SYMMETRY_ACTIONS)
 
 
 def archive_games(db: Path) -> list[tuple[int, int, list[tuple[int, int, int]]]]:

@@ -13,6 +13,7 @@ import pytest
 from jax.core import ShapedArray
 from test_azresnet import make_variant, observations
 
+from core.memory.replay_memory import BaseExperience
 from core.networks.azresnet import (
     AZResnet,
     Depthwise,
@@ -498,15 +499,30 @@ SMALL_SCAN = (
 )
 
 
+def random_batch(rng: np.random.Generator, size: int) -> BaseExperience:
+    """`size` random positions, each with every action legal and a random search policy."""
+    squares = rng.integers(0, 3, size=(size, 8, 8))
+    observation = np.stack([squares == 1, squares == 2], axis=-1)
+    policy = rng.random((size, 65)).astype(np.float32)
+    return BaseExperience(
+        reward=jnp.asarray(rng.choice([-1.0, 0.0, 1.0], size=(size, 2)), jnp.float32),
+        policy_weights=jnp.asarray(policy / policy.sum(axis=1, keepdims=True)),
+        policy_mask=jnp.ones((size, 65), dtype=bool),
+        observation_nn=jnp.asarray(observation),
+        cur_player_id=jnp.asarray(rng.integers(0, 2, size=size), jnp.int32),
+        search_value=jnp.zeros(size, jnp.float32),
+        score=jnp.asarray(
+            rng.choice(np.arange(-64, 65, 2), size=(size, 2)), jnp.float32
+        ),
+    )
+
+
 def network_gradients(remat: bool, micro_batches: int):
     """A small scanned network's loss gradients and outputs, its batch in `micro_batches`
     summed in a scan as train.py's --grad-accum does, its blocks rematerialized as --remat."""
     from game import make_network
 
     from core.training.loss_fns import az_default_loss_fn
-
-    sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "othello"))
-    from bench_nets import random_batch
 
     network, state = make_network(SMALL_SCAN, remat=remat)
     batch = random_batch(np.random.default_rng(0), 8)

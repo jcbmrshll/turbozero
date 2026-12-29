@@ -4,7 +4,6 @@ import pytest
 
 from core.networks.azresnet import AZResnet, AZResnetConfig
 from core.networks.spec import make_network, network_config
-from core.networks.transformer import BoardTransformer, BoardTransformerConfig
 
 
 def test_a_spec_names_a_network_its_size_and_its_fields():
@@ -24,17 +23,18 @@ def test_a_spec_names_a_network_its_size_and_its_fields():
 
 def test_the_spec_overrides_the_options_it_names():
     config = network_config(
-        "transformer:4x64,attention_bias=false,train_dtype=float32",
+        "resnet:4x64,parity=false,train_dtype=float32",
         65,
         inference_dtype="bfloat16",
         train_dtype="bfloat16",
+        parity=True,
     )
 
-    assert config == BoardTransformerConfig(
+    assert config == AZResnetConfig(
         policy_head_out_size=65,
-        num_layers=4,
-        dim=64,
-        attention_bias=False,
+        num_blocks=4,
+        num_channels=64,
+        parity=False,
         inference_dtype="bfloat16",
         train_dtype="float32",
     )
@@ -43,11 +43,11 @@ def test_the_spec_overrides_the_options_it_names():
 @pytest.mark.parametrize(
     "spec, error",
     [
-        ("mlp:2x8", "networks are one of resnet, transformer"),
+        ("mlp:2x8", "networks are one of resnet"),
         ("resnet:10", "the size is DEPTHxWIDTH"),
         ("resnet:10x128,depth=3", "resnet networks have no 'depth'"),
         ("resnet:10x128,heads=katago", "heads is one of alphazero, pooled"),
-        ("transformer:2x8,attention_bias=1", "attention_bias is true or false"),
+        ("resnet:2x8,parity=1", "parity is true or false"),
         ("resnet:10x128,pool_every=x", "invalid literal for int"),
     ],
 )
@@ -56,16 +56,12 @@ def test_specs_that_name_no_network_are_refused(spec, error):
         network_config(spec, 65)
 
 
-@pytest.mark.parametrize(
-    "spec, module",
-    [("resnet:1x4", AZResnet), ("transformer:1x4,num_heads=2", BoardTransformer)],
-)
-def test_make_network_builds_the_configured_module(spec, module):
+def test_make_network_builds_the_configured_module():
     network, _ = make_network(
-        network_config(spec, 10), (3, 3, 2), jax.random.PRNGKey(0)
+        network_config("resnet:1x4", 10), (3, 3, 2), jax.random.PRNGKey(0)
     )
 
-    assert isinstance(network, module)
+    assert isinstance(network, AZResnet)
 
 
 def test_bn_momentum_reaches_every_batch_norm():
