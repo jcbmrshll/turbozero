@@ -1,4 +1,5 @@
 // Trains the 4x64 network on Othello: ./build.sh othello, then build/othello --dir runs/a
+#include "endgame.h"
 #include "engine_score.cuh"
 #include "othello.cuh"
 
@@ -9,5 +10,6 @@ int main(int argc, char** argv) {
     defaults.selfplay.full.noise = 0.25f;
     defaults.selfplay.fast.visits = 32;
     for (SearchOptions* search : {&defaults.selfplay.full, &defaults.selfplay.fast}) search->prior_temperature = 1.5f;
-    return run<Game, GameNetwork, GameHeads>(argc, argv, defaults, othello::engine_score<GameNetwork, GameHeads>());
+    return run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame>(
+        argc, argv, defaults, othello::engine_score<GameNetwork, GameHeads>());
 }
