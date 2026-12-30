@@ -322,11 +322,18 @@ void check_threads() {
         threads.each(1000, [&](int) { looped++; });
         const bool ahead = count == 1 || !ended;
         free = true;
-        while (ended < 8 && threads.help(true)) {}
-        for (int ms = 0; ms < 200 && ended < 8; ms++) usleep(1000);
+        threads.help_until([&] { return ended == 8; });
+        std::atomic<int> begun = 0, together = 0, over = 0;
+        for (int i = 0; i < count; i++) threads.later(false, [&] {
+            begun++;
+            for (int ms = 0; ms < 200 && begun < count; ms++) usleep(1000);
+            together += begun == count, over++;
+        });
+        threads.help_until([&] { return over == count; });
         char what[72];
         snprintf(what, sizeof what, "%d threads: loops and urgent jobs pass by the long ones", count);
         check(what, ahead && looped == 1000 && ended == 8);
+        check("and all of them do those when nothing else is to be done", together == count);
     }
 }
 

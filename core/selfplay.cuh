@@ -62,9 +62,9 @@ class SelfPlay {
             return stop_asked || made >= positions ? nullptr : next_search(g);
         });
         const double from = seconds_now();
-        for (const Game& game : ended)
-            while (!game.solved() && !stop_asked)
-                if (!search.threads.help(true)) usleep(200);
+        search.threads.help_until([&] {
+            return stop_asked || std::all_of(ended.begin(), ended.end(), [](const Game& game) { return game.solved(); });
+        });
         const double solve_wait = seconds_now() - from;
         if (stop_asked) {
             games = games_before, ended.clear();
