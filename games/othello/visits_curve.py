@@ -7,9 +7,10 @@ writes curve/curve.html, a plot with a table, and curve/curve.json. A network is
 weights, or a .weights file. Runs with a comma between them are averaged, position by position, and the first
 name is what the others are compared with. A network of another size needs its own program: new=runs/c@build/12x128.
 
-A move loses the engine's best score less its own. The positions are the 1,000 of visits_curve_positions.txt, from
-the middle of games on GGS, and their scores are in the set that engine_set.py writes. Most of what is left at many
-visits is where the engine and the network disagree, not a mistake: curves flatten well above 0.
+A move loses the engine's best score less its own. The positions are the 1,000 of visits_curve_positions.txt, each
+from a different game, with 30 to 52 squares empty: 895 from strong programs' games on GGS and 105 from near random
+12-disc starts. Their scores are in the set that engine_set.py writes, from searches 26 moves deep, none to the end of
+the game. So some of what is left at many visits is where the engine and the network disagree, not a mistake.
 
 131,072 visits take a 4x64 about 5 minutes on an RTX 5080 with 24 cores, and 12 GB of memory; 8,192 take 20 seconds.
 Networks measured before into the same --out aren't measured again, so one can be added later.
