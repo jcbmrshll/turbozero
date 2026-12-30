@@ -56,10 +56,26 @@ uv run cloud.py sync runs/a --all       # every epoch's weights, and the save to
 
 `--dollars` is for the whole run, all its starts together: it saves and ends before that is spent. The count is `cloud.py`'s own, from the prices at its top, for the GPU, 2 cores and 8 GiB of memory (`--cores`, `--memory`). Building the program, on a CPU, and storage come on top. To change the limit of a run under way, stop it and start it again.
 
+`stop` waits until nothing of the run is left on Modal, and fails if something still is.
+
 `sync --follow` does that every 30 seconds until the run has ended, so that anything which reads a run's directory as it is written (`core/files.h`) shows it as it goes. Interrupting it leaves the run alone. Its exit status says whether the run ended well.
 
 A run that Modal moves to another machine goes on by itself. One that crashed, or whose container is gone, goes on with `start`, from its last save (`--save-every`). `sync` says which it is.
 
+### More machines that play
+One machine trains, and any number of others play the games for it (`core/README.md`, "Playing on other machines"):
+```
+uv run cloud.py start runs/b othello/12x128 --gpu H100 --actors 9 --actor-gpu L40S --dollars 80
+uv run cloud.py actors runs/b 5         # from now on 5 play; 0 leaves it all to the one that trains
+uv run cloud.py sync runs/b             # how many run, and what all cost an hour, too
+```
+`--dollars` is one limit for all of them. An actor has the GPU of `--gpu` if `--actor-gpu` isn't given, 8 cores (`--actor-cores`) and the run's memory. `--cpu-actors N` adds machines without a GPU, of 16 cores each (`--cpu-actor-cores`), for a game whose network runs on the CPU too. The numbers can change while the run goes on, and the kinds of machines when it is started again.
+
+Modal limits how many GPUs an account has at once. A run takes at most 10, the one that trains included (`--most-gpus`). It goes on with fewer: an actor that waits for a GPU costs nothing, and the training machine plays for itself as long as it has too few games. One that is lost or crashes is replaced, up to a number an hour. When the run ends, they end with it, and if the training machine is lost, after ten minutes.
+
+A run has actors only if it began with `--actors` (0 will do) or `--cpu-actors`. The metrics' `dollars_spent`, `dollars_per_hour`, `fleet_actors` and `learner_wait_seconds` say what they cost and whether they are enough.
+
+### Where runs are kept
 Runs are kept in a Modal Volume named `turbozero`, a folder each, named like the directory here. `uv run modal volume rm -r turbozero a` deletes one.
 
 ## Monitoring runs
