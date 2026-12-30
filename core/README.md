@@ -62,6 +62,12 @@ saved. Lines for a setting that were changed or added since then win over the fl
 epochs, as `states/000100` and so on. The setting can change in `live`. A save is large when the replay buffer
 is full: 711 MB for Othello's 12x128 with 2.2 million positions.
 
+**Two weight decays.** `--weight-decay` is for weights that a normalization follows. It is often lowered with the
+learning rate, as the two together set how long those weights get. Weights that no normalization follows would grow
+then, so they have `--head-weight-decay`, 0.15 unless given, which stays as it is. A network says which of the two
+each tensor takes (`Param::decay` in `network.h`). Of those here only Othello's 12x128 uses the second, for its
+heads, its pooling and its pattern tables. Both can change in `live`.
+
 ### From a run of the JAX code
 
 `games/othello/convert_state.py` turns the state that such a run of the 12x128 saved into one for `--from`: network,
@@ -73,8 +79,7 @@ build/12x128 --dir runs/a --from runs/old --epochs 1200 --start-file starts.bin
 ```
 
 The run goes on by the old one's last settings. The converter prints them, and those that have no counterpart
-here. Some of these change how training goes on: the JAX code could give the weights that no normalization follows
-a decay of their own, for one, where here they take 0.3 of `--weight-decay`.
+here.
 
 ### Sizes that depend on the GPU
 

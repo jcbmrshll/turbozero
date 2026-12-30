@@ -10,7 +10,7 @@
 
 struct TrainerSettings {
     int batch = 4096;
-    float weight_decay = 0.5f;
+    float weight_decay = 0.5f, head_weight_decay = 0.15f;  // of a network's Decay::WEIGHT and HEAD
     float momentum = 0.9f;            // of the running statistics
     std::vector<float> head_weights;  // one a head
 };
@@ -24,7 +24,7 @@ struct TrainerState {
 
 namespace trainer {
 constexpr int THREADS = 256;  // a block
-constexpr float FROZEN = -1;  // in the place of a weight's share of the decay
+constexpr Decay FROZEN{255};  // in the place of a weight's decay
 
 // A step reports each head's mean loss, each one's mean error, the mean entropy of the policies it
 // learns, and then the norms of the gradient, of the weights that decay and of how far it moves those
@@ -54,9 +54,9 @@ static __global__ void k_running(Statistics batch, int size, real_t momentum, St
 
 // AdamW; and each block's sums, to squares[block]
 static __global__ void k_adamw(real_t* __restrict__ w, real_t* __restrict__ mu, real_t* __restrict__ nu,
-                               const real_t* __restrict__ grads, const float* __restrict__ decays, int size,
-                               real_t learning_rate, real_t weight_decay, real_t debias1, real_t debias2,
-                               Squares* squares) {
+                               const real_t* __restrict__ grads, const Decay* __restrict__ decays, int size,
+                               real_t learning_rate, real_t weight_decay, real_t head_weight_decay, real_t debias1,
+                               real_t debias2, Squares* squares) {
     constexpr real_t BETA1 = 0.9, BETA2 = 0.999, EPSILON = 1e-8;
     const int i = blockIdx.x * THREADS + threadIdx.x;
     Squares sums{};
@@ -65,10 +65,11 @@ static __global__ void k_adamw(real_t* __restrict__ w, real_t* __restrict__ mu, 
         const real_t m = mu[i] = BETA1 * mu[i] + (1 - BETA1) * g;
         const real_t v = nu[i] = BETA2 * nu[i] + (1 - BETA2) * g * g;
         const real_t before = w[i];
-        w[i] -= learning_rate * (m / debias1 / (sqrt(v / debias2) + EPSILON) + weight_decay * decays[i] * w[i]);
+        const real_t decay = decays[i] == Decay::WEIGHT ? weight_decay : decays[i] == Decay::HEAD ? head_weight_decay : 0;
+        w[i] -= learning_rate * (m / debias1 / (sqrt(v / debias2) + EPSILON) + decay * w[i]);
         const real_t update = w[i] - before;
         sums.grad = g * g;
-        if (decays[i] > 0) sums.weight = before * before, sums.update = update * update;
+        if (decays[i] != Decay::NONE) sums.weight = before * before, sums.update = update * update;
     }
     if (block_sum<THREADS>(sums)) squares[blockIdx.x] = sums;
 }
@@ -127,7 +128,7 @@ template <GameLike G, NetworkLike<G> N, class H>
 class Trainer {
   public:
     explicit Trainer(const TrainerSettings& settings) : settings(settings), net(settings.batch, Mode::TRAIN) {
-        std::vector<float> each(size);
+        std::vector<Decay> each(size);
         for (const Param& p : N::params())
             for (int i = 0; i < p.size(); i++) each[p.offset + i] = p.frozen ? trainer::FROZEN : p.decay;
         to_device(decays, each.data(), size);
@@ -163,7 +164,8 @@ class Trainer {
         LAUNCH(BLOCKS, trainer::THREADS, trainer::k_running, normal, N::STATISTICS, settings.momentum, state.running);
         state.steps++;
         LAUNCH(parts, trainer::THREADS, trainer::k_adamw, state.weights, state.mu, state.nu, grads, decays, size,
-               learning_rate, settings.weight_decay, 1 - pow(0.9, state.steps), 1 - pow(0.999, state.steps), squares);
+               learning_rate, settings.weight_decay, settings.head_weight_decay, 1 - pow(0.9, state.steps),
+               1 - pow(0.999, state.steps), squares);
         if (reported == REPORTS) fetch_reports();
         LAUNCH(NUMBERS, trainer::THREADS, trainer::k_report, losses, measures, count, H::COUNT, squares, parts,
                gpu_reports + reported * NUMBERS);
@@ -217,7 +219,7 @@ class Trainer {
 
     N net;
     Graph graph;  // of a step, from the inputs to the gradients
-    float* decays = device<float>(size);  // each weight's share of the decay, or FROZEN
+    Decay* decays = device<Decay>(size);  // each weight's, or FROZEN
     typename G::Input* inputs = device<typename G::Input>(settings.batch);
     Statistics normal = statistics();  // the batch's
     real_t *outputs[H::COUNT], *output_grads[H::COUNT];  // a head's each, on the GPU
@@ -257,7 +259,7 @@ inline void move_average(const std::vector<Param>& params, std::vector<real_t>& 
             average[i] = (1 - share) * average[i] + share * weights[i];
             moved += double(average[i]) * average[i], wanted += double(weights[i]) * weights[i];
         }
-        if (p.decay > 0 && moved > 0)
+        if (p.decay != Decay::NONE && moved > 0)
             for (int i = p.offset; i < p.offset + p.size(); i++) average[i] *= real_t(sqrt(wanted / moved));
     }
 }

@@ -13,12 +13,12 @@ constexpr int BATCH = 300, BATCHES = 8, HEADS = GameHeads::COUNT, STATISTICS = G
 constexpr bool DOUBLE = sizeof(real_t) == 8;
 
 // Nim's network with the normalization's scale frozen, which still takes no weight decay, and the
-// outputs' weights taking a part of it
+// outputs' weights taking the other one
 struct Network : GameNetwork {
     using GameNetwork::GameNetwork;
     static std::vector<Param> params() {
         std::vector<Param> params = GameNetwork::params();
-        params[1].frozen = true, params[1].decay = 1, params[3].decay = 0.3f;
+        params[1].frozen = true, params[1].decay = Decay::WEIGHT, params[3].decay = Decay::HEAD;
         return params;
     }
 };
@@ -125,9 +125,9 @@ struct Plain {
                 mu[i] = 0.9 * mu[i] + 0.1 * g[i];
                 nu[i] = 0.999 * nu[i] + 0.001 * g[i] * g[i];
                 const double m = mu[i] / (1 - pow(0.9, steps)), v = nu[i] / (1 - pow(0.999, steps));
-                const double update =
-                    learning_rate * (m / (sqrt(v) + 1e-8) + p.decay * settings.weight_decay * weights[i]);
-                if (p.decay > 0) {
+                const double decay = p.name == "out.w" ? settings.head_weight_decay : p.decay == Decay::NONE ? 0 : settings.weight_decay;
+                const double update = learning_rate * (m / (sqrt(v) + 1e-8) + decay * weights[i]);
+                if (p.decay != Decay::NONE) {
                     norms[trainer::WEIGHT_NORM] += weights[i] * weights[i];
                     norms[trainer::UPDATE_NORM] += update * update;
                 }
@@ -156,7 +156,7 @@ int main() {
     auto* data = device<Sample<Nim>>(samples.size());
     to_device(data, samples.data(), samples.size());
     auto batch = [&](int k) { return data + k % BATCHES * BATCH; };
-    const TrainerSettings settings{BATCH, 0.01f, 0.9f, {1, 0.5f, 0.1f}};
+    const TrainerSettings settings{.batch = BATCH, .weight_decay = 0.01f, .head_weights = {1, 0.5f, 0.1f}};
 
     const std::vector<real_t> start = initial_weights(params, random);
     double outside = 0, middle = 0, spread = 0;
@@ -219,7 +219,8 @@ int main() {
         std::vector<double> wanted;
         for (int i = 0; i < 6; i++) {
             if (i == 0) t.settings.head_weights = {1e-6f, 5e-7f, 1e-7f};
-            if (i == 3) t.settings.head_weights = settings.head_weights, t.settings.weight_decay = 0.5f;
+            if (i == 3) t.settings.head_weights = settings.head_weights, t.settings.weight_decay = 0.25f;
+            if (i == 4) t.settings.head_weight_decay = 2;
             plain.step(to_host(t.state.weights, t.size), batch(i), t.settings, 0.01f);
             t.step(batch(i), 0.01f);
             wanted.insert(wanted.end(), plain.report.begin(), plain.report.end());
@@ -273,9 +274,9 @@ int main() {
                 moved += want.back() * want.back();
                 wanted += double(weights[i]) * weights[i], got += double(average[i]) * average[i];
             }
-            if (p.decay)
+            if (p.decay != Decay::NONE)
                 for (double& v : want) v *= sqrt(wanted / moved);
-            if (p.decay) norms = checks::worse(norms, fabs(sqrt(got / wanted) - 1));
+            if (p.decay != Decay::NONE) norms = checks::worse(norms, fabs(sqrt(got / wanted) - 1));
             off = checks::worse(off, off_by(std::vector<real_t>(&average[p.offset], &average[p.offset] + p.size()), want));
         }
         report("the average, off by", off, 1e-6);

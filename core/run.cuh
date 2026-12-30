@@ -257,7 +257,7 @@ class Run {
         add_step_metrics();
         watch_the_gpu();
         now["learning_rate"] = settings.learning_rate;
-        now["weight_decay"] = settings.trainer.weight_decay;
+        now["weight_decay"] = settings.trainer.weight_decay, now["head_weight_decay"] = settings.trainer.head_weight_decay;
         now["buffer_samples"] = replay.size();
         now["epoch_seconds"] = now["selfplay_seconds"] + now["train_seconds"] + now["other_seconds"];
         now["positions_per_second"] = now["positions_made"] / now["epoch_seconds"];

@@ -44,7 +44,7 @@ inline std::vector<Param> params() {
     std::vector<Param> all;
     // uniform within 1 / sqrt(inputs)
     auto linear = [&](const std::string& name, int offset, std::vector<int> shape, int inputs) {
-        all.push_back({name, offset, shape, 1 / sqrtf(inputs), 0, shape.size() > 1 ? 1.f : 0.f});
+        all.push_back({name, offset, shape, 1 / sqrtf(inputs), 0, shape.size() > 1 ? Decay::WEIGHT : Decay::NONE});
     };
     linear("stem.w", W::stem, {C, 2, 3, 3}, 18);
     for (int i = 0; i < BLOCKS; i++) {
@@ -67,7 +67,7 @@ inline std::vector<Param> params() {
     for (const bool offsets : {false, true}) {
         auto norm = [&](const std::string& name, int at, int channels, float scale = 1, bool frozen = false) {
             all.push_back({name + (offsets ? ".b" : ".a"), W::norms + offsets * N::size + at, {channels}, 0,
-                           offsets ? 0 : scale, 0, offsets && frozen, offsets ? -1 : at});
+                           offsets ? 0 : scale, Decay::NONE, offsets && frozen, offsets ? -1 : at});
         };
         norm("stem", N::added(0), C);
         for (int i = 0; i < BLOCKS; i++) {

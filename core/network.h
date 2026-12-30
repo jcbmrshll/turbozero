@@ -2,10 +2,16 @@
 // and backward, and which kernels it merges are its own. core/tests/toy/network.cuh is a small one.
 #pragma once
 #include <concepts>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 #include "real.h"
+
+// Which of a run's weight decays pulls at a tensor. Behind a normalization only a weight's direction counts, and
+// its length settles by the learning rate and the decay together, so the two are often lowered together. Weights
+// that no normalization follows grow when the decay falls: HEAD has a rate of its own for them
+enum class Decay : uint8_t { NONE, WEIGHT, HEAD };  // weight_decay and head_weight_decay
 
 // One tensor of the weights, which are a single flat array of real_t.
 struct Param {
@@ -13,7 +19,7 @@ struct Param {
     int offset;
     std::vector<int> shape;
     float uniform = 0, constant = 0;  // starts uniform within +-uniform, around constant
-    float decay = 1;                  // the share of the weight decay it takes
+    Decay decay = Decay::WEIGHT;
     bool frozen = false;              // never trained
     // Of a normalization's scale, or its offset if it has no scale: its first channel in Statistics,
     // which has one for each of the tensor's numbers. Files name them after it: see file_tensors

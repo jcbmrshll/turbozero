@@ -109,6 +109,10 @@ def settings_of(meta: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         "batch": config["train_batch_size"],
         "learning_rate": optimizer["learning_rate"],
         "weight_decay": optimizer["weight_decay"],
+        # it followed the other one, if it wasn't given
+        "head_weight_decay": args["head_weight_decay"]
+        if args["head_weight_decay"] is not None
+        else optimizer["weight_decay"],
         "momentum": MOMENTUM,
         "average_epochs": meta["average_epochs"],
         "statistics_batches": config["average_norm_batches"],
@@ -148,12 +152,8 @@ def settings_of(meta: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     if search["openings_file"]:
         name = Path(search["openings_file"]).name
         missing.append(f"start_file: give it, {name} by start_file.py")
-    if (heads := args["head_weight_decay"]) is not None:
-        ours = 0.3 * optimizer["weight_decay"]
-        missing.append(
-            f"head_weight_decay {heads}, on weights that no normalization follows, whatever the weight"
-            f" decay. Here theirs is 0.3 of it, {ours:g}"
-        )
+    if norms := args["norm_weight_decay"]:
+        missing.append(f"norm_weight_decay {norms}: scales have no decay here")
     if clip := config["grad_clip"]:
         missing.append(f"grad_clip {clip}: a longer gradient isn't shortened here")
     if config["revive_dead_every"]:
