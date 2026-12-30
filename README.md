@@ -39,9 +39,15 @@ echo "learning_rate 0.0005" >> runs/a/live
 uv run cloud.py change runs/a --dollars 20      # sends runs/a/live, and another limit
 uv run cloud.py stop runs/a             # it saves and ends
 uv run cloud.py start runs/a            # it goes on from there; --dollars sets another limit
+uv run cloud.py start runs/a -- --epochs 600 --buffer 1000000       # or by other settings from there on
+uv run cloud.py start runs/b othello/12x128 --gpu L40S --dollars 9 -- --from runs/a --epochs 500
 uv run cloud.py sync runs/a --all       # every epoch's weights, and the save to go on from here
 ```
-`start` prints the price per hour and returns once the run has begun, which needs nothing from this machine after that. What follows `--` goes to the game's program, `--from` with a file of weights or another run included. From a run that is on Modal nothing is uploaded; of one that is only here the save goes along, which is 711 MB for Othello's 12x128 with a full replay buffer, about a minute at 100 Mbit/s. A file that one of these flags names, such as Othello's `--start-file starts.bin`, is sent along, and `start` says so.
+`start` prints the price per hour and returns once the run has begun, which needs nothing from this machine after that. What follows `--` goes to the game's program, `--from` with a file of weights or another run included. A file that one of these flags names, such as Othello's `--start-file starts.bin`, is sent along, and `start` says so.
+
+**Settings and experiments.** A stopped run goes on by other settings if `start` gets new flags, for its players too, and `--from runs/a` begins another run by a's settings with the flags on top. `core/README.md`, "Running", says what is taken over, what can change, and which wins if `live` says something else. `--from` finds a run that is on Modal there, by its name, and nothing is uploaded. Of a run that is only here the save goes along, which is 711 MB for Othello's 12x128 with a full replay buffer: about a minute at 100 Mbit/s.
+
+With `--keep-every 100` the saves after 100, 200, ... epochs stay on Modal, 711 MB each at that size. `--from runs/a/states/000400` begins at one of them. `sync` lists them and brings none, but for the one that `--state 400` asks for.
 
 `--dollars` is for the whole run, all its starts together: it saves and ends before that is spent. The count is `cloud.py`'s own, from the prices at its top, for the GPU, 16 cores (2 if others play for it) and 8 GiB of memory (`--cores`, `--memory`). Building the program, on a CPU, and storage come on top. `change --dollars` sets another limit while the run goes on. It sends `live` too, whose settings hold from the next epoch, and so does `sync`.
 

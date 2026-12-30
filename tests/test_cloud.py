@@ -648,6 +648,108 @@ def test_from_weights_and_from_runs(world, tmp_path):
         assert (tmp_path / "home/x/set").read_text() == "a set"
 
 
+def test_goes_on_with_other_flags(world):
+    world.begin("--epochs", "4", "--save-every", "2", "--learning-rate", "0.01")
+    assert world.container("c1").main() == "finished"
+    world("start", world.here, "--", "--epochs", "6", "--learning-rate", "0.005")
+    assert world.container("c2").main() == "finished"
+    # Modal may start its container again, with the same flags: they don't undo what `live` changed since
+    world.write({"a/live": b"learning_rate 0.002\nepochs 8\n"})
+    for again in ("c3", "c4"):
+        assert world.container(again).main() == "finished"
+    rates = {row["step"]: row["learning_rate"] for row in rows_of(world)}
+    wanted = [0.01] * 4 + [0.005] * 2 + [0.002] * 2
+    assert rates == {epoch: pytest.approx(rate) for epoch, rate in enumerate(wanted)}
+    changes = (world.here / "changes.jsonl").read_text().splitlines()
+    assert [
+        [json.loads(line)[name] for name in ("step", "epochs", "learning_rate")]
+        for line in changes
+    ] == [[4, 6, 0.005], [6, 8, 0.002]]
+    # one that it refuses is only for that start
+    world("start", world.here, "--", "--wieght", "3")
+    assert "no setting is named wieght" in world.container("c5").main()
+    world("start", world.here)
+    assert world.container("c6").main() == "finished"
+
+
+def test_saves_that_stay(world, tmp_path, capsys):
+    world.begin("--epochs", "5", "--keep-every", "2")
+    container = world.container("c1")
+    commit, seen, fails = container.volume.commit, set(), [OSError("the network")]
+
+    def commits():
+        """Whenever a container may be lost, each is still in it or on the Volume and vouched for."""
+        record = cloud_container.read(world.part(container) / "record.json")
+        seen.update(container.dir.glob("states/*/state"))
+        for path in seen:
+            name = str(path.relative_to(container.dir))
+            there = world.part(container) / name
+            wanted = record.get("files", {}).get(name)
+            assert path.exists() or cloud_container.is_whole(there, wanted)
+        if seen and fails:
+            raise fails.pop()
+        commit()
+
+    container.volume.commit = commits
+    assert container.main() == "finished" and not fails
+    assert len(seen) == 2 and not any(path.exists() for path in seen)
+
+    capsys.readouterr()
+    world("sync", world.here, "--all")
+    assert "stay on Modal: 000002, 000004\n" in capsys.readouterr().out
+    assert not (world.here / "states").exists()
+    world("sync", world.here, "--state", 4)
+    assert [p.parent.name for p in world.here.glob("states/*/state")] == ["000004"]
+    with pytest.raises(SystemExit, match="no save that stays after 3"):
+        world("sync", world.here, "--state", 3)
+
+    game = ("othello", "--gpu", "L4", "--dollars", 5, "--", "--from")
+    run = tmp_path / "runs/b"
+    with pytest.raises(SystemExit, match="On Modal it has 000002, 000004"):
+        world("start", run, *game, world.here / "states/000003")
+    world("start", run, *game, world.here / "states/000002", "--learning-rate", "0.002")
+    assert not (world.server / "b/given").exists()
+    assert world.container("c2").main() == "finished"
+    world("sync", run)
+    assert json.loads((run / "from.json").read_text()) == {
+        "from": "../from/a/states/000002",
+        "epochs": 2,
+        "changed": {"learning_rate": [0.01, 0.002]},
+        "unknown": {},
+    }
+    assert '"step": 2,' in (run / "metrics.jsonl").read_text().splitlines()[0]
+
+
+def test_files_of_the_run_it_starts_from(world, tmp_path):
+    """They come along, from the Volume or from here, but for one that a flag has another for."""
+    world.begin("--epochs", "1")
+    assert world.container("c1").main() == "finished"
+    world.write({"a/files/start-file/some.bin": b"some starts"})
+    game = ("othello", "--gpu", "L4", "--dollars", 5, "--", "--from")
+    world("start", tmp_path / "runs/b", *game, "a")
+    learner = world.container("c2")
+    learner.take_over()
+    learner.prepare()
+    for root in (learner.work, world.server / "b"):
+        assert (root / "files/start-file/some.bin").read_text() == "some starts"
+
+    (tmp_path / "some.bin").write_text("some starts")
+    (tmp_path / "local").mkdir()
+    state = b""
+    settings = (
+        f"epochs 3\nfrom {tmp_path / 'some.bin'}\nstart_file {tmp_path / 'some.bin'}\n"
+    )
+    for text in ("", settings):
+        state += bytes(64) + len(text).to_bytes(8, "little") + bytes(64) + text.encode()
+    (tmp_path / "local/state").write_bytes(state)
+    world("start", tmp_path / "runs/c", *game, tmp_path / "local")
+    job = cloud_container.read(world.server / "c/job.json")
+    assert job["flags"] == ["--start-file", "../files/start-file/some.bin"]
+    assert (world.server / "c/files/start-file/some.bin").read_text() == "some starts"
+    world("start", tmp_path / "runs/d", *game, tmp_path / "local", "--start-file", "x")
+    assert cloud_container.read(world.server / "d/job.json")["flags"][1] == "x"
+
+
 def test_stop_after_a_start_that_was_cut_off(world, monkeypatch):
     """Its call was never written down, but its container runs."""
     started = world.start
@@ -686,7 +788,7 @@ def test_what_start_refuses(world, tmp_path):
         ["othello"],
         ["--gpu", "L4"],
         ["--memory", 4],
-        ["--", "--epochs", "9"],
+        ["--", "--from", "runs/b"],
     ):
         refused("only --dollars", "start", world.here, *change)
     world.running.add("call-1")
@@ -1230,7 +1332,8 @@ def test_files_that_flags_name(world, monkeypatch, capsys):
     command = learner.prepare()
     flags = dict(zip(command[1::2], command[2::2]))
     assert flags["--epochs"] == "24" and flags["--kind"] == "bin"
-    assert Path(flags["--from"]).read_text() == "some weights"
+    given = learner.work / "program" / flags["--from"]
+    assert given.read_text() == "some weights"
     volume = Volume(world.server, world.tmp / "x/volume")
     args = volume, volume.mount / "a", learner.token, "x", world.tmp / "x/work"
     for container in (learner, cloud_container.Actor(*args, who="gpu-1", cores=16)):
@@ -1400,6 +1503,20 @@ def test_changes_while_it_runs(world):
     learner.volume.reload()
     learner.count()
     assert learner.wanted["gpu"] == 2
+
+
+def test_other_flags_reach_the_actors(world):
+    world.begin("--actors", 1, "--", *LONG)
+    for actor, flags in ("actor-1", ()), ("actor-2", ("--", "--full-visits", "24")):
+        if flags:
+            world("start", world.here, *flags)
+        learner = world.container(f"learner-of-{actor}")
+        world.clock.when(plays(world, actor), world.stops)
+        assert learner.main() == "stopped"
+        world.stopped()
+        world.ends()
+        network = (world.actors[actor][0].dir / "play/network").read_bytes()
+        assert (b"\nfull_visits 24\n" in network) == bool(flags)
 
 
 def an_epoch(**fields) -> dict[str, Any]:

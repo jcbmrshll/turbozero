@@ -3,7 +3,6 @@
 // saved state are all read or written by this list. A head's weight in the loss is <head>_weight.
 #pragma once
 #include <algorithm>
-#include <iomanip>
 
 #include "files.h"
 #include "selfplay.cuh"
@@ -18,11 +17,12 @@ struct RunSettings {
     float average_epochs = 4;     // the averaged weights look back over about as many
     int statistics_batches = 32;  // that the averaged weights' statistics are taken over
     int save_every = 10;          // epochs
+    int keep_every = 0;           // epochs, whose saves all stay, in states/ (files.h). 0: none does
     int seed = 0;
     int distributed = 0;  // 1: other machines may play for this one (core/README.md)
     float max_gpu_idle = 0.1f;  // of the time: with more in three epochs in a row, on any machine, the run ends
-    // The directory of a run to go on from, in a new one. Or a .weights file: a new run from those
-    // weights, at epoch 0, with no positions and no Adam moments
+    // The directory of a run to go on from, in a new one, by its settings, or one of its states/. Or a
+    // .weights file: a new run from those weights, at epoch 0, with no positions and no Adam moments
     std::string from;
     TrainerSettings trainer;      // head weights: 1 each, unless the game's program gives others
     SelfPlaySettings selfplay;
@@ -32,6 +32,28 @@ struct RunSettings {
         for (const Size& size : sizes) *size.at = size.value;
     }
 };
+
+// The lines of such a text, "name value", by the name: more than one for a setting that comes again
+inline std::map<std::string, std::string> lines_by_name(const std::string& text) {
+    std::map<std::string, std::string> all;
+    std::istringstream lines(text);
+    for (std::string line, name; std::getline(lines, line);)
+        if (std::istringstream(line) >> name) all[name] += line + "\n";
+    return all;
+}
+inline std::string last_value(const std::string& lines) {
+    std::string name, value, last;
+    for (std::istringstream all(lines); all >> name && std::getline(all >> std::ws, value);) last = value;
+    return last;
+}
+// Those of `text` for the settings that have other lines in `before`, or none
+inline std::string new_lines(const std::string& text, const std::string& before) {
+    std::string some;
+    auto old = lines_by_name(before);
+    for (const auto& [name, lines] : lines_by_name(text))
+        if (lines != old[name]) some += lines;
+    return some;
+}
 
 template <GameLike G, class H, class C = ByTemperature, class E = NoEndgame>
 struct Settings : RunSettings {
@@ -59,6 +81,7 @@ struct Settings : RunSettings {
             {"average_epochs", &average_epochs, 1, 1000, LIVE},
             {"statistics_batches", &statistics_batches, 1, MANY},
             {"save_every", &save_every, 1, MANY},
+            {"keep_every", &keep_every, 0, MANY, LIVE},
             {"seed", &seed, 0, MANY},
             {"distributed", &distributed, 0, 1},
             {"max_gpu_idle", &max_gpu_idle, 0, 1, LIVE},
@@ -96,8 +119,9 @@ struct Settings : RunSettings {
         for (const Setting& s : list()) text += s.name + " " + s.text() + "\n";
         return text;
     }
-    // the settings with the changes in such a text, which may be those of a running run only
-    Settings changed(const std::string& text, bool running) const {
+    // the settings with the changes in such a text, which may be those of a running run only. Lines that name
+    // no setting go to `unknown`, if it is given
+    Settings changed(const std::string& text, bool running, std::string* unknown = nullptr) const {
         Settings next = *this;
         std::istringstream lines(text);
         for (std::string line; std::getline(lines, line);) {
@@ -114,7 +138,8 @@ struct Settings : RunSettings {
                     if (s.live) can += " " + s.name;
                 throw std::runtime_error(name + " can't change while the run goes on. These can:" + can);
             }
-            next.set(name, value);
+            if (unknown && s == all.end()) *unknown += line + "\n";
+            else next.set(name, value);
         }
         next.check();
         return next;
@@ -125,9 +150,7 @@ struct Settings : RunSettings {
         const std::vector<Setting> all = list(), old = before ? before->list() : all;
         for (size_t i = 0; i < all.size(); i++) {
             if (before && all[i].text() == old[i].text()) continue;
-            std::ostringstream quoted;
-            quoted << std::quoted(all[i].text());
-            fields[all[i].name] = std::holds_alternative<std::string*>(all[i].value) ? quoted.str() : all[i].text();
+            fields[all[i].name] = std::holds_alternative<std::string*>(all[i].value) ? in_quotes(all[i].text()) : all[i].text();
         }
         return fields;
     }

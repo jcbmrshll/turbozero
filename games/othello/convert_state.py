@@ -2,15 +2,15 @@
 optimizer and replay buffer:
 
     uv run --with zstandard==0.26.0 games/othello/convert_state.py state-1106.npz avg16/1105.eqx runs/old
-    build/12x128 --dir runs/a --from runs/old --epochs 1200
+    build/12x128 --dir runs/a --from runs/old --epochs 1200 --start-file starts.bin
 
 It writes runs/old/state, as core/run.cuh does (Run::keep). The second file is the averaged network after
 the state's last epoch, as the state has no statistics of its normalizations. It takes about 2 GB of memory.
 
 What comes along exactly: the weights, AdamW's averages and its count of steps, the running statistics, the
 averaged weights with theirs, how many epochs there were, and each position with its policy, legal moves,
-result and margin, the oldest first. The last settings come too, where there is one here for them; what
-there isn't is printed.
+result and margin, the oldest first. The run goes on by the last settings, where there is one here for
+them; what there isn't is printed.
 
 What doesn't:
 
@@ -245,8 +245,9 @@ def write_state(
         f"{name} {np.format_float_positional(value, trim='-') if isinstance(value, float) else value}\n"
         for name, value in settings.items()
     )
-    state.text("the settings it started with", text)
+    state.text("the flags it was given", "")
     state.text("the settings", text)
+    state.text("`live` as last read", "")
     state.text("the epoch's metrics so far", "")
     state.text("the network's tensors", tensor_list(trained))
     state.number("sizes of the logs", "<u8", 0, 0)
