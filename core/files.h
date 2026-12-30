@@ -104,7 +104,7 @@ class StateFile {
         snprintf(label, sizeof label, "%s, %zu bytes", name, n * sizeof(T));
         if (saving) return to->write(label, sizeof label), to->write(values, n * sizeof(T));
         if (fread(found, 1, sizeof found, from) != sizeof found || memcmp(label, found, sizeof label))
-            throw std::runtime_error(path + " doesn't fit: it has \"" + std::string(found, strnlen(found, 63)) +
+            throw std::runtime_error(path + " was saved by another program, or an older version of this one: it has \"" + std::string(found, strnlen(found, 63)) +
                                      "\" where this program keeps \"" + label + "\"");
         if (fread(values, sizeof(T), n, from) != n) throw std::runtime_error(path + " is cut short");
     }
