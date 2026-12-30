@@ -3,7 +3,8 @@
 // program in Python that writes positions.
 //
 //     play/network                     from the learner, after each epoch: the averaged weights and all settings
-//     play/positions/<actor>/000012    from an actor: new positions. Its files count up from 1
+//     play/positions/<actor>/000012    from an actor: new positions. Its files count up from 1, and are used
+//                                      in that order: the next ones wait a minute for one that is missing
 //
 // Each is written aside, in the same directory and with the ending .part, then renamed. It is
 //
@@ -132,6 +133,16 @@ struct Positions {
     void add(const std::vector<Sample<G>>& more, const std::vector<int>& their_epochs) {
         samples.insert(samples.end(), more.begin(), more.end());
         epochs.insert(epochs.end(), their_epochs.begin(), their_epochs.end());
+    }
+
+    // drops those searched by weights from before `epoch`. Returns how many
+    size_t drop_before(int epoch) {
+        const size_t all = samples.size();
+        size_t kept = 0;
+        for (size_t i = 0; i < all; i++)
+            if (epochs[i] >= epoch) samples[kept] = samples[i], epochs[kept++] = epochs[i];
+        samples.resize(kept), epochs.resize(kept);
+        return all - kept;
     }
 
     static std::string layout() {
