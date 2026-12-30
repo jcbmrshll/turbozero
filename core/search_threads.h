@@ -20,12 +20,14 @@ inline int cpus() {
     cpu_set_t set;
     int count = sched_getaffinity(0, sizeof set, &set) ? 1 : CPU_COUNT(&set);
     std::ifstream groups("/proc/self/cgroup");
-    for (std::string group; std::getline(groups, group);)
-        for (size_t end = group.size(); group.starts_with("0::/") && end != group.npos; end = group.rfind('/', end - 1)) {
+    for (std::string line; std::getline(groups, line);) {
+        if (!line.starts_with("0::/")) continue;
+        for (size_t end = line.size(); end != line.npos; end = line.rfind('/', end - 1)) {
             double time, period;
-            if (std::ifstream("/sys/fs/cgroup" + group.substr(3, end - 3) + "/cpu.max") >> time >> period)
+            if (std::ifstream("/sys/fs/cgroup" + line.substr(3, end - 3) + "/cpu.max") >> time >> period)
                 count = std::min(count, std::max(1, int(time / period)));
         }
+    }
     return count;
 }
 
