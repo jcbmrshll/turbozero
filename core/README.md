@@ -111,6 +111,90 @@ at that game's defaults would take minutes. A small run, 12 epochs of 2,000 posi
 move, took under a minute and a half, and its first choice went from 34% to 50% right on the solved
 positions.
 
+## Playing on other machines
+
+One machine trains, and any number of others play for it. They meet in the run's directory, here on a disk
+they share:
+
+```
+build/12x128 --dir runs/a --distributed 1 --epochs 400      # the learner
+build/12x128 --play runs/a                                  # an actor: the same program, on any machine
+CUDA_VISIBLE_DEVICES=1 build/12x128 --play runs/a           # another, on this machine's second GPU
+taskset -c 0-5 build/connect_four-cpu --play runs/b         # or without a GPU, where the network allows it
+```
+
+`cloud.py` does the same on Modal, where the machines share no disk (README.md, "Training on Modal").
+
+Actors may come and go as they like, before the learner or while it is away. One that is killed loses its
+unfinished games and nothing else. Each takes a new name when it starts, so the same command can run many times.
+An actor has all its settings from the run, those changed in `live` too, and takes them together with new weights,
+without a restart. Its own are `--games`, `--play-batch` and `--seed`. It ends when the run is over, or after an hour
+without another network.
+
+The learner never waits idly: when fewer positions have arrived than its epoch needs, it plays itself until
+there are enough. So a run without actors goes on too, at about the speed of an ordinary one. An epoch is what it is on
+one machine: at least `--positions` new ones, each trained on `--passes` times. If more come than it can train on,
+the oldest are dropped: those over two epochs old while more than two epochs' worth are waiting, and any that are
+older than the replay buffer reaches back. The metrics say so:
+
+| Metric | |
+|---|---|
+| `learner_wait_seconds` | how long it had too few positions, and played |
+| `positions_own` | those it played itself |
+| `backlog_positions` | left for the next epochs |
+| `dropped_positions`, `dropped_share`, `dropped_shards` | not used, their share of all, and the files they were in, damaged ones included |
+| `weights_lag`, `weights_lag_max` | how many epochs old the weights were that searched the epoch's positions |
+| `fleet_actors`, `fleet_evals_per_s`, `fleet_samples_per_s` | the actors heard from in the last minute, and what they do together. `play/actors` lists each |
+
+Positions wait in an actor's unfinished games, so many games at once make them old: 13 GPUs with 4,096 games of
+Othello each hold ten epochs. An actor therefore plays only two batches at once, or `--games`. Without a GPU a
+batch is 8 positions a core, or `--play-batch`.
+
+A learner that was stopped or lost goes on from its save with the same command. A file of positions is deleted
+only once a save has it, so those since the save are used again, and none twice. The same seed doesn't give the
+same run, as what arrives when depends on the machines.
+
+### Actors of your own
+
+Another program can play, such as an engine that is faster on CPUs. It reads `play/network` and writes files of
+positions, whose format is in `exchange.h`. What a position holds depends on the game. For Othello, in Python:
+
+```python
+import numpy as np, os, zlib
+
+LAYOUT = "input 0 16, policy 16 260, legal 276 9, result 288 4, search_value 292 4, labels 296 4, size 304"
+SAMPLE = np.dtype(
+    {
+        "names": ["me", "opp", "policy", "legal", "result", "search_value", "margin"],
+        "formats": ["<u8", "<u8", ("<f4", 65), ("u1", 9), "<f4", "<f4", "<f4"],
+        "offsets": [0, 8, 16, 276, 288, 292, 296],
+        "itemsize": 304,
+    }
+)
+
+
+def write(folder, number, samples, searched, epoch, seconds, evaluations):
+    """`searched` has the epoch of each sample's weights, `epoch` is that of the newest ones."""
+    text = (
+        f"layout {LAYOUT}\nepoch {epoch}\npositions {len(samples)}\nseconds {seconds}\n"
+    )
+    text += f"positions_evaluated {evaluations}\n\n"
+    # astype, as np.concatenate drops the bytes between the fields
+    rest = (
+        text.encode()
+        + samples.astype(SAMPLE).tobytes()
+        + searched.astype("<i4").tobytes()
+    )
+    with open(f"{folder}/{number:06}.part", "wb") as f:
+        f.write(b"%d %d\n" % (len(rest), zlib.crc32(rest)) + rest)
+    os.rename(f"{folder}/{number:06}.part", f"{folder}/{number:06}")
+```
+
+`me` and `opp` are the discs of the player to move and the other's, square a1 in the lowest bit, then along the
+row. `policy` is the shares of the visits, move 64 a pass. `legal` has a bit for each move. `result` and `margin`
+are the final ones for the player to move, and `search_value` is the margin the search expected, or NaN. The learner refuses a file with a wrong layout, illegal moves in a policy
+or labels the game can't have, and prints why.
+
 ## Tests
 
 `./test.sh` builds and runs everything, `./test.sh core` or `./test.sh <game>` a part. Each

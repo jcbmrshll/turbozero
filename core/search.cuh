@@ -93,6 +93,7 @@ class Search {
         if (weights != this->weights || statistics.mean != this->statistics.mean || statistics.var != this->statistics.var)
             graphs = std::vector<Graph>(size + 1);  // the old ones read the arrays of before
         this->weights = weights, this->statistics = statistics;
+        forget();
     }
     void start(int game, const typename G::State& position) { trees[game].start(position); }  // forgets the game's tree
     void advance(int game, int action) { trees[game].advance(action); }  // keeps what is below the move
@@ -106,7 +107,15 @@ class Search {
     // The same seed, calls and network give the same results, whatever the number of threads
     template <class Next>
     void run(const Next& next) {
-        known.forget();  // the weights may have changed, and a resumed run has none of them
+        begin(next);
+        go_on(next, [] { return false; });
+    }
+    // The same in two parts. go_on() also returns when pause() is true, which it asks between two steps,
+    // and goes on from there when it is called again: the network may be another one by then
+    template <class Next>
+    void begin(const Next& next) {
+        forget();  // a resumed run has none of the answers
+        turn = 0;
         for (size_t k = 0; k < groups.size(); k++) {
             Group& g = groups[k];
             g.searches.clear();
@@ -114,17 +123,22 @@ class Search {
                 if (const SearchOptions* options = next(game, nullptr)) g.searches.push_back({game, options});
             step(g, next);
         }
-        for (bool more = true; more;) {
-            more = false;
-            for (Group& g : groups) {
-                if (g.searches.empty()) continue;
-                const double before = seconds_now();
-                CHECK_CUDA(cudaEventSynchronize(g.answered));
-                waited += seconds_now() - before;
-                keep_answers(g);
-                step(g, next);
-                more = true;
+    }
+    template <class Next, class Pause>
+    void go_on(const Next& next, const Pause& pause) {
+        for (size_t done = 0; done < groups.size(); turn = (turn + 1) % groups.size()) {
+            Group& g = groups[turn];
+            if (g.searches.empty()) {
+                done++;
+                continue;
             }
+            if (pause()) return;
+            const double before = seconds_now();
+            CHECK_CUDA(cudaEventSynchronize(g.answered));
+            waited += seconds_now() - before;
+            if (!g.old) keep_answers(g);
+            step(g, next);
+            done = 0;
         }
     }
 
@@ -151,7 +165,13 @@ class Search {
         typename G::Input* inputs;   // each search's leaf. These two in memory the GPU copies from and to by itself
         Evaluation<G>* answers;
         cudaEvent_t answered;
+        bool old = false;  // these are the answers of the network of before
     };
+
+    void forget() {  // the answers, those on their way too
+        known.forget();
+        for (Group& g : groups) g.old = true;
+    }
 
     // Goes on with each of a group's searches until it waits for the network or a solver, or is done. The
     // next of a game whose search is done begins at the next step: a game with only known positions, which
@@ -215,7 +235,7 @@ class Search {
 
     void evaluate(Group& g) {  // doesn't wait
         const int count = g.waiting;
-        evaluated += count;
+        evaluated += count, g.old = false;
         CHECK_CUDA(cudaMemcpyAsync(inputs, g.inputs, count * sizeof(*inputs), cudaMemcpyHostToDevice, stream()));
         auto launches = [&] {
             net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs);
@@ -231,7 +251,8 @@ class Search {
     const int value_head;
     std::vector<SearchTree<G>> trees;
     std::vector<Group> groups;
-    const int size;  // of a group, in games
+    const int size;   // of a group, in games
+    size_t turn = 0;  // the group that go_on() goes on with
     Threads threads;
     N net;
     // Of an evaluation, one for each count of positions: few batches are quite full, and padding them would
