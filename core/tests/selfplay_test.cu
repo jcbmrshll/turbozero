@@ -496,6 +496,15 @@ void check_go_on() {
         late.insert(late.end(), more.begin(), more.end());
     }
     check("it doesn't wait for outcomes, and their games come later", !waited && all_in(early, late));
+
+    // but not more games than it plays. One thread alone solves them itself, so this doesn't depend on the time
+    s.games = 64, s.full.visits = 4;
+    Player behind(s, FADING, 1, 1, NimEndgame<Told>{.solve = 8, .stop = 4});
+    int calls = 0;
+    behind.go_on([&] { return ++calls >= 2000; });
+    const double unsolved = behind.metrics["games_unsolved"];
+    check("with too few CPUs it plays less", unsolved > 64 && unsolved < 3 * 64);
+    check("until they are solved", in_pieces(behind, 20, 5000).size() && behind.metrics["games_unsolved"] < 2 * 64);
 }
 
 int main() {

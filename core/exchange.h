@@ -28,6 +28,9 @@
 //
 // and any of self-play's metrics since then, by the names they have in metrics.jsonl: positions_evaluated,
 // moves_played and games_finished, and game_length and games_drawn, which are averages over those games.
+// An actor with a GPU can also say how it used its machine since its last file, for the watch in gpu_idle.h:
+// gpu_busy_seconds, cpu_seconds, leaf_wait_seconds, solve_wait_seconds, solve_cpu_seconds and outside_seconds.
+// And how things are now: cpus, games_unsolved, which wait for their outcomes, and max_gpu_idle, its own limit.
 // The data is the positions, each a Sample<G> (game.h), and then an int32 for each: the epoch of the
 // weights that searched it. A Sample has
 //
@@ -116,12 +119,14 @@ inline std::vector<real_t> from_tensors(const std::vector<Tensor>& tensors, cons
     return all;
 }
 
-// Adds more of self-play's metrics: up, or for those that are averages over games, by the games
+// Adds more of self-play's metrics: up, or for those that are averages over games, by the games. Those that
+// say how things are take the last value
 inline void add(Metrics& to, const Metrics& more) {
     const auto found = more.find("games_finished");
     const double games = to["games_finished"], others = found == more.end() ? 0 : found->second;
     for (const auto& [name, value] : more)
-        if (name != "game_length" && name != "games_drawn" && name != "outcomes_changed") to[name] += value;
+        if (name == "games_unsolved" || name == "cpus" || name == "max_gpu_idle") to[name] = value;
+        else if (name != "game_length" && name != "games_drawn" && name != "outcomes_changed") to[name] += value;
         else if (others > 0) to[name] = (to[name] * games + value * others) / (games + others);
 }
 

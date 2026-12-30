@@ -20,6 +20,7 @@ struct RunSettings {
     int save_every = 10;          // epochs
     int seed = 0;
     int distributed = 0;  // 1: other machines may play for this one (core/README.md)
+    float max_gpu_idle = 0.1f;  // of the time: with more in three epochs in a row, on any machine, the run ends
     // The directory of a run to go on from, in a new one. Or a .weights file: a new run from those
     // weights, at epoch 0, with no positions and no Adam moments
     std::string from;
@@ -60,6 +61,7 @@ struct Settings : RunSettings {
             {"save_every", &save_every, 1, MANY},
             {"seed", &seed, 0, MANY},
             {"distributed", &distributed, 0, 1},
+            {"max_gpu_idle", &max_gpu_idle, 0, 1, LIVE},
             {"from", &from},
             {"games", &selfplay.games, 1, MANY},
             {"play_batch", &selfplay.play_batch, 1, MANY},

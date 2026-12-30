@@ -51,6 +51,47 @@ inline cudaStream_t stream() {
         CHECK_CUDA(cudaPeekAtLastError());                         \
     } while (0)
 
+// How long the GPU works, by its own clock: what is launched while a GpuWork lives counts from when the GPU gets
+// to it until it is done. The host may not wait for anything in between, and what is launched outside of one
+// doesn't count
+class GpuWork {
+  public:
+    GpuWork() {
+        seconds();
+        if (next - oldest == MOST) {
+            CHECK_CUDA(cudaEventSynchronize(at(oldest).to));
+            seconds();
+        }
+        CHECK_CUDA(cudaEventRecord(at(next).from, stream()));
+    }
+    GpuWork(const GpuWork&) = delete;
+    ~GpuWork() { CHECK_CUDA(cudaEventRecord(at(next++).to, stream())); }
+    static double seconds() {  // of all that is done so far
+        static double sum = 0;
+        for (; oldest < next && cudaEventQuery(at(oldest).to) != cudaErrorNotReady; oldest++) {
+            float ms;
+            CHECK_CUDA(cudaEventElapsedTime(&ms, at(oldest).from, at(oldest).to));
+            sum += ms / 1000;
+        }
+        return sum;
+    }
+
+  private:
+    static constexpr int MOST = 512;  // under way
+    struct Events {
+        cudaEvent_t from, to;
+        Events() {
+            CHECK_CUDA(cudaEventCreate(&from));
+            CHECK_CUDA(cudaEventCreate(&to));
+        }
+    };
+    static Events& at(size_t i) {
+        static std::vector<Events> events(MOST);  // made when first used, as a program may fork before
+        return events[i % MOST];
+    }
+    static inline size_t oldest = 0, next = 0;
+};
+
 // Launches that are the same every time, recorded once and then replayed. A kernel then starts about
 // 0.5 us after the one before, and not 2. `launches` runs when recorded and never again: what it
 // launches keeps its arguments, so what changes must be in the GPU's memory. It is recorded anew if

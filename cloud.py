@@ -69,6 +69,8 @@ GPUS = {
 CORE, GIB = 0.0000131, 0.00000222
 # pip's nvidia-*, for nvcc and cuBLAS
 NVIDIA = ("cublas", "cuda-cccl", "cuda-crt", "cuda-nvcc", "cuda-runtime", "nvvm")
+# a GPU actor's cores, if the run chooses them, and those it begins with
+CORES, FIRST_CORES = (8, 12, 16, 24, 32), 16
 # an actor's call at most, in seconds: one that hangs with no learner to end it costs no more
 SHIFT = 4 * 3600
 
@@ -142,17 +144,18 @@ class Modal(Calls):
             max_containers=1,
         )
         actors = {
-            kind: function(
+            f"{kind}-{cores}": function(
                 play,
-                on,
-                name=f"play-{kind}",
+                {**on, "cores": int(cores)},
+                name=f"play-{kind}-{cores}",
                 timeout=SHIFT,
                 max_containers=on["most"],
             )
             for kind, on in job.get("actors", {}).items()
+            for cores in on["rates"]
         }
         with app.run(detach=True):
-            ids = {kind: function.object_id for kind, function in actors.items()}
+            ids = {which: function.object_id for which, function in actors.items()}
             return learner.spawn(name, token, job["cores"], ids).object_id
 
     def image(self, job: dict[str, Any], build: bool) -> Any:
@@ -211,6 +214,15 @@ def machine(gpu: str | None, cores: int, memory: int) -> dict[str, Any]:
     return {"gpu": gpu, "cores": cores, "memory": memory, "rate": rate}
 
 
+def actors(
+    gpu: str | None, cores: tuple[int, ...], memory: int, most: int
+) -> dict[str, Any]:
+    """Up to `most` machines of one kind, with a rate for each number of cores they may have."""
+    first = FIRST_CORES if FIRST_CORES in cores else cores[0]
+    rates = {str(n): machine(gpu, n, memory)["rate"] for n in cores}
+    return {"gpu": gpu, "cores": first, "memory": memory, "most": most, "rates": rates}
+
+
 def new_job(
     cloud: Modal, args: argparse.Namespace
 ) -> tuple[dict[str, Any], dict[str, Path | bytes]]:
@@ -250,7 +262,8 @@ def new_job(
             raise SystemExit(f"there is no {path}")
     lock = (REPO / "uv.lock").read_text()
     job = {
-        **machine(args.gpu, args.cores or 2, args.memory or 8),
+        "gpu": args.gpu,
+        "memory": args.memory or 8,
         "game": args.game,
         "flags": flags,
         "from": source,
@@ -269,12 +282,14 @@ def set_actors(job: dict[str, Any], args: argparse.Namespace, is_new: bool) -> N
     if args.actors is None and not any(given):
         return
     on = job.setdefault("actors", {})
-    last = on.get("gpu", {"gpu": job["gpu"], "cores": 8, "most": 9})
-    gpu, cores = args.actor_gpu or last["gpu"], args.actor_cores or last["cores"]
+    last = on.get("gpu", {"gpu": job["gpu"], "rates": CORES, "most": 9})
+    cores = (args.actor_cores,) if args.actor_cores else tuple(map(int, last["rates"]))
+    if args.actor_cores == "auto":
+        cores = CORES
     most = args.most_gpus - 1 if args.most_gpus else last["most"]  # one is the run's
-    on["gpu"] = {**machine(gpu, cores, job["memory"]), "most": most}
+    on["gpu"] = actors(args.actor_gpu or last["gpu"], cores, job["memory"], most)
     if args.cpu_actors and (is_new or "cpu" in on):
-        on["cpu"] = {**machine(None, args.cpu_actor_cores, job["memory"]), "most": 100}
+        on["cpu"] = actors(None, (args.cpu_actor_cores,), job["memory"], 100)
 
 
 def wanted(
@@ -317,7 +332,7 @@ def price(cloud: Modal, name: str, job: dict[str, Any], new: dict[str, Any]) -> 
             else:
                 text += " and"
             text += f" {count} {on['gpu'] or str(on['cores']) + '-core'} actors"
-            rate += count * on["rate"]
+            rate += count * on["rates"][str(on["cores"])]
     so_far = dollars_of(spent(cloud, name), time.time())
     left = new["dollars"] - so_far
     text += f", ${rate * 3600:.2f} an hour. ${so_far:.2f} of ${new['dollars']:.2f} are spent"
@@ -333,16 +348,19 @@ def start(cloud: Modal, args: argparse.Namespace) -> None:
     files: dict[str, Path | bytes] = {}
     if is_new := not job:
         job, files = new_job(cloud, args)
-    elif args.game or args.gpu or args.cores or args.memory or args.files or args.flags:
+    elif args.game or args.gpu or args.memory or args.files or args.flags:
         raise SystemExit(
-            f"{name} is on Modal already, and goes on as it is: only --dollars and its actors can be"
-            " given. Its `live` changes what can change, and --from starts another run"
+            f"{name} is on Modal already, and goes on as it is: only --dollars, --cores and its actors can"
+            " be given. Its `live` changes what can change, and --from starts another run"
         )
     elif "call" in last and cloud.is_running(last["call"]):
         raise SystemExit(f"{name} is running: `change` is for meanwhile")
     if is_new or "actors" in job:
         set_actors(job, args, is_new)
     new = wanted(job, args, fetch(cloud, f"{name}/wanted.json"))
+    # one that plays alone needs as many cores as an actor
+    usual = job.get("cores") or (2 if new["gpu"] or new["cpu"] else FIRST_CORES)
+    job |= machine(job["gpu"], args.cores or usual, job["memory"])
     text = price(cloud, name, job, new)
     print(f"{name}: {text}", flush=True)
     beginning = {"token": secrets.token_hex(8)}
@@ -435,6 +453,8 @@ def bring_home(cloud: Modal, args: argparse.Namespace) -> str:
         text += ". Its container is gone: start it again"
     place([text.encode()], here / "status")
     print(f"{name}: {text}", flush=True)
+    if newest and "warnings" in record["files"] and (here / "warnings").exists():
+        print((here / "warnings").read_text(), end="")
     metrics = here / "metrics.jsonl"
     if metrics.exists() and (rows := metrics.read_text().splitlines()):
         row = json.loads(rows[-1])
@@ -499,10 +519,10 @@ def main(argv: list[str], cloud: Any = Modal) -> None:
             sub.epilog = "The program's own flags come after --"
             sub.add_argument("game", nargs="?", help="its folder in games/")
             sub.add_argument("--gpu", choices=GPUS)
-            sub.add_argument("--cores", type=int, help="2 if not given")
+            sub.add_argument("--cores", type=int, help="16 if not given, 2 with actors")
             sub.add_argument("--memory", type=int, help="GiB, 8 if not given")
             sub.add_argument("--actor-gpu", choices=GPUS, help="--gpu if not given")
-            sub.add_argument("--actor-cores", type=int, help="8 if not given")
+            sub.add_argument("--actor-cores", type=count_of, help="auto if not given")
             sub.add_argument(
                 "--cpu-actor-cores", type=int, default=16, help="16 if not given"
             )

@@ -4,10 +4,12 @@
 #include <unistd.h>
 
 #include <deque>
+#include <numeric>
 #include <random>
 #include <set>
 
 #include "exchange.h"
+#include "gpu_idle.h"
 #include "selfplay.cuh"
 #include "settings.cuh"
 #include "sizes.cuh"
@@ -26,9 +28,10 @@ class Actors {
     Metrics metrics;  // of the last gather(), as self-play's
 
     // At least `positions` new ones for epoch `epoch`: those that have arrived, and while they are too few,
-    // others that `own` plays here. None if a stop was asked for: what was played is kept for the next call
+    // others that `own` plays here. None if a stop was asked for: what was played is kept for the next call.
+    // `watch` hears what each actor's GPU did
     template <class Source>
-    std::vector<Sample<G>> gather(Source& own, const RunSettings& s, int epoch) {
+    std::vector<Sample<G>> gather(Source& own, const RunSettings& s, int epoch, IdleWatch& watch) {
         const size_t wanted = s.positions;
         own.epoch = epoch - 1;
         while (look(s, epoch - 1), mine.samples.size() + waiting < wanted && !stop_asked) {
@@ -60,7 +63,7 @@ class Actors {
         const double dropped = metrics["dropped_positions"] += 0;
         metrics["dropped_shards"] += 0;
         metrics["dropped_share"] = dropped / (dropped + made.samples.size());
-        count_fleet();
+        count_fleet(s.max_gpu_idle, watch);
         return std::move(made.samples);
     }
 
@@ -100,9 +103,9 @@ class Actors {
         double heard = -INFINITY;              // from it
         int awaited = 0;                       // a file that wasn't whole or wasn't there, and since when
         double since = 0;
-        // since the last epoch: evaluations, positions, seconds and those spent waiting for the GPU
-        double evaluations = 0, made = 0, seconds = 0, waited = 0;
-        double evals_per_s = 0, samples_per_s = 0, wait = 0;
+        Metrics did;                           // since the last epoch, by its files: their sums
+        double unsolved_before = 0;            // games, at the last epoch
+        double evals_per_s = 0, samples_per_s = 0, cores = 0, idle = NAN;
     };
 
     // Reads what has arrived, removes what a save covers, and drops what is too much or too old
@@ -156,8 +159,9 @@ class Actors {
             for (const auto& [name, value] : file->lines)
                 if (name != "layout" && name != "epoch" && name != "positions" && name != "seconds")
                     good.metrics[name] = file->number(name);
-            actor.evaluations += good.metrics["positions_evaluated"], actor.made += good.positions.samples.size();
-            actor.seconds += file->number("seconds"), actor.waited += good.metrics["gpu_wait_seconds"];
+            add(actor.did, good.metrics);
+            actor.did["seconds"] += file->number("seconds"), actor.did["positions"] += good.positions.samples.size();
+            for (const char* name : {"games_unsolved", "cpus", "max_gpu_idle"}) good.metrics.erase(name);  // the actor's own
             waiting += good.positions.samples.size();
             actor.files.push_back(std::move(good));
         } catch (const std::exception& e) {
@@ -183,21 +187,42 @@ class Actors {
         return file;
     }
 
-    void count_fleet() {
+    void count_fleet(double max_gpu_idle, IdleWatch& watch) {
         const double now = seconds_now();
-        std::string rows = "actor                evaluations/s  positions/s  waiting for the GPU\n";
-        double count = 0, evals = 0, samples = 0;
+        std::string rows = "actor                evaluations/s  positions/s  cores needed  games unsolved  GPU idle  epochs over the limit\n";
+        std::map<std::string, std::vector<double>> all;  // by the metric
         for (auto& [name, a] : actors) {
-            if (a.seconds > 0)
-                a.evals_per_s = a.evaluations / a.seconds, a.samples_per_s = a.made / a.seconds, a.wait = a.waited / a.seconds;
-            a.evaluations = a.made = a.seconds = a.waited = 0;
+            Metrics did = std::exchange(a.did, {{"games_unsolved", a.did["games_unsolved"]}});
+            if (did["seconds"] > 0) {
+                a.evals_per_s = did["positions_evaluated"] / did["seconds"], a.samples_per_s = did["positions"] / did["seconds"];
+                if (did.count("gpu_busy_seconds")) {
+                    // with the CPU time it would have taken not to fall behind
+                    const double more = did["games_unsolved"] - a.unsolved_before, solving = did["solve_cpu_seconds"];
+                    const double cpu = did["cpu_seconds"] + more * solving / std::max(1., did["games_finished"]);
+                    if (did["gpu_busy_seconds"] > 0) a.cores = cores_needed(cpu, did["gpu_busy_seconds"]);
+                    did["cores_needed"] = a.cores;
+                    a.idle = watch.look(name, did, max_gpu_idle, did["max_gpu_idle"]);
+                }
+                a.unsolved_before = did["games_unsolved"];
+            }
             if (now - a.heard > patience) continue;
-            count++, evals += a.evals_per_s, samples += a.samples_per_s;
+            all["evals_per_s"].push_back(a.evals_per_s), all["samples_per_s"].push_back(a.samples_per_s);
+            all["unsolved"].push_back(did["games_unsolved"]);
+            if (!std::isnan(a.idle)) all["cores"].push_back(a.cores), all["idle"].push_back(a.idle);
             char row[256];
-            snprintf(row, sizeof row, "%-20s %13.0f %12.0f %19.0f%%\n", name.c_str(), a.evals_per_s, a.samples_per_s, 100 * a.wait);
+            snprintf(row, sizeof row, "%-20s %13.0f %12.0f %13.1f %15.0f %8.1f%% %22d\n", name.c_str(), a.evals_per_s,
+                     a.samples_per_s, a.cores, did["games_unsolved"], 100 * a.idle, watch.starved(name));
             rows += row;
         }
-        metrics["fleet_actors"] = count, metrics["fleet_evals_per_s"] = evals, metrics["fleet_samples_per_s"] = samples;
+        auto sum = [&](const char* name) { return std::accumulate(all[name].begin(), all[name].end(), 0.); };
+        const double count = all["evals_per_s"].size(), with_gpu = all["idle"].size();
+        metrics["fleet_actors"] = count, metrics["fleet_evals_per_s"] = sum("evals_per_s");
+        metrics["fleet_samples_per_s"] = sum("samples_per_s");
+        if (count) metrics["games_unsolved"] = sum("unsolved") / count;
+        if (with_gpu) {
+            metrics["fleet_cores_needed"] = sum("cores") / with_gpu, metrics["fleet_gpu_idle_share"] = sum("idle") / with_gpu;
+            metrics["fleet_gpu_idle_share_max"] = *std::max_element(all["idle"].begin(), all["idle"].end());
+        }
         replace_file(table, rows);
     }
 
@@ -221,16 +246,17 @@ inline void send_network(const std::string& run, int epoch, const std::string& s
 // An actor: plays for the run in directory `run` until that is over or a stop is asked for. `settings` has
 // the game's defaults and `flags` what the command line gave, which can only be what suits the machine
 template <GameLike G, NetworkLike<G> N, class H, class Source, class Speed, class S>
-void act(const std::string& run, S settings, std::string flags, std::set<std::string> given) {
+void act(const std::string& run, std::string name, S settings, std::string flags, std::set<std::string> given) {
     constexpr double EVERY = 10, GONE = 3600;  // seconds: a file at least, and without another network
     const std::string path = run + "/play/network";
     for (const std::string& name : given)
-        if (name != "games" && name != "play_batch" && name != "seed")
+        if (name != "games" && name != "play_batch" && name != "seed" && name != "max_gpu_idle")
             throw std::runtime_error(name + " can't be given: an actor has its settings from the run, but for games, "
-                                            "play_batch and seed");
+                                            "play_batch, seed and max_gpu_idle");
     std::random_device chance;
-    char name[16];
-    snprintf(name, sizeof name, "%08x", chance());  // another one each time, so that no two write the same files
+    char number[16];
+    snprintf(number, sizeof number, "%08x", chance());
+    if (name.empty()) name = number;  // another one each time, so that no two write the same files
     const std::string folder = run + "/play/positions/" + name;
 
     double heard = seconds_now();
@@ -243,7 +269,7 @@ void act(const std::string& run, S settings, std::string flags, std::set<std::st
         if (seconds_now() - heard > GONE) throw std::runtime_error("no other network in an hour: is " + run + " still training?");
         return network;
     };
-    printf("actor %s waits for the network of %s\n", name, run.c_str());
+    printf("actor %s waits for the network of %s\n", name.c_str(), run.c_str());
     std::optional<Parcel> network;
     while (!stop_asked && !(network = another_network())) usleep(100'000);
 
@@ -255,8 +281,10 @@ void act(const std::string& run, S settings, std::string flags, std::set<std::st
     Positions<G> made;
     Metrics metrics;
     int written = 0, epoch = 0;
-    double last = seconds_now();
-    size_t most = 1;  // positions in a file
+    double last = seconds_now(), outside = 0;  // seconds between two calls of go_on()
+    Meter meter;
+    double went_on = 0;  // until when
+    size_t most = 1;     // positions in a file
 
     auto write = [&](bool all) {
         while (all || made.samples.size() >= most) {
@@ -264,6 +292,10 @@ void act(const std::string& run, S settings, std::string flags, std::set<std::st
             char file[16];
             snprintf(file, sizeof file, "/%06d", ++written);
             std::filesystem::create_directories(folder);
+            const Usage used = meter.lap();
+            metrics["cpu_seconds"] = used.cpu, metrics["outside_seconds"] = std::exchange(outside, 0), metrics["cpus"] = cpus();
+            if (!std::isnan(used.gpu)) metrics["gpu_busy_seconds"] = used.gpu;
+            if (given.count("max_gpu_idle")) metrics["max_gpu_idle"] = settings.max_gpu_idle;
             made.write(folder + file, std::min(made.samples.size(), most), epoch, now - last, metrics);
             metrics.clear(), last = now, all &= !made.samples.empty();
         }
@@ -296,6 +328,7 @@ void act(const std::string& run, S settings, std::string flags, std::set<std::st
                 settings.place_sizes();
                 source = std::make_unique<Source>(settings.selfplay, settings.starts, value_head(H{}),
                                                   given.count("seed") ? settings.seed : uint64_t(chance()) << 32 | chance());
+                last = seconds_now(), meter.lap();  // it plays from now on
             }
             const std::vector<real_t> all = from_tensors(tensors_of(network->data, path), path, in_files);
             to_device(weights, all.data(), size);
@@ -304,16 +337,18 @@ void act(const std::string& run, S settings, std::string flags, std::set<std::st
             source->choice = settings.choice, source->endgame = settings.endgame;
             source->set_network(weights, statistics), source->epoch = epoch;
             most = std::max(1, settings.positions / 16);
-            printf("actor %s plays with the network after epoch %d\n", name, epoch);
+            printf("actor %s plays with the network after epoch %d\n", name.c_str(), epoch);
         }
-        const double until = std::min(seconds_now() + 1, last + EVERY);
+        const double from = seconds_now(), until = std::min(from + 1, last + EVERY);
+        if (went_on) outside += from - went_on;
         made.add(source->go_on([&] {
             return stop_asked || made.samples.size() + source->made >= most || seconds_now() > until;
         }), source->epochs);
+        went_on = seconds_now();
         add(metrics, source->metrics);
         write(seconds_now() - last > EVERY);
         network = another_network();
     }
     if (source) write(true);
-    printf("actor %s has ended: %s\n", name, stop_asked ? "stopped" : "the run is over");
+    printf("actor %s has ended: %s\n", name.c_str(), stop_asked ? "stopped" : "the run is over");
 }
