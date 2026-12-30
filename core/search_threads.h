@@ -5,24 +5,27 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdio>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
-// How many threads this program may have busy at once: the CPUs that taskset gives it, or fewer in a container
-// with a limit on their time. Busy threads beyond that use the limit up early, and then all of them stand
-// still for the rest of each 100 ms
+// How many threads this program may have busy at once: the CPUs that taskset gives it, or fewer where its group
+// of processes, or one around that, has a limit on their time, as containers do. Busy threads beyond that use
+// the limit up early, and then all of them stand still for the rest of each 100 ms
 inline int cpus() {
     cpu_set_t set;
     int count = sched_getaffinity(0, sizeof set, &set) ? 1 : CPU_COUNT(&set);
-    if (FILE* f = fopen("/sys/fs/cgroup/cpu.max", "r")) {
-        double time, period;
-        if (fscanf(f, "%lf %lf", &time, &period) == 2) count = std::min(count, std::max(1, int(time / period)));
-        fclose(f);
-    }
+    std::ifstream groups("/proc/self/cgroup");
+    for (std::string group; std::getline(groups, group);)
+        for (size_t end = group.size(); group.starts_with("0::/") && end != group.npos; end = group.rfind('/', end - 1)) {
+            double time, period;
+            if (std::ifstream("/sys/fs/cgroup" + group.substr(3, end - 3) + "/cpu.max") >> time >> period)
+                count = std::min(count, std::max(1, int(time / period)));
+        }
     return count;
 }
 

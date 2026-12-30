@@ -83,7 +83,7 @@ paid for `passes` times; the average moves, and its weights are published.
   Othello's, `run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame>`. Solves run on
   the search's threads, when it doesn't need them. An epoch waits for those of its ended games
   (`solve_wait_seconds`), and the search for its leaves (`leaf_wait_seconds`), so give a run enough CPUs that
-  both stay near 0. It has as many threads as it may use CPUs, and no more: a container with a limit on their
+  both stay near 0. A run has as many threads as it may use CPUs, and no more: a container with a limit on their
   time would stop them all, for tens of milliseconds, each time they used it up.
 - **A network that tends its own weights**: `between_epochs()`, called after each epoch's training
   steps and before the average moves. See `network.h`.
