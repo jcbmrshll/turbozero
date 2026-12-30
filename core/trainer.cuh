@@ -146,6 +146,7 @@ class Trainer {
     // One step on settings.batch samples, on the GPU. Doesn't wait for it
     void step(const Sample<G>* batch, float learning_rate) {
         const int count = settings.batch, parts = blocks_of(size, trainer::THREADS);
+        const GpuWork work;
         if (head_weights != settings.head_weights) {  // the copy waits for the steps before
             head_weights = settings.head_weights;
             to_device(gpu_head_weights, std::vector<real_t>(head_weights.begin(), head_weights.end()).data(), H::COUNT);
@@ -184,6 +185,7 @@ class Trainer {
         for (real_t* a : {pooled.mean, pooled.var, spread}) CHECK_CUDA(cudaMemset(a, 0, N::STATISTICS * sizeof(real_t)));
     }
     void statistics_add(const Sample<G>* batch) {
+        const GpuWork work;
         debias();
         forward(pooled_weights, batch, nullptr);
         LAUNCH(BLOCKS, trainer::THREADS, trainer::k_pool, normal, N::STATISTICS, ++pooled_batches, pooled, spread);

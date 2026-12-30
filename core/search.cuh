@@ -254,6 +254,7 @@ class Search {
         while (Graph::REPLAYS && size >> (halved + 1) >= g.waiting) halved++;
         const int count = Graph::REPLAYS ? size >> halved : g.waiting;
         evaluated += g.waiting, g.old = false;
+        const GpuWork work;
         CHECK_CUDA(cudaMemcpyAsync(inputs, g.inputs, g.waiting * sizeof(*inputs), cudaMemcpyHostToDevice, stream()));
         graphs[halved].run(inputs, [&] {
             net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs);

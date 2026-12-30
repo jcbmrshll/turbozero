@@ -94,15 +94,21 @@ class SelfPlay {
             return ended.size() > games.size() &&
                    std::count_if(ended.begin(), ended.end(), [](const Game& g) { return !g.solved(); }) > int64_t(games.size());
         };
+        double solve_wait = 0;
         search.go_on(next, [&] {
-            if (behind()) search.threads.help_until([&] { return pause() || !behind(); });
+            if (behind()) {
+                const double from = seconds_now();
+                search.threads.help_until([&] { return pause() || !behind(); });
+                solve_wait += seconds_now() - from;
+            }
             return pause();
         });
         const auto rest = std::stable_partition(ended.begin(), ended.end(), [](const Game& g) { return g.solved(); });
         const std::vector<Game> done(std::make_move_iterator(ended.begin()), std::make_move_iterator(rest));
         ended.erase(ended.begin(), rest);
         const std::vector<Sample<G>> samples = collect(done);
-        if (metrics.count("outcomes_solved") || !ended.empty()) metrics["games_unsolved"] = ended.size();
+        if (metrics.count("outcomes_solved") || !ended.empty())
+            metrics.insert({{"games_unsolved", ended.size()}, {"solve_wait_seconds", solve_wait}});
         return samples;
     }
     int epoch = 0;            // of the network's weights: a position remembers it
@@ -182,7 +188,7 @@ class SelfPlay {
     void count_from_here() {
         made = moves = solved = 0;
         since = {double(search.evaluated), double(search.reused), double(search.solved), search.waited, search.held,
-                  search.leaves.cpu_seconds(), solves.cpu_seconds(), process_seconds()};
+                  search.leaves.cpu_seconds(), solves.cpu_seconds()};
         search.endgame = endgame;
         if (!begun)
             for (size_t g = 0; g < games.size(); g++) search.start(g, games[g].state);
@@ -206,8 +212,7 @@ class SelfPlay {
                    {"games_drawn", drawn / ended.size()}, {"moves_played", moves},
                    {"positions_evaluated", search.evaluated - since.evaluated},
                    {"evaluations_reused", search.reused - since.reused},
-                   {"gpu_wait_seconds", search.waited - since.waited},
-                   {"cpu_seconds", process_seconds() - since.process}};
+                   {"gpu_wait_seconds", search.waited - since.waited}};
         if (search.solved > since.leaves)
             metrics.insert({{"leaves_solved", search.solved - since.leaves}, {"leaf_wait_seconds", search.held - since.held},
                             {"leaf_cpu_seconds", search.leaves.cpu_seconds() - since.on_leaves}});
@@ -245,6 +250,6 @@ class SelfPlay {
     bool begun = false;  // by go_on()
     int64_t moves = 0, solved = 0;
     struct {
-        double evaluated, reused, leaves, waited, held, on_leaves, solving, process;
+        double evaluated, reused, leaves, waited, held, on_leaves, solving;
     } since{};  // as count_from_here() found them
 };

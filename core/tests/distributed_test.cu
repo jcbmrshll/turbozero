@@ -100,7 +100,7 @@ bool learn(const fs::path& run_in, std::vector<std::string> flags) {
     };
     RunSettings defaults;
     defaults.save_every = 2, defaults.positions = 512, defaults.trainer.batch = 128, defaults.passes = 2;
-    defaults.buffer = 4096, defaults.statistics_batches = 1;
+    defaults.buffer = 4096, defaults.statistics_batches = 1, defaults.max_gpu_idle = 1;
     taken.clear();
     return !run<Game, GameNetwork, GameHeads, ByTemperature, NoEndgame, Learns, void>(argv.size(), argv.data(), defaults, own);
 }
@@ -199,11 +199,11 @@ void check_taking() {
 void check_cores() {
     forget();
     const fs::path run = root / "cores";
-    // an actor's CPU time is 4 ms an evaluation, and its GPU could do 2000 a second. It falls behind by 20 games
-    // in the first epoch, of 0.05 s of solving each, which is 0.5 ms more an evaluation, and then no more.
+    // an actor's CPU works for 8 s for each of its GPU's. It falls behind by 20 games in the first epoch, of
+    // 0.05 s of solving each, which is 1 s more, and then no more.
     // Two cores more are for the searches
     const std::string work = "positions_evaluated 1000\ngames_finished 10\ncpu_seconds 4\nsolve_cpu_seconds 0.5\n"
-                             "gpu_evals_per_s 2000\ngames_unsolved 20\n";
+                             "gpu_busy_seconds 0.5\ngames_unsolved 20\n";
     auto two = [&](int epoch) { for (int i : {3, 4}) send(run, "x", 2 * epoch + i, {.epoch = epoch, .more = work}); };
     two(-1), after = two;
     send(run, "y", 1, {.epoch = -1, .more = "games_unsolved 40\n"});  // it says no more
@@ -216,6 +216,34 @@ void check_cores() {
     Metrics two_calls{{"games_unsolved", 5}};
     add(two_calls, {{"games_unsolved", 3}});
     check("of two calls the last counts", two_calls["games_unsolved"] == 3);
+}
+
+// An actor whose GPU stands still ends the run, but not while others are on their way, nor one that is seen to
+void check_starved() {
+    auto epochs = [](const std::string& name, const std::string& more, bool awaited) {
+        forget();
+        const fs::path run = root / name;
+        auto two = [&](int epoch) {
+            for (int i : {3, 4}) send(run, "x", 2 * epoch + i, {.epoch = epoch, .more = "cpus 4\ngpu_busy_seconds 1.6\n" + more});
+        };
+        two(-1), after = two;
+        if (awaited) replace_file(run / "play/awaited", "");
+        learn(run, {"--epochs", "6", "--max-gpu-idle", "0.1"});
+        return int(rows_of(run).size());
+    };
+    check("it ends the run after three epochs, and the first", epochs("starved", "", false) == 4);
+    const std::string status = read_file(root / "starved/status");
+    check("the status says who it was", status.find("x's GPU had nothing to do for 20.0%") != std::string::npos, status);
+    const auto network = Parcel::read(root / "starved/play/network");
+    check("the actors are told", network && network->number("finished") == 1);
+    check("play/actors has its idle share", read_file(root / "starved/play/actors").find("20.0%") != std::string::npos);
+    const std::string last = rows_of(root / "starved").back();
+    check("fleet_gpu_idle_share and _max", fabs(field(last, "fleet_gpu_idle_share") - 0.2) < 1e-6 &&
+          fabs(field(last, "fleet_gpu_idle_share_max") - 0.2) < 1e-6, last);
+#ifndef __CUDACC__  // where the learner's own GPU has too little to do
+    check("not while others are awaited", epochs("awaited", "", true) == 6);
+    check("nor if its own limit is higher", epochs("seen-to", "max_gpu_idle 1\n", false) == 6);
+#endif
 }
 
 // The learner crashes in epoch 3, after the save at 2, and goes on
@@ -463,7 +491,7 @@ int main(int argc, char** argv) {
     // side by side, as they share nothing
     const double from = seconds_now();
     std::vector<pid_t> parts;
-    for (auto part : {check_format, check_taking, check_cores, check_going_on, check_stop, check_damage, check_gaps, check_old_games,
+    for (auto part : {check_format, check_taking, check_cores, check_starved, check_going_on, check_stop, check_damage, check_gaps, check_old_games,
                       check_dropping, check_actor, check_alone, check_together}) {
         parts.push_back(fork());
         if (parts.back()) continue;

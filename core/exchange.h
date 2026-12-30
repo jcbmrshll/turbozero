@@ -118,13 +118,13 @@ inline std::vector<real_t> from_tensors(const std::vector<Tensor>& tensors, cons
     return all;
 }
 
-// Adds more of self-play's metrics: up, or for those that are averages over games, by the games. Of the
-// games that wait for outcomes the last count is the one
+// Adds more of self-play's metrics: up, or for those that are averages over games, by the games. Those that
+// say how things are take the last value
 inline void add(Metrics& to, const Metrics& more) {
     const auto found = more.find("games_finished");
     const double games = to["games_finished"], others = found == more.end() ? 0 : found->second;
     for (const auto& [name, value] : more)
-        if (name == "games_unsolved") to[name] = value;
+        if (name == "games_unsolved" || name == "cpus" || name == "max_gpu_idle") to[name] = value;
         else if (name != "game_length" && name != "games_drawn" && name != "outcomes_changed") to[name] += value;
         else if (others > 0) to[name] = (to[name] * games + value * others) / (games + others);
 }

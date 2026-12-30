@@ -82,17 +82,15 @@ using Speeds = void;
 
 // Times each size's values, one size after another, but for the sizes named in `given`. The default
 // stays unless another is clearly faster, so that a GPU nearly always gets the same: the bits of a
-// run depend on them. The winner has to beat the default a second time. Returns how many positions the GPU
-// evaluates a second at the play_batch taken, or 0 if that was given
+// run depend on them. The winner has to beat the default a second time
 template <class Speed>
-double choose_sizes(RunSettings& s, const std::set<std::string>& given, Speed speed) {
+void choose_sizes(RunSettings& s, const std::set<std::string>& given, Speed speed) {
     // Evaluations alone favour small batches: with Othello's 12x128 on an RTX 5080, 384 positions at once are
     // 1 to 8% faster than 1024 that way, from one start to another, but up to 5% slower in whole self-play
     constexpr double BETTER = 1.02, BETTER_PLAY = 1.1;
     constexpr double HOPELESS = 0.95;  // a first step is up to 3% slower than the next ones
     const double from = seconds_now();
     bool timed = false;
-    double fastest = 0;  // of the last size chosen
     // `effect` is what comes of a value: another with the same isn't tried
     auto choose = [&](const std::string& name, int& value, std::vector<int> values, double better,
                       const char* of, auto effect) {
@@ -119,7 +117,7 @@ double choose_sizes(RunSettings& s, const std::set<std::string>& given, Speed sp
         }
         if (chosen != usual && (tried[effect(chosen)] < better * tried[effect(usual)] ||
                                 at(chosen, 0) < better * at(usual, 0))) chosen = usual;
-        value = chosen, fastest = tried[effect(chosen)], s.place_sizes();
+        value = chosen, s.place_sizes();
         for (const std::string& row : rows)
             if (&row != &rows[1] || *of) printf("%s\n", row.c_str());
         printf("  %d is taken, the default is %d\n", chosen, usual);
@@ -128,5 +126,4 @@ double choose_sizes(RunSettings& s, const std::set<std::string>& given, Speed sp
     choose("play_batch", s.selfplay.play_batch, {256, 384, 512, 768, 1024, 1536, 2048, 4096}, BETTER_PLAY,
            "  in groups of", [&](int batch) { return group_size(s.selfplay.games, batch); });
     if (timed) printf("timing these sizes on this GPU took %.2f s\n", seconds_now() - from);
-    return given.count("play_batch") ? 0 : 1000 * fastest;
 }

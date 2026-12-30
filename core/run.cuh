@@ -7,6 +7,7 @@
 #include "data_metrics.cuh"
 #include "distributed.cuh"
 #include "files.h"
+#include "gpu_idle.h"
 #include "replay.cuh"
 #include "selfplay.cuh"
 #include "settings.cuh"
@@ -40,11 +41,16 @@ class Run {
         to_device(trainer.state.weights, average.data(), size);
         to_device(gpu_average, average.data(), size);
         to_device(statistics.var, std::vector<real_t>(N::STATISTICS, 1).data(), N::STATISTICS);
+        std::filesystem::remove(directory + "/warnings");  // an earlier start's
         if (settings.distributed) actors.emplace(directory);
     }
 
-    void train() {
-        while (true) {
+    static constexpr int STARVED = 3;
+    int train() {  // returns the program's exit status: 0, or STARVED if a GPU had too little to do
+        bool starved = false;
+        while (!starved) {
+            // the file is for whoever starts players: it is there while some are on their way
+            if (!begun) watch.begin(epoch, std::filesystem::exists(directory + "/play/awaited"));
             if (!training()) {  // a stopped run may go on from between two steps
                 if (stop_asked) break;
                 if (!begun) {
@@ -64,10 +70,12 @@ class Run {
             publish();
             log();
             epoch++, begun = false;
+            starved = !watch.verdict.empty() && epoch < settings.epochs && !stop_asked;
         }
         save();
         if (actors && !stop_asked) send_network(directory, epoch - 1, settings.text(), published(), true);
-        ended(stop_asked ? "stopped" : "finished");
+        ended(starved ? "starved: " + watch.verdict : stop_asked ? "stopped" : "finished");
+        return starved ? STARVED : 0;
     }
 
     // goes on where the run that saved `path` was
@@ -131,15 +139,17 @@ class Run {
 
     void play() {
         activity("self-play");
+        before_play = meter.lap();
         source.settings = settings.selfplay, source.choice = settings.choice, source.endgame = settings.endgame;
         source.set_network(gpu_average, statistics);
         if (actors) {
             send_network(directory, epoch - 1, settings.text(), published(), false);
-            made = actors->gather(source, settings, epoch);
+            made = actors->gather(source, settings, epoch, watch);
         } else made = source.play(settings.positions);
+        playing = meter.lap();
         Metrics metrics = actors ? std::exchange(actors->metrics, {}) : source.metrics;
-        const double seconds = lap(), playing = actors ? metrics["learner_wait_seconds"] : seconds;
-        now["selfplay_seconds"] += playing, now["other_seconds"] += seconds - playing;
+        const double seconds = lap(), here = actors ? metrics["learner_wait_seconds"] : seconds;
+        now["selfplay_seconds"] += here, now["other_seconds"] += seconds - here;
         if (made.empty()) return;
         now.insert(metrics.begin(), metrics.end());
         measure_made(made, gpu_average, statistics, Random{uint64_t(epoch)}, now);
@@ -207,6 +217,7 @@ class Run {
             now["other_seconds"] += now["own_metrics_seconds"];
         }
         add_step_metrics();
+        watch_the_gpu();
         now["learning_rate"] = settings.learning_rate;
         now["weight_decay"] = settings.trainer.weight_decay;
         now["buffer_samples"] = replay.size();
@@ -224,6 +235,20 @@ class Run {
             if (!owned.count(name)) printf(" %s %.4g", name.c_str(), value);
         printf("\n");
         now.clear(), made.clear(), reports.clear();
+        fputs(watch.warnings.c_str(), stderr);
+        if (watch.warnings != warned) replace_file(directory + "/warnings", warned = watch.warnings);
+    }
+    void watch_the_gpu() {
+        const Usage rest = meter.lap(), all{before_play.seconds + playing.seconds + rest.seconds, 0, before_play.gpu + playing.gpu + rest.gpu};
+        now["cpu_seconds"] = playing.cpu;
+        if (std::isnan(all.gpu)) return;
+        const Metrics& known = now;
+        auto of = [&](const char* name) { return known.count(name) ? known.at(name) : 0; };
+        Metrics did{{"seconds", all.seconds}, {"gpu_busy_seconds", all.gpu}, {"cpus", cpus()}, {"has_players", actors.has_value()},
+                    {"leaf_wait_seconds", of("leaf_wait_seconds")}, {"solve_wait_seconds", of("solve_wait_seconds")},
+                    {"outside_seconds", all.seconds - all.gpu - (playing.seconds - playing.gpu)}};
+        if (playing.gpu > 0) did["cores_needed"] = now["cores_needed"] = cores_needed(playing.cpu, playing.gpu);
+        now["gpu_idle_share"] = watch.look(actors ? "the learner" : "this machine", did, settings.max_gpu_idle);
     }
     // The means over the epoch's steps, and what a mean hides: the spikes that come before training blows up
     void add_step_metrics() {
@@ -339,6 +364,10 @@ class Run {
     std::vector<double> reports;  // of its steps so far (Trainer::read_reports)
     std::vector<Sample<G>> made;  // by the epoch's self-play
     double clock = seconds_now();
+    Meter meter;
+    Usage before_play{}, playing{};  // what the epoch had of the machine until its self-play, and during it
+    IdleWatch watch;
+    std::string warned;  // as in the file `warnings`
 };
 
 // The program: starts the run in --dir, or goes on with it if it has a saved state. `C` picks
@@ -354,7 +383,7 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
     for (int s : {SIGTERM, SIGINT}) std::signal(s, [](int) { stop_asked = 1; });
     Settings<H, C, E> settings(defaults, choice, endgame);
     if constexpr (requires { N::sizes(); }) settings.sizes = N::sizes();
-    std::string directory, plays_for, flags;
+    std::string directory, plays_for, called, flags;
     std::set<std::string> given;
     try {
         for (int i = 1; i < argc || argc == 1; i += 2) {
@@ -368,9 +397,10 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
             std::replace(name.begin(), name.end(), '-', '_');
             if (name == "dir") directory = argv[i + 1];
             else if (name == "play") plays_for = argv[i + 1];
+            else if (name == "name") called = argv[i + 1];
             else flags += name + " " + argv[i + 1] + "\n", given.insert(name);
         }
-        if (!plays_for.empty()) return act<G, N, H, Source, Speed>(plays_for, settings, flags, given), 0;
+        if (!plays_for.empty()) return act<G, N, H, Source, Speed>(plays_for, called, settings, flags, given), 0;
         if (directory.empty()) throw std::runtime_error("--dir is needed: the run's directory");
         const std::string state = directory + "/state";
         const bool resumes = std::filesystem::exists(state);
@@ -398,12 +428,11 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
         else if (settings.from.ends_with(".weights")) run.start(settings.from);
         else if (!settings.from.empty()) run.branch(settings.from + "/state");
         try {
-            run.train();
+            return run.train();
         } catch (...) {
             run.ended("crashed");
             throw;
         }
-        return 0;
     } catch (const std::exception& e) {
         fprintf(stderr, "%s: %s\n", argv[0], e.what());
         return 1;

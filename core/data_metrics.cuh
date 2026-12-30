@@ -35,6 +35,7 @@ class Answers {
         for (size_t from = 0; from < positions.size(); from += BATCH) {
             const int count = std::min<size_t>(BATCH, positions.size() - from);
             to_device(inputs, &positions[from], count);
+            const GpuWork work;
             net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs);
             LAUNCH(blocks_of(count * ANSWER_LANES, 256), 256, (k_answers<G>), H{}, v, outputs[0], outputs[v], count,
                    answers);

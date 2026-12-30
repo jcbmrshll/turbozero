@@ -2,7 +2,6 @@
 // longer jobs in between.
 #pragma once
 #include <sched.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -31,13 +30,6 @@ inline int cpus() {
         }
     }
     return count;
-}
-
-// CPU time of all the program's threads so far
-inline double process_seconds() {
-    timespec time;
-    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &time);
-    return time.tv_sec + 1e-9 * time.tv_nsec;
 }
 
 class Threads {

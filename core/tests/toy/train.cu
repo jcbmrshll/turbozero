@@ -45,6 +45,7 @@ struct Right {
 int main(int argc, char** argv) {
     RunSettings defaults;
     defaults.epochs = 40, defaults.positions = 2048, defaults.buffer = 20000, defaults.learning_rate = 0.01f;
+    defaults.max_gpu_idle = 1;  // its epochs take milliseconds, too few to fill a GPU
     defaults.trainer.batch = 256, defaults.trainer.weight_decay = 0.01f;
     // so few visits that the search alone doesn't solve the game
     defaults.selfplay.games = 512;

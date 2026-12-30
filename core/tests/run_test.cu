@@ -127,7 +127,7 @@ struct Play : RandomPlay {
 RunSettings defaults() {
     RunSettings s;
     s.epochs = 6, s.positions = 512, s.passes = 4, s.buffer = 1500, s.learning_rate = 0.02f, s.save_every = 2;
-    s.statistics_batches = 4, s.trainer.batch = 128, s.trainer.weight_decay = 0.01f;
+    s.max_gpu_idle = 1, s.statistics_batches = 4, s.trainer.batch = 128, s.trainer.weight_decay = 0.01f;
     return s;
 }
 int launch(const fs::path& dir, std::vector<std::string> flags = {}, const std::string& from = "") {
@@ -188,11 +188,10 @@ void check_choice() {
         RunSettings s;
         s.selfplay.games = 1024;
         std::vector<int> tried;
-        const double speed = choose_sizes(s, {}, [&](const std::string&, const RunSettings& s, double) {
+        choose_sizes(s, {}, [&](const std::string&, const RunSettings& s, double) {
             tried.push_back(s.selfplay.play_batch);
             return s.selfplay.play_batch == 256 ? speed_of_256 : 100;
         });
-        report("the speed returned isn't that of the batch taken", speed != 1000 * (s.selfplay.play_batch == 256 ? speed_of_256 : 100), 0);
         return std::pair{s.selfplay.play_batch, tried};
     };
     report("batches tried, other than 1024, 256 and 384", batches(109).second != std::vector{1024, 256, 384}, 0);
@@ -216,7 +215,84 @@ void check_sizes(const fs::path& root) {
     report("a given size isn't taken as it is",
            start(root / "given", {{32, 120}}, {"--epochs", "1", "--tile", "16", "--play-batch", "512"}, 16, false), 0);
 }
+// The watch over a GPU that has nothing to do, by itself
+void check_idle() {
+    IdleWatch watch;
+    int epoch = 0;
+    bool awaited = false;
+    // an epoch of 10 s in which the GPU stood still for `idle`, most of it because of `why`
+    auto after = [&](double idle, const char* why = "leaf_wait_seconds", double own = 0) {
+        watch.begin(epoch++, awaited);
+        watch.look("gpu-1", {{"seconds", 10}, {"gpu_busy_seconds", 10 - idle}, {why, 0.9 * idle}, {"cpus", 8}, {"cores_needed", 8.7}}, 0.1, own);
+        return watch.starved("gpu-1");
+    };
+    auto says = [&](const char* text) { return watch.warnings.find(text) != std::string::npos; };
+    report("the first epoch counts, or is warned of", after(9) + says("WARNING"), 0);
+    report("4% idle are warned of", after(0.4) + says("WARNING"), 0);
+    report("6% aren't, or count", after(0.6) + !says("WARNING: gpu-1's GPU had nothing to do for 6.0% of epoch 2: "), 0);
+    report("one bad epoch between good ones, or two, end the run",
+           after(2) != 1 || after(0) != 0 || after(2) != 1 || after(2) != 2 || after(0) != 0 || !watch.verdict.empty(), 0);
+    awaited = true;
+    report("epochs count while machines are awaited, or aren't warned of", after(2) + after(2) + after(2) + !says("20.0%"), 0);
+    awaited = false;
+    after(2), after(2);
+    report("the third ends the run though the machine's own limit is higher", after(2, "", 1) != 3 || !watch.verdict.empty(), 0);
+    report("the next doesn't without that", after(2) != 4 || !watch.verdict.starts_with("for 4 epochs in a row over max_gpu_idle, 0.1. gpu-1's GPU"), 0);
+    int wrong = 0;
+    for (auto [why, text] : {std::pair{"leaf_wait_seconds", "leaves to be solved. Too few cores: give it 9 cores, it has 8"},
+                             {"solve_wait_seconds", "outcomes of games that had ended. Too few cores: give it 9 cores"},
+                             {"outside_seconds", "files, metrics and saves. Give it longer epochs"},
+                             {"", "the searches couldn't keep up. Too few cores: give it 9 cores"},
+                             {"has_players", "training waits for games. Start more players"}})
+        after(2, why), wrong += !says(text);
+    report("causes that aren't named", wrong, 0);
+}
+// A run that leaves a GPU without work ends by itself, with a save that it goes on from
+void check_starved(const fs::path& root) {
+#ifndef __CUDACC__
+    GpuWork::pretended = 0;  // one that never works
+#endif
+    const fs::path run = root / "starved";
+    report("its exit status isn't 3", launch(run, {"--max-gpu-idle", "0"}) != 3, 0);
+    report("its epochs, other than the first and three more", lines(run / "metrics.jsonl").size() != 4, 0);
+    const std::string status = read_file(run / "status"), warnings = read_file(run / "warnings");
+    report("its status or warnings don't say why", !status.starts_with("starved: for 3 epochs in a row over max_gpu_idle, 0. this") ||
+           !warnings.starts_with("WARNING: this machine's GPU had nothing to do for "), 0);
+    replace_file(run / "live", "max_gpu_idle 1\n");
+    report("it doesn't go on from its save, to the end", launch(run) || lines(run / "metrics.jsonl").size() != 6 ||
+           read_file(run / "status") != "finished", 0);
+    report("its GPU's idle share isn't in the metrics", !(field(lines(run / "metrics.jsonl")[5], "gpu_idle_share") > 0), 0);
+#ifndef __CUDACC__
+    GpuWork::pretended = NAN;
+    launch(root / "no-gpu", {"--max-gpu-idle", "0", "--epochs", "5"});
+    report("a machine without a GPU has one that is idle", lines(root / "no-gpu/metrics.jsonl").size() != 5, 0);
+#endif
+}
 #ifdef __CUDACC__
+// The GPU's own clock counts its work and not the time between
+void check_clock() {
+    const int size = 1 << 26;
+    char* bytes = device<char>(size);
+    auto work = [&] {
+        const GpuWork work;
+        for (int i = 0; i < 20; i++) CHECK_CUDA(cudaMemsetAsync(bytes, i, size, stream()));
+    };
+    auto took = [&](int times, int pause) {
+        const double before = GpuWork::seconds(), from = seconds_now();
+        for (int i = 0; i < times; i++) {
+            work();
+            CHECK_CUDA(cudaStreamSynchronize(stream()));
+            usleep(pause);
+        }
+        return std::pair{GpuWork::seconds() - before, seconds_now() - from};
+    };
+    took(1, 0);
+    const auto [busy, all] = took(5, 20'000);
+    report("work counts for nothing, or pauses of 0.1 s in all for work", busy <= 0 || busy > all - 0.1, 0);
+    for (int i = 0; i < 2000; i++) work();  // more than it keeps account of at once
+    CHECK_CUDA(cudaStreamSynchronize(stream()));
+    report("2000 times as much isn't more, or not done", GpuWork::seconds() < 100 * busy, 0);
+}
 // The timing itself, once each, leaves nothing on the GPU, and what was there before stays
 void check_scope() {
     auto on_gpu = [](const void* p) {
@@ -465,7 +541,10 @@ int main() {
 
     check_choice();
     check_sizes(root);
+    check_idle();
+    check_starved(root);
 #ifdef __CUDACC__
+    check_clock();
     check_scope();
 #endif
 
