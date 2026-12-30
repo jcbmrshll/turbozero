@@ -69,7 +69,9 @@ uv run cloud.py start runs/b othello/12x128 --gpu H100 --actors 9 --actor-gpu L4
 uv run cloud.py change runs/b --actors 5        # from now on 5 play; 0 leaves it all to the one that trains
 uv run cloud.py sync runs/b             # how many run, and what all cost an hour, too
 ```
-`--dollars` is one limit for all of them. An actor has the GPU of `--gpu` if `--actor-gpu` isn't given, 8 cores (`--actor-cores`) and the run's memory. `--cpu-actors N` adds machines without a GPU, of 16 cores each (`--cpu-actor-cores`), for a game whose network runs on the CPU too. The numbers can change while the run goes on, and the kinds of machines when it is started again. Actors take the settings in `live` with the next network, without a restart.
+`--dollars` is one limit for all of them. An actor has the GPU of `--gpu` if `--actor-gpu` isn't given, 8 cores (`--actor-cores`) and the run's memory. `--cpu-actors N` adds machines without a GPU, of 16 cores each (`--cpu-actor-cores`), for a game whose network runs on the CPU too. `--actors auto` starts with 2 and finds the number that makes an epoch cheapest, from the run's own metrics and the prices: more of them while training waits for games, fewer when games would be dropped. It looks at every epoch, and changes the number once three in a row agree. The run's `log` says why, and the metric `fleet_actors_wanted` how many. It never takes less than one, and a number given with `change` wins.
+
+The numbers can change while the run goes on, and the kinds of machines when it is started again. Actors take the settings in `live` with the next network, without a restart.
 
 Modal limits how many GPUs an account has at once. A run takes at most 10, the one that trains included (`--most-gpus`). It goes on with fewer: an actor that waits for a GPU costs nothing, and the training machine plays for itself as long as it has too few games. One that is lost or crashes is replaced, up to a number an hour. When the run ends, they end with it, and if the training machine is lost, after ten minutes.
 
