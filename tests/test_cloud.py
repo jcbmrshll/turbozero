@@ -341,6 +341,44 @@ def test_a_program_that_does_not_stop(world, tmp_path):
     assert cloud.spent(world, "a") == pytest.approx(0.2, abs=0.002)
 
 
+def test_follow(world, monkeypatch, capsys):
+    """What a dashboard that reads the directory sees, to the end."""
+    world.begin()
+    world.running.add("call-1")
+    status, seen, names = world.here / "status", [], world.names
+
+    def ends():
+        seen.append(status.read_text())
+        container = world.container("c1")
+
+        def looks():  # while the run goes on
+            world("sync", world.here)
+            seen.append(status.read_text())
+            assert (world.here / "metrics.jsonl").exists()
+
+        world.clock.when(world.saved(container, 2), looks)
+        assert container.main() == "finished"
+        monkeypatch.setattr(world, "names", fails)
+        world.running.clear()
+
+    def fails(folder):
+        monkeypatch.setattr(world, "names", names)
+        raise ConnectionError
+
+    world.clock.when(lambda: True, ends)
+    world("sync", world.here, "--all", "--follow")
+    assert "a sync failed" in capsys.readouterr().out
+    assert seen[0] == "starting" and seen[1].startswith("epoch ")
+    assert status.read_text() == "finished"
+    assert (world.here / "state").exists()
+    same_as_unbroken(world)
+    # an end that needs somebody is a failure
+    world("start", world.here)
+    with pytest.raises(SystemExit):
+        world("sync", world.here, "--follow")
+    assert "gone" in status.read_text()
+
+
 def test_a_crash_says_why(world, capsys):
     world.begin("--epochs", "nonsense")
     assert "epochs" in world.container("c1").main()
