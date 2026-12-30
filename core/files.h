@@ -8,6 +8,8 @@
 //     changes.jsonl   what `live` changed, and when
 //     state           the newest save
 //     weights/        000003.weights: the averaged weights after epoch 3
+//     add             yours to write: numbers for the next line of metrics.jsonl, "name value" a line
+//     play/           what passes between a learner and its players on other machines (exchange.h)
 //
 // A .weights file is a line of text for each tensor, "name dim dim ...", an empty line, then every
 // tensor's numbers in that order, as little-endian float32. A normalization's statistics are named as
@@ -131,20 +133,21 @@ struct Tensor {
     std::vector<int> shape;
     std::vector<float> values;
 };
-inline void write_weights(const std::string& path, const std::vector<Tensor>& tensors) {
-    std::string head;
+inline std::string weights_file(const std::vector<Tensor>& tensors) {  // what a .weights file has in it
+    std::string file;
     for (const Tensor& t : tensors) {
-        head += t.name;
-        for (int d : t.shape) head += " " + std::to_string(d);
-        head += "\n";
+        file += t.name;
+        for (int d : t.shape) file += " " + std::to_string(d);
+        file += "\n";
     }
-    NewFile file(path);
-    file.write((head + "\n").data(), head.size() + 1);
-    for (const Tensor& t : tensors) file.write(t.values.data(), t.values.size() * sizeof(float));
-    file.place();
+    file += "\n";
+    for (const Tensor& t : tensors) file.append(reinterpret_cast<const char*>(t.values.data()), t.values.size() * sizeof(float));
+    return file;
 }
-inline std::vector<Tensor> read_weights(const std::string& path) {
-    const std::string file = read_file(path);
+inline void write_weights(const std::string& path, const std::vector<Tensor>& tensors) {
+    replace_file(path, weights_file(tensors));
+}
+inline std::vector<Tensor> tensors_of(const std::string& file, const std::string& path) {
     const size_t head = file.find("\n\n");
     if (head == std::string::npos) throw std::runtime_error(path + " isn't a file of weights");
     std::vector<Tensor> tensors;
@@ -164,10 +167,11 @@ inline std::vector<Tensor> read_weights(const std::string& path) {
     }
     return tensors;
 }
-// Fills in the values of `wanted`, found by name: the file must have those tensors and no other
-inline void read_weights(const std::string& path, std::vector<Tensor>& wanted) {
+inline std::vector<Tensor> read_weights(const std::string& path) { return tensors_of(read_file(path), path); }
+// Fills in the values of `wanted`, found by name: `tensors`, from the file `path`, must be those and no other
+inline void take_weights(std::vector<Tensor> tensors, const std::string& path, std::vector<Tensor>& wanted) {
     std::map<std::string, Tensor> found;
-    for (Tensor& t : read_weights(path)) found[t.name] = std::move(t);
+    for (Tensor& t : tensors) found[t.name] = std::move(t);
     for (Tensor& t : wanted) {
         const auto same = found.extract(t.name);
         if (!same) throw std::runtime_error(path + " has no " + t.name + ", which this network has");
@@ -176,6 +180,9 @@ inline void read_weights(const std::string& path, std::vector<Tensor>& wanted) {
         t.values = std::move(same.mapped().values);
     }
     if (!found.empty()) throw std::runtime_error(path + " has " + found.begin()->first + ", which this network hasn't");
+}
+inline void read_weights(const std::string& path, std::vector<Tensor>& wanted) {
+    take_weights(read_weights(path), path, wanted);
 }
 
 using Metrics = std::map<std::string, double>;

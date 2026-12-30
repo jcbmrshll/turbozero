@@ -19,6 +19,7 @@ struct RunSettings {
     int statistics_batches = 32;  // that the averaged weights' statistics are taken over
     int save_every = 10;          // epochs
     int seed = 0;
+    int distributed = 0;  // 1: other machines may play for this one (core/README.md)
     // The directory of a run to go on from, in a new one. Or a .weights file: a new run from those
     // weights, at epoch 0, with no positions and no Adam moments
     std::string from;
@@ -57,6 +58,7 @@ struct Settings : RunSettings {
             {"statistics_batches", &statistics_batches, 1, MANY},
             {"save_every", &save_every, 1, MANY},
             {"seed", &seed, 0, MANY},
+            {"distributed", &distributed, 0, 1},
             {"from", &from},
             {"games", &selfplay.games, 1, MANY},
             {"play_batch", &selfplay.play_batch, 1, MANY},

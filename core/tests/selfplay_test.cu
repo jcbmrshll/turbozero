@@ -8,6 +8,8 @@
 #include <functional>
 #include <map>
 #include <numeric>
+#include <set>
+#include <string>
 
 #include "toy/endgame.h"
 #include "toy/toy.cuh"
@@ -54,15 +56,17 @@ using Samples = std::vector<Sample<Told>>;
 real_t* weights;
 Statistics statistics;
 
-void make_network() {
-    Random random{7};
+void make_network(uint64_t seed) {  // in the place of the last one
+    Random random{seed};
     std::vector<real_t> w;
     for (const Param& p : NimNetwork::params())
         for (int i = 0; i < p.size(); i++) w.push_back(p.constant + p.uniform * (2 * random.uniform() - 1));
-    weights = device<real_t>(w.size());
+    if (!weights) {
+        weights = device<real_t>(w.size());
+        statistics = {device<real_t>(NimNetwork::STATISTICS), device<real_t>(NimNetwork::STATISTICS)};
+    }
     to_device(weights, w.data(), w.size());
     const std::vector<real_t> ones(NimNetwork::STATISTICS, 1);
-    statistics = {device<real_t>(ones.size()), device<real_t>(ones.size())};
     to_device(statistics.var, ones.data(), ones.size());
 }
 
@@ -391,8 +395,71 @@ void check_repeats(const C& choice, const E& endgame = {}) {
 }
 }  // namespace
 
+// Playing with pauses: the same games, whenever the pauses are
+template <class P>
+Samples in_pieces(P& player, int steps, size_t positions, const std::function<void()>& between = [] {}) {
+    Samples all;
+    do {
+        int asked = 0;
+        const Samples more = player.go_on([&] { return ++asked > steps; });
+        all.insert(all.end(), more.begin(), more.end());
+        between();
+    } while (all.size() < positions);
+    return all;
+}
+bool all_in(const Samples& some, const Samples& all) {
+    auto bytes = [](const Sample<Told>& s) { return std::string(reinterpret_cast<const char*>(&s), sizeof s); };
+    std::set<std::string> there;
+    for (const auto& s : all) there.insert(bytes(s));
+    return std::all_of(some.begin(), some.end(), [&](const auto& s) { return there.count(bytes(s)); });
+}
+void check_go_on() {
+    SelfPlaySettings s = settings();
+    s.full_share = 1;
+    Player often(s, FADING), seldom(s, FADING);
+    // the network changes while batches of the last are on their way, so early: later on hardly a position is
+    // new. Then come steps in which the games of before end, as those begun since must know only the new one
+    for (Player<ByTemperature>* player : {&often, &seldom}) in_pieces(*player, 3, 0);
+    make_network(8);
+    for (Player<ByTemperature>* player : {&often, &seldom})
+        player->set_network(weights, statistics), in_pieces(*player, 30, 1);
+    std::vector<int> epochs;
+    bool one_each = true;
+    const Samples a = in_pieces(often, 1, 2500, [&] {  // a pause after each step
+        one_each &= often.epochs.size() == size_t(often.made);
+        epochs.insert(epochs.end(), often.epochs.begin(), often.epochs.end());
+        often.epoch++;
+    });
+    const Samples first = in_pieces(seldom, 10, 1);
+    check_rules(a);
+    check_search(a, s);
+    check("games with many pauses are those with few", first.size() > 100 && all_in(first, a));
+    // a game's positions are of the epochs in which they were searched
+    bool order = one_each && epochs.size() == a.size(), several = false;
+    for (size_t i = 1; order && i < a.size(); i++) {
+        if (a[i].labels[Told::ID] != a[i - 1].labels[Told::ID]) continue;
+        order &= epochs[i] >= epochs[i - 1], several |= epochs[i] > epochs[i - 1];
+    }
+    check("each position has the epoch it was searched in", order && several && epochs[0] < often.epoch);
+
+    // outcomes that take long hold up nothing but their own games
+    Player waits(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}}), never(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}});
+    Slow::stuck = true;
+    const double from = seconds_now();
+    int asked = 0;
+    Samples late = waits.go_on([&] { return ++asked > 20; });
+    const bool quick = seconds_now() - from < 2;
+    Slow::stuck = false;
+    const Samples early = in_pieces(never, 12, 1);
+    while (late.size() < 100000 && !all_in(early, late)) {
+        const Samples more = in_pieces(waits, 20, 1);
+        late.insert(late.end(), more.begin(), more.end());
+    }
+    check("it doesn't wait for outcomes, and their games come later", quick && early.size() > 100 && all_in(early, late));
+}
+
 int main() {
-    make_network();
+    make_network(7);
     for (const float share : {0.25f, 1.f}) {
         SelfPlaySettings s = settings();
         s.full_share = share;
@@ -411,6 +478,7 @@ int main() {
     check_own_choice();
     check_repeats(FADING), check_repeats(SampleThenBest{2}), check_repeats(AnyThenLast{});
     check_endgame();
+    check_go_on();
     check_repeats(FADING, Slow{{.solve = 8, .stop = 4, .leaves = 5}});
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;
