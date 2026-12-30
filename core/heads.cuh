@@ -17,6 +17,12 @@ concept HeadLike = requires(const real_t* out, const Sample<G>& sample, real_t* 
     // one position's loss, and its gradient for each output. Runs on the GPU
     { H::loss(out, sample, grad) } -> std::same_as<real_t>;
 };
+// A head that can learn a share of what the search thought of a position (Sample::search_value), and the rest
+// from the outcome: its loss takes the share too, 0 if the search's value isn't known
+template <class H, class G>
+concept LearnsSearch = requires(const real_t* out, const Sample<G>& sample, real_t* grad, real_t share) {
+    { H::loss(out, sample, grad, share) } -> std::same_as<real_t>;
+};
 // a head the search can take a position's value from, for the player to move: from -1 to 1, unless
 // the head has outcome() too
 template <class H>
@@ -68,12 +74,27 @@ struct Value {
     }
 };
 
+// How much of what such heads learn is the search's value: none up to `none_to` moves before the outcome was
+// known, `most` from `most_from` moves on, and in between in proportion. The outcome has the luck of the moves
+// in between, which the search's value hasn't, and close to a solve there is none
+struct SearchShare {
+    float most = 0;
+    int none_to = 6, most_from = 14;
+    bool operator==(const SearchShare&) const = default;
+    HD real_t of(int moves, float search_value) const {
+        if (!most || moves <= none_to || search_value != search_value) return 0;
+        return moves >= most_from ? most : most * real_t(moves - none_to) / (most_from - none_to);
+    }
+};
+
 template <class... H>
 struct Heads {
     static constexpr int COUNT = sizeof...(H);
     static constexpr const char* NAMES[] = {H::NAME...};
     static constexpr int OUTPUTS[] = {H::OUTPUTS...};
 };
+template <class G, class... H>
+constexpr bool learns_search(Heads<H...>) { return (LearnsSearch<H, G> || ...); }
 template <class G, class... H>
 constexpr bool has_error(Heads<H...>, int head) {
     const bool each[] = {HasError<H, G>...};
@@ -97,14 +118,18 @@ float as_result(Heads<H...>, int head, float value) {
 // loss, each head's times its weight, to grads[head][n]
 template <class G, class... H>
 __global__ void k_head_losses(const Sample<G>* samples, int count, Heads<H...>, const real_t* const* outputs,
-                              const real_t* weights, real_t* const* grads, real_t* losses) {
+                              const real_t* weights, const SearchShare* share, real_t* const* grads,
+                              real_t* losses) {
     const int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= count) return;
     int h = 0;
     auto one = [&]<class Head>() {
         real_t* grad = grads[h] + size_t(n) * Head::OUTPUTS;
-        losses[size_t(n) * sizeof...(H) + h] =
-            Head::loss(outputs[h] + size_t(n) * Head::OUTPUTS, samples[n], grad);
+        const real_t* out = outputs[h] + size_t(n) * Head::OUTPUTS;
+        real_t& loss = losses[size_t(n) * sizeof...(H) + h];
+        if constexpr (LearnsSearch<Head, G>)
+            loss = Head::loss(out, samples[n], grad, share->of(samples[n].moves_to_outcome, samples[n].search_value));
+        else loss = Head::loss(out, samples[n], grad);
         for (int i = 0; i < Head::OUTPUTS; i++) grad[i] *= weights[h] / count;
         h++;
     };

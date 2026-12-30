@@ -138,7 +138,7 @@ class SelfPlay {
             game.found.resize(found);
             for (Found& f : game.found) {
                 typename G::State position = file.saving ? f.solve->position : game.state;
-                file("the positions before", &f.before, 1), file("the one solved", &position, 1);
+                file("the positions before", &f.before, 1), file("the moves before", &f.moves, 1), file("the one solved", &position, 1);
                 if (!file.saving) f.solve = solves.ask(position);
             }
             if (!file.saving) search.start(g, game.state);
@@ -160,11 +160,12 @@ class SelfPlay {
     struct Position {  // searched in full, in a game still going
         typename G::State state;
         float policy[G::ACTIONS], value;
-        int epoch;
+        int epoch, moves;  // the network's epoch, and the game's moves before
         uint8_t picked;
     };
     struct Found {  // the outcome of the positions before number `before`, but for those with an earlier one
         size_t before;
+        int moves;  // the game's before the one solved
         typename Solves<G, E>::Ticket solve;
     };
     struct Game {
@@ -207,18 +208,18 @@ class SelfPlay {
         Random& random = search.random(g);
         const typename G::State at = game.state;
         const size_t before = game.positions.size();
-        if (game.full) game.positions.push_back(position(at, found, game.picked));
+        if (game.full) game.positions.push_back(position(at, found, game.moves, game.picked));
         const Find find = endgame.find(at, game.points, game.same);
         game.points += find != Find::NOTHING;
-        if (find == Find::HERE) solve(game, before, at);
+        if (find == Find::HERE) solve(game, before, at, game.moves);
         if (find == Find::END) {
-            solve(game, game.positions.size(), at);
+            solve(game, game.positions.size(), at, game.moves);
         } else {
             const int action = choice.choose(found, game.moves++, at, random);
             G::play(game.state, action);
             moves++;
             const bool over = G::over(game.state);
-            if (find == Find::NEXT) solve(game, before, over ? at : game.state);
+            if (find == Find::NEXT) solve(game, before, over ? at : game.state, game.moves - over);
             if (!over) return search.advance(g, action);
         }
         made += game.positions.size();
@@ -226,9 +227,9 @@ class SelfPlay {
         search.start(g, game.state);
     }
     // `at` is solved for the open ones of the first `before` positions, if there are any
-    void solve(Game& game, size_t before, const typename G::State& at) {
+    void solve(Game& game, size_t before, const typename G::State& at, int moves) {
         if (before == (game.found.empty() ? 0 : game.found.back().before)) return;
-        game.found.push_back({before, solves.ask(at)}), solved++;
+        game.found.push_back({before, moves, solves.ask(at)}), solved++;
     }
     const SearchOptions* next_search(int g) {
         games[g].full = search.random(g).uniform() < settings.full_share, games[g].picked = 0;
@@ -249,8 +250,8 @@ class SelfPlay {
         for (const Game& game : ended) {
             size_t p = 0;
             for (const Found& found : game.found)
-                for (; p < found.before; p++) samples.push_back(sample(game.positions[p], found.solve->end));
-            for (; p < game.positions.size(); p++) samples.push_back(sample(game.positions[p], game.state));
+                for (; p < found.before; p++) samples.push_back(sample(game.positions[p], found.solve->end, found.moves));
+            for (; p < game.positions.size(); p++) samples.push_back(sample(game.positions[p], game.state, game.moves));
             for (const Position& position : game.positions) epochs.push_back(position.epoch);
             length += game.moves;
             if (!G::over(game.state) && game.found.empty()) continue;  // it has no positions, so it was never solved
@@ -281,22 +282,23 @@ class SelfPlay {
     }
 
     // The policy learns the shares of all the root's visits, those kept from the move before too
-    Position position(const typename G::State& state, const SearchResult<G>& result, uint8_t picked) const {
-        Position p{state, {}, result.value, epoch, picked};
+    Position position(const typename G::State& state, const SearchResult<G>& result, int moves, uint8_t picked) const {
+        Position p{state, {}, result.value, epoch, moves, picked};
         float total = 0;
         for (int visits : result.visits) total += visits;
         for (int a = 0; a < G::ACTIONS; a++) p.policy[a] = result.visits[a] / total;
         return p;
     }
 
-    static Sample<G> sample(const Position& p, const typename G::State& end) {
+    static Sample<G> sample(const Position& p, const typename G::State& end, int moves) {
         Sample<G> s{};
         s.input = G::input(p.state);
         for (int a = 0; a < G::ACTIONS; a++) {
             s.policy[a] = p.policy[a];
             s.legal[a / 8] |= G::legal(p.state, a) << a % 8;
         }
-        s.picked = p.picked, s.result = G::result(end, G::player(p.state)), s.search_value = p.value;
+        s.result = G::result(end, G::player(p.state)), s.search_value = p.value;
+        s.moves_to_outcome = std::min(moves - p.moves, 255), s.picked = p.picked;
         G::labels(p.state, end, s.labels);
         return s;
     }

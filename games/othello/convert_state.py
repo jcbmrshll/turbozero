@@ -39,18 +39,9 @@ PIECE = 1 << 16  # positions, as core/replay.cuh saves them
 # as core/README.md says, "Actors of your own"
 SAMPLE = np.dtype(
     {
-        "names": [
-            "me",
-            "opp",
-            "policy",
-            "legal",
-            "picked",
-            "result",
-            "search_value",
-            "margin",
-        ],
-        "formats": ["<u8", "<u8", ("<f4", 65), ("u1", 9), "u1", "<f4", "<f4", "<f4"],
-        "offsets": [0, 8, 16, 276, 285, 288, 292, 296],
+        "names": ["me", "opp", "policy", "legal", "result", "search_value", "margin"],
+        "formats": ["<u8", "<u8", ("<f4", 65), ("u1", 9), "<f4", "<f4", "<f4"],
+        "offsets": [0, 8, 16, 276, 288, 292, 296],
         "itemsize": 304,
     }
 )

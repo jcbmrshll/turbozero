@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
     };
     time("forward, losses, backward", [&] {
         forward(Mode::TRAIN);
-        LAUNCH(blocks_of(batch, 64), 64, k_head_losses, gpu_samples, batch, GameHeads{}, gpu_outputs, head_weights,
+        LAUNCH(blocks_of(batch, 64), 64, k_head_losses, gpu_samples, batch, GameHeads{}, gpu_outputs, head_weights, device<SearchShare>(1),
                gpu_grads, losses);
         net.backward(weights, inputs, batch, output_grads, grads);
     });

@@ -13,6 +13,7 @@ struct TrainerSettings {
     float weight_decay = 0.5f, head_weight_decay = 0.15f;  // of a network's Decay::WEIGHT and HEAD
     float momentum = 0.9f;            // of the running statistics
     std::vector<float> head_weights;  // one a head
+    SearchShare search_share;
 };
 
 // What training moves, all of it: what a saved run keeps of the trainer. On the GPU
@@ -142,7 +143,7 @@ class Trainer {
     static constexpr int NUMBERS = 2 * H::COUNT + 1 + trainer::NORMS;  // a step reports
     const int size = size_of(N::params());
     TrainerState state{device<real_t>(size), device<real_t>(size), device<real_t>(size), statistics()};
-    TrainerSettings settings;  // head weights and weight decay may change between steps
+    TrainerSettings settings;  // all but the batch and momentum may change between steps
 
     // One step on settings.batch samples, on the GPU. Doesn't wait for it
     void step(const Sample<G>* batch, float learning_rate) {
@@ -152,11 +153,12 @@ class Trainer {
             head_weights = settings.head_weights;
             to_device(gpu_head_weights, std::vector<real_t>(head_weights.begin(), head_weights.end()).data(), H::COUNT);
         }
+        if (search_share != settings.search_share) to_device(gpu_search_share, &(search_share = settings.search_share), 1);
         debias();
         graph.run(batch, [&] {
             forward(state.weights, batch, outputs);
             LAUNCH(blocks_of(count, trainer::THREADS), trainer::THREADS, k_head_losses, batch, count, H{}, gpu_outputs,
-                   gpu_head_weights, gpu_output_grads, losses);
+                   gpu_head_weights, gpu_search_share, gpu_output_grads, losses);
             LAUNCH(blocks_of(count, trainer::THREADS), trainer::THREADS, trainer::k_measure, batch, count, H{},
                    gpu_outputs, measures);
             net.backward(state.weights, inputs, count, output_grads, grads);
@@ -226,6 +228,8 @@ class Trainer {
     real_t **gpu_outputs = device<real_t*>(H::COUNT), **gpu_output_grads = device<real_t*>(H::COUNT);
     std::vector<float> head_weights;  // as last copied to the GPU
     real_t* gpu_head_weights = device<real_t>(H::COUNT);
+    SearchShare search_share;  // too, once it isn't the zeros that device() gives
+    SearchShare* gpu_search_share = device<SearchShare>(1);
     real_t* losses = device<real_t>(size_t(settings.batch) * H::COUNT);
     real_t* measures = device<real_t>(size_t(settings.batch) * (H::COUNT + 1));
     real_t* grads = device<real_t>(size);

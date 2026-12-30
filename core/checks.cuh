@@ -342,6 +342,7 @@ struct Bench {
     Arrays<H, real_t> outputs, output_grads;
     real_t *head_weights = device<real_t>(H::COUNT), *losses;
     double each[H::COUNT];  // the heads' weights
+    SearchShare* no_share = device<SearchShare>(1);
 
     Bench(int count, Random& random)
         : count(count), samples(device<Sample<G>>(count)), inputs(device<typename G::Input>(count)),
@@ -360,7 +361,7 @@ struct Bench {
     }
     void run_heads(int count) {
         LAUNCH(blocks_of(count, 64), 64, k_head_losses, samples, count, H{}, outputs.gpu, head_weights,
-               output_grads.gpu, losses);
+               no_share, output_grads.gpu, losses);
     }
 };
 

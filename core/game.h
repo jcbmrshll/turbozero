@@ -90,13 +90,16 @@ struct Sample {
     typename G::Input input;
     float policy[G::ACTIONS];  // the search's share of visits to each move, 0 for illegal ones
     uint8_t legal[(G::ACTIONS + 7) / 8];
+    // How many moves were played from here to where the outcome was known: solved, or the end. At most 255;
+    // 0 also if whoever made it doesn't know
+    uint8_t moves_to_outcome;
     // Why it was searched in full: 0 by chance, else as a fast search disagreed with the network, by the search's
     // loss, shift or both (SelfPlaySettings). For the metrics alone: no loss may read it
     uint8_t picked;
     float result;                                // of the game, for the player to move
     // What the search thought the position was worth to the player to move, in the search's units: from -1
     // to 1, or a head's own if it has outcome() (heads.cuh). NaN if whoever made it doesn't know. For the
-    // metrics alone: no loss may read it
+    // metrics, and for a head that learns a share of it (SearchShare in heads.cuh)
     float search_value;
     float labels[G::LABELS ? G::LABELS : 1];  // the game's own
 

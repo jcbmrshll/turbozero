@@ -276,7 +276,7 @@ positions, whose format is in `exchange.h`. What a position holds depends on the
 ```python
 import numpy as np, os, zlib
 
-LAYOUT = "input 0 16, policy 16 260, legal 276 9, picked 285 1, result 288 4, search_value 292 4, labels 296 4, size 304"
+LAYOUT = "input 0 16, policy 16 260, legal 276 9, moves_to_outcome 285 1, picked 286 1, result 288 4, search_value 292 4, labels 296 4, size 304"
 SAMPLE = np.dtype(
     {
         "names": [
@@ -284,13 +284,24 @@ SAMPLE = np.dtype(
             "opp",
             "policy",
             "legal",
+            "moves_to_outcome",
             "picked",
             "result",
             "search_value",
             "margin",
         ],
-        "formats": ["<u8", "<u8", ("<f4", 65), ("u1", 9), "u1", "<f4", "<f4", "<f4"],
-        "offsets": [0, 8, 16, 276, 285, 288, 292, 296],
+        "formats": [
+            "<u8",
+            "<u8",
+            ("<f4", 65),
+            ("u1", 9),
+            "u1",
+            "u1",
+            "<f4",
+            "<f4",
+            "<f4",
+        ],
+        "offsets": [0, 8, 16, 276, 285, 286, 288, 292, 296],
         "itemsize": 304,
     }
 )

@@ -61,12 +61,36 @@ __global__ void k_sure(real_t* off) {
     sample.labels[0] = margin;
     off[i] = fabs(Margin::value(logits) - margin) + Margin::loss(logits, sample, grad);
 }
+// A share of the search's margin is that share of the losses of the two even margins around it
+__global__ void k_shared(real_t* off) {
+    const int i = threadIdx.x;
+    real_t logits[Margin::OUTPUTS], grad[4][Margin::OUTPUTS], loss[4];
+    for (int k = 0; k < Margin::OUTPUTS; k++) logits[k] = sin(real_t(k * (i + 3)));
+    const real_t searched = i == 64 ? 64 : 1.9 * i - 60.5, share = 0.3;  // some of it beyond an even margin
+    const int below = i == 64 ? 62 : 2 * int(floor(searched / 2));
+    const real_t over = (searched - below) / 2, parts[] = {1 - share, share * (1 - over), share * over};
+    Sample<Othello> sample{};
+    const int margins[] = {-10, below, below + 2, -10};
+    sample.search_value = searched;
+    off[i] = 0;
+    for (int k = 0; k < 4; k++) sample.labels[0] = margins[k], loss[k] = Margin::loss(logits, sample, grad[k], k < 3 ? 0 : share);
+    for (int k = 0; k < 3; k++) loss[3] -= parts[k] * loss[k];
+    off[i] = fabs(loss[3]);
+    for (int o = 0; o < Margin::OUTPUTS; o++) {
+        for (int k = 0; k < 3; k++) grad[3][o] -= parts[k] * grad[k][o];
+        off[i] += fabs(grad[3][o]);
+    }
+}
 void check_margin(Report& report) {
     real_t* off = device<real_t>(Margin::OUTPUTS);
     LAUNCH(1, Margin::OUTPUTS, k_sure, off);
     double worst = 0;
     for (real_t v : to_host(off, Margin::OUTPUTS)) worst = checks::worse(worst, v);
     report("the margin head when it is sure, off by", worst, 1e-12);
+    LAUNCH(1, Margin::OUTPUTS, k_shared, off);
+    worst = 0;
+    for (real_t v : to_host(off, Margin::OUTPUTS)) worst = checks::worse(worst, v);
+    report("its loss with a share of the search's margin, off by", worst, 1e-5);  // search_value is a float32
 
     // a game's end is worth to a player what the head learns to expect
     Othello::State end = OPENING;

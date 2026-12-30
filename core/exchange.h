@@ -158,7 +158,8 @@ struct Positions {
             text += std::string(name) + " " + std::to_string(from) + " " + std::to_string(bytes) + ", ";
         };
         field("input", offsetof(S, input), sizeof(S::input)), field("policy", offsetof(S, policy), sizeof(S::policy));
-        field("legal", offsetof(S, legal), sizeof(S::legal)), field("picked", offsetof(S, picked), 1);
+        field("legal", offsetof(S, legal), sizeof(S::legal));
+        field("moves_to_outcome", offsetof(S, moves_to_outcome), 1), field("picked", offsetof(S, picked), 1);
         field("result", offsetof(S, result), sizeof(S::result));
         field("search_value", offsetof(S, search_value), sizeof(S::search_value));
         field("labels", offsetof(S, labels), sizeof(S::labels));
