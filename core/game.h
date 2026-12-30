@@ -43,6 +43,8 @@ concept GameLike = requires(const typename G::State& state, typename G::State& m
 
     // It may have one more, static bool possible(const Sample<G>& s): whether such a position can come
     // from this game, as far as that is cheap to tell. Other programs may send positions (exchange.h)
+    //
+    // And a struct Starts, if self-play's games are to begin in other ways than start(), or by settings: starts.h
 };
 // A game may name groups of its positions, such as its phases, which can overlap:
 //     static constexpr const char* GROUPS[] = {"opening", "endgame"};
