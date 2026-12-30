@@ -31,13 +31,15 @@ struct RunSettings {
     }
 };
 
-template <class H, class C = ByTemperature>
+template <class H, class C = ByTemperature, class E = NoEndgame>
 struct Settings : RunSettings {
-    explicit Settings(const RunSettings& defaults, const C& choice = {}) : RunSettings(defaults), choice(choice) {
+    explicit Settings(const RunSettings& defaults, const C& choice = {}, const E& endgame = {})
+        : RunSettings(defaults), choice(choice), endgame(endgame) {
         trainer.head_weights.resize(H::COUNT, 1);
     }
 
-    C choice;  // of self-play's moves
+    C choice;   // of self-play's moves
+    E endgame;  // where it finds outcomes before the end
 
     std::vector<Setting> list() {
         constexpr bool LIVE = true;
@@ -62,6 +64,7 @@ struct Settings : RunSettings {
         };
         for (Size& size : sizes) all.push_back({size.name, &size.value, 1, MANY});
         for (const Setting& s : choice.list()) all.push_back(s);
+        for (const Setting& s : endgame.list()) all.push_back(s);
         for (auto [kind, search] : {std::pair{"full_", &selfplay.full}, {"fast_", &selfplay.fast}}) {
             const std::string k = kind;
             all.push_back({k + "visits", &search->visits, 1, MANY, LIVE});

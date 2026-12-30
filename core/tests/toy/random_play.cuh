@@ -11,6 +11,7 @@ class RandomPlay {
 
     SelfPlaySettings settings;
     ByTemperature choice;
+    NoEndgame endgame;
     Metrics metrics;
     void set_network(const real_t*, Statistics) {}
     std::vector<Sample<Nim>> play(int positions) {
