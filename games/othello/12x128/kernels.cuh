@@ -356,59 +356,43 @@ __global__ void k_scale(real_t* grads, Norm norm) {
     grads[blockIdx.x * C + threadIdx.x] *= norm.scale[threadIdx.x];
 }
 
-// A block's hidden channels, from its first layer's output y: a thread one of U. film is (boards,
-// 2 U): what the pooled features add, and what they scale by, before a tanh. Unless GATED, y and out
-// may be the same
-template <int U, bool GATED>
+// A block's hidden channels, from its first layer's output y. film is (boards, 2 H): what the pooled
+// features add, and what they scale by, before a tanh. y and out may be the same
+template <int H>
 __global__ void k_hidden(const compute_t* y, Norm norm, const real_t* film, compute_t* out) {
-    constexpr int H = GATED ? 2 * U : U;
-    const int u = threadIdx.x;
-    y += size_t(blockIdx.x) * 64 * H + u, out += size_t(blockIdx.x) * 64 * U + u;
-    film += size_t(blockIdx.x) * 2 * U + u;
-    const Channel n(norm, u), other(norm, GATED ? U + u : u);
-    const real_t add = film[0], scale = 1 + tanh(film[U]);
+    const int c = threadIdx.x;
+    const size_t at = size_t(blockIdx.x) * 64 * H + c;
+    y += at, out += at, film += size_t(blockIdx.x) * 2 * H + c;
+    const Channel n(norm, c);
+    const real_t add = film[0], scale = 1 + tanh(film[H]);
     real_t all[64];
 #pragma unroll
-    for (int sq = 0; sq < 64; sq++) {
-        all[sq] = relu(n.y(real(y[sq * H])) * scale + add);
-        if (GATED) all[sq] *= other.y(real(y[sq * H + U]));
-    }
+    for (int sq = 0; sq < 64; sq++) all[sq] = relu(n.y(real(y[sq * H])) * scale + add);
 #pragma unroll
-    for (int sq = 0; sq < 64; sq++) out[sq * U] = compute(all[sq]);
+    for (int sq = 0; sq < 64; sq++) out[sq * H] = compute(all[sq]);
 }
 // Its backward pass, from its output's gradient g: that of y normalized, gy, with the normalization's
 // first half; and film's
-template <int U, bool GATED>
+template <int H>
 __global__ void k_hidden_back(const compute_t* __restrict__ g, const compute_t* __restrict__ y, Norm norm,
                               const real_t* film, compute_t* __restrict__ gy, real_t* gfilm, real_t* part) {
-    constexpr int H = GATED ? 2 * U : U;
-    const int u = threadIdx.x;
-    const size_t at = size_t(blockIdx.x) * 64 * H + u;
-    g += size_t(blockIdx.x) * 64 * U + u, y += at, gy += at;
-    film += size_t(blockIdx.x) * 2 * U + u, gfilm += size_t(blockIdx.x) * 2 * U + u;
-    const Channel n(norm, u), other(norm, GATED ? U + u : u);
-    const real_t add = film[0], turn = tanh(film[U]), scale = 1 + turn;
+    const int c = threadIdx.x;
+    const size_t at = size_t(blockIdx.x) * 64 * H + c, row = size_t(blockIdx.x) * 2 * H + c;
+    g += at, y += at, gy += at, film += row, gfilm += row;
+    const Channel n(norm, c);
+    const real_t add = film[0], turn = tanh(film[H]), scale = 1 + turn;
     real_t gadd = 0, gscale = 0;
-    Sums sums, others;
+    Sums sums;
 #pragma unroll
     for (int sq = 0; sq < 64; sq++) {
-        const real_t v = real(y[sq * H]), a = n.y(v), h = a * scale + add;
-        real_t gh = h > 0 ? real(g[sq * U]) : real_t(0);
-        if (GATED) {
-            const real_t b = real(y[sq * H + U]);
-            const compute_t gb = compute(gh * h);
-            gy[sq * H + U] = gb;
-            others.add(real(gb), real(gb) * other.z(b));
-            gh *= other.y(b);
-        }
+        const real_t v = real(y[sq * H]), a = n.y(v), gh = a * scale + add > 0 ? real(g[sq * H]) : real_t(0);
         gadd += gh, gscale += gh * a;
         const compute_t ga = compute(gh * scale);
         gy[sq * H] = ga;
         sums.add(real(ga), real(ga) * n.z(v));
     }
-    gfilm[0] = gadd, gfilm[U] = gscale * (1 - turn * turn);
-    sums.store(part, H, u);
-    if (GATED) others.store(part, H, U + u);
+    gfilm[0] = gadd, gfilm[H] = gscale * (1 - turn * turn);
+    sums.store(part, H);
 }
 
 // The features pooled for the margin, on their own: the first of its FEATURES

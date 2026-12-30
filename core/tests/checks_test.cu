@@ -17,7 +17,7 @@ enum Mistake {
     COPY, NO_MEAN, NO_VARIANCE, NO_RELU, TOO_LARGE, ONE_WEIGHT, UNWRITTEN,
     // of its modes
     OWN_STATISTICS, KEEPS_STATISTICS, SAMPLE_VARIANCE, WHOLE_ROOM, NEVER_THE_SAME, MOVES_AVERAGES, NEEDS_OUTPUTS,
-    OTHER_PLAYER, WAITS, FIRST_CALL, FIRST_PLAY,
+    OTHER_PLAYER, STALE_PREPARE, WAITS, FIRST_CALL, FIRST_PLAY,
     // of the names in its files
     NO_NAME, SAME_CHANNELS, SAME_NAME,
     // of a precision
@@ -97,6 +97,11 @@ struct WrongNetwork : NimNetwork {
     WrongNetwork(int room, Mode mode)
         : NimNetwork(room, mode), room(room), player(mode == Mode::PLAY), h(device<compute_t>(room * nim::HIDDEN)) {}
 
+    void prepare(const real_t* weights) {
+        if (made == STALE_PREPARE && prepared++) return;
+        NimNetwork::prepare(weights);
+    }
+
     void forward(Mode mode, const real_t* weights, Statistics s, const Nim::Input* x, int count, real_t* const* outputs) {
         used = s;
         if (made == NEEDS_OUTPUTS && !outputs) return;
@@ -121,12 +126,12 @@ struct WrongNetwork : NimNetwork {
             if (made == GRADIENT_OFF) LAUNCH(1, 1, k_multiply, grads + nim::SCALE, nim::HIDDEN, sizeof(real_t) == 8 ? 1 : 2);
             return;
         }
-        LAUNCH(1, nim::HIDDEN, nim::k_hidden, x, count, weights, false, used, h);
+        LAUNCH(1, nim::HIDDEN, nim::k_hidden, x, count, weights + nim::W1, false, used, h);
         LAUNCH(1, nim::HIDDEN, k_wrong_back, x, count, h, weights, used, nim::Outputs(output_grads), grads);
     }
 
   private:
-    int room, calls = 0;
+    int room, calls = 0, prepared = 0;
     bool player;
     compute_t* h;
     Statistics used{}, spare{device<real_t>(STATISTICS), device<real_t>(STATISTICS)};
@@ -250,6 +255,7 @@ int main() {
     caught(MOVES_AVERAGES, "the network moves the averages itself", "other running statistics", modes);
     caught(NEEDS_OUTPUTS, "no statistics without outputs", "statistics alone", modes);
     caught(OTHER_PLAYER, "a network made for PLAY that answers otherwise", "made for PLAY", modes);
+    caught(STALE_PREPARE, "prepare() keeps the first weights", "weights change", modes);
 #ifdef __CUDACC__
     caught(WAITS, "forward waits for the GPU", "waited", waits);
     caught(FIRST_CALL, "forward launches more in its first call", "a step differs", recording);

@@ -44,13 +44,22 @@ void set_outcome(SearchTree<G>& tree, Heads<H...>, int head) {
     (one.template operator()<H>(), ...);
 }
 
-// a thread a position. `value` is the output of head `value_head`
+#ifdef __CUDACC__
+constexpr int ANSWER_LANES = 32;  // a warp a position, so its reads and writes of logits coalesce
+#else
+constexpr int ANSWER_LANES = 1;
+#endif
+
+// ANSWER_LANES threads a position. `value` is the output of head `value_head`
 template <class G, class... H>
 __global__ void k_answers(Heads<H...>, int value_head, const real_t* policy, const real_t* value, int count,
                           Evaluation<G>* answers) {
-    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = tid / ANSWER_LANES, lane = tid % ANSWER_LANES;
     if (n >= count) return;
-    for (int a = 0; a < G::ACTIONS; a++) answers[n].logits[a] = float(policy[size_t(n) * G::ACTIONS + a]);
+    for (int a = lane; a < G::ACTIONS; a += ANSWER_LANES)
+        answers[n].logits[a] = float(policy[size_t(n) * G::ACTIONS + a]);
+    if (lane) return;
     int h = 0;
     auto one = [&]<class Head>() {
         if constexpr (HasValue<Head>)
@@ -92,6 +101,7 @@ class Search {
         if (weights != this->weights || statistics.mean != this->statistics.mean || statistics.var != this->statistics.var)
             graphs = std::vector<Graph>(32);  // the old ones read the arrays of before
         this->weights = weights, this->statistics = statistics;
+        prepare(net, weights);
         forget();
     }
     void start(int game, const typename G::State& position) { trees[game].start(position); }  // forgets the game's tree
@@ -247,8 +257,8 @@ class Search {
         CHECK_CUDA(cudaMemcpyAsync(inputs, g.inputs, g.waiting * sizeof(*inputs), cudaMemcpyHostToDevice, stream()));
         graphs[halved].run(inputs, [&] {
             net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs);
-            LAUNCH(blocks_of(count, 256), 256, (k_answers<G>), H{}, value_head, outputs[0], outputs[value_head], count,
-                   answers);
+            LAUNCH(blocks_of(count * ANSWER_LANES, 256), 256, (k_answers<G>), H{}, value_head, outputs[0],
+                   outputs[value_head], count, answers);
         });
         CHECK_CUDA(cudaMemcpyAsync(g.answers, answers, g.waiting * sizeof(*answers), cudaMemcpyDeviceToHost, stream()));
         CHECK_CUDA(cudaEventRecord(g.answered, stream()));

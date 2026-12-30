@@ -87,6 +87,8 @@ paid for `passes` times; the average moves, and its weights are published.
   time would stop them all, for tens of milliseconds, each time they used it up.
 - **A network that tends its own weights**: `between_epochs()`, called after each epoch's training
   steps and before the average moves. See `network.h`.
+- **Derived weights for play**: `prepare(weights)`, called whenever new weights are put in place for
+  `PLAY` (cast weights, pre-multiplied tables). See `network.h`.
 
 ## Without a GPU
 
