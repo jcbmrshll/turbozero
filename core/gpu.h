@@ -98,6 +98,12 @@ __device__ bool block_sum(T& value) {
     for (T v : values) value += v;
     return true;
 }
+// The same of a warp's 32
+template <class T>
+__device__ __forceinline__ bool warp_sum(T& value) {
+    for (int o = 16; o; o >>= 1) value += __shfl_down_sync(0xffffffff, value, o);
+    return threadIdx.x % 32 == 0;
+}
 #endif
 
 HD inline int blocks_of(size_t n, int size) { return int((n + size - 1) / size); }

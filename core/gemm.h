@@ -1,9 +1,9 @@
 // The product of two matrices: cuBLAS's on the GPU, a loop of our own on the CPU.
 //
-//     gemm(op_a, op_b, m, n, k, a, lda, b, ldb, c, keep)    c = op_a(a) op_b(b) + keep * c
+//     gemm(op_a, op_b, m, n, k, a, lda, b, ldb, c, keep, ldc)    c = op_a(a) op_b(b) + keep * c
 //
 // An op is 'N', or 'T' for the transpose. BLAS counts a matrix's columns first: our (rows, channels)
-// is its channels x rows, and c is m x n.
+// is its channels x rows, and c is m x n, its columns ldc apart, or m if that isn't given.
 #pragma once
 #include "gpu.h"
 #include "real.h"
@@ -21,7 +21,7 @@ class Blas {
     ~Blas() { CHECK_BLAS(cublasDestroy(handle)); }
     template <class In, class Out>
     void gemm(char op_a, char op_b, int m, int n, int k, const In* a, int lda, const In* b, int ldb, Out* c,
-              real_t keep = 0) {
+              real_t keep = 0, int ldc = 0) {
         constexpr auto type = []<class T>(T*) {
             return sizeof(T) == 2 ? CUDA_R_16BF : sizeof(T) == 4 ? CUDA_R_32F : CUDA_R_64F;
         };
@@ -29,7 +29,7 @@ class Blas {
         constexpr auto sums = sizeof(real_t) == 8 ? CUBLAS_COMPUTE_64F : CUBLAS_COMPUTE_32F;
         const real_t one = 1;
         CHECK_BLAS(cublasGemmEx(handle, op(op_a), op(op_b), m, n, k, &one, a, type((In*)0), lda, b, type((In*)0), ldb,
-                                &keep, c, type((Out*)0), m, sums, CUBLAS_GEMM_DEFAULT));
+                                &keep, c, type((Out*)0), ldc ? ldc : m, sums, CUBLAS_GEMM_DEFAULT));
     }
 
   private:
@@ -50,7 +50,8 @@ class Blas {
 
   public:
     void gemm(char op_a, char op_b, int m, int n, int k, const real_t* a, int lda, const real_t* b, int ldb, real_t* c,
-              real_t keep = 0) {
+              real_t keep = 0, int ldc = 0) {
+        if (!ldc) ldc = m;
         const size_t a_row = op_a == 'T' ? lda : 1, a_k = op_a == 'T' ? 1 : lda;  // steps in memory
         const size_t b_column = op_b == 'T' ? 1 : ldb, b_k = op_b == 'T' ? ldb : 1;
         const int across = blocks_of(m, ROWS);
@@ -67,10 +68,10 @@ class Blas {
                 }
                 for (int column = first; column < last;) {
                     const real_t* at = b + column * b_column + from * b_k;
-                    real_t* to = c + size_t(column) * m + row;
+                    real_t* to = c + size_t(column) * ldc + row;
                     const int left = last - column, columns = left >= COLUMNS ? COLUMNS : left >= 4 ? 4 : 1;
                     (columns == COLUMNS ? tile<COLUMNS> : columns == 4 ? tile<4> : tile<1>)(
-                        part, at, b_column, b_k, deep, to, m, rows, from ? 1 : keep);
+                        part, at, b_column, b_k, deep, to, ldc, rows, from ? 1 : keep);
                     column += columns;
                 }
             }
@@ -79,7 +80,7 @@ class Blas {
 
   private:
     template <int N>  // columns
-    static void tile(const real_t (*a)[ROWS], const real_t* b, size_t b_column, size_t b_k, int deep, real_t* c, int m,
+    static void tile(const real_t (*a)[ROWS], const real_t* b, size_t b_column, size_t b_k, int deep, real_t* c, int ldc,
                      int rows, real_t keep) {
         Vector sums[N][VECTORS] = {};
         for (int i = 0; i < deep; i++, b += b_k)
@@ -88,7 +89,7 @@ class Blas {
 #pragma GCC unroll 4
                 for (int v = 0; v < VECTORS; v++)
                     sums[j][v] += reinterpret_cast<const Vector*>(a[i])[v] * b[j * b_column];
-        for (int j = 0; j < N; j++, c += m) {
+        for (int j = 0; j < N; j++, c += ldc) {
             const real_t* sum = reinterpret_cast<const real_t*>(sums[j]);
             if (keep == 0) std::copy_n(sum, rows, c);  // c may start as anything
             else for (int r = 0; r < rows; r++) c[r] = sum[r] + keep * c[r];

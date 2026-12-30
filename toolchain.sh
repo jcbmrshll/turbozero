@@ -18,7 +18,7 @@ compile() {
     case $precision in
         CPU*)
             precision=${precision#CPU}
-            g++ -std=c++20 "$@" -march="${CPU_ARCH:-native}" -DPRECISION_FLOAT"${precision:-32}" -I. -Wall -x c++ "$source" -o "$program"
+            g++ -std=c++20 "$@" -march="${CPU_ARCH:-native}" -DPRECISION_FLOAT"${precision:-32}" -I. -Wall -Wno-unknown-pragmas -x c++ "$source" -o "$program"
             return ;;
     esac
     for arch in $GPU_ARCH; do archs+=("-gencode=arch=compute_${arch#sm_},code=$arch"); done

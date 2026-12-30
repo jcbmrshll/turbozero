@@ -54,6 +54,13 @@ bool block_sum(T& value) {
     for (T v : values) value += v;
     return true;
 }
+template <class T>
+bool warp_sum(T& value) {
+    static thread_local T sum;
+    sum = threadIdx.x % 32 ? sum + value : value;
+    value = sum;
+    return threadIdx.x % 32 == 31;
+}
 
 // Memory, and calls with nothing to wait for. 0 is success; only memory can fail
 #define CHECK_CUDA(call)                                                                        \

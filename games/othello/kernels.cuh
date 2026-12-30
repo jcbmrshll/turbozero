@@ -147,8 +147,7 @@ __global__ void k_value(real_t* hidden, int count, const real_t* weights, real_t
         hidden[i] = relu(hidden[i] + weights[Weights::hidden_b + i]);
         v += hidden[i] * weights[Weights::value_w + i];
     }
-    for (int o = 16; o; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
-    if (!lane) values[board] = v + weights[Weights::value_b];
+    if (warp_sum(v)) values[board] = v + weights[Weights::value_b];
 }
 // the hidden layer's gradient, before its ReLU
 __global__ void k_value_back(const real_t* hidden, const real_t* weights, const real_t* gvalue, real_t* ghidden) {

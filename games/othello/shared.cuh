@@ -2,6 +2,7 @@
 // and the matrix products. Feature maps are (boards, 64 squares, channels). Unless it says otherwise,
 // a kernel's block takes a board and a thread a channel, down the squares.
 #pragma once
+#include "../../core/gemm.h"
 #include "../../core/gpu.h"
 #include "../../core/network.h"
 #include "game.h"
@@ -262,31 +263,21 @@ void tiles(int count, F each, int size) {
 // Matrix products, and sums over the batch, which every pass of a network needs
 class Layers {
   protected:
-    static constexpr auto NO = CUBLAS_OP_N, TR = CUBLAS_OP_T;
+    static constexpr char NO = 'N', TR = 'T';
 
-    explicit Layers(size_t numbers) : reduced(device<real_t>(numbers)) {
-        CHECK_BLAS(cublasCreate(&blas));
-        CHECK_BLAS(cublasSetStream(blas, stream()));  // as in gemm.h
-    }
-    Layers(const Layers&) = delete;
-    ~Layers() { CHECK_BLAS(cublasDestroy(blas)); }
+    explicit Layers(size_t numbers) : reduced(device<real_t>(numbers)) {}
 
-    template <class T>
-    static constexpr cudaDataType TYPE = sizeof(T) == 2 ? CUDA_R_16BF : sizeof(T) == 4 ? CUDA_R_32F : CUDA_R_64F;
-    // out = a * b + add * out, in cuBLAS's order: columns first
+    // out = a * b + add * out, in BLAS's order: columns first
     template <class T, class O>
-    void product(cublasOperation_t op_a, cublasOperation_t op_b, int m, int n, int k, const T* a, int lda, const T* b,
-                 int ldb, O* out, int ldo, real_t add = 0) {
-        const real_t one = 1;
-        CHECK_BLAS(cublasGemmEx(blas, op_a, op_b, m, n, k, &one, a, TYPE<T>, lda, b, TYPE<T>, ldb, &add, out,
-                                TYPE<O>, ldo, sizeof(real_t) == 8 ? CUBLAS_COMPUTE_64F : CUBLAS_COMPUTE_32F,
-                                CUBLAS_GEMM_DEFAULT));
+    void product(char op_a, char op_b, int m, int n, int k, const T* a, int lda, const T* b, int ldb, O* out, int ldo,
+                 real_t add = 0) {
+        blas.gemm(op_a, op_b, m, n, k, a, lda, b, ldb, out, add, ldo);
     }
 
     void reduce(const real_t* from, int rows, int width, real_t* out) { sum_rows(from, rows, width, reduced, out); }
 
   private:
-    cublasHandle_t blas;
+    Blas blas;
     real_t* reduced;  // `numbers`, for sum_rows
 };
 }  // namespace othello
