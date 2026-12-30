@@ -77,5 +77,7 @@ inline int cudaMemcpy(void* to, const void* from, size_t bytes, int) { return me
 inline int cudaMemcpyAsync(void* to, const void* from, size_t bytes, int, cudaStream_t) { return memcpy(to, from, bytes), 0; }
 inline int cudaEventCreate(cudaEvent_t*) { return 0; }
 inline int cudaEventRecord(cudaEvent_t, cudaStream_t) { return 0; }
+enum { cudaErrorNotReady = 1 };
+inline int cudaEventQuery(cudaEvent_t) { return 0; }
 inline int cudaEventSynchronize(cudaEvent_t) { return 0; }
 inline int cudaDeviceSynchronize() { return 0; }

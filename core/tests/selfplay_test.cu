@@ -99,7 +99,7 @@ struct Slow : NimEndgame<Told> {
 template <class C, class E = NoEndgame>
 struct Player : SelfPlay<Told, NimNetwork, ToldHeads, C, E> {
     Player(const SelfPlaySettings& settings, const C& choice, uint64_t seed = 1, int threads = 4, const E& endgame = {})
-        : Player::SelfPlay(settings, 1, seed, threads, threads) {
+        : Player::SelfPlay(settings, 1, seed, threads) {
         this->choice = choice, this->endgame = endgame, this->set_network(::weights, ::statistics);
     }
 };

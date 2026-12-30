@@ -1,29 +1,34 @@
-// Threads that share out short loops: each() is called thousands of times a second.
+// The program's threads: they share out short loops, as each() is called thousands of times a second, and do
+// longer jobs in between.
 #pragma once
 #include <sched.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <thread>
 #include <vector>
 
-// The CPUs this program may use, as taskset gives them
-inline int all_cpus() {
+// How many threads this program may have busy at once: the CPUs that taskset gives it, or fewer in a container
+// with a limit on their time. Busy threads beyond that use the limit up early, and then all of them stand
+// still for the rest of each 100 ms
+inline int cpus() {
     cpu_set_t set;
-    return sched_getaffinity(0, sizeof set, &set) ? 1 : CPU_COUNT(&set);
-}
-inline int cpus() {  // for short loops: beside a GPU 8 are enough
-#ifdef __CUDACC__
-    return std::min(all_cpus(), 8);
-#else
-    return all_cpus();
-#endif
+    int count = sched_getaffinity(0, sizeof set, &set) ? 1 : CPU_COUNT(&set);
+    if (FILE* f = fopen("/sys/fs/cgroup/cpu.max", "r")) {
+        double time, period;
+        if (fscanf(f, "%lf %lf", &time, &period) == 2) count = std::min(count, std::max(1, int(time / period)));
+        fclose(f);
+    }
+    return count;
 }
 
 class Threads {
   public:
-    explicit Threads(int count) {  // the caller of each() is one of them
+    explicit Threads(int count) : count(count) {  // the caller of each() is one of them
         for (int i = 1; i < count; i++) workers.emplace_back([this] { work(); });
     }
     ~Threads() {
@@ -41,7 +46,31 @@ class Threads {
         for (int i = 0; done < n; i++) i < SPINS ? pause() : std::this_thread::yield();
     }
 
+    // Has `job` done by a thread that no loop needs, oldest first, the `urgent` ones before the others. Those may
+    // take long, so only half of the threads take them. The jobs not begun when this ends are dropped
+    void later(bool urgent, std::function<void()> job) {
+        {
+            std::lock_guard lock(mutex);
+            jobs[urgent].push_back(std::move(job));
+        }
+        round++;
+        round.notify_one();
+    }
+    // Does one of the urgent jobs, or of the others too if there is no other thread; false if there is none
+    bool help() { return work_off(count == 1); }
+
   private:
+    bool work_off(bool others) {
+        std::unique_lock lock(mutex);
+        const bool urgent = !jobs[1].empty();
+        if (!urgent && (!others || jobs[0].empty() || long_ones >= std::max(1, count / 2))) return false;
+        const std::function<void()> job = std::move(jobs[urgent].front());
+        jobs[urgent].pop_front(), long_ones += !urgent;
+        lock.unlock();
+        job();
+        if (!urgent) lock.lock(), long_ones--;
+        return true;
+    }
     static void pause() { __builtin_ia32_pause(); }
     void announce() {
         round++;
@@ -49,17 +78,18 @@ class Threads {
     }
     void share() {
         for (int last = left; last > 0;) {
-            const int count = std::min<int>(chunk, last);
-            if (!left.compare_exchange_weak(last, last - count)) continue;  // `last` is now what is left
+            const int size = std::min<int>(chunk, last);
+            if (!left.compare_exchange_weak(last, last - size)) continue;  // `last` is now what is left
             // these are ours, so the loop can't end, nor `task` change, before they are done
-            for (int i = last - count; i < last; i++) (*task)(i);
-            done += count, last = left;
+            for (int i = last - size; i < last; i++) (*task)(i);
+            done += size, last = left;
         }
     }
     void work() {
         for (unsigned seen = 0;; seen = round) {
             share();
             if (ending) return;  // before the wait: `seen` may be the last round there is
+            if (work_off(true)) continue;
             // the next loop is usually microseconds away, and waking from sleep takes tens
             for (int i = 0; i < SPINS && round == seen; i++) pause();
             round.wait(seen);
@@ -67,9 +97,13 @@ class Threads {
     }
     static constexpr int SPINS = 2000;
 
+    const int count;
     const std::function<void(int)>* task = nullptr;
     std::atomic<int> chunk = 0, left = 0, done = 0;
     std::atomic<unsigned> round = 0;
     std::atomic<bool> ending = false;
+    std::mutex mutex;  // of the next two
+    std::deque<std::function<void()>> jobs[2];  // the urgent ones second
+    int long_ones = 0;                          // under way, of the others
     std::vector<std::jthread> workers;  // last, so that they end before the rest does
 };

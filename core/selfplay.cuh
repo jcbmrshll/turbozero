@@ -25,10 +25,9 @@ template <GameLike G, NetworkLike<G> N, class H, MoveChoice<G> C = ByTemperature
 class SelfPlay {
   public:
     // the same seed gives the same games, whatever the number of threads
-    SelfPlay(const SelfPlaySettings& settings, int value_head, uint64_t seed, int threads = cpus(),
-             int solvers = all_cpus())
-        : settings(settings), search(settings.games, settings.play_batch, value_head, seed, threads, solvers),
-          solves(solvers, true) {
+    SelfPlay(const SelfPlaySettings& settings, int value_head, uint64_t seed, int threads = cpus())
+        : settings(settings), search(settings.games, settings.play_batch, value_head, seed, threads),
+          solves(search.threads, false) {
         for (int g = 0; g < settings.games; g++) games.push_back(begin(search.random(g)));
     }
 
@@ -64,7 +63,8 @@ class SelfPlay {
         });
         const double from = seconds_now();
         for (const Game& game : ended)
-            while (!game.solved() && !stop_asked) usleep(200);
+            while (!game.solved() && !stop_asked)
+                if (!search.threads.help()) usleep(200);
         const double solve_wait = seconds_now() - from;
         if (stop_asked) {
             games = games_before, ended.clear();

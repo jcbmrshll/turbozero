@@ -2,19 +2,14 @@
 // with them, and the search takes them in place of the network's values. A game's program names a struct
 // like NoEndgame from the game's folder: run<Game, GameNetwork, GameHeads, ByTemperature, MyEndgame>.
 #pragma once
-#include <sys/resource.h>
-
 #include <atomic>
 #include <concepts>
-#include <condition_variable>
-#include <deque>
 #include <memory>
-#include <mutex>
-#include <thread>
 #include <vector>
 
 #include "clock.h"
 #include "game.h"
+#include "search_threads.h"
 #include "setting.h"
 
 enum class Find {
@@ -53,8 +48,7 @@ struct NoEndgame {
     };
 };
 
-// Solves positions on threads of their own, oldest first, while the caller goes on. In the `background`
-// they only get the time the program's other threads leave, where the system knows priorities
+// Has positions solved by the program's threads while the caller goes on
 template <GameLike G, Endgame<G> E>
 class Solves {
   public:
@@ -65,50 +59,23 @@ class Solves {
     };
     using Ticket = std::shared_ptr<Solve>;
 
-    Solves(int threads, bool background) : threads(threads), background(background) {}
-    // those not begun are dropped, those under way ended
-    ~Solves() {
-        std::lock_guard lock(mutex);
-        ending = true, asked.clear();
-        changed.notify_all();
-    }
+    Solves(Threads& threads, bool urgent) : threads(threads), urgent(urgent) {}
 
     Ticket ask(const typename G::State& position) {
         Ticket solve(new Solve{position});
-        std::lock_guard lock(mutex);
-        if (workers.empty())
-            for (int i = 0; i < threads; i++) workers.emplace_back([this] { work(); });
-        asked.push_back(solve);
-        changed.notify_one();
-        return solve;
-    }
-    double cpu_seconds() const { return 1e-9 * spent; }  // of all threads, so far
-
-  private:
-    void work() {
-        if (background) setpriority(PRIO_PROCESS, 0, 19);  // this thread's alone
-        typename E::Solver solver;
-        std::unique_lock lock(mutex);
-        while (true) {
-            changed.wait(lock, [&] { return ending || !asked.empty(); });
-            if (ending) return;
-            const Ticket solve = asked.front();
-            asked.pop_front();
-            lock.unlock();
+        threads.later(urgent, [solve, spent = spent] {
+            static thread_local typename E::Solver solver;
             const double before = seconds_of(CLOCK_THREAD_CPUTIME_ID);
             solve->end = solver.end(solve->position);
-            spent += int64_t(1e9 * (seconds_of(CLOCK_THREAD_CPUTIME_ID) - before));
+            *spent += int64_t(1e9 * (seconds_of(CLOCK_THREAD_CPUTIME_ID) - before));
             solve->done = true;
-            lock.lock();
-        }
+        });
+        return solve;
     }
+    double cpu_seconds() const { return 1e-9 * *spent; }  // of all threads, so far
 
-    const int threads;
-    const bool background;
-    std::mutex mutex;
-    std::condition_variable changed;
-    std::deque<Ticket> asked;
-    bool ending = false;
-    std::atomic<int64_t> spent = 0;  // ns
-    std::vector<std::jthread> workers;  // last, so that they end before the rest does
+  private:
+    Threads& threads;
+    const bool urgent;
+    const std::shared_ptr<std::atomic<int64_t>> spent = std::make_shared<std::atomic<int64_t>>(0);  // ns
 };
