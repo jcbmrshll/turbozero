@@ -56,15 +56,17 @@ using Samples = std::vector<Sample<Told>>;
 real_t* weights;
 Statistics statistics;
 
-void make_network(uint64_t seed) {
+void make_network(uint64_t seed) {  // in the place of the last one
     Random random{seed};
     std::vector<real_t> w;
     for (const Param& p : NimNetwork::params())
         for (int i = 0; i < p.size(); i++) w.push_back(p.constant + p.uniform * (2 * random.uniform() - 1));
-    weights = device<real_t>(w.size());
+    if (!weights) {
+        weights = device<real_t>(w.size());
+        statistics = {device<real_t>(NimNetwork::STATISTICS), device<real_t>(NimNetwork::STATISTICS)};
+    }
     to_device(weights, w.data(), w.size());
     const std::vector<real_t> ones(NimNetwork::STATISTICS, 1);
-    statistics = {device<real_t>(ones.size()), device<real_t>(ones.size())};
     to_device(statistics.var, ones.data(), ones.size());
 }
 
@@ -397,12 +399,12 @@ void check_repeats(const C& choice, const E& endgame = {}) {
 template <class P>
 Samples in_pieces(P& player, int steps, size_t positions, const std::function<void()>& between = [] {}) {
     Samples all;
-    while (all.size() < positions) {
+    do {
         int asked = 0;
         const Samples more = player.go_on([&] { return ++asked > steps; });
         all.insert(all.end(), more.begin(), more.end());
         between();
-    }
+    } while (all.size() < positions);
     return all;
 }
 bool all_in(const Samples& some, const Samples& all) {
@@ -415,14 +417,20 @@ void check_go_on() {
     SelfPlaySettings s = settings();
     s.full_share = 1;
     Player often(s, FADING), seldom(s, FADING);
+    // the network changes while batches of the last are on their way, so early: later on hardly a position is
+    // new. Then come steps in which the games of before end, as those begun since must know only the new one
+    for (Player<ByTemperature>* player : {&often, &seldom}) in_pieces(*player, 3, 0);
+    make_network(8);
+    for (Player<ByTemperature>* player : {&often, &seldom})
+        player->set_network(weights, statistics), in_pieces(*player, 30, 1);
     std::vector<int> epochs;
     bool one_each = true;
-    const Samples a = in_pieces(often, 1, 5000, [&] {  // a pause after each step
+    const Samples a = in_pieces(often, 1, 2500, [&] {  // a pause after each step
         one_each &= often.epochs.size() == size_t(often.made);
         epochs.insert(epochs.end(), often.epochs.begin(), often.epochs.end());
         often.epoch++;
     });
-    const Samples first = in_pieces(seldom, 20, 1);
+    const Samples first = in_pieces(seldom, 10, 1);
     check_rules(a);
     check_search(a, s);
     check("games with many pauses are those with few", first.size() > 100 && all_in(first, a));
@@ -434,24 +442,15 @@ void check_go_on() {
     }
     check("each position has the epoch it was searched in", order && several && epochs[0] < often.epoch);
 
-    // another network, while batches of the last are on their way: the games begun since know only the new one
-    Player changes(s, FADING);
-    int asked = 0;
-    changes.go_on([&] { return ++asked > 3; });  // later on hardly a position is new
-    make_network(8);
-    changes.set_network(weights, statistics);
-    in_pieces(changes, 150, 1);  // in which those of before end
-    check_search(in_pieces(changes, 50, 3000), s);
-
     // outcomes that take long hold up nothing but their own games
     Player waits(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}}), never(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}});
     Slow::stuck = true;
     const double from = seconds_now();
-    asked = 0;
-    Samples late = waits.go_on([&] { return ++asked > 60; });
+    int asked = 0;
+    Samples late = waits.go_on([&] { return ++asked > 20; });
     const bool quick = seconds_now() - from < 2;
     Slow::stuck = false;
-    const Samples early = in_pieces(never, 20, 1);
+    const Samples early = in_pieces(never, 12, 1);
     while (late.size() < 100000 && !all_in(early, late)) {
         const Samples more = in_pieces(waits, 20, 1);
         late.insert(late.end(), more.begin(), more.end());

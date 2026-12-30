@@ -161,17 +161,30 @@ positions, whose format is in `exchange.h`. What a position holds depends on the
 
 ```python
 import numpy as np, os, zlib
+
 LAYOUT = "input 0 16, policy 16 260, legal 276 9, result 288 4, search_value 292 4, labels 296 4, size 304"
-SAMPLE = np.dtype({"names": ["me", "opp", "policy", "legal", "result", "search_value", "margin"],
-                   "formats": ["<u8", "<u8", ("<f4", 65), ("u1", 9), "<f4", "<f4", "<f4"],
-                   "offsets": [0, 8, 16, 276, 288, 292, 296], "itemsize": 304})
+SAMPLE = np.dtype(
+    {
+        "names": ["me", "opp", "policy", "legal", "result", "search_value", "margin"],
+        "formats": ["<u8", "<u8", ("<f4", 65), ("u1", 9), "<f4", "<f4", "<f4"],
+        "offsets": [0, 8, 16, 276, 288, 292, 296],
+        "itemsize": 304,
+    }
+)
+
 
 def write(folder, number, samples, searched, epoch, seconds, evaluations):
     """`searched` has the epoch of each sample's weights, `epoch` is that of the newest ones."""
-    text = f"layout {LAYOUT}\nepoch {epoch}\npositions {len(samples)}\nseconds {seconds}\n"
+    text = (
+        f"layout {LAYOUT}\nepoch {epoch}\npositions {len(samples)}\nseconds {seconds}\n"
+    )
     text += f"positions_evaluated {evaluations}\n\n"
     # astype, as np.concatenate drops the bytes between the fields
-    rest = text.encode() + samples.astype(SAMPLE).tobytes() + searched.astype("<i4").tobytes()
+    rest = (
+        text.encode()
+        + samples.astype(SAMPLE).tobytes()
+        + searched.astype("<i4").tobytes()
+    )
     with open(f"{folder}/{number:06}.part", "wb") as f:
         f.write(b"%d %d\n" % (len(rest), zlib.crc32(rest)) + rest)
     os.rename(f"{folder}/{number:06}.part", f"{folder}/{number:06}")

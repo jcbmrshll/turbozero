@@ -141,6 +141,7 @@ class Search {
             done = 0;
         }
     }
+
     int64_t evaluated = 0;  // positions, by the network
     int64_t reused = 0;     // those whose answer was known
     int64_t solved = 0;     // and those solved
