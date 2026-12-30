@@ -85,6 +85,8 @@ paid for `passes` times; the average moves, and its weights are published.
   (`solve_wait_seconds`), and the search for its leaves (`leaf_wait_seconds`), so give a run enough CPUs that
   both stay near 0. A run has as many threads as it may use CPUs, and no more: a container with a limit on their
   time would stop them all, for tens of milliseconds, each time they used it up.
+  Othello's solver is about 1.7 times as fast at 17 empty squares, and twice at 18, with the 11 MB that
+  `./install.sh` fetches for it (`games/othello/fetch.sh`). Its answers are the same without.
 - **A network that tends its own weights**: `between_epochs()`, called after each epoch's training
   steps and before the average moves. See `network.h`.
 - **Derived weights for play**: `prepare(weights)`, called whenever new weights are put in place for
