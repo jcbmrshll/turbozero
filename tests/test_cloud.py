@@ -1505,6 +1505,20 @@ def test_changes_while_it_runs(world):
     assert learner.wanted["gpu"] == 2
 
 
+def test_other_flags_reach_the_actors(world):
+    world.begin("--actors", 1, "--", *LONG)
+    for actor, flags in ("actor-1", ()), ("actor-2", ("--", "--full-visits", "24")):
+        if flags:
+            world("start", world.here, *flags)
+        learner = world.container(f"learner-of-{actor}")
+        world.clock.when(plays(world, actor), world.stops)
+        assert learner.main() == "stopped"
+        world.stopped()
+        world.ends()
+        network = (world.actors[actor][0].dir / "play/network").read_bytes()
+        assert (b"\nfull_visits 24\n" in network) == bool(flags)
+
+
 def an_epoch(**fields) -> dict[str, Any]:
     """Of 1000 positions, 100 s of training, and two actors that play 2 positions a second each."""
     return {
