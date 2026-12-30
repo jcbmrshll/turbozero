@@ -29,13 +29,19 @@ struct Outputs {
     __device__ T& operator()(int n, int j) const { return j < 6 ? policy[n * 6 + j] : j == 6 ? value[n] : length[n]; }
 };
 
+// a copy of W1 that PLAY reads, so core tests exercise prepare()
+__global__ void k_prepare(const real_t* w, real_t* w1) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    w1[i] = w[W1 + i];
+}
+
 // a thread a hidden unit c: its value h for every position, and the statistics of those
-__global__ void k_hidden(const Nim::Input* x, int count, const real_t* w, bool train, Statistics s, compute_t* h) {
+__global__ void k_hidden(const Nim::Input* x, int count, const real_t* w1, bool train, Statistics s, compute_t* h) {
     const int c = threadIdx.x;
     real_t sum = 0, square = 0;
     const real_t near = s.mean[c];
     for (int n = 0; n < count; n++) {
-        const compute_t v = compute(w[W1 + c * INPUTS + x[n].piles[0]] + w[W1 + c * INPUTS + 8 + x[n].piles[1]]);
+        const compute_t v = compute(w1[c * INPUTS + x[n].piles[0]] + w1[c * INPUTS + 8 + x[n].piles[1]]);
         h[n * HIDDEN + c] = v;
         sum += real(v) - near, square += (real(v) - near) * (real(v) - near);
     }
@@ -103,10 +109,14 @@ struct NimNetwork {
                 {"out.b", B2, {OUT}, 0, 0, 0}};
     }
 
-    NimNetwork(int batch, Mode) : h(device<compute_t>(size_t(batch) * nim::HIDDEN)) {}
+    NimNetwork(int batch, Mode)
+        : h(device<compute_t>(size_t(batch) * nim::HIDDEN)), w1(device<real_t>(nim::HIDDEN * nim::INPUTS)) {}
+
+    void prepare(const real_t* weights) { LAUNCH(nim::HIDDEN, nim::INPUTS, nim::k_prepare, weights, w1); }
 
     void forward(Mode mode, const real_t* weights, Statistics s, const Nim::Input* x, int count, real_t* const* outputs) {
-        LAUNCH(1, nim::HIDDEN, nim::k_hidden, x, count, weights, mode == Mode::TRAIN, s, h);
+        if (mode == Mode::TRAIN) prepare(weights);
+        LAUNCH(1, nim::HIDDEN, nim::k_hidden, x, count, w1, mode == Mode::TRAIN, s, h);
         used = s;
         if (outputs) LAUNCH(count, nim::OUT, nim::k_outputs, h, weights, s, nim::Outputs(outputs));
     }
@@ -116,6 +126,7 @@ struct NimNetwork {
 
   private:
     compute_t* h;
+    real_t* w1;
     Statistics used{};
 };
 static_assert(NetworkLike<NimNetwork, Nim>);

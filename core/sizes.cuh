@@ -30,6 +30,7 @@ class Speeds {
         real_t *weights = device<real_t>(size_of(N::params())), *outputs[H::COUNT];
         for (int h = 0; h < H::COUNT; h++) outputs[h] = device<real_t>(size_t(count) * H::OUTPUTS[h]);
         const Statistics statistics{device<real_t>(N::STATISTICS), device<real_t>(N::STATISTICS)};
+        prepare(net, weights);
         return time(count, least, [&] {
             graph.run(inputs, [&] { net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs); });
         });
