@@ -1,31 +1,31 @@
 [project]
 name = "turbozero"
 version = "0.1.1"
-description = "vectorized alphazero/mcts in JAX"
+description = "AlphaZero in C++ and CUDA, for any two-player game"
 authors = [{ name = "jcbmrshll", email = "92640744+jcbmrshll@users.noreply.github.com" }]
 license = "Apache-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "equinox>=0.13.8",
-    "jax>=0.11.2",
-    "optax>=0.2.8",
-    "zstandard>=0.23",
+    "modal>=1.6.3",
+    "numpy>=2",
 ]
 
 [project.optional-dependencies]
-# GPU build of jax; ./install.sh adds this when it finds an NVIDIA GPU
-cuda = ["jax[cuda13]"]
+# nvcc, cuBLAS and their headers, which toolchain.sh builds with. ./install.sh adds this when it finds an
+# NVIDIA GPU
+cuda = [
+    "nvidia-cublas>=13.8,<14; sys_platform == 'linux'",
+    "nvidia-cuda-cccl>=13.3,<14; sys_platform == 'linux'",
+    "nvidia-cuda-nvcc>=13.4,<14; sys_platform == 'linux'",
+]
 
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
-
-[tool.hatch.build.targets.wheel]
-packages = ["core"]
+[tool.uv]
+# programs and scripts, nothing to import
+package = false
 
 [tool.pyright]
-include = ["cloud.py", "cloud_container.py", "core", "tests", "games"]
+include = ["cloud.py", "cloud_container.py", "tests", "games"]
 venvPath = "."
 venv = ".venv"
 # scripts import those beside them, and the tests import them the same way
@@ -38,10 +38,6 @@ executionEnvironments = [
 
 [dependency-groups]
 dev = [
-    "google-cloud-storage>=3.17.1",
-    "modal>=1.6.3",
-    # the examples' environments
-    "pgx>=2.6.0",
     "pre-commit>=4.6.2",
     "pyright>=1.1.414",
     "pytest>=9.1.1",
