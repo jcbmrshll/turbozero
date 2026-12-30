@@ -709,6 +709,14 @@ void check_waits(Report& report) {
 
 // The float64 program saves its outputs and gradients, and those of the other precisions, which
 // test.sh runs after it, compare theirs
+// The file by which the programs of two precisions share their answers. The GPU's and the CPU's tests may run at once
+inline std::string outputs_path(const std::string& name) {
+#ifdef __CUDACC__
+    return "build/tests/" + name + ".outputs";
+#else
+    return "build/tests/" + name + "-cpu.outputs";
+#endif
+}
 template <GameLike G, NetworkLike<G> N, class H>
 void check_precision(Report& report, const std::string& name) {
     using namespace checks;
@@ -718,7 +726,7 @@ void check_precision(Report& report, const std::string& name) {
     const Answer a = bench.answer(bench.net, Mode::TRAIN, COUNT);
     std::vector<double> mine(a.outputs.begin(), a.outputs.end());
     mine.insert(mine.end(), a.grads.begin(), a.grads.end());
-    const std::string path = "build/tests/" + name + ".outputs";
+    const std::string path = outputs_path(name);
 #if defined(PRECISION_FLOAT64)
     FILE* file = fopen(path.c_str(), "wb");
     const bool saved = file && fwrite(mine.data(), sizeof(double), mine.size(), file) == mine.size();
@@ -753,7 +761,7 @@ int check_game(const std::string& name) {
     Report report;
     std::string seen;
 #if defined(PRECISION_FLOAT64)
-    remove(("build/tests/" + name + ".outputs").c_str());  // an older one says nothing of this network
+    remove(outputs_path(name).c_str());  // an older one says nothing of this network
     check_rules<G>(report);
     if (report.failures.empty()) {  // the rest plays random games
         seen = "; " + std::to_string(check_symmetries<G>(report)) + " of " + std::to_string(int(G::SYMMETRIES)) +
