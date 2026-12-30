@@ -39,7 +39,8 @@ void launch(int blocks, int threads, Kernel kernel, Args... args) {
 #define LAUNCH(blocks, threads, kernel, ...) \
     launch(blocks, threads, [](auto... args) { kernel(args...); }, __VA_ARGS__)
 
-struct Graph {  // nothing to gain from recording
+struct Graph {  // nothing to gain from recording, nor from batches of the same size
+    static constexpr bool REPLAYS = false;
     template <class F>
     void run(const void*, F launches) { launches(); }
 };
