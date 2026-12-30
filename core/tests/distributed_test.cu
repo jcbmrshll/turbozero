@@ -72,6 +72,7 @@ std::function<void(int epoch)> after;                // each epoch
 std::function<void()> while_waiting;                 // each time the learner looks for files and has too few
 int played = 0;                                      // here
 int64_t stop_at = INT64_MAX;                         // positions played here in one go: then comes a signal
+int old = 0;                                         // of the next ones, so many are said to be of epoch -9
 struct Learns : RandomPlay {
     using RandomPlay::RandomPlay;
     template <class Pause>
@@ -82,6 +83,8 @@ struct Learns : RandomPlay {
             return pause();
         });
         for (auto& s : more) s.labels[0] = -++played;
+        for (int& epoch : this->epochs)
+            if (old) epoch = -9, old--;
         return more;
     }
 };
@@ -255,6 +258,32 @@ void check_damage() {
     Actors<Nim>::patience = 60;
 }
 
+// Files that travel may arrive in another order, or not at all
+void check_gaps() {
+    forget();
+    Actors<Nim>::patience = 0.3;
+    const fs::path run = root / "gaps";
+    send(run, "x", 1, {}), send(run, "x", 3, {}), send(run, "y", 2, {});
+    int looks = 0;
+    while_waiting = [&] { looks++ ? void() : send(run, "x", 2, {}); };
+    check("a run with files missing", learn(run, {"--epochs", "2"}));
+    std::vector<int> first = from_to(1, 256), second = from_to(257, 768);
+    for (int i : from_to(769, 1024)) first.push_back(i);
+    check("the later ones wait for a missing file, but not for ever", taken == std::vector{first, second});
+    check("one that never comes is counted", field(rows_of(run)[1], "dropped_shards") == 1);
+}
+
+// The learner's own games go on where they were when it last had to wait
+void check_old_games() {
+    forget();
+    const fs::path run = root / "old";
+    RandomPlay::idle = false;
+    after = [](int epoch) { old = epoch == 1 ? 100 : 0; };  // the buffer reaches back 8 epochs
+    check("a learner that plays alone", learn(run, {"--epochs", "4"}));
+    check("what it played too long ago isn't used", taken.size() == 4 && taken[1].back() - 101 == taken[2][0] &&
+          field(rows_of(run)[2], "dropped_positions") == 100 && field(rows_of(run)[3], "dropped_positions") == 0);
+}
+
 void check_dropping() {
     forget();
     const fs::path run = root / "dropping";
@@ -402,8 +431,8 @@ int main(int argc, char** argv) {
     // side by side, as they share nothing
     const double from = seconds_now();
     std::vector<pid_t> parts;
-    for (auto part : {check_format, check_taking, check_going_on, check_stop, check_damage, check_dropping, check_actor,
-                      check_together}) {
+    for (auto part : {check_format, check_taking, check_going_on, check_stop, check_damage, check_gaps, check_old_games,
+                      check_dropping, check_actor, check_together}) {
         parts.push_back(fork());
         if (parts.back()) continue;
         part();
