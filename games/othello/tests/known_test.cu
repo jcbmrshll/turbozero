@@ -1,6 +1,7 @@
 // precision: float32
 // What core/checks.cuh can't know: Othello's rules by known counts and games, its random starts, all
 // its symmetries, an answer of the network, and more boards than it takes at once.
+#include <map>
 #include <utility>
 
 #include "../../../core/checks.cuh"
@@ -18,6 +19,21 @@ long perft(const Othello::State& s, int depth) {
         games += perft(next, depth - 1);
     }
     return games;
+}
+
+// positions by their empty squares: the groups' bounds, and who is to move
+void check_groups(Report& report) {
+    const std::map<int, std::string> known = {
+        {60, "opening black"}, {40, "opening black"}, {39, "midgame white"}, {30, "midgame black"}, {29, "late white"},
+        {21, "late white"},    {20, "endgame black"}, {1, "endgame white"}};
+    int wrong = 0;
+    for (const auto& [empty, want] : known) {
+        std::string got;
+        for (int g = 0; g < int(std::size(Othello::GROUPS)); g++)
+            if (Othello::in_group({1, ~0ull << (empty + 1)}, g)) got += std::string(got.empty() ? "" : " ") + Othello::GROUPS[g];
+        wrong += got != want;
+    }
+    report("positions in other groups than theirs", wrong);
 }
 
 void check_known_games(Report& report) {
@@ -163,7 +179,7 @@ void check_ties(Report& report) {
 
 int main() {
     Report report;
-    check_known_games(report);
+    check_groups(report), check_known_games(report);
     check_starts(report);
     check_all_symmetries(report);
     check_known_answer(report);

@@ -109,7 +109,7 @@ std::vector<Sample<G>> random_samples(Random& random, int count) {
         }
         if (total == 0) total = s.policy[checks::legal_moves<G>(at)[0]] = 1;
         for (float& p : s.policy) p /= total;
-        s.result = G::result(end, G::player(at));
+        s.result = G::result(end, G::player(at)), s.search_value = NAN;  // which no loss may notice
         G::labels(at, end, s.labels);
         samples.push_back(s);
     }

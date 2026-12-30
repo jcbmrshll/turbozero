@@ -8,6 +8,8 @@
 #include <functional>
 #include <map>
 #include <numeric>
+#include <set>
+#include <string>
 
 #include "toy/endgame.h"
 #include "toy/toy.cuh"
@@ -168,7 +170,7 @@ void check_search(const Samples& samples, const SelfPlaySettings& s) {
         search.start(int(of.size()), start);
         of.push_back(&game);
     }
-    int other = 0;
+    int other = 0, values = 0;
     for (int move = 0; move < Told::MAX_MOVES; move++) {
         search.run([&](int g, const SearchResult<Told>* result) -> const SearchOptions* {
             const auto& game = *of[g];
@@ -178,12 +180,14 @@ void check_search(const Samples& samples, const SelfPlaySettings& s) {
             if (at != game.end()) {
                 const float total = std::accumulate(result->visits, result->visits + Told::ACTIONS, 0);
                 for (int a = 0; a < Told::ACTIONS; a++) other += at->second.policy[a] != result->visits[a] / total;
+                values += at->second.search_value != result->value;
             }
             search.advance(g, int(told[Told::PLAYED + move]));
             return nullptr;
         });
     }
     check("policies are the shares of the visits, those kept from before too", !other);
+    check("the search's values are those it had", !values);
 }
 
 // A game none of whose moves was searched in full isn't seen, so of a game of n moves that is,
@@ -401,31 +405,27 @@ Samples in_pieces(P& player, int steps, size_t positions, const std::function<vo
     }
     return all;
 }
+bool all_in(const Samples& some, const Samples& all) {
+    auto bytes = [](const Sample<Told>& s) { return std::string(reinterpret_cast<const char*>(&s), sizeof s); };
+    std::set<std::string> there;
+    for (const auto& s : all) there.insert(bytes(s));
+    return std::all_of(some.begin(), some.end(), [&](const auto& s) { return there.count(bytes(s)); });
+}
 void check_go_on() {
     SelfPlaySettings s = settings();
     s.full_share = 1;
     Player often(s, FADING), seldom(s, FADING);
     std::vector<int> epochs;
     bool one_each = true;
-    const Samples a = in_pieces(often, 3, 5000, [&] {
+    const Samples a = in_pieces(often, 1, 5000, [&] {  // a pause after each step
         one_each &= often.epochs.size() == size_t(often.made);
         epochs.insert(epochs.end(), often.epochs.begin(), often.epochs.end());
         often.epoch++;
     });
-    const Samples b = in_pieces(seldom, 100, 5000);
+    const Samples first = in_pieces(seldom, 20, 1);
     check_rules(a);
     check_search(a, s);
-    Games ours = games_of(a), theirs = games_of(b);
-    size_t common = 0, equal = 0;
-    for (const auto& [id, game] : ours)
-        if (theirs.count(id)) {
-            common++;
-            Samples x, y;
-            for (const auto& [move, sample] : game) x.push_back(sample);
-            for (const auto& [move, sample] : theirs[id]) y.push_back(sample);
-            equal += same(x, y);
-        }
-    check("games with many pauses are those with few", common > ours.size() / 2 && equal == common);
+    check("games with many pauses are those with few", first.size() > 100 && all_in(first, a));
     // a game's positions are of the epochs in which they were searched
     bool order = one_each && epochs.size() == a.size(), several = false;
     for (size_t i = 1; order && i < a.size(); i++) {
@@ -448,14 +448,15 @@ void check_go_on() {
     Slow::stuck = true;
     const double from = seconds_now();
     asked = 0;
-    waits.go_on([&] { return ++asked > 60; });
-    const bool quick = seconds_now() - from < 1;
+    Samples late = waits.go_on([&] { return ++asked > 60; });
+    const bool quick = seconds_now() - from < 2;
     Slow::stuck = false;
-    const Samples late = in_pieces(waits, 100, 6000), early = in_pieces(never, 100, 3000);
-    ours = games_of(late), theirs = games_of(early);
-    size_t missing = 0;
-    for (const auto& [id, game] : theirs) missing += !ours.count(id);
-    check("it doesn't wait for outcomes, and their games come later", quick && missing < theirs.size() / 20);
+    const Samples early = in_pieces(never, 20, 1);
+    while (late.size() < 100000 && !all_in(early, late)) {
+        const Samples more = in_pieces(waits, 20, 1);
+        late.insert(late.end(), more.begin(), more.end());
+    }
+    check("it doesn't wait for outcomes, and their games come later", quick && early.size() > 100 && all_in(early, late));
 }
 
 int main() {

@@ -63,9 +63,13 @@ paid for `passes` times; the average moves, and its weights are published.
   `value()`. Give that head `outcome(end, player)` too, what a finished game was worth in the same
   units, and set `--full-value-scale` and `--fast-value-scale`: a move about one scale better than the
   position scores near the top. A win, draw or loss stays what `Game::result` says, in the metrics
-  and for the `Value` head. See `HasOutcome` in `heads.cuh`.
+  and for the `Value` head. `as_result(value)` says what a value in those units means for the result, from
+  -1 to 1, for the metrics that compare the two. See `HasOutcome` in `heads.cuh`.
 - **A head's error in its own units**, such as how many points it is off by: `error(out, sample)`. Its
   mean over the positions trained on is the metric `<name>_error`. See `HasError` in `heads.cuh`.
+- **Groups of positions**, such as the phases of a game: `GROUPS` and `in_group(input, group)`. What an
+  epoch's new positions are like, the `data_*` metrics that `data_metrics.cuh` lists, then comes for each
+  group too, as `data_target_entropy_opening`. See `HasGroups` in `game.h`.
 - **How self-play picks its moves.** `run<Game, GameNetwork, GameHeads, SampleThenBest>` draws the
   first `--sampled-moves` moves by their visits, then plays the most visited one, ties drawn evenly.
   The default, `ByTemperature`, fades from one to the other. A game can bring its own, a struct with a
@@ -156,16 +160,17 @@ positions, whose format is in `exchange.h`. What a position holds depends on the
 
 ```python
 import numpy as np, os, zlib
-LAYOUT = "input 0 16, policy 16 260, legal 276 9, result 288 4, labels 292 4, size 296"
-SAMPLE = np.dtype({"names": ["me", "opp", "policy", "legal", "result", "margin"],
-                   "formats": ["<u8", "<u8", ("<f4", 65), ("u1", 9), "<f4", "<f4"],
-                   "offsets": [0, 8, 16, 276, 288, 292], "itemsize": 296})
+LAYOUT = "input 0 16, policy 16 260, legal 276 9, result 288 4, search_value 292 4, labels 296 4, size 304"
+SAMPLE = np.dtype({"names": ["me", "opp", "policy", "legal", "result", "search_value", "margin"],
+                   "formats": ["<u8", "<u8", ("<f4", 65), ("u1", 9), "<f4", "<f4", "<f4"],
+                   "offsets": [0, 8, 16, 276, 288, 292, 296], "itemsize": 304})
 
 def write(folder, number, samples, searched, epoch, seconds, evaluations):
     """`searched` has the epoch of each sample's weights, `epoch` is that of the newest ones."""
     text = f"layout {LAYOUT}\nepoch {epoch}\npositions {len(samples)}\nseconds {seconds}\n"
     text += f"positions_evaluated {evaluations}\n\n"
-    rest = text.encode() + samples.tobytes() + searched.astype("<i4").tobytes()
+    # astype, as np.concatenate drops the bytes between the fields
+    rest = text.encode() + samples.astype(SAMPLE).tobytes() + searched.astype("<i4").tobytes()
     with open(f"{folder}/{number:06}.part", "wb") as f:
         f.write(b"%d %d\n" % (len(rest), zlib.crc32(rest)) + rest)
     os.rename(f"{folder}/{number:06}.part", f"{folder}/{number:06}")
@@ -173,7 +178,7 @@ def write(folder, number, samples, searched, epoch, seconds, evaluations):
 
 `me` and `opp` are the discs of the player to move and the other's, square a1 in the lowest bit, then along the
 row. `policy` is the shares of the visits, move 64 a pass. `legal` has a bit for each move. `result` and `margin`
-are the final ones for the player to move. The learner refuses a file with a wrong layout, illegal moves in a policy
+are the final ones for the player to move, and `search_value` is the margin the search expected, or NaN. The learner refuses a file with a wrong layout, illegal moves in a policy
 or labels the game can't have, and prints why.
 
 ## Tests

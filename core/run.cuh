@@ -4,6 +4,7 @@
 #include <functional>
 #include <utility>
 
+#include "data_metrics.cuh"
 #include "distributed.cuh"
 #include "files.h"
 #include "replay.cuh"
@@ -141,6 +142,8 @@ class Run {
         now["selfplay_seconds"] += playing, now["other_seconds"] += seconds - playing;
         if (made.empty()) return;
         now.insert(metrics.begin(), metrics.end());
+        measure_made(made, gpu_average, statistics, Random{uint64_t(epoch)}, now);
+        now["other_seconds"] += lap();
         replay.add(made.data(), made.size());
         owed += made.size() * double(settings.passes);
         now["positions_made"] += made.size();
@@ -323,6 +326,7 @@ class Run {
     Replay<G> replay;
     Source source;
     std::optional<Actors<G>> actors;  // if other machines play too
+    DataMetrics<G, N, H> measure_made;
     Sample<G>* batch = device<Sample<G>>(settings.trainer.batch);
     std::vector<real_t> average;
     real_t* gpu_average = device<real_t>(size);

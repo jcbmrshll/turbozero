@@ -34,6 +34,8 @@
 //     policy    float32 for each move: the search's share of visits, 0 for illegal moves, 1 in all
 //     legal     a bit for each move, the first in the lowest bit of the first byte
 //     result    float32: 1, 0 or -1 for the player to move, once the game has ended
+//     search_value    float32: what the search thought the position was worth to that player, in the
+//               search's units (game.h). NaN if the actor doesn't know
 //     labels    float32 each: the game's own, as the game defines them
 #pragma once
 #include <cstddef>
@@ -140,6 +142,7 @@ struct Positions {
         };
         field("input", offsetof(S, input), sizeof(S::input)), field("policy", offsetof(S, policy), sizeof(S::policy));
         field("legal", offsetof(S, legal), sizeof(S::legal)), field("result", offsetof(S, result), sizeof(S::result));
+        field("search_value", offsetof(S, search_value), sizeof(S::search_value));
         field("labels", offsetof(S, labels), sizeof(S::labels));
         return text + "size " + std::to_string(sizeof(S));
     }
@@ -184,6 +187,7 @@ struct Positions {
         }
         if (!(fabs(sum - 1) < 1e-3f)) return "a policy that sums to " + shortest(sum);
         if (!(fabs(s.result) <= 1)) return "a result of " + shortest(s.result);
+        if (std::isinf(s.search_value)) return "a search_value of " + shortest(s.search_value);
         for (float label : s.labels)
             if (!std::isfinite(label)) return "a label that isn't finite";
         if constexpr (requires { G::possible(s); })

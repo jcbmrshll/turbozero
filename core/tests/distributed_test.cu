@@ -33,9 +33,9 @@ struct Fields {  // a position as exchange.h lays it out: 4 bytes pad `legal`
     uint8_t piles[2] = {3, 1}, spare[2] = {};
     float policy[6] = {0, 0.75f, 0, 0.25f, 0, 0};
     uint8_t legal[4] = {0b001111, 0, 0, 0};
-    float result = 1, id = 0;
+    float result = 1, search_value = NAN, id = 0;
 };
-const std::string LAYOUT = "input 0 2, policy 4 24, legal 28 1, result 32 4, labels 36 4, size 40";
+const std::string LAYOUT = "input 0 2, policy 4 24, legal 28 1, result 32 4, search_value 36 4, labels 40 4, size 44";
 
 struct Made {  // what an actor sends
     int count = 256, epoch = -1, searched = -1;
@@ -148,6 +148,7 @@ void check_format() {
         {"position 7 has a policy of -0.25", {.spoil = [](Fields& f) { f.policy[0] = 0.5f, f.policy[2] = -0.25f; }}},
         {"move 4, which isn't legal", {.spoil = [](Fields& f) { std::swap(f.policy[3], f.policy[4]); }}},
         {"a result of 3", {.spoil = [](Fields& f) { f.result = 3; }}},
+        {"a search_value of inf", {.spoil = [](Fields& f) { f.search_value = INFINITY; }}},
         {"a label", {.spoil = [](Fields& f) { f.id = INFINITY; }}},
     };
     for (const auto& [why, made] : wrong) check("refused: " + why, refusal(made).find(why) != std::string::npos, refusal(made));

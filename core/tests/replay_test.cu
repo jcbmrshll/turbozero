@@ -34,7 +34,7 @@ struct Wheel {
             s.policy[to] = id + a / 16.f;
             s.legal[to / 8] |= ((id >> a % 7 ^ a) & 1) << to % 8;
         }
-        s.result = id % 3 - 1;
+        s.result = id % 3 - 1, s.search_value = id / 2.f;
         const float labels[] = {float(id), float(-id)};
         turn_labels(labels, turned, s.labels);
         return s;
@@ -78,7 +78,7 @@ void check_all(const char* what, Replay<Wheel>& replay, Random& random, int size
         ids.insert(s.input.id);
         wrong += s.input.id < added - size || s.input.id >= added || s.input.turned < 0 || s.input.turned >= 5;
         wrong += memcmp(s.policy, want.policy, sizeof s.policy) || memcmp(s.legal, want.legal, sizeof s.legal) ||
-                 s.result != want.result || memcmp(s.labels, want.labels, sizeof s.labels);
+                 s.result != want.result || s.search_value != want.search_value || memcmp(s.labels, want.labels, sizeof s.labels);
     }
     report(what, wrong + abs(int(ids.size()) - size), 0);
 }
