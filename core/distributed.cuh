@@ -36,6 +36,8 @@ class Actors {
             mine.add(own.go_on([&] {
                 return stop_asked || mine.samples.size() + waiting + own.made >= wanted || seconds_now() > from + pace;
             }), own.epochs);
+            // its games go on where they were when it last had to wait, which may be long ago
+            metrics["dropped_positions"] += mine.drop_before(epoch - 1 - most_epochs(s));
             add(metrics, own.metrics);
             metrics["learner_wait_seconds"] += seconds_now() - from;
         }
@@ -96,7 +98,7 @@ class Actors {
         int read = 0, taken = 0, covered = 0;  // the last file read, used or dropped, and in a save
         std::deque<File> files;                // read and not taken
         double heard = -INFINITY;              // from it
-        int torn = 0;                          // a file that wasn't whole, and since when
+        int awaited = 0;                       // a file that wasn't whole or wasn't there, and since when
         double since = 0;
         // since the last epoch: evaluations, positions, seconds and those spent waiting for the GPU
         double evaluations = 0, made = 0, seconds = 0, waited = 0;
@@ -117,7 +119,15 @@ class Actors {
             }
             for (const auto& [number, path] : files)
                 if (number <= actor.covered) std::filesystem::remove(path, gone);
-                else if (number > actor.read && !read(actor, number, path)) break;  // the later ones wait for it
+                else if (number > actor.read) {
+                    // files that travel can arrive in another order: the later ones wait for a missing one too
+                    if (const int missing = number - actor.read - 1) {
+                        if (!given_up(actor, actor.read + 1)) break;
+                        printf("%d files of %s before %s never came\n", missing, entry.path().c_str(), path.c_str());
+                        metrics["dropped_shards"] += missing, actor.read = number - 1;
+                    }
+                    if (!read(actor, number, path)) break;
+                }
         }
         // The learner can't use more than it has time to train on. Two epochs' worth may wait, and more while it
         // is no older than two epochs, as after a learner lost some. Nothing is taken that is older than the
@@ -125,20 +135,21 @@ class Actors {
         int files = 0, positions = 0;
         while (Actor* actor = oldest()) {
             const int age = newest - actor->files.front().epoch;
-            if (age <= std::max(1, s.buffer / s.positions) && (age <= 2 || waiting <= 2 * size_t(s.positions))) break;
+            if (age <= most_epochs(s) && (age <= 2 || waiting <= 2 * size_t(s.positions))) break;
             files++, positions += next().positions.samples.size();
         }
         if (positions) printf("%d files with %d positions dropped: more than can be trained on, or too old\n", files, positions);
         metrics["dropped_positions"] += positions, metrics["dropped_shards"] += positions ? files : 0;
     }
+    static int most_epochs(const RunSettings& s) { return std::max(1, s.buffer / s.positions); }  // the oldest used
+    bool given_up(Actor& actor, int number) {  // a file that isn't whole or isn't there, after a while
+        if (std::exchange(actor.awaited, number) != number) actor.since = seconds_now();
+        return seconds_now() - actor.since >= patience;
+    }
     bool read(Actor& actor, int number, const std::string& path) {  // false if it is to be tried again
-        const double now = seconds_now();
         const std::optional<Parcel> file = Parcel::read(path);
-        if (!file) {
-            if (std::exchange(actor.torn, number) != number) actor.since = now;
-            if (now - actor.since < patience) return false;
-        }
-        actor.read = number, actor.heard = now;
+        if (!file && !given_up(actor, number)) return false;
+        actor.read = number, actor.heard = seconds_now();
         try {
             if (!file) throw std::runtime_error("it isn't whole");
             File good{number, int(file->number("epoch")), Positions<G>(*file), {}};

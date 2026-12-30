@@ -8,13 +8,16 @@ import os
 import random
 import shutil
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import cloud
+import cloud_container
 
 FLAGS = ["--epochs", "24", "--save-every", "2"]
 
@@ -24,29 +27,71 @@ class Dead(BaseException):
 
 
 class Clock:
-    """Stands in for `time`. `when` makes something happen the next time a container sleeps."""
+    """Stands in for `time`. `when` makes something happen the next time the test's own thread sleeps,
+    where the learner runs. With one container a sleep only sets the clock on; with others beside it,
+    it runs 250 times as fast."""
 
     def __init__(self):
-        self.now, self.events = 1000.0, []
+        self.now, self.events, self.fast = 1000.0, [], 250
+        self.others, self.last, self.lock = 0, 0.0, threading.Lock()
+        self.cancelled = set()  # threads
 
     def time(self):
-        return self.now
+        with self.lock:
+            real = time.monotonic()
+            if self.others:
+                self.now += (real - self.last) * self.fast
+            self.last = real
+            return self.now
 
     def sleep(self, seconds):
-        self.now += seconds
-        time.sleep(0.002)
+        if self.others:
+            time.sleep(seconds / self.fast)
+        else:
+            self.now += seconds
+            time.sleep(0.002)
+        me = threading.current_thread()
+        if me in self.cancelled:
+            self.cancelled.remove(me)
+            raise KeyboardInterrupt
+        if me is not threading.main_thread():
+            return
         for event in list(self.events):
             condition, action = event
             if event in self.events and condition():
                 self.events.remove(event)
                 action()
 
+    def beside(self, body) -> threading.Thread:
+        """Runs it in a thread of its own."""
+
+        def runs():
+            try:
+                body()
+            except (KeyboardInterrupt, ConnectionError):
+                pass
+            finally:
+                self.joins(-1)
+
+        self.joins(1)
+        thread = threading.Thread(target=runs, daemon=True)
+        thread.start()
+        return thread
+
+    def joins(self, count):
+        self.time()
+        with self.lock:
+            self.others += count
+
     def when(self, condition, action):
         self.events.append((condition, action))
 
 
 class Volume:
-    """One container's view, `mount`, of what is on the Volume, `server`."""
+    """One container's view, `mount`, of what is on the Volume, `server`. The files in both are the
+    same ones, so nothing may write into one that is there."""
+
+    lock = threading.Lock()
 
     def __init__(self, server: Path, mount: Path):
         self.server, self.mount = server, mount
@@ -65,10 +110,14 @@ class Volume:
         if self.dead:
             raise ConnectionError
         for fd in os.listdir("/proc/self/fd"):
-            path = os.path.realpath(f"/proc/self/fd/{fd}")
+            try:
+                path = os.readlink(f"/proc/self/fd/{fd}")
+            except FileNotFoundError:  # another thread has closed it
+                continue
             assert not path.startswith(f"{self.mount}/"), f"{path} is open"
         shutil.rmtree(self.mount, ignore_errors=True)
-        shutil.copytree(self.server, self.mount)
+        with self.lock:
+            shutil.copytree(self.server, self.mount, copy_function=os.link)
         self.base = self.files(self.mount)
 
     def commit(self):
@@ -76,15 +125,19 @@ class Volume:
         if self.dead:
             raise ConnectionError
         files = self.files(self.mount)
-        for name, stamp in files.items():
-            if self.base.get(name) != stamp:
-                (self.server / name).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy(self.mount / name, self.server / name)
-        for name in self.base.keys() - files.keys():
-            path = self.server / name
-            path.unlink(missing_ok=True)
-            if path.parent.exists() and not any(path.parent.iterdir()):
-                path.parent.rmdir()
+        with self.lock:
+            for name, stamp in files.items():
+                if self.base.get(name) != stamp:
+                    path = self.server / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    aside = path.with_name(path.name + ".new")
+                    os.link(self.mount / name, aside)
+                    aside.replace(path)
+            for name in self.base.keys() - files.keys():
+                path = self.server / name
+                path.unlink(missing_ok=True)
+                if path.parent.exists() and not any(path.parent.iterdir()):
+                    path.parent.rmdir()
         self.base = files
 
 
@@ -96,6 +149,13 @@ class World:
         self.server = tmp / "server"
         self.server.mkdir()
         self.calls, self.running = [], set()
+        self.actors = {}  # by their call: the container, and its thread
+        self.spawned = []  # who, each time one was asked for
+        self.has_machines = True
+        self.waits = set()  # the calls of those without a machine
+        self.lives = []  # what `apps` says
+        self.stopper = threading.Thread()
+        self.before = []  # who was asked for until `stops`
         self.here = tmp / "runs" / "a"
         self.run = self.server / "a"
 
@@ -109,29 +169,92 @@ class World:
     def write(self, files):
         for to, file in files.items():
             path = self.server / to
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(file if isinstance(file, bytes) else file.read_bytes())
+            with Volume.lock:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                aside = path.with_name(path.name + ".new")
+                aside.write_bytes(
+                    file if isinstance(file, bytes) else file.read_bytes()
+                )
+                aside.replace(path)
 
     def is_running(self, call):
         return call in self.running
 
-    def start(self, name, job, token, build, seconds):
-        self.calls.append((name, token, build, seconds))
+    def start(self, name, job, token, build):
+        self.calls.append((name, token, build))
+        self.lives.append(f"app-{len(self.calls)}")
         return f"call-{len(self.calls)}"
+
+    def spawn(self, function, name, token, who):
+        assert function == f"function-{who.split('-')[0]}"
+        self.spawned.append(who)
+        call = f"actor-{len(self.spawned)}"
+        self.running.add(call)
+        if not self.has_machines:
+            self.waits.add(call)
+            return call
+        volume = Volume(self.server, self.tmp / call / "volume")
+        args = volume, volume.mount / name, token, call, self.tmp / call / "work"
+        actor = cloud_container.Actor(*args, who=who)
+
+        def runs():
+            try:
+                actor.main()
+            finally:
+                self.running.discard(call)
+
+        self.actors[call] = actor, self.clock.beside(runs)
+        return call
+
+    def cancel(self, call):
+        self.waits.discard(call)
+        if call in self.actors and call in self.running:
+            self.clock.cancelled.add(self.actors[call][1])
+        else:
+            self.running.discard(call)
+
+    def apps(self, name):
+        return list(self.lives)
+
+    def end(self, app):
+        self.lives.remove(app)
+
+    def ends(self):
+        """Waits for the actors. Returns why each ended."""
+        for _, thread in self.actors.values():
+            thread.join(20)
+            assert not thread.is_alive()
+        return [actor.ended for actor, _ in self.actors.values()]
 
     def __call__(self, *argv):
         cloud.main([str(a) for a in argv], cloud=lambda: self)
 
     def begin(self, *flags, dollars=5):
         game = ("othello", "--gpu", "L40S", "--dollars", dollars)
-        self("start", self.here, *game, "--", *(flags or FLAGS))
+        flags = flags or FLAGS
+        self("start", self.here, *game, *(flags if "--" in flags else ("--", *flags)))
 
-    def container(self, me: str, call: int = -1) -> cloud.Container:
-        name, token, build, _ = self.calls[call]
+    def stops(self):
+        """`stop`, while a container goes on."""
+        self.before = list(self.spawned)
+        self.stopper = self.clock.beside(lambda: self("stop", self.here))
+
+    def stopped(self):
+        """Once that has ended, nothing is left."""
+        self.running.clear()
+        self.stopper.join(20)
+        assert not self.lives
+
+    def container(self, me: str, call: int = -1) -> cloud_container.Learner:
+        name, token, build = self.calls[call]
         volume = Volume(self.server, self.tmp / me / "volume")
         built = self.toy if build else self.tmp / "nothing"
         work = self.tmp / me / "work"
-        return cloud.Container(volume, volume.mount / name, token, me, work, built)
+        args = volume, volume.mount / name, token, me, work
+        functions = {kind: f"function-{kind}" for kind in ("gpu", "cpu")}
+        return cloud_container.Learner(
+            *args, built=built, cloud=self, functions=functions
+        )
 
     def part(self, container) -> Path:
         return self.run / "parts" / container.part.name
@@ -144,7 +267,7 @@ class World:
         """Whether the Volume has had that many of its saves."""
 
         def there():
-            record = cloud.read(self.part(container) / "record.json")
+            record = cloud_container.read(self.part(container) / "record.json")
             return any(int(s[5:]) >= count for s in record.get("saves", {}))
 
         return there
@@ -178,7 +301,8 @@ def toy(tmp_path_factory) -> Path:
             build = ["./build.sh", "core/tests/toy", "--cpu"]
             subprocess.run(build, cwd=cloud.REPO, check=True, capture_output=True)
             built.mkdir()
-            shutil.copy(cloud.REPO / "build/toy-cpu", built / "program")
+            for name in ("program", "program-cpu"):
+                shutil.copy(cloud.REPO / "build/toy-cpu", built / name)
             (built / "games").mkdir()
             (built / "games/data.txt").write_text("data")
             program = [built / "program", "--dir", shared / "run", *FLAGS]
@@ -186,14 +310,46 @@ def toy(tmp_path_factory) -> Path:
     return built
 
 
+@pytest.fixture(scope="session", autouse=True)
+def two_cpus():
+    """The programs start a thread for each CPU they may use, and many run at once."""
+    cpus = sorted(os.sched_getaffinity(0))
+    at = 2 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0")[2:]) % len(cpus)
+    os.sched_setaffinity(0, cpus[at : at + 2])
+
+
+@pytest.fixture(autouse=True)
+def programs_end_with_the_tests(monkeypatch):
+    """However these end: the containers' programs are in sessions of their own."""
+
+    class Bound(subprocess.Popen):
+        def __init__(self, command, **options):
+            if options.get("start_new_session"):
+                command = ["setpriv", "--pdeathsig", "KILL", *command]
+            super().__init__(command, **options)
+
+    monkeypatch.setattr(subprocess, "Popen", Bound)
+
+
 @pytest.fixture
 def world(tmp_path, toy, monkeypatch) -> World:
     clock = Clock()
-    monkeypatch.setattr(cloud, "time", clock)
-    monkeypatch.setattr(cloud, "CYCLE", 0.02)
+    for file in (cloud, cloud_container):
+        monkeypatch.setattr(file, "time", clock)
+        monkeypatch.setattr(file, "CYCLE", 0.02)
+    monkeypatch.setattr(cloud_container, "PLAY", 0.02)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
     return World(tmp_path, toy, clock)
+
+
+def total(world: Any) -> float:
+    return cloud_container.dollars_of(cloud.spent(world, "a"), world.clock.now)
+
+
+def rows_of(world: World) -> list[dict]:
+    world("sync", world.here)
+    return [json.loads(row) for row in (world.here / "metrics.jsonl").open()]
 
 
 def same_as_unbroken(world: World):
@@ -226,7 +382,7 @@ def test_a_run_from_start_to_finish(world, capsys):
     # a part keeps two saves
     assert len(list(world.run.glob("parts/*/save-*"))) == 2
     # the hour's price: 2 cores and 8 GiB beside the GPU
-    assert cloud.read(world.run / "job.json")["rate"] * 3600 == pytest.approx(
+    assert cloud_container.read(world.run / "job.json")["rate"] * 3600 == pytest.approx(
         2.149, abs=1e-3
     )
 
@@ -238,7 +394,10 @@ def test_goes_on_after_any_end(world, capsys):
     world.clock.when(world.published(first, 5), raises(KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
         first.main()
-    assert cloud.read(world.part(first) / "record.json")["ended"] == "interrupted"
+    assert (
+        cloud_container.read(world.part(first) / "record.json")["ended"]
+        == "interrupted"
+    )
     second = world.container("c2")  # Modal starts it again by itself
     world.clock.when(world.saved(second, 3), world.die(second))
     before, began = world.clock.now, []
@@ -246,18 +405,20 @@ def test_goes_on_after_any_end(world, capsys):
     world.clock.when(there, lambda: began.append(world.clock.now))
     with pytest.raises(ConnectionError):  # from its last copy
         second.main()
-    assert began[0] - before < cloud.SILENT  # the first said that it had ended
-    assert "ended" not in cloud.read(world.part(second) / "record.json")
+    assert (
+        began[0] - before < cloud_container.SILENT
+    )  # the first said that it had ended
+    assert "ended" not in cloud_container.read(world.part(second) / "record.json")
     world("sync", world.here)
     assert "Its container is gone" in capsys.readouterr().out
     third = world.container("c3")
     before = world.clock.now
     world.running.add("call-1")
     published = world.published(third, 15)
-    world.clock.when(published, lambda: world("stop", world.here))
+    world.clock.when(published, world.stops)
     assert third.main() == "stopped"
-    assert world.clock.now - before > cloud.SILENT  # the second didn't
-    world.running.clear()
+    assert world.clock.now - before > cloud_container.SILENT  # the second didn't
+    world.stopped()
     world("start", world.here)
     assert not world.calls[-1][2]  # with the program it had
     world.running.add("call-2")
@@ -286,26 +447,26 @@ def test_damaged_saves(world):
         lambda f: f.unlink(),
     ):
         whole = (newer / "state").read_bytes()
-        assert cloud.newest_save(world.run) == (part, newer.name)
+        assert cloud_container.newest_save(world.run) == (part, newer.name)
         damage(newer / "state")
-        assert cloud.newest_save(world.run) == (part, older.name)
+        assert cloud_container.newest_save(world.run) == (part, older.name)
         (newer / "state").write_bytes(whole)
     (newer / "state").unlink()
     (older / "state").unlink()
     world("start", world.here)
-    with pytest.raises(cloud.Ended, match="none of the saves of a is whole"):
+    with pytest.raises(cloud_container.Ended, match="none of the saves of a is whole"):
         world.container("c2").main()
     # nor when the record is lost with them
     shutil.rmtree(max((world.run / "parts").iterdir()))
     (part / "record.json").write_text("{")
-    with pytest.raises(cloud.Ended, match="none of the saves"):
-        cloud.newest_save(world.run)
+    with pytest.raises(cloud_container.Ended, match="none of the saves"):
+        cloud_container.newest_save(world.run)
 
 
 def test_dollars(world, capsys):
     """The limit is for all the containers together, and nothing goes over it."""
     world.begin("--epochs", "1000000", dollars=0.25)
-    rate = cloud.read(world.run / "job.json")["rate"]
+    rate = cloud_container.read(world.run / "job.json")["rate"]
     first = world.container("c1")
     hundred_seconds = first.began + 100
     world.clock.when(
@@ -315,18 +476,40 @@ def test_dollars(world, capsys):
         first.main()
     ended = world.container("c2").main()
     assert ended.startswith("stopped: $0.2") and ended.endswith("of $0.25 are spent")
-    spent = cloud.spent(world, "a")
-    assert 0.25 - rate * cloud.SPARE < spent < 0.25
+    spent = total(world)
+    assert 0.25 - rate * cloud_container.SPARE < spent < 0.25
     # that is what the clock says, with each one's start
-    seconds = world.clock.now - first.began + 2 * cloud.STARTING
+    seconds = world.clock.now - first.began + 2 * cloud_container.STARTING
     assert spent == pytest.approx(rate * seconds, rel=0.05)
     assert spent > 1.5 * rate * 100
     with pytest.raises(SystemExit, match="higher limit"):
         world("start", world.here)
     world("start", world.here, "--dollars", 1)
-    assert world.calls[-1][3] == pytest.approx((1 - spent) / rate + 600)
     world("sync", world.here)
-    assert "of $1.00 spent, $2.15 an hour" in capsys.readouterr().out
+    assert "of $1.00 spent, $0.00 an hour" in capsys.readouterr().out
+
+
+def test_another_limit_while_it_runs(world):
+    world.begin("--epochs", "1000000", dollars=0.25)
+    learner = world.container("c1")
+
+    def changes():
+        with pytest.raises(SystemExit, match="higher limit"):  # it couldn't save
+            world("change", world.here, "--dollars", 0.1)
+        world("change", world.here, "--dollars", 0.5)
+
+    later = learner.began + 100
+    world.clock.when(lambda: world.clock.now > later, changes)
+    assert learner.main().endswith("of $0.50 are spent")
+    assert 0.4 < total(world) < 0.5
+
+
+def test_a_container_that_hangs(world, monkeypatch):
+    world.begin(dollars=0.25)
+    learner = world.container("c1")
+    monkeypatch.setattr(os, "_exit", lambda status: None)
+    learner.guard()
+    assert learner.dollars() == pytest.approx(0.25 + 600 * learner.rate, rel=0.05)
 
 
 def test_a_program_that_does_not_stop(world, tmp_path):
@@ -338,7 +521,7 @@ def test_a_program_that_does_not_stop(world, tmp_path):
     container.built = program.parent
     ended = container.main()
     assert ended.endswith("before it could save")
-    assert cloud.spent(world, "a") == pytest.approx(0.2, abs=0.002)
+    assert total(world) == pytest.approx(0.2, abs=0.002)
 
 
 def test_follow(world, monkeypatch, capsys):
@@ -346,6 +529,7 @@ def test_follow(world, monkeypatch, capsys):
     world.begin()
     world.running.add("call-1")
     status, seen, names = world.here / "status", [], world.names
+    printed = []
 
     def ends():
         seen.append(status.read_text())
@@ -353,6 +537,8 @@ def test_follow(world, monkeypatch, capsys):
 
         def looks():  # while the run goes on
             world("sync", world.here)
+            printed.append(capsys.readouterr().out)
+            assert "of $5.00 spent, $2.15 an hour" in printed[-1]
             seen.append(status.read_text())
             assert (world.here / "metrics.jsonl").exists()
 
@@ -368,7 +554,8 @@ def test_follow(world, monkeypatch, capsys):
     world.clock.when(status.exists, ends)
     monkeypatch.setattr(world, "names", fails)  # the first time already
     world("sync", world.here, "--all", "--follow")
-    assert capsys.readouterr().out.count("a sync failed") == 2
+    printed.append(capsys.readouterr().out)
+    assert "".join(printed).count("a sync failed") == 2
     assert seen[0] == "starting" and seen[1].startswith("epoch ")
     assert status.read_text() == "finished"
     assert (world.here / "state").exists()
@@ -396,13 +583,14 @@ def test_live(world):
         world.here.mkdir(parents=True)
         (world.here / "live").write_text("learning_rate 0.005\n")
         world("sync", world.here)
-        world.clock.when(changed, lambda: world("stop", world.here))
+        world.clock.when(changed, world.stops)
 
     def changed():
         return (container.dir / "changes.jsonl").exists()
 
     world.clock.when(world.published(container, 2), change)
     assert container.main() == "stopped"
+    world.stopped()
     world("sync", world.here)
     changes = (world.here / "changes.jsonl").read_text()
     assert json.loads(changes)["learning_rate"] == 0.005
@@ -447,8 +635,9 @@ def test_stop_after_a_start_that_was_cut_off(world, monkeypatch):
         world.begin("--epochs", "1000000")
     container = world.container("c1")
     published = world.published(container, 2)
-    world.clock.when(published, lambda: world("stop", world.here))
+    world.clock.when(published, world.stops)
     assert container.main() == "stopped"
+    world.stopped()
 
 
 def test_what_start_refuses(world, tmp_path):
@@ -497,16 +686,16 @@ def test_a_newer_start_ends_the_older(world):
 
     world.clock.when(world.saved(old, 2), start_again)
     assert old.main() == "another container has the run"
-    save = cloud.newest_save(world.run)
+    save = cloud_container.newest_save(world.run)
     assert save and save[0].name == "0001-c1"
     # it said that it had ended, so the newer one doesn't wait, and goes on from its last save
     world.clock.when(world.published(newer[0], 1), lambda: None)
     before = world.clock.now
     newer[0].take_over()
-    assert world.clock.now - before < cloud.SILENT
+    assert world.clock.now - before < cloud_container.SILENT
     # and one that begins with the old token does nothing
     late = world.container("c3", call=0)
-    with pytest.raises(cloud.Ended, match="another container"):
+    with pytest.raises(cloud_container.Ended, match="another container"):
         late.take_over()
 
 
@@ -520,15 +709,15 @@ def test_waits_for_the_one_before(world):
         old.record["beat"] += 1
         old.record["ended"] = then
         path = old.part / "record.json"
-        cloud.place([cloud.dump(old.record)], path)
+        cloud_container.place([cloud_container.dump(old.record)], path)
         old.volume.commit()
 
     start = world.clock.now
     for i in range(1, 100):
         world.clock.when(lambda i=i: world.clock.now > start + 20 * i, beat)
-    with pytest.raises(cloud.Ended, match="goes on"):
+    with pytest.raises(cloud_container.Ended, match="goes on"):
         world.container("c2").take_over()
-    assert world.clock.now - start == pytest.approx(cloud.PATIENCE, abs=10)
+    assert world.clock.now - start == pytest.approx(cloud_container.PATIENCE, abs=10)
     world.clock.events.clear()
     end = world.clock.now + 40
     world.clock.when(lambda: world.clock.now > end, lambda: beat("interrupted"))
@@ -543,7 +732,7 @@ def test_two_at_once(world):
     world.begin()
     a, b = world.container("c1"), world.container("c2")  # what they see is from now
     world.clock.when(lambda: True, b.take_over)  # after a has made its part
-    with pytest.raises(cloud.Ended, match="another container has the run"):
+    with pytest.raises(cloud_container.Ended, match="another container has the run"):
         a.take_over()
     b.volume.reload()
     assert b.is_mine()
@@ -584,17 +773,17 @@ def test_an_old_container_comes_back(world):
     old.exchange()
     assert taken == ["c1 3"]
     assert not old.told
-    whole = cloud.newest_save(world.run)
+    whole = cloud_container.newest_save(world.run)
     assert whole and whole[0].name == "0002-c2"
     assert (whole[0] / whole[1] / "state").read_text() == "c2 7"
     # its next look tells it, and it leaves the other's saves alone
     save(old)
     old.exchange()
     assert old.told == "another container has the run"
-    assert cloud.newest_save(world.run) == whole
+    assert cloud_container.newest_save(world.run) == whole
     # even with only its own part damaged after that
     shutil.rmtree(world.part(old))
-    assert cloud.newest_save(world.run) == whole
+    assert cloud_container.newest_save(world.run) == whole
 
 
 def test_the_save_another_starts_from(world):
@@ -617,7 +806,7 @@ def test_the_save_another_starts_from(world):
 
 def test_a_line_that_is_being_written(tmp_path):
     (tmp_path / "metrics.jsonl").write_text('{"step": 1}\n{"st')
-    cloud.copy(tmp_path / "metrics.jsonl", tmp_path / "copy")
+    cloud_container.copy(tmp_path / "metrics.jsonl", tmp_path / "copy")
     assert (tmp_path / "copy").read_text() == '{"step": 1}\n'
 
 
@@ -647,16 +836,18 @@ def test_what_modal_is_asked_for(monkeypatch):
     function = modal.App.function
 
     class Function:
-        object_id = "fc-1"
+        def __init__(self, called):
+            self.object_id = f"function-{called}"
 
         def spawn(self, *args):
-            asked["args"] = args
-            return self
+            asked["spawn"] = (self.object_id, *args)
+            return Function("call")
 
     def takes(self, **options):
-        asked.update(options)
         function(self, **options)
-        return lambda train: Function()
+        name = options.get("name", "train")
+        asked[name] = options
+        return lambda called: Function(name)
 
     @contextmanager
     def run(app, detach):
@@ -665,20 +856,39 @@ def test_what_modal_is_asked_for(monkeypatch):
 
     monkeypatch.setattr(modal.App, "function", takes)
     monkeypatch.setattr(modal.App, "run", run)
+    monkeypatch.setattr(modal.Function, "from_id", lambda i: Function(i))
     job = {
+        **cloud.machine("H100", 2, 8),
         "game": "othello/12x128",
-        "gpu": "L40S",
-        "cores": 2,
-        "memory": 8,
         "nvidia": {"cublas": "13.8.1.7"},
     }
     ours = cloud.Modal()
-    assert ours.start("a", job, "token", True, 48 * 3600) == "fc-1"
-    assert asked["args"] == ("a", "token", 2)
-    assert asked["cpu"] == (2, 2) and asked["memory"] == (8192, 8192)
-    assert asked["timeout"] == 24 * 3600 and asked["retries"] == 2
-    ours.start("a", job, "token", False, 1000)
-    assert asked["timeout"] == 1000 and asked["retries"] == 0
+    assert ours.start("a", job, "token", True) == "function-call"
+    assert asked["spawn"] == ("function-train", "a", "token", 2, {})
+    train = asked["train"]
+    assert train["cpu"] == (2, 2) and train["memory"] == (8192, 8192)
+    assert train["timeout"] == 24 * 3600 and train["retries"] == 10
+    job["actors"] = {
+        "gpu": {**cloud.machine("L40S", 6, 8), "most": 9},
+        "cpu": {**cloud.machine(None, 16, 8), "most": 100},
+    }
+    ours.start("a", job, "token", False)
+    ids = {"gpu": "function-play-gpu", "cpu": "function-play-cpu"}
+    assert asked["spawn"][-1] == ids
+    train, gpu, cpu = asked["train"], asked["play-gpu"], asked["play-cpu"]
+    assert (train["gpu"], gpu["gpu"], cpu["gpu"]) == ("H100", "L40S", None)
+    assert gpu["cpu"] == (6, 6) and cpu["cpu"] == (16, 16)
+    assert gpu["max_containers"] == 9 and gpu["timeout"] == cloud.SHIFT
+    assert ours.spawn("x", "a", "token", "gpu-1") == "function-call"
+    assert asked["spawn"] == ("function-x", "a", "token", "gpu-1")
+
+    rows = [
+        {"app_id": "ap-1", "description": "turbozero-a", "state": "ephemeral"},
+        {"app_id": "ap-2", "description": "turbozero-a", "state": "stopped"},
+        {"app_id": "ap-3", "description": "turbozero-ab", "state": "ephemeral"},
+    ]
+    monkeypatch.setattr(ours, "command", lambda *argv: json.dumps(rows))
+    assert ours.apps("a") == ["ap-1"]
 
     errors = modal.exception
     for error, running in (
@@ -686,7 +896,7 @@ def test_what_modal_is_asked_for(monkeypatch):
         (errors.OutputExpiredError(), False),
         (errors.FunctionTimeoutError(), False),
         (errors.RemoteError(), False),
-        (cloud.Again(), False),
+        (cloud_container.Again(), False),
         (None, False),
     ):
 
@@ -696,9 +906,439 @@ def test_what_modal_is_asked_for(monkeypatch):
                 return Call
 
             @staticmethod
+            def cancel(terminate_containers):
+                asked["cancelled"] = terminate_containers
+
+            @staticmethod
             def get(timeout, error=error):
                 if error:
                     raise error
 
         monkeypatch.setattr(modal, "FunctionCall", Call)
         assert ours.is_running("fc-1") == running, error
+    ours.cancel("fc-1")
+    assert asked["cancelled"]
+
+
+# Actors
+
+# epochs of about 0.15 s, or 40 on the clock, in which the actors write some 20 files
+LONG = ("--epochs", "1000000", "--positions", "100000", "--passes", "0.2")
+LONG += ("--save-every", "2")
+
+
+def parcel(number: int) -> bytes:
+    body = b"epoch 0\n\n%d" % number
+    return b"%d %d\n" % (len(body), cloud_container.zlib.crc32(body)) + body
+
+
+def begun(world) -> cloud_container.Learner:
+    """The learner of a run with one actor, which has no machine. Its program doesn't run."""
+    world.begin("--actors", 1, "--", *LONG)
+    world.has_machines = False
+    learner = world.container("c1")
+    learner.take_over()
+    learner.prepare()
+    return learner
+
+
+def plays(world, actor: str):
+    """Whether the Volume has had positions from it."""
+    return lambda: any((world.tmp / actor / "work/run/play/positions").glob("*"))
+
+
+def rows_by_now(container) -> list[dict]:
+    path = container.dir / "metrics.jsonl"
+    return [json.loads(row) for row in path.read_text().splitlines()]
+
+
+def test_actors_from_start_to_finish(world, capsys):
+    """The run goes on without this machine, whatever comes of its actors."""
+    with pytest.raises(SystemExit, match="10 GPU actors: this run can have 9"):
+        world.begin("--actors", 10, "--", *LONG)
+    world.begin("--actors", 2, "--actor-gpu", "L4", "--", *LONG)
+    world.running.add("call-1")
+    assert "a: L40S and 2 L4 actors, $4.51" in capsys.readouterr().out
+    learner = world.container("c1")
+
+    def has(condition):
+        return lambda: (
+            (learner.dir / "metrics.jsonl").exists()
+            and any(map(condition, rows_by_now(learner)))
+        )
+
+    def one_dies():
+        world("sync", world.here)
+        assert "2 of 2 GPU actors run" in capsys.readouterr().out
+        world.actors["actor-1"][0].volume.dead = True  # and Modal says that it is gone
+        world.cancel("actor-1")
+        world.clock.when(lambda: "actor-3" in world.actors, fewer)
+
+    def fewer():
+        world("change", world.here, "--actors", 1)
+        world.clock.when(
+            lambda: (
+                "actor-2" not in world.running and has(lambda row: row["step"] > 8)()
+            ),
+            world.stops,
+        )
+
+    world.clock.when(has(lambda row: row["fleet_actors"] == 2), one_dies)
+    assert learner.main() == "stopped"
+    world.stopped()
+    assert world.before == ["gpu-1", "gpu-2", "gpu-1"]
+    ended = world.ends()
+    assert ended[1] == "interrupted" and ended[2] in ("interrupted", "stopped")
+    rows = rows_of(world)
+    assert [row["step"] for row in rows] == list(range(len(rows)))
+    assert sum(row["positions_own"] < row["positions_made"] for row in rows) > 3
+    assert rows[-1]["dollars_spent"] == pytest.approx(total(world), rel=0.1)
+    assert max(row["dollars_per_hour"] for row in rows) > 4
+
+
+def test_positions_stay_until_two_saves_have_them(world):
+    """A learner that goes on from the older save needs those that came after it."""
+    learner = begun(world)
+
+    def arrives(number):
+        world.write({f"a/play/positions/x/{number:06}": parcel(number)})
+
+    def there():
+        return [int(name) for name in world.names("a/play/positions/x")]
+
+    def used(*numbers):  # by the program, which then saves and deletes them
+        (learner.dir / "state").write_text(f"{numbers}")
+        for number in numbers:
+            (learner.dir / f"play/positions/x/{number:06}").unlink()
+
+    for number in range(1, 4):
+        arrives(number)
+    world.write({"a/play/positions/x/000004": b"99 1\nhalf of it"})
+    learner.exchange()
+    came = sorted((learner.dir / "play/positions/x").iterdir())
+    assert [path.name for path in came] == ["000001", "000002", "000003"]
+    used(1)
+    learner.exchange()
+    assert there() == [1, 2, 3, 4]
+    learner.exchange()  # no new save
+    assert there() == [1, 2, 3, 4]
+    used(2)
+    arrives(4)
+
+    def fails():
+        raise ConnectionError
+
+    learner.volume.before_commit = fails
+    assert not learner.try_exchange()
+    learner.volume.before_commit = lambda: None
+    assert there() == [1, 2, 3, 4]
+    learner.exchange()
+    assert there() == [2, 3, 4]
+    learner.exchange()  # no new save
+    assert there() == [2, 3, 4]
+    used(3, 4)
+    learner.exchange()
+    assert there() == [3, 4]
+    # nothing comes a second time
+    assert not any((learner.dir / "play/positions/x").iterdir())
+
+
+def test_a_learner_that_moves_keeps_its_actors(world):
+    world.begin("--actors", 2, "--", *LONG)
+    first = world.container("c1")
+    world.clock.when(plays(world, "actor-2"), world.die(first))
+    with pytest.raises(ConnectionError):
+        first.main()
+    second = world.container("c2")
+    world.clock.when(world.saved(second, 3), world.stops)
+    assert second.main() == "stopped"
+    world.stopped()
+    assert world.before == ["gpu-1", "gpu-2"]
+    world.ends()
+    rows = rows_of(world)
+    assert [row["step"] for row in rows] == list(range(len(rows)))
+
+
+def test_actors_without_a_learner(world, monkeypatch):
+    """They end by themselves once they have heard nothing of it for LOST seconds."""
+    monkeypatch.setattr(cloud_container, "LOST", 400)
+    world.begin("--actors", 2, "--", *LONG)
+    learner = world.container("c1")
+    world.clock.when(plays(world, "actor-2"), world.die(learner))
+    with pytest.raises(ConnectionError):
+        learner.main()
+    assert world.ends() == ["the learner is lost"] * 2
+    # those of a run that was started again, too
+    world("start", world.here)
+    old = world.container("c2")
+    world.clock.when(plays(world, "actor-4"), world.die(old))
+    with pytest.raises(ConnectionError):
+        old.main()
+    world("start", world.here)
+    assert world.ends()[2:] == ["the run was started again"] * 2
+
+
+def test_the_dollars_of_all(world):
+    """One limit, and every container stops before it."""
+    world.clock.fast = 50
+    world.begin("--actors", 3, "--", *LONG, dollars=0.8)
+    learner = world.container("c1")
+    ended = learner.main()
+    assert ended.startswith("stopped: $0.") and ended.endswith("of $0.80 are spent")
+    world.ends()
+    job = cloud_container.read(world.run / "job.json")
+    rate = job["rate"] + 3 * job["actors"]["gpu"]["rate"]
+    assert 0.8 - rate * (cloud_container.SPARE + 30) < total(world) < 0.8
+    # one that fell silent is paid for as long as it may have run
+    now, path = world.clock.now, next((world.run / "spent").glob("actor-1*"))
+    before, one = total(world), cloud_container.read(path)
+    path.write_bytes(cloud_container.dump({**one, "rate": 1, "at": now - 1000}))
+    assert total(world) - before == pytest.approx(cloud_container.SILENT)
+    path.write_bytes(cloud_container.dump({**one, "rate": 1, "at": now - 10}))
+    assert total(world) - before == pytest.approx(10)
+
+
+def test_no_machine_for_an_actor(world, capsys):
+    """It costs nothing, isn't counted, and is asked for once."""
+    world.begin("--actors", 2, "--", *LONG)
+    world.has_machines = False
+    learner = world.container("c1")
+    world.running.add("call-1")
+
+    def looks():
+        world("sync", world.here)
+        assert "0 of 2 GPU actors run" in capsys.readouterr().out
+        world.stops()
+
+    world.clock.when(world.saved(learner, 4), looks)
+    assert learner.main() == "stopped"
+    world.stopped()
+    assert world.before == ["gpu-1", "gpu-2"] and not world.waits
+    assert rows_of(world)[-1]["dollars_per_hour"] == pytest.approx(2.15, abs=0.01)
+
+
+def test_actors_that_crash(world, monkeypatch, capsys):
+    """Another is started for each, but not for ever."""
+    world.begin("--actors", 1, "--cpu-actors", 1, "--", *LONG)
+    has_program = cloud_container.Actor.has_program
+
+    def broken(actor):
+        found = has_program(actor)
+        if found:
+            program = actor.work / "program" / "program"
+            program.unlink()
+            program.write_text("#!/bin/bash\necho no such thing\nexit 1\n")
+            program.chmod(0o755)
+        return found
+
+    monkeypatch.setattr(cloud_container.Actor, "has_program", broken)
+    learner = world.container("c1")
+    world.running.add("call-1")
+
+    def looks():
+        world("sync", world.here)
+        assert "crashed: no such thing" in capsys.readouterr().out
+        world.stops()
+
+    enough = world.clock.now + 1200
+    world.clock.when(lambda: world.clock.now > enough, looks)
+    assert learner.main() == "stopped"
+    world.stopped()
+    assert world.before.count("gpu-1") == 1 + 5
+    assert world.before.count("cpu-1") == 1
+
+
+def test_an_actor_that_hangs(world, monkeypatch):
+    """It is silent, and Modal says that it runs: it is ended, and another plays."""
+    monkeypatch.setattr(cloud_container, "LOST", 400)
+    world.begin("--actors", 1, "--", *LONG)
+    learner = world.container("c1")
+
+    def hangs():
+        actor = world.actors["actor-1"][0]
+        actor.volume.dead = True
+        world.clock.when(plays(world, "actor-2"), world.stops)
+
+    world.clock.when(plays(world, "actor-1"), hangs)
+    assert learner.main() == "stopped"
+    world.stopped()
+    assert world.before == ["gpu-1", "gpu-1"]
+
+
+def test_stop_without_a_learner(world, capsys):
+    """It ends what doesn't end by itself, and says so once it has looked."""
+    world.begin("--actors", 1, "--", *LONG)
+    world.running.add("call-1")  # it hangs
+    before = world.clock.now
+    world("stop", world.here)
+    assert "nothing of a runs any more" in capsys.readouterr().out
+    assert (
+        cloud_container.PATIENCE
+        < world.clock.now - before
+        < cloud_container.PATIENCE + 20
+    )
+    world.lives, world.end = ["app-1"], lambda app: None  # it can't
+    with pytest.raises(SystemExit, match="still runs"):
+        world("stop", world.here)
+
+
+def test_what_actors_refuses(world):
+    world.begin()
+    for argv in (
+        ["change", world.here, "--actors", 1],
+        ["start", world.here, "--actors", 1],
+    ):
+        with pytest.raises(SystemExit, match="actors"):
+            world(*argv)
+    assert "actors" not in cloud_container.read(world.run / "job.json")
+
+
+def test_what_an_actor_brings(world):
+    learner = begun(world)
+    world.write({"a/home/x/set": b"a set"})  # what --with sent
+    volume = Volume(world.server, world.tmp / "x/volume")
+    args = volume, volume.mount / "a", learner.token, "x", world.tmp / "x/work"
+    actor = cloud_container.Actor(*args, who="gpu-1")
+    assert (Path.home() / "x/set").read_text() == "a set"
+    learner.exchange()
+    actor.exchange()
+    actor.token = "of another start"
+    assert not actor.has_program()
+    actor.token = learner.token
+    assert actor.has_program()
+
+    network = actor.dir / "play/network"
+    for number in (1, 2):
+        world.write({"a/play/network": parcel(number)})
+        actor.exchange()
+        assert network.read_bytes() == parcel(number)
+    world.write({"a/play/network": b"9" + parcel(3)})  # half there
+    actor.exchange()
+    assert network.read_bytes() == parcel(2)
+
+    def plays(number):
+        cloud_container.place(
+            [parcel(number)], actor.dir / f"play/positions/x/{number:06}"
+        )
+
+    def here():
+        return len(list(actor.dir.glob("play/positions/x/*")))
+
+    plays(1)
+    volume.before_commit = raises(ConnectionError)
+    assert not actor.try_exchange() and here() == 1
+    volume.before_commit = lambda: None
+    actor.exchange()
+    assert world.names("a/play/positions/x") == ["000001"] and here() == 0
+
+    # why it ends
+    for ended, told in (
+        ("interrupted", None),
+        ("a day is over", None),
+        ("finished", "the run has ended"),
+    ):
+        actor.told, learner.ended = None, ended
+        learner.exchange()
+        actor.exchange()
+        assert actor.told == told
+    del learner.record["ended"]
+    learner.ended, actor.told = "", None
+    learner.exchange()
+    world.write({"a/stop.json": cloud_container.dump({"token": learner.token})})
+    actor.exchange()
+    assert actor.reason() == "stopped"
+
+
+def test_when_an_actor_is_replaced(world):
+    learner = begun(world)
+    learner.exchange()
+    assert world.spawned == ["gpu-1"]
+    said = {"who": "gpu-1", "at": world.clock.now + 1, "ended": "", "dollars": 0}
+    learner.others = [{**said, "rate": 0}]
+    learner.looked = world.clock.now + 2
+    world.clock.now += (
+        cloud_container.LOST + 100
+    )  # in a copy to the Volume that took as long
+    learner.tend()
+    assert world.spawned == ["gpu-1"]
+    learner.looked = world.clock.now  # it was silent
+    learner.tend()
+    assert world.spawned == ["gpu-1"] * 2
+    # none that ended because the run does, by the word of `stop` or by the dollars
+    world.running.clear()
+    learner.wanted["dollars"] = 100
+    world.write({"a/stop.json": cloud_container.dump({"token": learner.token})})
+    learner.exchange()
+    assert learner.told == "stopped" and world.spawned == ["gpu-1"] * 2
+    learner.told = None
+    learner.others = [{**said, "at": world.clock.now, "rate": 1, "dollars": 20}]
+    assert (learner.reason() or "").startswith(
+        "stopped: $"
+    )  # to save costs all of them
+
+
+def test_a_finished_run_ends_its_actors(world):
+    world.begin("--actors", 1, "--", *LONG[2:], "--epochs", "12")
+    learner = world.container("c1")
+    assert learner.main() == "finished"
+    assert learner.carried
+    world.ends()
+    assert not world.running
+
+
+def test_changes_while_it_runs(world):
+    """`change` sends all at once: the learner has it at its next epoch, and the actors with the next
+    network. Nothing starts again."""
+    world.begin("--actors", 1, "--", *LONG)
+    learner = world.container("c1")
+
+    def searched(epoch: int) -> float:
+        """The evaluations for a move, in what the actors sent from then on. With 128 visits and not
+        16 they are about twice as many, as most of so small a game's are found again."""
+        visits = moves = 0
+        with Volume.lock:
+            files = [p.read_bytes() for p in world.run.glob("play/positions/*/*")]
+        for file in files:
+            head = file.split(b"\n\n")[0].decode().splitlines()[1:]
+            lines = {line.split()[0]: line.split()[1] for line in head}
+            if int(lines["epoch"]) >= epoch:
+                visits += float(lines["positions_evaluated"])
+                visits += float(lines["evaluations_reused"])
+                moves += float(lines["moves_played"])
+        return visits / moves if moves else 0
+
+    before = []
+
+    def changes():
+        before.append(searched(0))
+        world.here.mkdir(parents=True, exist_ok=True)
+        (world.here / "live").write_text("full_visits 128\n")
+        world("change", world.here, "--actors", 2, "--dollars", 7)
+        world.clock.when(taken, world.stops)
+
+    def taken():
+        path = learner.dir / "changes.jsonl"
+        if not path.exists() or "actor-2" not in world.actors:
+            return False
+        epoch = json.loads(path.read_text().splitlines()[0])["step"]
+        return searched(epoch + 1) > 1.5 * before[0]
+
+    world.clock.when(lambda: searched(0) > 0, changes)
+    assert learner.main() == "stopped"
+    world.stopped()
+    world.ends()
+    assert world.before == ["gpu-1", "gpu-2"]
+    assert (
+        b"full_visits 128\n"
+        in (world.actors["actor-1"][0].dir / "play/network")
+        .read_bytes()
+        .partition(b"\n\n")[0]
+        + b"\n"
+    )
+    assert learner.wanted == {"dollars": 7, "gpu": 2, "cpu": 0}
+    assert all(one.wanted == learner.wanted for one, _ in world.actors.values())
+    # one that is half there changes nothing
+    world.write({"a/wanted.json": b"{"})
+    learner.volume.reload()
+    learner.count()
+    assert learner.wanted["gpu"] == 2
