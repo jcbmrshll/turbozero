@@ -125,7 +125,7 @@ int launch(const fs::path& dir, std::vector<std::string> flags = {}, const std::
         for (const auto& s : end.made) metrics["moves_left"] += s.labels[0];
     };
     Network::tile = 64;  // as when a program starts
-    return run<Game, Network, GameHeads, ByTemperature, Play, MadeUp>(argv.size(), argv.data(), defaults(), own,
+    return run<Game, Network, GameHeads, ByTemperature, NoEndgame, Play, MadeUp>(argv.size(), argv.data(), defaults(), own,
                                                                       ByTemperature{.halflife = 3});
 }
 

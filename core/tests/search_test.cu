@@ -6,6 +6,7 @@
 
 #include "../checks.cuh"
 #include "../search.cuh"
+#include "toy/endgame.h"
 #include "toy/toy.cuh"
 
 namespace {
@@ -36,7 +37,7 @@ Statistics statistics;
 std::map<std::pair<int, int>, Evaluation<Nim>> answers;  // the network's, by the piles
 std::map<std::pair<int, int>, float> counters;           // its other value
 
-struct Searcher : Search<Nim, NimNetwork, TwoValues> {  // game i starts at position i
+struct Searcher : Search<Nim, NimNetwork, TwoValues, NimEndgame<>> {  // game i starts at position i
     explicit Searcher(int threads = 4, uint64_t seed = 1, int value_head = 1)
         : Search(int(positions.size()), 10, value_head, seed, threads) {
         set_network(::weights, ::statistics);
@@ -100,13 +101,18 @@ struct Node {
 };
 struct Plain {
     double temperature, scale;  // with a scale, by the value in counters
+    int leaves;                 // solved, but for the root, with so many counters or fewer
     Node root;
 
-    double visit(const Nim::State& s, Node& node) {
+    double visit(const Nim::State& s, Node& node, bool is_root = true) {
         const int visits = node.visits;
         const double sum = node.sum;
         double value;
         if (Nim::over(s)) value = scale ? s.moves - 20. : -1;
+        else if (!is_root && s.piles[0] + s.piles[1] <= leaves) {
+            const Nim::State end = NimEndgame<>::Solver().end(s);
+            value = scale ? Counters::outcome(end, s.player) : Nim::wins(s) ? 1 : -1;
+        }
         else if (!visits) value = scale ? counters.at({s.piles[0], s.piles[1]}) : answers.at({s.piles[0], s.piles[1]}).value;
         else {
             const Evaluation<Nim>& answer = answers.at({s.piles[0], s.piles[1]});
@@ -125,7 +131,7 @@ struct Plain {
             }
             Nim::State after = s;
             Nim::play(after, next);
-            value = -visit(after, node.after(next));
+            value = -visit(after, node.after(next), false);
         }
         node.visits++, node.sum += value;
         return value;
@@ -152,32 +158,58 @@ void check_play() {  // up to 8 counters: a position of 14 needs 30,000 visits
     check("the root's value has the right sign everywhere", !wrong_sign);
 }
 
-void check_formula(float scale) {
-    printf("by the %s:\n", scale ? "value in counters" : "value");
+void check_formula(float scale, int leaves = 0) {
+    printf("by the %s, with leaves solved at %d counters:\n", scale ? "value in counters" : "value", leaves);
     Searcher search(4, 1, scale ? 2 : 1);
+    search.endgame.leaves = leaves;
     const SearchOptions options{.visits = scale ? 50 : 200, .prior_temperature = 1.5f, .value_scale = scale};
     const Results first = search.run_all(options);
     std::vector<Plain> plain(positions.size());
     bool fresh = true, kept = true, longer = true;
     for (size_t i = 0; i < positions.size(); i++) {
-        plain[i].temperature = options.prior_temperature, plain[i].scale = scale;
+        plain[i].temperature = options.prior_temperature, plain[i].scale = scale, plain[i].leaves = leaves;
         for (int v = 0; v < 1 + options.visits; v++) plain[i].visit(positions[i], plain[i].root);
         fresh &= Plain::agrees(first[i], plain[i].root);
         search.advance(int(i), most_visited(first[i]));
     }
     check("a tree is the plain formula's: visits and value", fresh);
-    const Results below = search.run_all({.visits = 0}), second = search.run_all(options);
+    SearchOptions none = options;
+    none.visits = 0;
+    const Results below = search.run_all(none), second = search.run_all(options);
     for (size_t i = 0; i < positions.size(); i++) {
         const int move = most_visited(first[i]);
         Node& node = plain[i].root.after(move);
-        kept &= Plain::agrees(below[i], node);
         Nim::State after = positions[i];
         Nim::play(after, move);
+        // a solved leaf has nothing below it: as the root it is searched from nothing
+        if (!Nim::over(after) && after.piles[0] + after.piles[1] <= leaves) node = {}, plain[i].visit(after, node);
+        kept &= Plain::agrees(below[i], node);
         for (int v = 0; v < options.visits; v++) plain[i].visit(after, node);
         longer &= Plain::agrees(second[i], node);
     }
     check("advance keeps what the plain formula found below the move", kept);
     check("and a search from there goes on as the plain formula does", longer);
+}
+
+// A root whose moves are all solved needs the network once, for itself, and finds the move that wins
+void check_solved_moves() {
+    Searcher search;
+    search.endgame.leaves = 6;
+    std::vector<int> games;
+    for (size_t i = 0; i < positions.size(); i++)
+        if (NimEndgame<>::counters(positions[i]) == 7) games.push_back(int(i));
+    const Results results = search.run_some(games, std::vector<SearchOptions>(games.size(), {.visits = 60, .noise = 0.25f}));
+    bool wins = true;
+    int solved = 0;
+    for (size_t i = 0; i < games.size(); i++) {
+        for (int visits : results[i].visits) solved += visits > 0;
+        Nim::State after = positions[games[i]];
+        Nim::play(after, most_visited(results[i]));
+        wins &= Nim::over(after) || Nim::wins(after) != Nim::wins(positions[games[i]]);
+    }
+    check("a root above solved leaves is evaluated once, and they are solved once",
+          search.evaluated == int(games.size()) && search.solved == solved);
+    check("and its most visited move is a best one", wins);
 }
 
 void check_counts() {
@@ -333,7 +365,8 @@ int main() {
             if (a || b) positions.push_back({{uint8_t(a), uint8_t(b)}, 0, 0});
     make_network();
     check_play();
-    check_formula(0), check_formula(8);
+    for (int leaves : {0, 6}) check_formula(0, leaves), check_formula(8, leaves);
+    check_solved_moves();
     check_counts();
     check_repeats();
     check_networks();

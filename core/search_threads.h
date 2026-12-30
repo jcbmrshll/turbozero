@@ -8,14 +8,16 @@
 #include <thread>
 #include <vector>
 
-// The CPUs this program may use, as taskset gives them; beside a GPU 8 are enough
-inline int cpus() {
+// The CPUs this program may use, as taskset gives them
+inline int all_cpus() {
     cpu_set_t set;
-    const int count = sched_getaffinity(0, sizeof set, &set) ? 1 : CPU_COUNT(&set);
+    return sched_getaffinity(0, sizeof set, &set) ? 1 : CPU_COUNT(&set);
+}
+inline int cpus() {  // for short loops: beside a GPU 8 are enough
 #ifdef __CUDACC__
-    return std::min(count, 8);
+    return std::min(all_cpus(), 8);
 #else
-    return count;
+    return all_cpus();
 #endif
 }
 
