@@ -2,41 +2,30 @@
 
 📣 If you're looking for the old PyTorch version of turbozero, it's been moved here: [turbozero_torch](https://github.com/jcbmrshll/turbozero_torch) 📣
 
-#### *`turbozero`* is a vectorized implementation of [AlphaZero](https://deepmind.google/discover/blog/alphazero-shedding-new-light-on-chess-shogi-and-go/) written in JAX
+#### *`turbozero`* trains networks by self-play, as [AlphaZero](https://deepmind.google/discover/blog/alphazero-shedding-new-light-on-chess-shogi-and-go/) does, in C++ and CUDA
 
 It contains:
-* Monte Carlo Tree Search with subtree persistence
-* Batched Replay Memory
-* A complete, customizable training/evaluation loop
+* Monte Carlo tree search and self-play, which evaluate the positions of many games at once
+* A replay buffer, the training loop, and the losses, gradients and optimizer it needs
+* Rules and networks for [Othello](games/othello) and [Connect Four](games/connect_four)
 
-#### *`turbozero`* is *_fast_* and *_parallelized_*:
- * every consequential part of the training loop is JIT-compiled
- * self-play and evaluation episodes are batched/vmapped with hardware-acceleration in mind
-
-#### *`turbozero`* is *_extendable_*:
- * change how the search picks moves, backs up values or makes its training targets by extending its parts in [`core/evaluators/mcts`](https://github.com/jcbmrshll/turbozero/tree/main/core/evaluators/mcts)
-
-#### *`turbozero`* is *_flexible_*:
- * easy to integrate with you custom JAX environment or neural network architecture.
-      * networks are [Equinox](https://github.com/patrick-kidger/equinox) modules, trained with [Optax](https://github.com/google-deepmind/optax); see [`apply_nn`](https://github.com/jcbmrshll/turbozero/blob/main/core/networks/utils.py) for the calling convention
- * Use the provided training and evaluation utilities, or pick and choose the components that you need.
-
-To get started, check out the [Othello example](https://github.com/jcbmrshll/turbozero/tree/main/examples/othello), whose training script walks through each component
+Another game is a folder of its own: its rules, its network and its losses. [`core/README.md`](core/README.md) describes that, and everything a training run can do.
 
 ## Installation
 `turbozero` uses [`uv`](https://docs.astral.sh/uv/) for dependency management. With `uv` installed, run:
 ```
 ./install.sh
 ```
-This creates a `.venv` with all dependencies. If an NVIDIA GPU is present it installs the CUDA 13 build of JAX (requires NVIDIA driver >= 580), otherwise the CPU build. Re-run `./install.sh` rather than a bare `uv sync`, which would remove the GPU libraries. For other accelerators, see https://docs.jax.dev/en/latest/installation.html.
+This creates a `.venv`. If an NVIDIA GPU is present, nvcc and cuBLAS go into it (they require NVIDIA driver >= 580), and no other CUDA toolkit is needed. Re-run `./install.sh` rather than a bare `uv sync`, which would remove them. Building also takes g++.
 
-## Examples
-Example training scripts live in `examples/`:
+## Training
 ```
-uv run examples/othello/train.py   # AlphaZero, scored every epoch against Edax's scores of fixed positions
-uv run examples/connect_four/train.py   # AlphaZero, scored every epoch against a perfect solver's scores of fixed positions
+./build.sh othello
+build/othello --dir runs/a --epochs 400
 ```
-Pass `--help` to see their options.
+The same command goes on with a run that was stopped. Without arguments the program lists its settings. `core/README.md` has the rest: changing a run while it goes on, starting from another's weights, training without a GPU.
+
+After each epoch a network is scored on positions whose every move is scored already. Connect Four's, by a perfect solver, are `games/connect_four/solved.txt`, which `solved.py` beside it made. Othello's come from an engine, and `games/othello/label_positions.py` says how to make them. Without them an Othello run has no such score.
 
 ## Training on Modal
 `cloud.py` runs the C++ and CUDA training of `core/README.md`, for any game in `games/`, on one of [Modal](https://modal.com)'s GPUs. It needs a Modal account, and no GPU or CUDA here:
@@ -78,13 +67,6 @@ A run has actors only if it began with `--actors` (0 will do) or `--cpu-actors`.
 ### Where runs are kept
 Runs are kept in a Modal Volume named `turbozero`, a folder each, named like the directory here. `uv run modal volume rm -r turbozero a` deletes one.
 
-## Monitoring runs
-`--log-dir DIR` writes a training run's metrics, status and config to files in `DIR`:
-```
-uv run examples/othello/train.py --log-dir runs/first-log
-```
-In your own scripts, pass `monitor=RunDirMonitor(DIR)` (from `core.monitoring`) to the `Trainer`, or any object with the methods of `core.monitoring.RunMonitor` to send them elsewhere.
-
 ## Issues
 If you use this project and encounter an issue, error, or undesired behavior, please submit a [GitHub Issue](https://github.com/jcbmrshll/turbozero/issues) and I will do my best to resolve it as soon as I can. You may also contact me directly via `hello@jacob.land`.
 
@@ -93,12 +75,13 @@ Contributions, improvements, and fixes are more than welcome! For now I don't ha
 
 If you are interested in contributing but don't know what to work on, please reach out. I have plenty of things you could do.
 
-Before opening a pull request, run the checks CI runs:
+Before opening a pull request, run the checks:
 ```
-./check.sh           # ruff (lint and format), pyright and the tests
+./test.sh            # the C++ and CUDA tests; --cpu for those that need no GPU
+./check.sh           # ruff (lint and format), pyright and the Python tests
 ./check.sh --quick   # without the tests
 ```
-It reports every check that fails and lists what it did not run. The tests run on CPU, in up to 8 processes. They take a few minutes the first time and less after that, once JAX has cached the programs they compile (in `~/.cache/turbozero/jax-tests`). To run one check by itself, use `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright` or `uv run pytest`.
+Both report everything that fails, and `check.sh` lists what it did not run. To run one check by itself, use `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright` or `uv run pytest`.
 
 To run ruff automatically on each commit, install the pre-commit hooks once:
 ```
@@ -109,9 +92,6 @@ uv run pre-commit install
 Papers/Repos I found helpful.
 
 Repositories:
-* [google-deepmind/mctx](https://github.com/google-deepmind/mctx): Monte Carlo tree search in JAX
-* [sotetsuk/pgx](https://github.com/sotetsuk/pgx): Vectorized RL game environments in JAX
-* [instadeepai/flashbax](https://github.com/instadeepai/flashbax): Accelerated Replay Buffers in JAX
 * [google-deepmind/open_spiel](https://github.com/google-deepmind/open_spiel): RL algorithms
 
 Papers:
