@@ -309,7 +309,7 @@ which builds the core's tests, and those of the games that run on both, with g++
 `checks.cuh` has the checks every game gets. `games/<name>/tests/<name>_test.cu` is all of this:
 
 ```cpp
-// precision: float64 bf16 cpu
+// precision: float64 bf16 cpu64 cpu
 #include "../../../core/checks.cuh"
 #include "../connect_four.cuh"
 int main() { return check_game<Game, GameNetwork, GameHeads>("connect_four"); }
