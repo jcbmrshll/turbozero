@@ -82,7 +82,8 @@ class SelfPlay {
     // Plays on until pause() is true, which it asks between two batches, so every few milliseconds. The
     // searches stay as they are and go on at the next call, by another network if there is one. Returns the
     // positions of the games that have ended and whose outcomes are solved. For players on several
-    // machines: which positions it returns depends on the time
+    // machines: which positions it returns depends on the time. When more games wait for outcomes than are
+    // played, no batch begins until some are solved: with too few CPUs it plays less, and nothing gets old
     template <class Pause>
     std::vector<Sample<G>> go_on(const Pause& pause) {
         auto next = [&](int g, const SearchResult<G>* found) {
@@ -91,11 +92,26 @@ class SelfPlay {
         };
         count_from_here();
         if (!std::exchange(begun, true)) search.begin(next);
-        search.go_on(next, pause);
+        const auto behind = [&] {
+            return ended.size() > games.size() &&
+                   std::count_if(ended.begin(), ended.end(), [](const Game& g) { return !g.solved(); }) > int64_t(games.size());
+        };
+        double solve_wait = 0;
+        search.go_on(next, [&] {
+            if (behind()) {
+                const double from = seconds_now();
+                search.threads.help_until([&] { return pause() || !behind(); });
+                solve_wait += seconds_now() - from;
+            }
+            return pause();
+        });
         const auto rest = std::stable_partition(ended.begin(), ended.end(), [](const Game& g) { return g.solved(); });
         const std::vector<Game> done(std::make_move_iterator(ended.begin()), std::make_move_iterator(rest));
         ended.erase(ended.begin(), rest);
-        return collect(done);
+        const std::vector<Sample<G>> samples = collect(done);
+        if (metrics.count("outcomes_solved") || !ended.empty())
+            metrics.insert({{"games_unsolved", ended.size()}, {"solve_wait_seconds", solve_wait}});
+        return samples;
     }
     int epoch = 0;            // of the network's weights: a position remembers it
     std::vector<int> epochs;  // of those that searched each of the positions last returned
@@ -104,7 +120,7 @@ class SelfPlay {
     // Saves or loads all that the next play() depends on: the random state and the games still
     // going. A run stopped and resumed anywhere then has the bits of one that never stopped. Of the
     // outcomes found only the positions are saved, and solved again: which are done depends on the time.
-    // After go_on(), games that ended and still wait for an outcome are not saved: a handful at most
+    // After go_on(), games that ended and still wait for an outcome are not saved
     void keep(StateFile& file) {
         for (size_t g = 0; g < games.size(); g++) {
             Game& game = games[g];

@@ -45,6 +45,12 @@ struct Graph {  // nothing to gain from recording, nor from batches of the same 
     void run(const void*, F launches) { launches(); }
 };
 
+struct GpuWork {
+    GpuWork() {}
+    static double seconds() { return pretended; }
+    static inline double pretended = NAN;  // there is no GPU, but a test may say that there is
+};
+
 template <int THREADS, class T>
 bool block_sum(T& value) {
     static thread_local T values[THREADS];
