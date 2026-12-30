@@ -273,11 +273,17 @@ def wanted(
     new = {key: last.get(key, 0) if one is None else one for key, one in new.items()}
     for kind in ("gpu", "cpu"):
         most = job.get("actors", {}).get(kind, {"most": 0})["most"]
-        if not 0 <= new[kind] <= most:
+        if not 0 <= (1 if new[kind] == "auto" else new[kind]) <= most:
             raise SystemExit(
                 f"{new[kind]} {kind.upper()} actors: this run can have {most}"
             )
+    if new["gpu"] == "auto" and new["cpu"]:
+        raise SystemExit("--actors auto is for GPU actors alone")
     return new
+
+
+def count_of(text: str) -> int | str:
+    return text if text == "auto" else int(text)
 
 
 def price(cloud: Modal, name: str, job: dict[str, Any], new: dict[str, Any]) -> str:
@@ -286,14 +292,19 @@ def price(cloud: Modal, name: str, job: dict[str, Any], new: dict[str, Any]) -> 
     for kind in ("gpu", "cpu"):
         if count := new[kind]:
             on = job["actors"][kind]
-            text += f" and {count} {on['gpu'] or str(on['cores']) + '-core'} actors"
+            if count == "auto":
+                count, text = on["most"], text + " and up to"
+            else:
+                text += " and"
+            text += f" {count} {on['gpu'] or str(on['cores']) + '-core'} actors"
             rate += count * on["rate"]
     so_far = dollars_of(spent(cloud, name), time.time())
     left = new["dollars"] - so_far
     text += f", ${rate * 3600:.2f} an hour. ${so_far:.2f} of ${new['dollars']:.2f} are spent"
     if left / rate < 2 * (STARTING + SPARE):
         raise SystemExit(f"{name}: {text}: give a higher limit with --dollars")
-    return f"{text}, the rest is for {left / rate / 3600:.1f} hours"
+    least = "at least " if new["gpu"] == "auto" else ""
+    return f"{text}, the rest is for {least}{left / rate / 3600:.1f} hours"
 
 
 def start(cloud: Modal, args: argparse.Namespace) -> None:
@@ -416,6 +427,8 @@ def bring_home(cloud: Modal, args: argparse.Namespace) -> str:
         play = sum(
             time.time() - one["at"] < SILENT and not one["ended"] for one in of_kind
         )
+        if count == "auto":
+            count = record.get("auto", 2)
         if count or play:
             print(f"{play} of {count} {kind.upper()} actors run")
         crashes = [one for one in of_kind if one["ended"].startswith("crashed")]
@@ -480,7 +493,9 @@ def main(argv: list[str], cloud: Any = Modal) -> None:
                              help="a file in the home directory that the game reads")  # fmt: skip
         if command in (start, change):
             sub.add_argument("--dollars", type=float, help="the whole run's limit")
-            sub.add_argument("--actors", type=int, help="other GPUs that play for it")
+            sub.add_argument(
+                "--actors", type=count_of, help="other GPUs that play for it, or auto"
+            )
             sub.add_argument("--cpu-actors", type=int, help="and machines without one")
         if command is sync:
             sub.add_argument(
