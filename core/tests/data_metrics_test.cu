@@ -66,27 +66,27 @@ void check_row(Report& report) {
 void check_groups(Report& report, DataMetrics<Grouped, Told, ToldHeads>& measure, const real_t* weights) {
     Random random{3};
     std::vector<Sample<Grouped>> made = random_samples<Grouped>(random, 1300);  // three batches, the last not full
-    for (size_t i = 0; i < made.size(); i++) made[i].search_value = i % 3 ? 8 * random.uniform() : NAN;
+    for (size_t i = 0; i < made.size(); i++) made[i].search_value = i % 3 ? 8 * random.uniform() : NAN, made[i].picked = i % 5 < 2 ? i % 5 + 1 : 0;
     Metrics metrics;
     measure(made, weights, {}, Random{1}, metrics);
     int count = 0;
-    for (int g = -1; g < 3; g++) {
+    const char* names[] = {"", "_level", "_small", "_none", "_picked", "_by_chance"};
+    for (int g = -1; g < 5; g++) {
         double sums[DATA_METRICS] = {}, counts[DATA_METRICS] = {};
         for (const auto& s : made) {
-            if (g >= 0 && !Grouped::in_group(s.input, g)) continue;
+            if (g >= 3 ? (g == 3) != (s.picked > 0) : g >= 0 && !Grouped::in_group(s.input, g)) continue;
             float logits[Nim::ACTIONS];
             for (int a = 0; a < Nim::ACTIONS; a++) logits[a] = WEIGHT * a * s.input.piles[1] / 8;
             const DataRow row = data_row(s, logits, WEIGHT * s.input.piles[0] / 8, s.search_value / 8);
             for (int m = 0; m < DATA_METRICS; m++)
                 if (!std::isnan(row[m])) sums[m] += row[m], counts[m]++;
         }
-        const std::string group = g < 0 ? "" : std::string("_") + Grouped::GROUPS[g];
         for (int m = 0; m < DATA_METRICS; m++) {
-            const std::string name = std::string("data_") + DATA_METRIC_NAMES[m] + group;
+            const std::string name = std::string("data_") + DATA_METRIC_NAMES[m] + names[g + 1];
             if (counts[m]) report(name, metrics.count(name) ? fabs(metrics[name] - sums[m] / counts[m]) : NAN, 1e-6), count++;
         }
     }
-    report("metrics of a group without positions, or not 18 others", metrics.size() != 18 || count != 18);
+    report("metrics of a group without positions, or not 30 others", metrics.size() != 30 || count != 30);
     metrics.clear();
     measure({}, weights, {}, Random{1}, metrics);
     report("metrics of no positions", metrics.size());

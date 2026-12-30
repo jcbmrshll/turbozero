@@ -100,6 +100,7 @@ void make_network() {
 struct Node {
     int visits = 0;
     double own = 0;  // the sum of the values found here, not below
+    double network = 0;  // its value there
     static inline double most = 1;  // that a game can be worth
     double lower = -most, upper = most;  // proven
     std::unique_ptr<Node> below[6];
@@ -129,6 +130,7 @@ struct Node {
     }
 };
 struct Plain {
+    static inline int losses = 0, shifts = 0;  // how many that agrees() saw weren't 0
     double temperature, scale;  // with a scale, by the value in counters
     int leaves;                 // solved, but for the root, with so many counters or fewer
     Node root;
@@ -146,7 +148,7 @@ struct Plain {
         }
         const Evaluation<Nim>& answer = answers.at({s.piles[0], s.piles[1]});
         if (!visits) {
-            node.own = scale ? counters.at({s.piles[0], s.piles[1]}) : answer.value;
+            node.own = node.network = scale ? counters.at({s.piles[0], s.piles[1]}) : answer.value;
             return;
         }
         node.visits--;
@@ -169,10 +171,21 @@ struct Plain {
         visit(after, node.after(next), false);
         node.prove(s);
     }
-    static bool agrees(const SearchResult<Nim>& r, Node& node) {  // whether `r` is what this found there
+    static bool agrees(const SearchResult<Nim>& r, const Nim::State& s, Node& node) {  // whether `r` is what this found there
         bool ok = fabs(r.value - node.value()) < 1e-4;
         for (int a = 0; a < 6; a++) ok &= r.visits[a] == node.after(a).visits;
-        return ok;
+        double loss = 0, shift = 0;
+        if (node.lower != node.upper) {
+            const float* logits = answers.at({s.piles[0], s.piles[1]}).logits;
+            int likeliest = -1;
+            for (int a = 0; a < 6; a++)
+                if (Nim::legal(s, a) && (likeliest < 0 || logits[a] > logits[likeliest])) likeliest = a;
+            Node &best = node.after(most_visited(r)), &first = node.after(likeliest);
+            if (first.visits) loss = std::max(0., first.value() - best.value());
+            shift = fabs(node.value() - node.network);
+        }
+        losses += loss > 0.01, shifts += shift > 0.01;
+        return ok && fabs(r.loss - loss) < 1e-4 && fabs(r.shift - shift) < 1e-4;
     }
 };
 
@@ -203,10 +216,10 @@ void check_formula(float scale, int leaves = 0) {
     for (size_t i = 0; i < positions.size(); i++) {
         plain[i].temperature = options.prior_temperature, plain[i].scale = scale, plain[i].leaves = leaves;
         for (int v = 0; v < 1 + options.visits; v++) plain[i].visit(positions[i], plain[i].root);
-        fresh &= Plain::agrees(first[i], plain[i].root);
+        fresh &= Plain::agrees(first[i], positions[i], plain[i].root);
         search.advance(int(i), most_visited(first[i]));
     }
-    check("a tree is the plain formula's: visits and value", fresh);
+    check("a tree is the plain formula's: visits, value, and how far off the network was", fresh);
     SearchOptions none = options;
     none.visits = 0;
     const Results below = search.run_all(none), second = search.run_all(options);
@@ -218,12 +231,13 @@ void check_formula(float scale, int leaves = 0) {
         // a solved leaf has nothing below it: as the root it is searched from nothing, but its value is known
         if (!Nim::over(after) && after.piles[0] + after.piles[1] <= leaves) node.visits = 0, node.own = 0, plain[i].visit(after, node);
         else node.become_root();
-        kept &= Plain::agrees(below[i], node);
+        kept &= Plain::agrees(below[i], after, node);
         for (int v = 0; v < options.visits; v++) plain[i].visit(after, node);
-        longer &= Plain::agrees(second[i], node);
+        longer &= Plain::agrees(second[i], after, node);
     }
     check("advance keeps what the plain formula found below the move", kept);
     check("and a search from there goes on as the plain formula does", longer);
+    if (!leaves) check("the network was off in some", std::exchange(Plain::losses, 0) > 5 && std::exchange(Plain::shifts, 0) > 20);
 }
 
 // A root whose moves are all solved needs the network once, for itself, and finds the move that wins

@@ -20,6 +20,9 @@ struct SelfPlaySettings {
     int play_batch = 1024;
     SearchOptions full, fast;
     float full_share = 0.25f;  // of moves searched in full; only those become positions
+    // A fast search that disagrees with the network by as much goes on to the visits of a full one, and its
+    // position is stored too: by SearchResult's `loss` or `shift`. 0: none does
+    float pick_loss = 0, pick_shift = 0;
 };
 
 template <GameLike G, NetworkLike<G> N, class H, MoveChoice<G> C = ByTemperature, Endgame<G> E = NoEndgame>
@@ -59,7 +62,8 @@ class SelfPlay {
         std::vector<SearchTree<G>> trees_before = search.copy_trees();
         count_from_here();
         search.run([&](int g, const SearchResult<G>* found) -> const SearchOptions* {
-            if (found) moved(g, *found);
+            if (found)
+                if (const SearchOptions* rest = searched(g, *found)) return rest;
             return stop_asked || made >= positions ? nullptr : next_search(g);
         });
         const double from = seconds_now();
@@ -85,7 +89,8 @@ class SelfPlay {
     template <class Pause>
     std::vector<Sample<G>> go_on(const Pause& pause) {
         auto next = [&](int g, const SearchResult<G>* found) {
-            if (found) moved(g, *found);
+            if (found)
+                if (const SearchOptions* rest = searched(g, *found)) return rest;
             return next_search(g);
         };
         count_from_here();
@@ -156,6 +161,7 @@ class SelfPlay {
         typename G::State state;
         float policy[G::ACTIONS], value;
         int epoch;
+        uint8_t picked;
     };
     struct Found {  // the outcome of the positions before number `before`, but for those with an earlier one
         size_t before;
@@ -168,7 +174,8 @@ class SelfPlay {
         std::vector<Position> positions;
         int points = 0;  // where `endgame` has had something found, whether or not a position was open
         std::vector<Found> found;
-        bool full = false;  // whether the search under way is
+        bool full = false;   // whether the search under way is
+        uint8_t picked = 0;  // and why it is, if it began as a fast one: see Sample
         bool solved() const {
             return std::all_of(found.begin(), found.end(), [](const Found& f) { return bool(f.solve->done); });
         }
@@ -178,12 +185,29 @@ class SelfPlay {
         return {starts.start(random), same};
     }
 
+    // Plays game g's move, or returns how its search is to go on, in the same tree. The noise of a full search
+    // begins only then, as before it would look like a mistake of the network's. Once an outcome was solved in
+    // a game none of its moves is picked: a player with the solver needs no network there
+    const SearchOptions* searched(int g, const SearchResult<G>& found) {
+        Game& game = games[g];
+        if (!game.full && !game.points) {
+            if (settings.pick_loss && found.loss >= settings.pick_loss) game.picked |= PICKED_BY_LOSS;
+            if (settings.pick_shift && found.shift >= settings.pick_shift) game.picked |= PICKED_BY_SHIFT;
+            if (game.picked) {
+                game.full = true;
+                rest = settings.full, rest.visits -= settings.fast.visits;
+                return &rest;
+            }
+        }
+        moved(g, found);
+        return nullptr;
+    }
     void moved(int g, const SearchResult<G>& found) {  // plays game g's move, once its search is done
         Game& game = games[g];
         Random& random = search.random(g);
         const typename G::State at = game.state;
         const size_t before = game.positions.size();
-        if (game.full) game.positions.push_back(position(at, found));
+        if (game.full) game.positions.push_back(position(at, found, game.picked));
         const Find find = endgame.find(at, game.points, game.same);
         game.points += find != Find::NOTHING;
         if (find == Find::HERE) solve(game, before, at);
@@ -207,7 +231,7 @@ class SelfPlay {
         game.found.push_back({before, solves.ask(at)}), solved++;
     }
     const SearchOptions* next_search(int g) {
-        games[g].full = search.random(g).uniform() < settings.full_share;
+        games[g].full = search.random(g).uniform() < settings.full_share, games[g].picked = 0;
         return games[g].full ? &settings.full : &settings.fast;
     }
 
@@ -245,12 +269,20 @@ class SelfPlay {
         if (solved)
             metrics.insert({{"outcomes_solved", solved}, {"outcomes_changed", changed / ended.size()},
                             {"solve_cpu_seconds", solves.cpu_seconds() - since.solving}});
+        if (settings.pick_loss || settings.pick_shift) {  // of the positions returned
+            for (const char* name : {"picked", "picked_by_loss", "picked_by_shift"}) metrics[name] = 0;
+            for (const Sample<G>& s : samples) {
+                metrics["picked"] += s.picked > 0;
+                metrics["picked_by_loss"] += (s.picked & PICKED_BY_LOSS) > 0;
+                metrics["picked_by_shift"] += (s.picked & PICKED_BY_SHIFT) > 0;
+            }
+        }
         return samples;
     }
 
     // The policy learns the shares of all the root's visits, those kept from the move before too
-    Position position(const typename G::State& state, const SearchResult<G>& result) const {
-        Position p{state, {}, result.value, epoch};
+    Position position(const typename G::State& state, const SearchResult<G>& result, uint8_t picked) const {
+        Position p{state, {}, result.value, epoch, picked};
         float total = 0;
         for (int visits : result.visits) total += visits;
         for (int a = 0; a < G::ACTIONS; a++) p.policy[a] = result.visits[a] / total;
@@ -264,12 +296,13 @@ class SelfPlay {
             s.policy[a] = p.policy[a];
             s.legal[a / 8] |= G::legal(p.state, a) << a % 8;
         }
-        s.result = G::result(end, G::player(p.state)), s.search_value = p.value;
+        s.picked = p.picked, s.result = G::result(end, G::player(p.state)), s.search_value = p.value;
         G::labels(p.state, end, s.labels);
         return s;
     }
 
     Search<G, N, H, E> search;
+    SearchOptions rest;  // of a picked search
     std::vector<Game> games;
     std::vector<Game> ended;  // in this call or, after go_on(), those that wait for an outcome
     Solves<G, E> solves;

@@ -90,6 +90,8 @@ struct Settings : RunSettings {
             {"games", &selfplay.games, 1, MANY},
             {"play_batch", &selfplay.play_batch, 1, MANY},
             {"full_share", &selfplay.full_share, 0.001, 1, LIVE},
+            {"pick_loss", &selfplay.pick_loss, 0, MANY, LIVE},
+            {"pick_shift", &selfplay.pick_shift, 0, MANY, LIVE},
         };
         for (Size& size : sizes) all.push_back({size.name, &size.value, 1, MANY});
         for (const Setting& s : starts.list()) all.push_back(s);

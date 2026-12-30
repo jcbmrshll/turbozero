@@ -37,6 +37,7 @@
 //     input     what the network sees, as the game defines it, for the player to move
 //     policy    float32 for each move: the search's share of visits, 0 for illegal moves, 1 in all
 //     legal     a bit for each move, the first in the lowest bit of the first byte
+//     picked    a byte: 0 if it was searched in full by chance (game.h)
 //     result    float32: 1, 0 or -1 for the player to move, once the game has ended
 //     search_value    float32: what the search thought the position was worth to that player, in the
 //               search's units (game.h). NaN if the actor doesn't know
@@ -157,7 +158,8 @@ struct Positions {
             text += std::string(name) + " " + std::to_string(from) + " " + std::to_string(bytes) + ", ";
         };
         field("input", offsetof(S, input), sizeof(S::input)), field("policy", offsetof(S, policy), sizeof(S::policy));
-        field("legal", offsetof(S, legal), sizeof(S::legal)), field("result", offsetof(S, result), sizeof(S::result));
+        field("legal", offsetof(S, legal), sizeof(S::legal)), field("picked", offsetof(S, picked), 1);
+        field("result", offsetof(S, result), sizeof(S::result));
         field("search_value", offsetof(S, search_value), sizeof(S::search_value));
         field("labels", offsetof(S, labels), sizeof(S::labels));
         return text + "size " + std::to_string(sizeof(S));

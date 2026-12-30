@@ -158,6 +158,22 @@ paid for `passes` times; the average moves, and its weights are published.
 - **Derived weights for play**: `prepare(weights)`, called whenever new weights are put in place for
   `PLAY` (cast weights, pre-multiplied tables). See `network.h`.
 
+## Full searches where the network is wrong
+
+Self-play searches a `--full-share` of its moves in full, drawn by chance, and only those become positions to train on.
+With `--pick-loss` or `--pick-shift` it also goes on with a fast search that disagrees with the network, up to the
+visits of a full one, and stores that position too. Both are in the units of the search's value, 0 is off, and either
+is enough:
+
+- `pick_loss`: by how much the search's best move is better than the network's likeliest. It finds wrong policies.
+- `pick_shift`: how far the search moved the position's value from the network's. It finds wrong values.
+
+The noise of a full search begins only when a fast one goes on. Nothing is picked where the value is proven, nor once
+an outcome was solved in the game. The cut-offs depend on the network and its visits. For the search to cost what it did,
+lower `--full-share`: from 0.25 to 0.1667 if a tenth of the fast searches are picked. The metrics have `picked`,
+`picked_by_loss` and `picked_by_shift`, out of `positions_made`, and the `data_*` ones come for the picked positions
+(`_picked`) and the others (`_by_chance`) too.
+
 ## Without a GPU
 
 ```
@@ -260,12 +276,21 @@ positions, whose format is in `exchange.h`. What a position holds depends on the
 ```python
 import numpy as np, os, zlib
 
-LAYOUT = "input 0 16, policy 16 260, legal 276 9, result 288 4, search_value 292 4, labels 296 4, size 304"
+LAYOUT = "input 0 16, policy 16 260, legal 276 9, picked 285 1, result 288 4, search_value 292 4, labels 296 4, size 304"
 SAMPLE = np.dtype(
     {
-        "names": ["me", "opp", "policy", "legal", "result", "search_value", "margin"],
-        "formats": ["<u8", "<u8", ("<f4", 65), ("u1", 9), "<f4", "<f4", "<f4"],
-        "offsets": [0, 8, 16, 276, 288, 292, 296],
+        "names": [
+            "me",
+            "opp",
+            "policy",
+            "legal",
+            "picked",
+            "result",
+            "search_value",
+            "margin",
+        ],
+        "formats": ["<u8", "<u8", ("<f4", 65), ("u1", 9), "u1", "<f4", "<f4", "<f4"],
+        "offsets": [0, 8, 16, 276, 285, 288, 292, 296],
         "itemsize": 304,
     }
 )
@@ -289,7 +314,7 @@ def write(folder, number, samples, searched, epoch, seconds, evaluations):
 ```
 
 `me` and `opp` are the discs of the player to move and the other's, square a1 in the lowest bit, then along the
-row. `policy` is the shares of the visits, move 64 a pass. `legal` has a bit for each move. `result` and `margin`
+row. `policy` is the shares of the visits, move 64 a pass. `legal` has a bit for each move. `picked` is 0. `result` and `margin`
 are the final ones for the player to move, and `search_value` is the margin the search expected, or NaN. The learner refuses a file with a wrong layout, illegal moves in a policy
 or labels the game can't have, and prints why.
 

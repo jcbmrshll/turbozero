@@ -179,8 +179,18 @@ void check_rules(const Samples& samples) {
     check("no position comes twice", count == samples.size());
 }
 
+uint8_t picks(const SearchResult<Told>& r, const SelfPlaySettings& s) {
+    return (s.pick_loss && r.loss >= s.pick_loss ? PICKED_BY_LOSS : 0) | (s.pick_shift && r.shift >= s.pick_shift ? PICKED_BY_SHIFT : 0);
+}
+SearchOptions rest_of(const SelfPlaySettings& s) {  // of a picked search
+    SearchOptions rest = s.full;
+    rest.visits -= s.fast.visits;
+    return rest;
+}
+
 // A search that makes the same moves with the same options has the same visits, full ones where there is a
-// sample, fast ones elsewhere: games keep their trees, from one call to the next too
+// sample, fast ones elsewhere: games keep their trees, from one call to the next too. A fast one goes on to
+// be a full one where the sample says so, and there alone it's by the rule
 void check_search(const Samples& samples, const SelfPlaySettings& s) {
     const Games games = games_of(samples);
     Search<Told, NimNetwork, ToldHeads> search(int(games.size()), 100, 1, 99, 4);
@@ -193,13 +203,20 @@ void check_search(const Samples& samples, const SelfPlaySettings& s) {
         search.start(int(of.size()), start);
         of.push_back(&game);
     }
-    int other = 0, values = 0;
+    int other = 0, values = 0, picked_otherwise = 0;
+    const SearchOptions rest = rest_of(s);
     for (int move = 0; move < Told::MAX_MOVES; move++) {
+        std::vector<bool> went_on(games.size());
         search.run([&](int g, const SearchResult<Told>* result) -> const SearchOptions* {
             const auto& game = *of[g];
             const auto at = game.find(move);
             const float* told = game.begin()->second.labels;
-            if (!result) return move >= told[Told::LENGTH] ? nullptr : at != game.end() ? &s.full : &s.fast;
+            if (!result) return move >= told[Told::LENGTH] ? nullptr : at != game.end() && !at->second.picked ? &s.full : &s.fast;
+            const int picked = at != game.end() ? at->second.picked : 0;
+            if ((at == game.end() || picked) && !went_on[g]) {
+                picked_otherwise += picks(*result, s) != picked;
+                if (picked) return went_on[g] = true, &rest;
+            }
             if (at != game.end()) {
                 const float total = std::accumulate(result->visits, result->visits + Told::ACTIONS, 0);
                 for (int a = 0; a < Told::ACTIONS; a++) other += at->second.policy[a] != result->visits[a] / total;
@@ -211,6 +228,71 @@ void check_search(const Samples& samples, const SelfPlaySettings& s) {
     }
     check("policies are the shares of the visits, those kept from before too", !other);
     check("the search's values are those it had", !values);
+    check("fast searches go on where they disagree with the network by enough", !picked_otherwise);
+}
+
+SelfPlaySettings picking() {
+    SelfPlaySettings s = settings();
+    s.full_share = 0.2f, s.pick_loss = 0.1f, s.pick_shift = 0.25f;
+    return s;
+}
+void check_picks() {
+    SelfPlaySettings s = picking();
+    Player player(s, FADING);
+    Samples samples = player.play(2000);
+    std::array<int, 4> by{};
+    for (const auto& sample : samples) by[sample.picked]++;
+    auto count = [&](const char* name) { return player.metrics.at(name); };
+    check("the metrics count the picked positions, by why", count("picked") == by[1] + by[2] + by[3] &&
+          count("picked_by_loss") == by[1] + by[3] && count("picked_by_shift") == by[2] + by[3]);
+    check("there are some of each, and of the others", *std::min_element(by.begin(), by.end()) > 20);
+    const Samples more = player.play(1000);
+    samples.insert(samples.end(), more.begin(), more.end());
+    check_rules(samples), check_search(samples, s);
+
+    // With noise in full searches the first moves are picked as without: it isn't in the fast part, but in the rest
+    s.full.noise = 0.5f;
+    const Games games = games_of(Player(s, FADING, 2).play(3000));
+    Search<Told, NimNetwork, ToldHeads> search(int(games.size()), 100, 1, 99, 4);
+    search.set_network(weights, statistics);
+    std::vector<const Sample<Told>*> first;
+    for (const auto& [id, game] : games) {
+        const float* told = game.begin()->second.labels;
+        Told::State start{};
+        for (int i = 0; i < 2; i++) start.piles[i] = told[Told::FIRST + i];
+        search.start(int(first.size()), start), first.push_back(game.count(0) ? &game.at(0) : nullptr);
+    }
+    SearchOptions rest = rest_of(s);
+    rest.noise = 0;
+    int otherwise = 0, noisy = 0, picked = 0;
+    std::vector<bool> went_on(games.size());
+    search.run([&](int g, const SearchResult<Told>* result) -> const SearchOptions* {
+        if (!result) return first[g] && !first[g]->picked ? nullptr : &s.fast;
+        if (!went_on[g]) {
+            otherwise += picks(*result, s) != (first[g] ? first[g]->picked : 0);
+            if (first[g]) return went_on[g] = true, picked++, &rest;
+            return nullptr;
+        }
+        const float total = std::accumulate(result->visits, result->visits + Told::ACTIONS, 0);
+        bool same = true;
+        for (int a = 0; a < Told::ACTIONS; a++) same &= first[g]->policy[a] == result->visits[a] / total;
+        noisy += !same;
+        return nullptr;
+    });
+    check("noise begins once a search is picked", !otherwise && picked > 50 && noisy > picked / 2);
+
+    // An outcome is solved at the first position with 8 counters or fewer: that one can be picked, none after it
+    s.full.noise = 0;
+    int early = 0, late = 0, late_picked = 0;
+    for (const auto& sample : Player(s, FADING, 3, 4, Slow{{.solve = 8, .stop = 4}}).play(3000)) {
+        const float* told = sample.labels;
+        Told::State at{};
+        for (int i = 0; i < 2; i++) at.piles[i] = told[Told::FIRST + i];
+        bool solved = false;
+        for (int m = 0; m < int(told[Told::MOVE]); m++) solved |= Slow::counters(at) <= 8, Told::play(at, int(told[Told::PLAYED + m]));
+        (solved ? late : early)++, late_picked += solved && sample.picked;
+    }
+    check("no search is picked once an outcome was solved", early > 500 && late > 200 && !late_picked);
 }
 
 // A game none of whose moves was searched in full isn't seen, so of a game of n moves that is,
@@ -434,10 +516,14 @@ void check_stop(P& one, P& stopped) {
     Slow::stuck = false, stop_asked = 0;
     check("and changes nothing either", same(one.play(LONG), stopped.play(LONG)));
 }
-template <class C, class E = NoEndgame>
-void check_repeats(const C& choice, const E& endgame = {}) {
+SelfPlaySettings all_in_full() {
     SelfPlaySettings s = settings();
-    s.full.visits = 12, s.full.noise = 0.25f, s.full_share = 1;
+    s.full_share = 1;
+    return s;
+}
+template <class C, class E = NoEndgame>
+void check_repeats(const C& choice, const E& endgame = {}, SelfPlaySettings s = all_in_full()) {
+    s.full.visits = 12, s.full.noise = 0.25f;
     Player one(s, choice, 5, 1, endgame), several(s, choice, 5, 7, endgame), other(s, choice, 6, 4, endgame),
         copy(s, choice, 7, 4, endgame);
     const Samples first = one.play(300);
@@ -492,14 +578,14 @@ bool all_in(const Samples& some, const Samples& all) {
 }
 void check_go_on() {
     SelfPlaySettings s = settings();
-    s.full.visits = 12, s.full_share = 1;
+    s.full.visits = 12, s.full_share = 0.5f, s.pick_loss = s.pick_shift = 0.2f;
     Player often(s, FADING), seldom(s, FADING);
     // the network changes while batches of the last are on their way, so early: later on hardly a position is
     // new. Then come steps in which the games of before end, as those begun since must know only the new one
     for (Player<ByTemperature>* player : {&often, &seldom}) in_pieces(*player, 3, 0);
     make_network(8);
     for (Player<ByTemperature>* player : {&often, &seldom})
-        player->set_network(weights, statistics), in_pieces(*player, 30, 1);
+        player->set_network(weights, statistics), in_pieces(*player, 60, 1);
     std::vector<int> epochs;
     bool one_each = true;
     const Samples a = in_pieces(often, 1, 2500, [&] {  // a pause after each step
@@ -565,6 +651,7 @@ int main() {
             return FADING.end + (FADING.start - FADING.end) * pow(0.5, move / FADING.halflife);
         });
     }
+    check_picks();
     check_most_visited();
     check_sample_then_best();
     check_own_choice();
@@ -573,7 +660,7 @@ int main() {
     check_endgame(8, 4), check_endgame(3, 1);
     check_needless_solves();
     check_go_on();
-    check_repeats(FADING, Slow{{.solve = 8, .stop = 4, .leaves = 5}});
+    check_repeats(FADING, Slow{{.solve = 8, .stop = 4, .leaves = 5}}, picking());
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;
 }

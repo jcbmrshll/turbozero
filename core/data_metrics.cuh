@@ -9,7 +9,8 @@
 //     data_decided_share     how often the search's value is past +-0.9
 //     data_value_bias        the network's value - the result
 //
-// over all positions, and with a suffix over each group the game names (HasGroups in game.h). Values are
+// over all positions, and with a suffix over each group the game names (HasGroups in game.h). If fast searches
+// were picked to go on (selfplay.cuh), also over their positions, with _picked, and over the others, with _by_chance. Values are
 // for the player to move, from -1 to 1. A metric that no position counts for is left out.
 #pragma once
 #include <array>
@@ -119,14 +120,16 @@ class DataMetrics {
                 double sum = 0;
                 int n = 0;
                 for (size_t i = 0; i < count; i++)
-                    if (!std::isnan(rows[i][m]) && counts(inputs[i])) sum += rows[i][m], n++;
+                    if (!std::isnan(rows[i][m]) && counts(*drawn[i])) sum += rows[i][m], n++;
                 if (n) metrics[std::string("data_") + DATA_METRIC_NAMES[m] + group] = sum / n;
             }
         };
-        add("", [](const typename G::Input&) { return true; });
+        add("", [](const Sample<G>&) { return true; });
+        if (std::any_of(drawn.begin(), drawn.end(), [](const Sample<G>* s) { return s->picked; }))
+            add("_picked", [](const Sample<G>& s) { return s.picked; }), add("_by_chance", [](const Sample<G>& s) { return !s.picked; });
         if constexpr (HasGroups<G>)
             for (int g = 0; g < int(std::size(G::GROUPS)); g++)
-                add(std::string("_") + G::GROUPS[g], [&](const typename G::Input& x) { return G::in_group(x, g); });
+                add(std::string("_") + G::GROUPS[g], [&](const Sample<G>& s) { return G::in_group(s.input, g); });
     }
 
   private:

@@ -28,6 +28,10 @@ template <GameLike G>
 struct SearchResult {
     int visits[G::ACTIONS];
     float value;  // the root's, for the player to move
+    // How far the search disagrees with the network, in the units of its values: by how much the most visited
+    // move is better than the network's likeliest, as the search has them, and how far the root's value is from
+    // the network's own. 0 once the value is proven, as searching on could change nothing
+    float loss, shift;
 };
 
 // A search is begin(), then evaluated() or solved() after each next_leaf() that is true.
@@ -119,7 +123,7 @@ class SearchTree {
     // the network's answer for the last leaf: its value for the player to move, the policy's logits
     void evaluated(float value, const float* logits) {
         Node& node = nodes[leaf];
-        node.first = int(edges.size());
+        node.first = int(edges.size()), node.first_value = value;
         float highest = -INFINITY, total = 0;
         for (int a = 0; a < G::ACTIONS; a++)
             if (G::legal(node.state, a)) {
@@ -135,8 +139,16 @@ class SearchTree {
 
     SearchResult<G> result() {
         const Node& node = nodes[root];
-        SearchResult<G> r{{}, node.visits ? float(std::clamp(node.total / (unit * node.visits), double(node.lower), double(node.upper))) : 0};
-        for (const Edge& e : edges_of(node)) r.visits[e.action] = e.visits;
+        SearchResult<G> r{{}, node.visits ? float(std::clamp(node.total / (unit * node.visits), double(node.lower), double(node.upper))) : 0, 0, 0};
+        const Edge *likeliest = nullptr, *best = nullptr;
+        for (const Edge& e : edges_of(node)) {
+            r.visits[e.action] = e.visits;
+            if (!likeliest || e.prior > likeliest->prior) likeliest = &e;
+            if (!best || e.visits > best->visits) best = &e;
+        }
+        if (!best || node.proven()) return r;
+        r.shift = std::fabs(r.value - node.first_value);
+        if (likeliest->visits) r.loss = std::max(0.f, mean(best->total, best->visits) - mean(likeliest->total, likeliest->visits));
         return r;
     }
 
@@ -185,6 +197,7 @@ class SearchTree {
         int others;          // the last of the other ones, in `links`
         int queued;          // the last round of updates it was in
         float lower, upper;  // what its value is proven to be within
+        float first_value;   // the network's own, once it is evaluated
         bool proven() const { return lower == upper; }
     };
     struct Link {
@@ -210,7 +223,7 @@ class SearchTree {
         }
         const int made = int(nodes.size());
         const float least = over ? outcome(state, G::player(state)) : -most;
-        nodes.push_back({state, 0, 0, 0, 0, level, NONE, 0, NONE, 0, least, over ? least : most});
+        nodes.push_back({state, 0, 0, 0, 0, level, NONE, 0, NONE, 0, least, over ? least : most, 0});
         if constexpr (HasPositions<G>)
             if (!over) {
                 table[place] = made;
