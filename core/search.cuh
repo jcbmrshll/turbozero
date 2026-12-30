@@ -78,6 +78,9 @@ template <GameLike G, NetworkLike<G> N, class H, Endgame<G> E = NoEndgame>
 class Search {
   public:
     E endgame;  // which leaves are solved. May change between searches
+    // Batches are never filled up to less than `batch`: a game's searches then have the same bits however many others
+    // go on beside it, as other sizes can round otherwise. Slower only while few games are left
+    bool whole_batches = false;
 
     // `batch` is the most positions evaluated together. The value comes from head `value_head`, which must have one (HasValue)
     Search(int games, int batch, int value_head, uint64_t seed, int threads = cpus())
@@ -106,6 +109,7 @@ class Search {
     }
     void start(int game, const typename G::State& position) { trees[game].start(position); }  // forgets the game's tree
     void advance(int game, int action) { trees[game].advance(action); }  // keeps what is below the move
+    const SearchTree<G>& tree(int game) const { return trees[game]; }  // for next(), while its game's search is done
     Random& random(int game) { return trees[game].random; }  // the game's own; a saved run keeps it
     // Between two searches: a game's tree, saved or loaded, but for its random numbers, and all of them with those,
     // to be put back later
@@ -260,7 +264,7 @@ class Search {
         // for other counts cuBLAS can take kernels so slow that fewer positions take longer. On an L40S 456 to
         // 511 boards of Othello's 12x128 take 1.41 to 1.49 ms, and 512 take 1.13
         int halved = 0;
-        while (Graph::REPLAYS && size >> (halved + 1) >= g.waiting) halved++;
+        while (Graph::REPLAYS && !whole_batches && size >> (halved + 1) >= g.waiting) halved++;
         const int count = Graph::REPLAYS ? size >> halved : g.waiting;
         evaluated += g.waiting, g.old = false;
         const GpuWork work;
