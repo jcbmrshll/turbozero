@@ -180,8 +180,8 @@ class World:
     def is_running(self, call):
         return call in self.running
 
-    def start(self, name, job, token, build, seconds):
-        self.calls.append((name, token, build, seconds))
+    def start(self, name, job, token, build):
+        self.calls.append((name, token, build))
         self.lives.append(f"app-{len(self.calls)}")
         return f"call-{len(self.calls)}"
 
@@ -246,7 +246,7 @@ class World:
         assert not self.lives
 
     def container(self, me: str, call: int = -1) -> cloud_container.Learner:
-        name, token, build, _ = self.calls[call]
+        name, token, build = self.calls[call]
         volume = Volume(self.server, self.tmp / me / "volume")
         built = self.toy if build else self.tmp / "nothing"
         work = self.tmp / me / "work"
@@ -485,9 +485,31 @@ def test_dollars(world, capsys):
     with pytest.raises(SystemExit, match="higher limit"):
         world("start", world.here)
     world("start", world.here, "--dollars", 1)
-    assert world.calls[-1][3] == pytest.approx((1 - spent) / rate + 600)
     world("sync", world.here)
     assert "of $1.00 spent, $0.00 an hour" in capsys.readouterr().out
+
+
+def test_another_limit_while_it_runs(world):
+    world.begin("--epochs", "1000000", dollars=0.25)
+    learner = world.container("c1")
+
+    def changes():
+        with pytest.raises(SystemExit, match="higher limit"):  # it couldn't save
+            world("change", world.here, "--dollars", 0.1)
+        world("change", world.here, "--dollars", 0.5)
+
+    later = learner.began + 100
+    world.clock.when(lambda: world.clock.now > later, changes)
+    assert learner.main().endswith("of $0.50 are spent")
+    assert 0.4 < total(world) < 0.5
+
+
+def test_a_container_that_hangs(world, monkeypatch):
+    world.begin(dollars=0.25)
+    learner = world.container("c1")
+    monkeypatch.setattr(os, "_exit", lambda status: None)
+    learner.guard()
+    assert learner.dollars() == pytest.approx(0.25 + 600 * learner.rate, rel=0.05)
 
 
 def test_a_program_that_does_not_stop(world, tmp_path):
@@ -841,20 +863,19 @@ def test_what_modal_is_asked_for(monkeypatch):
         "nvidia": {"cublas": "13.8.1.7"},
     }
     ours = cloud.Modal()
-    assert ours.start("a", job, "token", True, 48 * 3600) == "function-call"
+    assert ours.start("a", job, "token", True) == "function-call"
     assert asked["spawn"] == ("function-train", "a", "token", 2, {})
     train = asked["train"]
     assert train["cpu"] == (2, 2) and train["memory"] == (8192, 8192)
-    assert train["timeout"] == 24 * 3600 and train["retries"] == 2
+    assert train["timeout"] == 24 * 3600 and train["retries"] == 10
     job["actors"] = {
         "gpu": {**cloud.machine("L40S", 6, 8), "most": 9},
         "cpu": {**cloud.machine(None, 16, 8), "most": 100},
     }
-    ours.start("a", job, "token", False, 1000)
+    ours.start("a", job, "token", False)
     ids = {"gpu": "function-play-gpu", "cpu": "function-play-cpu"}
     assert asked["spawn"][-1] == ids
     train, gpu, cpu = asked["train"], asked["play-gpu"], asked["play-cpu"]
-    assert train["timeout"] == 1000 and train["retries"] == 0
     assert (train["gpu"], gpu["gpu"], cpu["gpu"]) == ("H100", "L40S", None)
     assert gpu["cpu"] == (6, 6) and cpu["cpu"] == (16, 16)
     assert gpu["max_containers"] == 9 and gpu["timeout"] == cloud.SHIFT
@@ -954,7 +975,7 @@ def test_actors_from_start_to_finish(world, capsys):
         world.clock.when(lambda: "actor-3" in world.actors, fewer)
 
     def fewer():
-        world("actors", world.here, 1, "--cpu-actors", 0)
+        world("change", world.here, "--actors", 1)
         world.clock.when(
             lambda: (
                 "actor-2" not in world.running and has(lambda row: row["step"] > 8)()
@@ -1163,7 +1184,10 @@ def test_stop_without_a_learner(world, capsys):
 
 def test_what_actors_refuses(world):
     world.begin()
-    for argv in (["actors", world.here, 1], ["start", world.here, "--actors", 1]):
+    for argv in (
+        ["change", world.here, "--actors", 1],
+        ["start", world.here, "--actors", 1],
+    ):
         with pytest.raises(SystemExit, match="actors"):
             world(*argv)
     assert "actors" not in cloud_container.read(world.run / "job.json")
@@ -1242,7 +1266,7 @@ def test_when_an_actor_is_replaced(world):
     assert world.spawned == ["gpu-1"] * 2
     # none that ended because the run does, by the word of `stop` or by the dollars
     world.running.clear()
-    learner.start["dollars"] = 100
+    learner.wanted["dollars"] = 100
     world.write({"a/stop.json": cloud_container.dump({"token": learner.token})})
     learner.exchange()
     assert learner.told == "stopped" and world.spawned == ["gpu-1"] * 2
@@ -1260,3 +1284,61 @@ def test_a_finished_run_ends_its_actors(world):
     assert learner.carried
     world.ends()
     assert not world.running
+
+
+def test_changes_while_it_runs(world):
+    """`change` sends all at once: the learner has it at its next epoch, and the actors with the next
+    network. Nothing starts again."""
+    world.begin("--actors", 1, "--", *LONG)
+    learner = world.container("c1")
+
+    def searched(epoch: int) -> float:
+        """The evaluations for a move, in what the actors sent from then on. With 128 visits and not
+        16 they are about twice as many, as most of so small a game's are found again."""
+        visits = moves = 0
+        with Volume.lock:
+            files = [p.read_bytes() for p in world.run.glob("play/positions/*/*")]
+        for file in files:
+            head = file.split(b"\n\n")[0].decode().splitlines()[1:]
+            lines = {line.split()[0]: line.split()[1] for line in head}
+            if int(lines["epoch"]) >= epoch:
+                visits += float(lines["positions_evaluated"])
+                visits += float(lines["evaluations_reused"])
+                moves += float(lines["moves_played"])
+        return visits / moves if moves else 0
+
+    before = []
+
+    def changes():
+        before.append(searched(0))
+        world.here.mkdir(parents=True, exist_ok=True)
+        (world.here / "live").write_text("full_visits 128\n")
+        world("change", world.here, "--actors", 2, "--dollars", 7)
+        world.clock.when(taken, world.stops)
+
+    def taken():
+        path = learner.dir / "changes.jsonl"
+        if not path.exists() or "actor-2" not in world.actors:
+            return False
+        epoch = json.loads(path.read_text().splitlines()[0])["step"]
+        return searched(epoch + 1) > 1.5 * before[0]
+
+    world.clock.when(lambda: searched(0) > 0, changes)
+    assert learner.main() == "stopped"
+    world.stopped()
+    world.ends()
+    assert world.before == ["gpu-1", "gpu-2"]
+    assert (
+        b"full_visits 128\n"
+        in (world.actors["actor-1"][0].dir / "play/network")
+        .read_bytes()
+        .partition(b"\n\n")[0]
+        + b"\n"
+    )
+    assert learner.wanted == {"dollars": 7, "gpu": 2, "cpu": 0}
+    assert all(one.wanted == learner.wanted for one, _ in world.actors.values())
+    # one that is half there changes nothing
+    world.write({"a/wanted.json": b"{"})
+    learner.volume.reload()
+    learner.count()
+    assert learner.wanted["gpu"] == 2

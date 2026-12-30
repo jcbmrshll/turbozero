@@ -170,7 +170,7 @@ class Container:
         self.ended = ""  # why it did
         self.done = threading.Event()
         volume.reload()
-        self.job, self.start = read(run / "job.json"), read(run / "start.json")
+        self.job, self.wanted = read(run / "job.json"), read(run / "wanted.json")
         self.rate = self.job["rate"]
         if (run / "home").exists():
             shutil.copytree(run / "home", Path.home(), dirs_exist_ok=True)
@@ -198,7 +198,7 @@ class Container:
                 time.sleep(0.5)
                 if not why and (why := self.reason()):
                     child.terminate()
-                elif why and self.dollars() > self.start["dollars"]:
+                elif why and self.dollars() > self.wanted["dollars"]:
                     child.kill()
         except BaseException:  # Modal wants the machine back, in 30 seconds
             child.terminate()
@@ -222,12 +222,18 @@ class Container:
 
     def reason(self) -> str | None:
         """Why the program has to stop now."""
-        limit = self.start["dollars"]
+        limit = self.wanted["dollars"]
         if self.dollars() > limit - (self.rate + rate_of(self.others)) * SPARE:
             return f"stopped: ${self.dollars():.2f} of ${limit:.2f} are spent"
         if time.time() - self.began > ATTEMPT:
             return "a day is over"
         return self.told
+
+    def guard(self) -> None:
+        """Ends this process ten minutes after the dollars are spent, in case it hangs."""
+        while self.dollars() < self.wanted["dollars"] + 600 * self.rate:
+            time.sleep(10)
+        os._exit(1)
 
     def own_dollars(self) -> float:
         return self.rate * (time.time() - self.began + STARTING)
@@ -237,6 +243,7 @@ class Container:
         return self.own_dollars() + dollars_of(self.others, self.looked)
 
     def count(self) -> None:
+        """Says what it spent, and reads what the others did and what is wanted by now."""
         one = {
             "who": self.who,
             "dollars": self.own_dollars(),
@@ -249,6 +256,7 @@ class Container:
         files = [path for path in mine.parent.glob("*.json") if path != mine]
         self.others = [read(path) for path in files]
         self.looked = self.counted = time.time()
+        self.wanted = read(self.run / "wanted.json") or self.wanted
 
     def keep_exchanging(self) -> None:
         while not self.done.wait(self.pause):
@@ -555,7 +563,7 @@ class Learner(Container):
         """Starts actors where some are missing, and ends those that are too many. One that waits for a
         machine is a call that runs, and costs nothing."""
         now, calls, again = time.time(), self.record["calls"], self.record["again"]
-        wanted, before = read(self.run / "actors.json"), dump(self.record)
+        wanted, before = self.wanted, dump(self.record)
         names = [
             f"{k}-{i + 1}" for k in self.functions for i in range(wanted.get(k, 0))
         ]
@@ -629,14 +637,16 @@ def container(name: str, token: str, cores: int) -> tuple[Any, Path, str, str, P
 def train(name: str, token: str, cores: int, functions: dict[str, str]) -> str:
     """What `start` calls."""
     args = container(name, token, cores)
+    learner = Learner(*args, built=Path("/built"), cloud=Calls(), functions=functions)
+    threading.Thread(target=learner.guard, daemon=True).start()
     try:
-        return Learner(
-            *args, built=Path("/built"), cloud=Calls(), functions=functions
-        ).main()
+        return learner.main()
     except Ended as e:
         return str(e)
 
 
 def play(name: str, token: str, who: str) -> str:
     """What the learner calls, once for each actor."""
-    return Actor(*container(name, token, os.cpu_count() or 1), who=who).main()
+    actor = Actor(*container(name, token, os.cpu_count() or 1), who=who)
+    threading.Thread(target=actor.guard, daemon=True).start()
+    return actor.main()

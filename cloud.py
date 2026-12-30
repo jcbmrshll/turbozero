@@ -6,15 +6,15 @@
     uv run cloud.py start runs/a    # it goes on, with a new limit if --dollars is given
 
     uv run cloud.py start runs/b othello/12x128 --gpu H100 --actors 9 --actor-gpu L40S --dollars 80
-    uv run cloud.py actors runs/b 5    # from now on 5 other machines play for it
+    uv run cloud.py change runs/b --actors 5 --dollars 90    # while it goes on; sends runs/b/live too
 
 The game's program runs in a container as it would here, in a directory on the container's own disk.
 Its files are copied to a Modal Volume, where a run's folder has
 
     job.json             what `start` was asked for; files that came with it are in given/ and home/
-    start.json           the newest start: its token, its limit in dollars, its call
+    start.json           the newest start: its token, its call
     live, stop.json      what `sync` and `stop` send
-    actors.json          how many actors there should be, of each kind
+    wanted.json          the limit in dollars, and how many actors there should be of each kind
     spent/<id>.json      each container's dollars: up to when, how many a second since, and whose
     play/                what the learner and its actors pass each other (core/exchange.h)
     parts/0001-<id>/     what one container wrote: metrics, weights, its two newest saves, the
@@ -37,7 +37,6 @@ from pathlib import Path
 from typing import Any
 
 from cloud_container import (
-    ATTEMPT,
     CYCLE,
     PATIENCE,
     SILENT,
@@ -115,10 +114,8 @@ class Modal(Calls):
         # quietly, as it may name the account. One that failed has printed no list, which is an error
         return subprocess.run(words, capture_output=True, text=True, check=False).stdout
 
-    def start(
-        self, name: str, job: dict[str, Any], token: str, build: bool, seconds: float
-    ) -> str:
-        """Starts the run's container, for `seconds` in all. Returns the call's id."""
+    def start(self, name: str, job: dict[str, Any], token: str, build: bool) -> str:
+        """Starts the run's container. Returns the call's id."""
         app, image = self.modal.App(f"turbozero-{name}"), self.image(job, build)
 
         def function(called: Any, on: dict[str, Any], **options: Any) -> Any:
@@ -139,8 +136,8 @@ class Modal(Calls):
         learner = function(
             train,
             job,
-            timeout=int(min(seconds, 24 * 3600)),
-            retries=int(seconds / ATTEMPT),
+            timeout=24 * 3600,
+            retries=10,  # it goes on in another container when a day is over
             max_containers=1,
         )
         actors = {
@@ -268,31 +265,41 @@ def set_actors(job: dict[str, Any], args: argparse.Namespace, is_new: bool) -> N
         on["cpu"] = {**machine(None, args.cpu_actor_cores, job["memory"]), "most": 100}
 
 
-def wanted(job: dict[str, Any], args: argparse.Namespace) -> dict[str, int]:
-    counts = {"gpu": args.actors or 0, "cpu": args.cpu_actors or 0}
-    for kind, count in counts.items():
+def wanted(
+    job: dict[str, Any], args: argparse.Namespace, last: dict[str, Any]
+) -> dict[str, Any]:
+    """The limit in dollars and the numbers of actors: what is given, and what it was before."""
+    new = {"dollars": args.dollars, "gpu": args.actors, "cpu": args.cpu_actors}
+    new = {key: last.get(key, 0) if one is None else one for key, one in new.items()}
+    for kind in ("gpu", "cpu"):
         most = job.get("actors", {}).get(kind, {"most": 0})["most"]
-        if not 0 <= count <= most:
-            raise SystemExit(f"{count} {kind.upper()} actors: this run can have {most}")
-    return counts
+        if not 0 <= new[kind] <= most:
+            raise SystemExit(
+                f"{new[kind]} {kind.upper()} actors: this run can have {most}"
+            )
+    return new
 
 
-def price(job: dict[str, Any], counts: dict[str, int]) -> tuple[str, float]:
-    """The machines in words, and their dollars a second."""
+def price(cloud: Modal, name: str, job: dict[str, Any], new: dict[str, Any]) -> str:
+    """The machines, their dollars an hour, and how far the limit goes."""
     text, rate = job["gpu"], job["rate"]
-    for kind, count in counts.items():
-        if count:
+    for kind in ("gpu", "cpu"):
+        if count := new[kind]:
             on = job["actors"][kind]
             text += f" and {count} {on['gpu'] or str(on['cores']) + '-core'} actors"
             rate += count * on["rate"]
-    return text, rate
+    so_far = dollars_of(spent(cloud, name), time.time())
+    left = new["dollars"] - so_far
+    text += f", ${rate * 3600:.2f} an hour. ${so_far:.2f} of ${new['dollars']:.2f} are spent"
+    if left / rate < 2 * (STARTING + SPARE):
+        raise SystemExit(f"{name}: {text}: give a higher limit with --dollars")
+    return f"{text}, the rest is for {left / rate / 3600:.1f} hours"
 
 
 def start(cloud: Modal, args: argparse.Namespace) -> None:
     name = args.dir.name
     job, last = fetch(cloud, f"{name}/job.json"), fetch(cloud, f"{name}/start.json")
     files: dict[str, Path | bytes] = {}
-    counts = fetch(cloud, f"{name}/actors.json")
     if is_new := not job:
         job, files = new_job(cloud, args)
     elif args.game or args.gpu or args.cores or args.memory or args.files or args.flags:
@@ -301,50 +308,40 @@ def start(cloud: Modal, args: argparse.Namespace) -> None:
             " given. Its `live` changes what can change, and --from starts another run"
         )
     elif "call" in last and cloud.is_running(last["call"]):
-        raise SystemExit(f"{name} is running")
+        raise SystemExit(f"{name} is running: `change` is for meanwhile")
     if is_new or "actors" in job:
         set_actors(job, args, is_new)
-    if args.actors is not None or args.cpu_actors:
-        counts = wanted(job, args)
-    text, rate = price(job, counts)
-    so_far = dollars_of(spent(cloud, name), time.time())
-    dollars = args.dollars or last.get("dollars", 0)
-    left = dollars - so_far
-    if left / rate < 2 * (STARTING + SPARE):
-        raise SystemExit(
-            f"${so_far:.2f} of ${dollars:.2f} are spent: give a higher limit with --dollars"
-        )
-    print(
-        f"{name}: {text}, ${rate * 3600:.2f} an hour. ${so_far:.2f} of"
-        f" ${dollars:.2f} are spent, the rest is for {left / rate / 3600:.1f} hours",
-        flush=True,
-    )
-    beginning = {"token": secrets.token_hex(8), "dollars": dollars}
+    new = wanted(job, args, fetch(cloud, f"{name}/wanted.json"))
+    text = price(cloud, name, job, new)
+    print(f"{name}: {text}", flush=True)
+    beginning = {"token": secrets.token_hex(8)}
     if files:
         cloud.write({f"{name}/{to}": file for to, file in files.items()})
     cloud.write({f"{name}/start.json": dump(beginning)})
-    cloud.write({f"{name}/actors.json": dump(counts)})
+    cloud.write({f"{name}/wanted.json": dump(new)})
     cloud.write({f"{name}/job.json": dump(job)})  # last: without it there is no run
     has_saved = not is_new and any(
         fetch(cloud, f"{name}/parts/{part}/record.json").get("saves")
         for part in cloud.names(f"{name}/parts")
     )
-    # ten minutes over what the container allows itself, in case it hangs
-    seconds = left / job["rate"] + 600
-    call = cloud.start(name, job, beginning["token"], not has_saved, seconds)
+    call = cloud.start(name, job, beginning["token"], not has_saved)
     cloud.write({f"{name}/start.json": dump({**beginning, "call": call})})
     print("started")
 
 
-def actors(cloud: Modal, args: argparse.Namespace) -> None:
+def change(cloud: Modal, args: argparse.Namespace) -> None:
+    """What can change while a run goes on. Its containers see it within a minute."""
     name = args.dir.name
     job = fetch(cloud, f"{name}/job.json")
-    if "actors" not in job:
-        raise SystemExit(f"there is no run {name} with actors on Modal")
-    counts = wanted(job, args)
-    cloud.write({f"{name}/actors.json": dump(counts)})
-    text, rate = price(job, counts)
-    print(f"{name}: {text}, ${rate * 3600:.2f} an hour once all run")
+    if not job:
+        raise SystemExit(f"there is no run {name} on Modal")
+    new = wanted(job, args, fetch(cloud, f"{name}/wanted.json"))
+    text = price(cloud, name, job, new)
+    files: dict[str, Path | bytes] = {f"{name}/wanted.json": dump(new)}
+    if (args.dir / "live").exists():
+        files[f"{name}/live"] = args.dir / "live"
+    cloud.write(files)
+    print(f"{name}: {text}")
 
 
 def sync(cloud: Modal, args: argparse.Namespace) -> None:
@@ -412,7 +409,9 @@ def bring_home(cloud: Modal, args: argparse.Namespace) -> str:
         row = json.loads(rows[-1])
         print(f"epoch {row['step']}: loss {row['loss']}, {row['epoch_seconds']:.0f} s")
     containers = spent(cloud, name)
-    for kind, count in fetch(cloud, f"{name}/actors.json").items() if running else ():
+    limit = fetch(cloud, f"{name}/wanted.json")
+    for kind in ("gpu", "cpu") if running else ():
+        count = limit[kind]
         of_kind = [one for one in containers if one.get("who", "").startswith(kind)]
         play = sum(
             time.time() - one["at"] < SILENT and not one["ended"] for one in of_kind
@@ -425,7 +424,7 @@ def bring_home(cloud: Modal, args: argparse.Namespace) -> str:
                 f"{len(crashes)} have {max(crashes, key=lambda one: one['at'])['ended']}"
             )
     print(
-        f"${dollars_of(containers, time.time()):.2f} of ${last['dollars']:.2f} spent,"
+        f"${dollars_of(containers, time.time()):.2f} of ${limit['dollars']:.2f} spent,"
         f" ${rate_of(containers) * 3600:.2f} an hour",
         flush=True,
     )
@@ -459,7 +458,7 @@ def stop(cloud: Modal, args: argparse.Namespace) -> None:
 def main(argv: list[str], cloud: Any = Modal) -> None:
     parser = argparse.ArgumentParser(description="Training runs on Modal's GPUs")
     commands = parser.add_subparsers(required=True)
-    for command in (start, sync, actors, stop):
+    for command in (start, sync, change, stop):
         sub = commands.add_parser(command.__name__)
         sub.set_defaults(command=command)
         sub.add_argument("dir", type=Path, help="the run's directory here")
@@ -467,10 +466,8 @@ def main(argv: list[str], cloud: Any = Modal) -> None:
             sub.epilog = "The program's own flags come after --"
             sub.add_argument("game", nargs="?", help="its folder in games/")
             sub.add_argument("--gpu", choices=GPUS)
-            sub.add_argument("--dollars", type=float, help="the whole run's limit")
             sub.add_argument("--cores", type=int, help="2 if not given")
             sub.add_argument("--memory", type=int, help="GiB, 8 if not given")
-            sub.add_argument("--actors", type=int, help="other GPUs that play for it")
             sub.add_argument("--actor-gpu", choices=GPUS, help="--gpu if not given")
             sub.add_argument("--actor-cores", type=int, help="8 if not given")
             sub.add_argument(
@@ -481,9 +478,9 @@ def main(argv: list[str], cloud: Any = Modal) -> None:
             )
             sub.add_argument("--with", dest="files", type=Path, action="append", default=[],
                              help="a file in the home directory that the game reads")  # fmt: skip
-        if command is actors:
-            sub.add_argument("actors", type=int, help="how many GPUs play for it")
-        if command in (start, actors):
+        if command in (start, change):
+            sub.add_argument("--dollars", type=float, help="the whole run's limit")
+            sub.add_argument("--actors", type=int, help="other GPUs that play for it")
             sub.add_argument("--cpu-actors", type=int, help="and machines without one")
         if command is sync:
             sub.add_argument(
