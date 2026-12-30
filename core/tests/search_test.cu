@@ -198,7 +198,8 @@ void check_solved_moves() {
     std::vector<int> games;
     for (size_t i = 0; i < positions.size(); i++)
         if (NimEndgame<>::counters(positions[i]) == 7) games.push_back(int(i));
-    const Results results = search.run_some(games, std::vector<SearchOptions>(games.size(), {.visits = 60, .noise = 0.25f}));
+    const std::vector<SearchOptions> options(games.size(), {.visits = 60, .noise = 0.25f});
+    const Results results = search.run_some(games, options);
     bool wins = true;
     int solved = 0;
     for (size_t i = 0; i < games.size(); i++) {

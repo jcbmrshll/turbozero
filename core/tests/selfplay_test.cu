@@ -84,7 +84,7 @@ struct Slow : NimEndgame<Told> {
     struct Solver : NimEndgame<Told>::Solver {
         Told::State end(const Told::State& at) {
             for (int i = 0; i < 3000 && stuck && counters(at) > 5; i++) usleep(1000);
-            if (at.id % 16 == 0) usleep(uintptr_t(this) / 64 % 200);
+            if (at.id % 128 == 0) usleep(uintptr_t(this) / 64 % 200);
             Told::State end = NimEndgame<Told>::Solver::end(at);
             end.solved = at.moves;
             return end;
@@ -299,8 +299,8 @@ void check_endgame() {
         int reached = 1;  // the first position it moved to that has few enough
         while (reached < stop && Slow::counters(states[reached]) > endgame.solve) reached++;
         int point = first[Told::SOLVED] == reached || reached == stop ? reached : reached + 1;
-        if (reached < stop && Slow::counters(states[reached - 1]) > endgame.solve && Slow::counters(states[reached]) > endgame.stop)
-            games++, later += point > reached;
+        auto left = [&](int move) { return Slow::counters(states[move]); };
+        if (reached < stop && left(reached - 1) > endgame.solve && left(reached) > endgame.stop) games++, later += point > reached;
         whole &= int(game.size()) == stop;
         if (last[Told::SOLVED]) {
             places &= Slow::counters(states[stop]) <= endgame.stop && !Told::over(states[stop]);
@@ -324,13 +324,14 @@ void check_endgame() {
     check("each has its outcome from the right place", places);
     check("and with the right sign", results);
     check("its labels are of the end played from there", labels);
-    check("half of the solve points are a move later", games > 300 && fabs(later - games / 2.) < 4.5 * sqrt(games / 4.));
+    check("half of the solve points are a move later",
+          games > 300 && fabs(later - games / 2.) < 4.5 * sqrt(games / 4.));
     check("some games end by themselves, more don't", unsolved > 10 && unsolved < games / 2);
     // solves of games still going count too
     const double count = double(games_of(samples).size());
     check("the metrics count solves and changed outcomes", player.metrics.at("outcomes_solved") >= solved &&
-          fabs(player.metrics.at("outcomes_changed") * player.metrics.at("games_finished") - changed) < 0.5 && changed > 10 &&
-          count == player.metrics.at("games_finished"));
+          fabs(player.metrics.at("outcomes_changed") * player.metrics.at("games_finished") - changed) < 0.5 &&
+          changed > 10 && count == player.metrics.at("games_finished"));
 }
 
 // a stop while play() waits for a solver at its end, which it mustn't wait for
@@ -338,7 +339,7 @@ template <class P>
 void check_stop(P& one, P& stopped) {
     stopped.play(500);  // as `one` has had
     Slow::stuck = true;
-    std::jthread person([] { usleep(100'000), stop_asked = 1; });
+    std::jthread person([] { usleep(60'000), stop_asked = 1; });
     const double from = seconds_now();
     const bool none = stopped.play(500).empty();
     check("a stop doesn't wait for the solver", none && stop_asked && seconds_now() - from < 1);
