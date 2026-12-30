@@ -365,9 +365,10 @@ def test_follow(world, monkeypatch, capsys):
         monkeypatch.setattr(world, "names", names)
         raise ConnectionError
 
-    world.clock.when(lambda: True, ends)
+    world.clock.when(status.exists, ends)
+    monkeypatch.setattr(world, "names", fails)  # the first time already
     world("sync", world.here, "--all", "--follow")
-    assert "a sync failed" in capsys.readouterr().out
+    assert capsys.readouterr().out.count("a sync failed") == 2
     assert seen[0] == "starting" and seen[1].startswith("epoch ")
     assert status.read_text() == "finished"
     assert (world.here / "state").exists()
@@ -431,6 +432,23 @@ def test_from_weights_and_from_runs(world, tmp_path):
         log = (container.dir / "log").read_text()
         assert "starting anew" in log if name == "b" else "after its 24 epochs" in log
         assert (tmp_path / "home/x/set").read_text() == "a set"
+
+
+def test_stop_after_a_start_that_was_cut_off(world, monkeypatch):
+    """Its call was never written down, but its container runs."""
+    started = world.start
+
+    def cut_off(*args):
+        started(*args)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(world, "start", cut_off)
+    with pytest.raises(KeyboardInterrupt):
+        world.begin("--epochs", "1000000")
+    container = world.container("c1")
+    published = world.published(container, 2)
+    world.clock.when(published, lambda: world("stop", world.here))
+    assert container.main() == "stopped"
 
 
 def test_what_start_refuses(world, tmp_path):

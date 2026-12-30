@@ -595,14 +595,18 @@ def start(cloud: Modal, args: argparse.Namespace) -> None:
 
 
 def sync(cloud: Modal, args: argparse.Namespace) -> None:
-    ended = bring_home(cloud, args)
-    while args.follow and not ended:
-        time.sleep(CYCLE)
+    if not args.follow:
+        bring_home(cloud, args)
+        return
+    ended = ""
+    while not ended:
         try:
             ended = bring_home(cloud, args)
         except Exception as e:  # noqa: BLE001 - the network's: a run goes on for hours
-            print(f"a sync failed: {e!r}")
-    if args.follow and not ended.startswith(("finished", "stopped")):
+            print(f"a sync failed: {e!r}", flush=True)
+        if not ended:
+            time.sleep(CYCLE)
+    if not ended.startswith(("finished", "stopped")):
         raise SystemExit(1)
 
 
@@ -665,7 +669,8 @@ def bring_home(cloud: Modal, args: argparse.Namespace) -> str:
 def stop(cloud: Modal, args: argparse.Namespace) -> None:
     name = args.dir.name
     last = fetch(cloud, f"{name}/start.json")
-    if "call" not in last or not cloud.is_running(last["call"]):
+    # without a call, `start` was cut off: its container may be there, and is paid for
+    if not last or ("call" in last and not cloud.is_running(last["call"])):
         raise SystemExit(f"{name} isn't running")
     cloud.write({f"{name}/stop.json": dump({"token": last["token"]})})
     print(f"{name} saves and ends within a minute or two; sync says when")
