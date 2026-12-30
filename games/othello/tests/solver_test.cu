@@ -1,8 +1,12 @@
 // precision: cpu
-// The endgame solver, on each kind of processor it has code for that this one can run.
+// The endgame solver, on each kind of processor it has code for that this one can run, and with several
+// networks to order its moves by: none, one of random weights, and donnager's if fetch.sh has got it.
 #include "../solver.h"
 
+#include <unistd.h>
+
 #include <cstdio>
+#include <filesystem>
 #include <vector>
 
 #include "../game.h"
@@ -102,6 +106,16 @@ const Known ENDS[] = {
     {0x007e000000000000, 0x0001ffffffffffff, -64},
 };
 
+// Donnager's own values of positions, 10 to 20 empty squares
+const Known VALUES[] = {
+    {0x1e0cdce1616a1c00, 0x2173231e1e15227e, -23},  {0x7860c099999d803f, 0x041c3c6466627f00, 751},
+    {0x7e7868d83c7448fc, 0x00041626c28ab602, 508},  {0x0080507f776f4d80, 0xf83d2e000810307e, 533},
+    {0x001e8e0ab24b003e, 0x7c6070f44c343e40, 140},  {0x30382eb788bda000, 0x0040d04877425cfc, -638},
+    {0x706131351d1c0c1c, 0x089ececa62603020, 464},  {0x3e3c00220e1c3c70, 0x0001ff5df1614000, 444},
+    {0x000001105c383c28, 0x30bcfeefa3c78000, 788},  {0x0004f4fca4f03c14, 0x3e380a025b0e0200, -174},
+    {0x1803170914383c00, 0x243c2876ea45020e, 946},
+};
+
 int failed = 0;
 void check(const char* processor, const char* what, uint64_t me, uint64_t opp, int margin, int right) {
     if (margin == right) return;
@@ -134,6 +148,122 @@ void check_edges(Random& random) {
         }
 }
 
+// The most the opponent's stable discs leave me, by solver_search.h's rules but one disc at a time
+int left_by_stable(uint64_t me, uint64_t opp) {
+    const auto on = [](int r, int c) { return r >= 0 && r < 8 && c >= 0 && c < 8; };
+    const auto has = [](uint64_t x, int r, int c) { return bool(x >> (8 * r + c) & 1); };
+    uint64_t stable = 0;
+    for (int edge = 0; edge < 4; edge++) {
+        const auto square = [&](int i) { return edge == 0 ? i : edge == 1 ? 56 + i : edge == 2 ? 8 * i : 8 * i + 7; };
+        int mine = 0, others = 0;
+        for (int i = 0; i < 8; i++) mine |= int(opp >> square(i) & 1) << i, others |= int(me >> square(i) & 1) << i;
+        for (int i = 0; i < 8; i++) stable |= uint64_t(solver::EDGES[mine << 8 | others] >> i & 1) << square(i);
+    }
+    for (uint64_t before = ~stable; before != stable;) {
+        before = stable;
+        for (int r = 0; r < 8; r++)
+            for (int c = 0; c < 8; c++) {
+                bool safe = has(opp, r, c);
+                for (auto [dr, dc] : {std::pair{0, 1}, {1, 0}, {1, 1}, {1, -1}}) {
+                    bool full = true, held = false;
+                    for (int way : {1, -1}) {
+                        const int y = r + way * dr, x = c + way * dc;
+                        held |= !on(y, x) || has(stable, y, x);
+                        for (int i = 1; on(r + i * way * dr, c + i * way * dc); i++)
+                            full &= has(me | opp, r + i * way * dr, c + i * way * dc);
+                    }
+                    safe &= full || held;
+                }
+                if (safe) stable |= 1ull << (8 * r + c);
+            }
+    }
+    return 64 - 2 * __builtin_popcountll(stable);
+}
+
+// A network's value for the player to move, straight from what solver_network.h says it is
+int by_the_book(const solver::Network& network, const Othello::State& s, int empties) {
+    const auto disc = [&](int square) { return s.me >> square & 1 ? 1 : s.opp >> square & 1 ? 2 : 0; };
+    std::vector<int> rows;
+    for (const solver::Shape& shape : solver::SHAPES)
+        for (int turn = 0; turn < 8; turn++) {
+            if (!(shape.turns >> turn & 1)) continue;
+            int row = 0;
+            for (int at = 63; at >= 0; at--)  // the first square is the smallest digit
+                for (int square = 0; square < 64; square++)
+                    if (shape.squares >> at & 1 && solver::turned_square(square, turn) == at) row = 3 * row + disc(square);
+            rows.push_back(shape.row + row);
+        }
+    int counts[4] = {};
+    const Othello::State other = Othello::position(s.opp, s.me, 1);
+    for (int square = 0; square < 64; square++) {
+        counts[0] += Othello::legal(s, square), counts[1] += Othello::legal(other, square);
+        if (disc(square)) continue;
+        counts[2] += (solver::NEIGHBOURS[square] & s.opp) != 0, counts[3] += (solver::NEIGHBOURS[square] & s.me) != 0;
+    }
+    for (int i = 0; i < 4; i++) rows.push_back(solver::COUNT_ROWS + 32 * i + std::min(counts[i], 31));
+    int all = 0;
+    for (int i = 0; i < 64; i++) {
+        int sum = network.start[i];
+        for (int row : rows) sum += network.rows[row][i];
+        all += std::clamp(sum, 0, 96) * network.last[empties][i];
+    }
+    return network.add[empties] + (all >> 10);
+}
+// The search's own value, of a position and of those after each of its moves; and its stable discs
+#define CHECK_PARTS(kind)                                                                                        \
+    void check_##kind(const solver::Network& network, const Othello::State& s, int n) {                          \
+        check(#kind, "the most left", s.me, s.opp, solver::kind::most_left_by_stable(s.me, s.opp),               \
+              left_by_stable(s.me, s.opp));                                                                      \
+        const int right = by_the_book(network, s, n);                                                            \
+        check(#kind, "a value", s.me, s.opp, solver::kind::value(network, s.me, s.opp, n), right);               \
+        solver::kind::Reading before;                                                                            \
+        solver::kind::read(before, network, s.opp, s.me);                                                        \
+        for (int a = 0; a < 64; a++) {                                                                           \
+            if (!Othello::legal(s, a)) continue;                                                                 \
+            const uint64_t turned = solver::kind::flips(a, s.me, s.opp);                                         \
+            const Othello::State next = Othello::position(s.opp ^ turned, s.me ^ turned ^ 1ull << a, 1);         \
+            const uint64_t replies = solver::kind::legal_moves(next.me, next.opp);                               \
+            const solver::kind::Child child{next.me, next.opp, replies, a};                                      \
+            const int value = solver::kind::value_after(network, before, child, turned, n - 1);                  \
+            check(#kind, "a value after a move", s.me, s.opp, value, by_the_book(network, next, n - 1));         \
+        }                                                                                                        \
+    }
+CHECK_PARTS(plain)
+#if defined(__x86_64__)
+#pragma GCC push_options
+#pragma GCC target("avx2,bmi,bmi2,lzcnt,popcnt")
+CHECK_PARTS(avx2)
+#pragma GCC pop_options
+#pragma GCC push_options
+#pragma GCC target("avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,bmi,bmi2,lzcnt,popcnt")
+CHECK_PARTS(avx512)
+#pragma GCC pop_options
+#endif
+
+// One of random weights, through a file. None is made of a file that is cut off, or that goes on
+std::unique_ptr<const solver::Network> made_up(Random& random) {
+    auto network = std::make_unique<solver::Network>();
+    const auto fill = [&](auto& numbers, int most) {
+        for (auto* x = &numbers[0][0]; x < &numbers[0][0] + sizeof numbers / sizeof *x; x++) *x = random.below(2 * most + 1) - most;
+    };
+    fill(network->rows, 20), fill(network->last, 2000);
+    for (int16_t& x : network->start) x = random.below(100);
+    for (int32_t& x : network->add) x = random.below(4001) - 2000;  // up to 30 discs, which misleads the passes
+    const std::string path = std::filesystem::temp_directory_path() / ("solver_test." + std::to_string(getpid()));
+    FILE* file = fopen(path.c_str(), "wb");
+    const size_t size = offsetof(solver::Network, unused) + sizeof network->unused;
+    fwrite(network.get(), 1, size, file), fclose(file);
+    auto loaded = solver::Network::load(path);
+    if (!loaded || memcmp(loaded.get(), network.get(), size)) failed++, printf("a network isn't what its file has\n");
+    for (size_t wrong : {size + 1, size - 1, size_t(0)}) {
+        std::filesystem::resize_file(path, wrong);
+        if (solver::Network::load(path)) failed++, printf("a file of %zu bytes is taken for a network\n", wrong);
+    }
+    std::filesystem::remove(path);
+    if (solver::Network::load(path)) failed++, printf("a network of no file\n");
+    return loaded;
+}
+
 int main() {
     Random random{3};
     check_edges(random);
@@ -150,27 +280,60 @@ int main() {
         tried.push_back({s.me, s.opp, by_trying_all(s)});
     }
 
+    const auto random_network = made_up(random);
+    const solver::Network* fetched = solver::Network::fetched();
     const std::vector<Processor>& processors = Solver::processors();
-    for (const Processor& processor : processors) {
-        Solver solver(processor.search), other(processor.search);
-        const auto all = [&](const char* what, const auto& positions) {
-            for (const Known& k : positions)
-                check(processor.name, what, k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
-        };
-        all("against trying everything", tried);
-        all("an end", ENDS);
-        for (const Known& k : KNOWN) {
-            // the largest take most of the time: only as the fastest
-            if (&processor != &processors[0] && __builtin_popcountll(~(k.me | k.opp)) > 15) continue;
-            check(processor.name, "a known margin", k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
-            check(processor.name, "the same again", k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
-            const Othello::Input turned = Othello::turn({k.me, k.opp}, 1 + random.below(7));
-            const int guess = k.margin + int(random.below(41)) - 20;  // changes the time, never the margin
-            const int margin = other.solve(turned.me, turned.opp, guess);
-            check(processor.name, "a turned board", turned.me, turned.opp, margin, k.margin);
+    std::vector<Known> positions(std::begin(KNOWN), std::end(KNOWN));
+    positions.insert(positions.end(), tried.begin(), tried.begin() + 200);
+    for (const Known& k : positions) {
+        const Othello::State s = Othello::position(k.me, k.opp, 0);
+        const int n = __builtin_popcountll(~(k.me | k.opp));
+        check_plain(*random_network, s, n);
+#if defined(__x86_64__)
+        for (const Processor& processor : processors) {
+            if (processor.search == solver::avx2::solve) check_avx2(*random_network, s, n);
+            if (processor.search == solver::avx512::solve) check_avx512(*random_network, s, n);
         }
+#endif
     }
+    for (const Known& k : VALUES)
+        if (fetched) {
+            const int n = __builtin_popcountll(~(k.me | k.opp));
+            const int value = by_the_book(*fetched, Othello::position(k.me, k.opp, 0), n);
+            check("donnager's network", "a value", k.me, k.opp, value, k.margin);
+        }
+
+    for (const Processor& processor : processors)
+        for (const solver::Network* network : {(const solver::Network*)nullptr, random_network.get(), fetched}) {
+            Solver solver(processor.search, network), other(processor.search, network);
+            Solver without(processor.search, nullptr);
+            const auto all = [&](const char* what, const auto& positions) {
+                for (const Known& k : positions)
+                    check(processor.name, what, k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
+            };
+            all("against trying everything", tried);
+            all("an end", ENDS);
+            // the largest take most of the time: only the fastest way
+            const bool fastest = &processor == &processors[0] && network == fetched;
+            for (const Known& k : KNOWN) {
+                if (__builtin_popcountll(~(k.me | k.opp)) > (fastest ? 64 : 14)) continue;
+                check(processor.name, "a known margin", k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
+                check(processor.name, "the same again", k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
+                const Othello::Input turned = Othello::turn({k.me, k.opp}, 1 + random.below(7));
+                const int guess = k.margin + int(random.below(41)) - 20;  // changes the time, never the margin
+                const int margin = other.solve(turned.me, turned.opp, guess);
+                check(processor.name, "a turned board", turned.me, turned.opp, margin, k.margin);
+                if (__builtin_popcountll(~(k.me | k.opp)) > 14) continue;
+                // the positions after it, of which the solver knows some bounds by now
+                for (uint64_t moves = solver::plain::legal_moves(k.me, k.opp); moves; moves &= moves - 1) {
+                    const int a = __builtin_ctzll(moves);
+                    const uint64_t turned = solver::plain::flips(a, k.me, k.opp);
+                    const uint64_t me = k.opp ^ turned, opp = k.me ^ turned ^ 1ull << a;
+                    check(processor.name, "after a move", me, opp, solver.solve(me, opp), without.solve(me, opp));
+                }
+            }
+        }
     if (failed) return printf("%d wrong\n", failed), 1;
-    printf("solver: %zu positions right, on %zu kinds of processor\n",
-           tried.size() + std::size(ENDS) + std::size(KNOWN), processors.size());
+    printf("solver: %zu positions right, on %zu kinds of processor, %s donnager's network\n",
+           tried.size() + std::size(ENDS) + std::size(KNOWN), processors.size(), fetched ? "with" : "without");
 }
