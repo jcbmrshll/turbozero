@@ -11,7 +11,7 @@
 The game's program runs in a container as it would here, in a directory on the container's own disk.
 Its files are copied to a Modal Volume, where a run's folder has
 
-    job.json             what `start` was asked for; files that came with it are in given/ and home/
+    job.json             what `start` was asked for; files that came with it are in given/, files/ and home/
     start.json           the newest start: its token, its call
     live, stop.json      what `sync` and `stop` send
     wanted.json          the limit in dollars, and how many actors there should be of each kind
@@ -33,6 +33,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -243,6 +244,13 @@ def new_job(
         elif not cloud.names(f"{source}/parts"):
             source = "state"
             files["given/state"] = given / "state"
+    flags = list(flags)
+    for i, (flag, value) in enumerate(pairwise(flags)):
+        if flag.startswith("--") and not is_number(value) and Path(value).is_file():
+            # beside the program's own folder in every container, so that the actors find it there too
+            to = f"files/{flag[2:]}/{Path(value).name}"
+            files[to], flags[i + 1] = Path(value), f"../{to}"
+            print(f"{flag} is a file, {value}: it goes with the run", flush=True)
     for path in args.files:
         if not path.absolute().is_relative_to(Path.home()):
             raise SystemExit("--with is for files in the home directory")
@@ -299,6 +307,14 @@ def wanted(
     if new["gpu"] == "auto" and new["cpu"]:
         raise SystemExit("--actors auto is for GPU actors alone")
     return new
+
+
+def is_number(text: str) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
 
 
 def count_of(text: str) -> int | str:

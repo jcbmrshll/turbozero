@@ -9,9 +9,10 @@
 
 class RandomPlay {
   public:
-    RandomPlay(const SelfPlaySettings& settings, int, uint64_t seed) : settings(settings), random{seed} {}
+    RandomPlay(const SelfPlaySettings& settings, const Starts<Nim>&, int, uint64_t seed) : settings(settings), random{seed} {}
 
     SelfPlaySettings settings;
+    Starts<Nim> starts;
     ByTemperature choice;
     NoEndgame endgame;
     Metrics metrics;

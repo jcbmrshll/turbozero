@@ -212,6 +212,8 @@ class Container:
         self.rate = self.job["rate"]
         if (run / "home").exists():
             shutil.copytree(run / "home", Path.home(), dirs_exist_ok=True)
+        if (run / "files").exists():  # those that the program's flags name
+            shutil.copytree(run / "files", work / "files")
 
     def exchange(self) -> None:
         """Reads what is on the Volume for this container, and copies what is new. No file there may be

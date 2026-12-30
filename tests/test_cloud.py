@@ -1216,6 +1216,29 @@ def test_what_actors_refuses(world):
     assert "actors" not in cloud_container.read(world.run / "job.json")
 
 
+def test_files_that_flags_name(world, monkeypatch, capsys):
+    """They reach the learner and its actors, at the path the flag then has."""
+    monkeypatch.chdir(world.tmp)
+    Path("24").write_text("not meant: it is a number of epochs")
+    Path("starts.bin").write_text("some starts")
+    Path("x.weights").write_text("some weights")
+    named = ["--start-file", "starts.bin", "--from", "x.weights", "--kind", "bin"]
+    world.begin("--actors", 1, "--", "--epochs", "24", *named)
+    assert capsys.readouterr().out.count("is a file") == 1
+    learner = world.container("c1")
+    learner.take_over()
+    command = learner.prepare()
+    flags = dict(zip(command[1::2], command[2::2]))
+    assert flags["--epochs"] == "24" and flags["--kind"] == "bin"
+    assert Path(flags["--from"]).read_text() == "some weights"
+    volume = Volume(world.server, world.tmp / "x/volume")
+    args = volume, volume.mount / "a", learner.token, "x", world.tmp / "x/work"
+    for container in (learner, cloud_container.Actor(*args, who="gpu-1", cores=16)):
+        path = container.work / "program" / flags["--start-file"]
+        (container.work / "program").mkdir(parents=True, exist_ok=True)
+        assert path.read_text() == "some starts"
+
+
 def test_what_an_actor_brings(world):
     learner = begun(world)
     world.write({"a/home/x/set": b"a set"})  # what --with sent

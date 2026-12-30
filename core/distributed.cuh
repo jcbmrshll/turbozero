@@ -308,7 +308,7 @@ void act(const std::string& run, std::string name, S settings, std::string flags
             std::string text;
             for (const auto& [name, value] : network->lines)
                 if (name != "epoch" && name != "finished") text += name + " " + value + "\n";
-            settings = settings.changed(text, false).changed(flags, false);
+            settings = settings.changed(text, false).changed(flags, false), settings.starts.load();
             if (!source) {
                 // Games in progress are what makes positions old by the time they arrive, so only the two
                 // batches that the search needs
@@ -326,14 +326,15 @@ void act(const std::string& run, std::string name, S settings, std::string flags
                 settings.selfplay.games = given.count("games") ? games : std::min(games, 2 * batch);
                 flags += "play_batch " + std::to_string(batch) + "\ngames " + std::to_string(settings.selfplay.games) + "\n";
                 settings.place_sizes();
-                source = std::make_unique<Source>(settings.selfplay, value_head(H{}),
+                source = std::make_unique<Source>(settings.selfplay, settings.starts, value_head(H{}),
                                                   given.count("seed") ? settings.seed : uint64_t(chance()) << 32 | chance());
                 last = seconds_now(), meter.lap();  // it plays from now on
             }
             const std::vector<real_t> all = from_tensors(tensors_of(network->data, path), path, in_files);
             to_device(weights, all.data(), size);
             to_device(statistics.mean, &all[size], N::STATISTICS), to_device(statistics.var, &all[size + N::STATISTICS], N::STATISTICS);
-            source->settings = settings.selfplay, source->choice = settings.choice, source->endgame = settings.endgame;
+            source->settings = settings.selfplay, source->starts = settings.starts;
+            source->choice = settings.choice, source->endgame = settings.endgame;
             source->set_network(weights, statistics), source->epoch = epoch;
             most = std::max(1, settings.positions / 16);
             printf("actor %s plays with the network after epoch %d\n", name.c_str(), epoch);

@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 #include "../../core/game.h"
+#include "../../core/setting.h"
 
 struct Othello {
     static constexpr int PASS = 64, ACTIONS = 65;  // a square, or a pass when no square is legal
@@ -34,6 +36,7 @@ struct Othello {
             if (s.moves) return s;
         }
     }
+    struct Starts;  // of self-play's games: some of them from a file
     static bool over(const State& s) { return s.over; }
     static int player(const State& s) { return s.player; }
     static bool legal(const State& s, int a) { return a == PASS ? !s.moves : s.moves >> a & 1; }
@@ -163,5 +166,43 @@ struct Othello {
         for (int t = 0; t < i % 4; t++) b = reverse_rows(transpose(b));
         return b;
     }
+};
+
+// Of self-play's games, `start_file_share` begin at a position from `start_file`, each as likely, and the others as
+// start() says. The file is an array of Input, whose `me` is to move: start_file.py writes it
+struct Othello::Starts {
+    std::string file;  // none if empty
+    float share = 0.15f;
+
+    std::vector<Setting> list() {
+        return {{"start_file", &file}, {"start_file_share", &share, 0, 1, true}};
+    }
+    void load() {
+        if (file == loaded) return;
+        if (file.empty()) return positions = nullptr, loaded.clear();
+        const std::string bytes = read_file(file);
+        if (bytes.empty()) throw std::runtime_error("start_file: there are no positions in " + file + ", if it is there at all");
+        if (bytes.size() % sizeof(Input))
+            throw std::runtime_error("start_file: " + file + " isn't what start_file.py writes: its size, " +
+                                     std::to_string(bytes.size()) + " bytes, isn't a multiple of 16");
+        std::vector<Input> all(bytes.size() / sizeof(Input));
+        memcpy(all.data(), bytes.data(), bytes.size());
+        for (size_t row = 0; row < all.size(); row++) {
+            const char* wrong = all[row].me & all[row].opp                ? "two discs on one square"
+                                : !Othello::moves(all[row].me, all[row].opp) ? "no move for the player to move"
+                                                                          : nullptr;
+            if (wrong) throw std::runtime_error("start_file: row " + std::to_string(row) + " of " + file + " has " + wrong);
+        }
+        positions = std::make_shared<const std::vector<Input>>(std::move(all)), loaded = file;
+    }
+    State start(Random& random) const {
+        if (!positions || random.uniform() >= share) return Othello::start(random);
+        const Input& at = (*positions)[random.below(positions->size())];
+        return position(at.me, at.opp, 0);
+    }
+
+  private:
+    std::string loaded;
+    std::shared_ptr<const std::vector<Input>> positions;
 };
 static_assert(GameLike<Othello> && HasGroups<Othello>);

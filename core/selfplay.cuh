@@ -9,6 +9,7 @@
 #include "files.h"
 #include "move_choice.h"
 #include "search.cuh"
+#include "starts.h"
 
 inline volatile std::sig_atomic_t stop_asked = 0;  // of the program, by a signal
 
@@ -25,14 +26,15 @@ template <GameLike G, NetworkLike<G> N, class H, MoveChoice<G> C = ByTemperature
 class SelfPlay {
   public:
     // the same seed gives the same games, whatever the number of threads
-    SelfPlay(const SelfPlaySettings& settings, int value_head, uint64_t seed, int threads = cpus())
-        : settings(settings), search(settings.games, settings.play_batch, value_head, seed, threads),
+    SelfPlay(const SelfPlaySettings& settings, const Starts<G>& starts, int value_head, uint64_t seed, int threads = cpus())
+        : settings(settings), starts(starts), search(settings.games, settings.play_batch, value_head, seed, threads),
           solves(search.threads, false) {
         for (int g = 0; g < settings.games; g++) games.push_back(begin(search.random(g)));
     }
 
     SelfPlaySettings settings;  // may change between calls, but for `games` and `play_batch`
-    C choice;                   // of the moves played; may change too, as the next
+    Starts<G> starts;           // of the games that begin from now on; may change too, as the next
+    C choice;                   // of the moves played
     E endgame;                  // where outcomes are found before the end
     Metrics metrics;            // of the last play()
 
@@ -158,9 +160,9 @@ class SelfPlay {
             return std::all_of(found.begin(), found.end(), [](const Found& f) { return bool(f.solve->done); });
         }
     };
-    static Game begin(Random& random) {
+    Game begin(Random& random) const {
         const Random same{~random.state};  // not a draw, so that games without solves don't change by it
-        return {G::start(random), same};
+        return {starts.start(random), same};
     }
 
     void moved(int g, const SearchResult<G>& found) {  // plays game g's move, once its search is done

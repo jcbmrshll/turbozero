@@ -273,14 +273,14 @@ void check_starved(const fs::path& root) {
 void check_clock() {
     const int size = 1 << 26;
     char* bytes = device<char>(size);
-    auto work = [&] {
+    auto work = [&](int parts) {
         const GpuWork work;
-        for (int i = 0; i < 20; i++) CHECK_CUDA(cudaMemsetAsync(bytes, i, size, stream()));
+        for (int i = 0; i < parts; i++) CHECK_CUDA(cudaMemsetAsync(bytes, i, size, stream()));
     };
     auto took = [&](int times, int pause) {
         const double before = GpuWork::seconds(), from = seconds_now();
         for (int i = 0; i < times; i++) {
-            work();
+            work(20);
             CHECK_CUDA(cudaStreamSynchronize(stream()));
             usleep(pause);
         }
@@ -289,9 +289,10 @@ void check_clock() {
     took(1, 0);
     const auto [busy, all] = took(5, 20'000);
     report("work counts for nothing, or pauses of 0.1 s in all for work", busy <= 0 || busy > all - 0.1, 0);
-    for (int i = 0; i < 2000; i++) work();  // more than it keeps account of at once
+    const double before = GpuWork::seconds();
+    for (int i = 0; i < 600; i++) work(1);  // more than it keeps account of at once
     CHECK_CUDA(cudaStreamSynchronize(stream()));
-    report("2000 times as much isn't more, or not done", GpuWork::seconds() < 100 * busy, 0);
+    report("6 times as much work isn't more than 3 times as long", GpuWork::seconds() - before < 3 * busy, 0);
 }
 // The timing itself, once each, leaves nothing on the GPU, and what was there before stays
 void check_scope() {
@@ -319,7 +320,7 @@ void check_scope() {
 template <class H = GameHeads>
 std::string refusal(const std::string& text, bool running) {  // the message, empty if there is none
     try {
-        Settings<H>(defaults()).changed(text, running);
+        Settings<Nim, H>(defaults()).changed(text, running);
         return "";
     } catch (const std::exception& e) {
         return e.what();
