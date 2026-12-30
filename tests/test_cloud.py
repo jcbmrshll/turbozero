@@ -1223,6 +1223,10 @@ def test_what_an_actor_brings(world):
     args = volume, volume.mount / "a", learner.token, "x", world.tmp / "x/work"
     actor = cloud_container.Actor(*args, who="gpu-1", cores=24)
     assert actor.rate == learner.job["actors"]["gpu"]["rates"]["24"]
+    # one that can have more cores isn't what the program ends the run for
+    assert actor.flags == ["--name", "gpu-1-x", "--max-gpu-idle", "1"]
+    most = cloud_container.Actor(*args, who="gpu-1", cores=32)
+    assert most.flags == ["--name", "gpu-1-x"]
     assert (Path.home() / "x/set").read_text() == "a set"
     learner.exchange()
     actor.exchange()
@@ -1423,6 +1427,7 @@ def test_actors_whose_gpus_have_too_little_to_do(world, monkeypatch, capsys):
     monkeypatch.setenv("TOY_IDLE", "--play")
     world.begin("--actors", 2, "--", *LONG, "--max-gpu-idle", "0.1")
     learner = world.container("c1")
+    world.clock.when(world.published(learner, 100), world.stops)  # far too late
     ended = learner.main()
     assert ended.startswith(
         "starved: for 3 epochs in a row over max_gpu_idle, 0.1. gpu-"
@@ -1451,6 +1456,7 @@ def test_a_learner_whose_gpu_has_too_little_to_do(world, monkeypatch):
     monkeypatch.setenv("TOY_IDLE", "--dir")
     world.begin("--actors", 1, "--", *LONG, "--max-gpu-idle", "0.1")
     learner = world.container("c1")
+    world.clock.when(world.published(learner, 100), world.stops)  # far too late
     assert "training waits for games. Start more players" in learner.main()
     assert any(row["fleet_actors"] for row in rows_of(world))
     world.ends()
@@ -1476,6 +1482,7 @@ def test_actors_on_their_way(world):
     # one is replaced while another arrives, once, though its row stays for a while
     assert play(gpu_1_aa=2)
     assert (world.spawned[2:], world.cores[2:]) == (["gpu-1"], [24])
+    assert world.running == {"actor-2", "actor-3"}
     assert play(gpu_1_aa=2, gpu_2_bb=0)
     assert len(world.cores) == 3
     assert not play(gpu_1_aa=2, gpu_1_cc=0, gpu_2_bb=0)

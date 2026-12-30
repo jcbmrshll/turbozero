@@ -200,18 +200,18 @@ void check_cores() {
     forget();
     const fs::path run = root / "cores";
     // an actor's CPU works for 8 s for each of its GPU's. It falls behind by 20 games in the first epoch, of
-    // 0.05 s of solving each, which is 1 s more, and then no more.
+    // 0.05 s of solving each, which is 1 s more. Then no more, but it works for 10 s.
     // Two cores more are for the searches
-    const std::string work = "positions_evaluated 1000\ngames_finished 10\ncpu_seconds 4\nsolve_cpu_seconds 0.5\n"
+    const std::string work = "positions_evaluated 1000\ngames_finished 10\nsolve_cpu_seconds 0.5\n"
                              "gpu_busy_seconds 0.5\ngames_unsolved 20\n";
-    auto two = [&](int epoch) { for (int i : {3, 4}) send(run, "x", 2 * epoch + i, {.epoch = epoch, .more = work}); };
+    auto two = [&](int epoch) { for (int i : {3, 4}) send(run, "x", 2 * epoch + i, {.epoch = epoch, .more = work + (epoch < 0 ? "cpu_seconds 4\n" : "cpu_seconds 5\n")}); };
     two(-1), after = two;
     send(run, "y", 1, {.epoch = -1, .more = "games_unsolved 40\n"});  // it says no more
     check("a run with an actor that solves", learn(run, {"--epochs", "2"}));
     const std::vector<std::string> rows = rows_of(run);
     if (rows.size() != 2) return check("two rows of metrics", false);
     check("fleet_cores_needed, also while it falls behind", fabs(field(rows[0], "fleet_cores_needed") - 11) < 1e-6 &&
-          fabs(field(rows[1], "fleet_cores_needed") - 10) < 1e-6, rows[0]);
+          fabs(field(rows[1], "fleet_cores_needed") - 12) < 1e-6, rows[0]);
     check("games_unsolved", field(rows[0], "games_unsolved") == 30 && field(rows[1], "games_unsolved") == 30, rows[1]);
     Metrics two_calls{{"games_unsolved", 5}};
     add(two_calls, {{"games_unsolved", 3}});
@@ -224,7 +224,8 @@ void check_starved() {
         forget();
         const fs::path run = root / name;
         auto two = [&](int epoch) {
-            for (int i : {3, 4}) send(run, "x", 2 * epoch + i, {.epoch = epoch, .more = "cpus 4\ngpu_busy_seconds 1.6\n" + more});
+            send(run, "x", epoch + 2, {.epoch = epoch, .more = "cpus 4\ngpu_busy_seconds 1.6\n" + more});
+            send(run, "y", epoch + 2, {.epoch = epoch, .more = "cpus 4\ngpu_busy_seconds 2\n"});
         };
         two(-1), after = two;
         if (awaited) replace_file(run / "play/awaited", "");
@@ -238,7 +239,7 @@ void check_starved() {
     check("the actors are told", network && network->number("finished") == 1);
     check("play/actors has its idle share", read_file(root / "starved/play/actors").find("20.0%") != std::string::npos);
     const std::string last = rows_of(root / "starved").back();
-    check("fleet_gpu_idle_share and _max", fabs(field(last, "fleet_gpu_idle_share") - 0.2) < 1e-6 &&
+    check("fleet_gpu_idle_share and _max", fabs(field(last, "fleet_gpu_idle_share") - 0.1) < 1e-6 &&
           fabs(field(last, "fleet_gpu_idle_share_max") - 0.2) < 1e-6, last);
 #ifndef __CUDACC__  // where the learner's own GPU has too little to do
     check("not while others are awaited", epochs("awaited", "", true) == 6);
