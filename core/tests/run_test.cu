@@ -84,6 +84,7 @@ struct MadeUp {
 int foreign;                  // networks played with or measured that weren't the newest published
 std::string newest;           // the .weights file expected, if any
 fs::path directory;           // of the run
+Metrics likeness;             // what the last positions made are like, by the network self-play was given
 std::function<void(const RandomPlay&)> on_play;
 
 void check_network(const real_t* weights, Statistics statistics) {
@@ -104,7 +105,12 @@ void check_network(const real_t* weights, Statistics statistics) {
 }
 struct Play : RandomPlay {
     using RandomPlay::RandomPlay;
-    void set_network(const real_t* weights, Statistics statistics) { check_network(weights, statistics); }
+    const real_t* weights;
+    Statistics statistics;
+    void set_network(const real_t* weights, Statistics statistics) {
+        check_network(weights, statistics);
+        this->weights = weights, this->statistics = statistics;
+    }
     std::vector<Sample<Nim>> play(int positions) {
         if (on_play) on_play(*this);
         plays++;
@@ -112,6 +118,8 @@ struct Play : RandomPlay {
         for (Sample<Nim>& s : made)  // policies of more than one move, which have an entropy
             for (int a = 0; a < Nim::ACTIONS; a++)
                 if (s.is_legal(a)) s.policy[a] = 0.9f * s.policy[a] + 0.1f / std::popcount(unsigned(s.legal[0]));
+        static DataMetrics<Nim, GameNetwork, GameHeads> measure;
+        likeness.clear(), measure(made, weights, statistics, {}, likeness);
         return made;
     }
 };
@@ -132,6 +140,7 @@ int launch(const fs::path& dir, std::vector<std::string> flags = {}, const std::
         foreign += newest.find(std::to_string(end.epoch) + ".weights") == std::string::npos;
         metrics["calls"] = ++calls;
         for (const auto& s : end.made) metrics["moves_left"] += s.labels[0];
+        for (const auto& [name, value] : likeness) metrics["want_" + name] = value;
     };
     Network::tile = 64;  // as when a program starts
     return run<Game, Network, GameHeads, ByTemperature, NoEndgame, Play, MadeUp>(argv.size(), argv.data(), defaults(), own,
@@ -285,7 +294,7 @@ int main() {
     if (failed) return printf("%d checks FAILED\n", failed), 1;
 
     int weights = 0, steps = 0, rates = 0, tended = 0, unsteady = 0;
-    double metrics = 0, sums = 0, spikes = 0, entropies = 0;  // sums, so that a NaN stays
+    double metrics = 0, sums = 0, spikes = 0, entropies = 0, unlike = 0;  // sums, so that a NaN stays
     for (int e = 0; e < 8; e++) {
         const std::string name = "weights/00000" + std::to_string(e) + ".weights";
         weights += read_file(whole / name) != read_file(halted / name) || read_file(whole / name).empty();
@@ -309,10 +318,13 @@ int main() {
         unsteady += !(jump >= 1 && (e < 3 || jump < 1.3)) + !(ratio > 0 && ratio < 0.1);
         entropies += fabs((field(rows[e], "policy_kl") + field(rows[e], "policy_target_entropy")) /
                           field(rows[e], "policy_loss") - 1) + !(field(rows[e], "policy_kl") > 0);
+        for (const char* m : DATA_METRIC_NAMES)
+            unlike += fabs(field(rows[e], std::string("data_") + m) - field(rows[e], std::string("want_data_") + m));
         for (const char* m : {"loss", "policy_loss", "value_loss", "length_loss", "grad_norm", "grad_norm_max",
                               "grad_norm_median", "grad_norm_spike", "loss_spike", "policy_kl", "policy_target_entropy",
                               "weight_norm", "update_ratio", "length_error", "positions_made",
-                              "positions_trained", "buffer_samples", "moves_left", "games_finished", "fresh_weight"})
+                              "positions_trained", "buffer_samples", "moves_left", "games_finished", "fresh_weight",
+                              "data_target_prior_kl", "data_value_bias"})
             metrics += fabs(field(rows[e], m) / field(others[e], m) - 1);
     }
     report("published weights that differ", weights, 0);
@@ -320,6 +332,7 @@ int main() {
     report("the gradients' largest and median norm, off by", spikes, 1e-4);
     report("epochs with a strange loss_spike or update_ratio", unsteady, 0);
     report("the policy's divergence and entropy aren't its loss, by", entropies, 1e-5);
+    report("what self-play made isn't measured by the network it had, by", unlike, 1e-5);
     report("rows of another epoch", steps, 0);
     report("epochs the network didn't tend, or as the one before", tended, 0);
     report("epochs with another learning rate", rates, 0);

@@ -168,7 +168,7 @@ void check_search(const Samples& samples, const SelfPlaySettings& s) {
         search.start(int(of.size()), start);
         of.push_back(&game);
     }
-    int other = 0;
+    int other = 0, values = 0;
     for (int move = 0; move < Told::MAX_MOVES; move++) {
         search.run([&](int g, const SearchResult<Told>* result) -> const SearchOptions* {
             const auto& game = *of[g];
@@ -178,12 +178,14 @@ void check_search(const Samples& samples, const SelfPlaySettings& s) {
             if (at != game.end()) {
                 const float total = std::accumulate(result->visits, result->visits + Told::ACTIONS, 0);
                 for (int a = 0; a < Told::ACTIONS; a++) other += at->second.policy[a] != result->visits[a] / total;
+                values += at->second.search_value != result->value;
             }
             search.advance(g, int(told[Told::PLAYED + move]));
             return nullptr;
         });
     }
     check("policies are the shares of the visits, those kept from before too", !other);
+    check("the search's values are those it had", !values);
 }
 
 // A game none of whose moves was searched in full isn't seen, so of a game of n moves that is,

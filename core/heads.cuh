@@ -23,7 +23,8 @@ template <class H>
 concept HasValue = requires(const real_t* out) { { H::value(out) } -> std::same_as<real_t>; };
 // A head whose value is in other units, such as points. `static float outcome(const State& end, int
 // player)`, on the CPU, says what a game that is over was worth to a player in them: minus what it
-// was to the other. The search takes it in the place of G::result, and needs a value_scale
+// was to the other. The search takes it in the place of G::result, and needs a value_scale. And
+// `static float as_result(float value)`, on the CPU, what a value says of the result: from -1 to 1
 template <class H>
 concept HasOutcome = requires { H::outcome; };
 // A head that says how far its output for a position is from what it learns, in its own units. The mean
@@ -76,6 +77,19 @@ template <class G, class... H>
 constexpr bool has_error(Heads<H...>, int head) {
     const bool each[] = {HasError<H, G>...};
     return each[head];
+}
+
+// what a value of head `head` says of the result, from -1 to 1
+template <class... H>
+float as_result(Heads<H...>, int head, float value) {
+    int h = 0;
+    auto one = [&]<class Head>() {
+        if constexpr (HasOutcome<Head>)
+            if (h == head) value = Head::as_result(value);
+        h++;
+    };
+    (one.template operator()<H>(), ...);
+    return value;
 }
 
 // Position n's loss under each head, to losses[n, head], and the gradients of the batch's mean
