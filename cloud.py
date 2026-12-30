@@ -153,7 +153,12 @@ class Container:
         self.built = built  # the program and its data, if this start built them
         self.began = time.time()
         self.others = 0.0  # the other containers' dollars
-        self.record: dict[str, Any] = {"beat": 0, "files": {}, "saves": {}}
+        self.record: dict[str, Any] = {
+            "token": token,
+            "beat": 0,
+            "files": {},
+            "saves": {},
+        }
         self.stamps: dict[str, Any] = {}  # of the files as last copied
         self.saves = 0
         self.part = Path()  # its folder in parts/, once the run is its own
@@ -590,6 +595,23 @@ def start(cloud: Modal, args: argparse.Namespace) -> None:
 
 
 def sync(cloud: Modal, args: argparse.Namespace) -> None:
+    if not args.follow:
+        bring_home(cloud, args)
+        return
+    ended = ""
+    while not ended:
+        try:
+            ended = bring_home(cloud, args)
+        except Exception as e:  # noqa: BLE001 - the network's: a run goes on for hours
+            print(f"a sync failed: {e!r}", flush=True)
+        if not ended:
+            time.sleep(CYCLE)
+    if not ended.startswith(("finished", "stopped")):
+        raise SystemExit(1)
+
+
+def bring_home(cloud: Modal, args: argparse.Namespace) -> str:
+    """Returns how the run ended, or nothing while it goes on."""
     name, here = args.dir.name, args.dir
     job, last = fetch(cloud, f"{name}/job.json"), fetch(cloud, f"{name}/start.json")
     if not job:
@@ -606,7 +628,7 @@ def sync(cloud: Modal, args: argparse.Namespace) -> None:
         for file, wanted in record.get("files", {}).items():
             files[file] = f"{folder}/{file}", wanted
         for save, inside in record.get("saves", {}).items():
-            if args.all:
+            if args.all and not (args.follow and running):  # a large file: once
                 files["state"] = f"{folder}/{save}/state", inside["state"]
     weights = sorted(file for file in files if file.startswith("weights/"))
     for file in [] if args.all else weights[:-1]:
@@ -623,30 +645,32 @@ def sync(cloud: Modal, args: argparse.Namespace) -> None:
             pass
         aside.unlink(missing_ok=True)
         print(f"{file} is being written: the next sync has it")
-    status = here / "status"
-    text = record.get("ended") or (
-        status.read_text() if status.exists() else "starting"
-    )
-    gone = (
-        ""
-        if running or "ended" in record
-        else ". Its container is gone: start it again"
-    )
-    print(f"{name}: {text}{gone}")
+    # the last part may be from before the newest start, or have no status yet
+    newest = record.get("token") == last["token"]
+    ended = record.get("ended") if newest else None
+    has_status = newest and "status" in record["files"] and (here / "status").exists()
+    text = ended or ((here / "status").read_text() if has_status else "starting")
+    if not running and not ended:
+        text += ". Its container is gone: start it again"
+    place([text.encode()], here / "status")
+    print(f"{name}: {text}", flush=True)
     metrics = here / "metrics.jsonl"
     if metrics.exists() and (rows := metrics.read_text().splitlines()):
         row = json.loads(rows[-1])
         print(f"epoch {row['step']}: loss {row['loss']}, {row['epoch_seconds']:.0f} s")
     print(
         f"${spent(cloud, name):.2f} of ${last['dollars']:.2f} spent,"
-        f" ${job['rate'] * 3600:.2f} an hour"
+        f" ${job['rate'] * 3600:.2f} an hour",
+        flush=True,
     )
+    return "" if running else text
 
 
 def stop(cloud: Modal, args: argparse.Namespace) -> None:
     name = args.dir.name
     last = fetch(cloud, f"{name}/start.json")
-    if "call" not in last or not cloud.is_running(last["call"]):
+    # without a call, `start` was cut off: its container may be there, and is paid for
+    if not last or ("call" in last and not cloud.is_running(last["call"])):
         raise SystemExit(f"{name} isn't running")
     cloud.write({f"{name}/stop.json": dump({"token": last["token"]})})
     print(f"{name} saves and ends within a minute or two; sync says when")
@@ -672,6 +696,10 @@ def main(argv: list[str], cloud: Any = Modal) -> None:
             sub.add_argument(
                 "--all", action="store_true", help="all weights, and the save"
             )
+            sub.add_argument(
+                "--follow", action="store_true",
+                help="again every 30 s, until the run has ended; fails if it went wrong",
+            )  # fmt: skip
     at = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:at])
     args.dir, args.flags = args.dir.absolute(), argv[at + 1 :]

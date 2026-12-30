@@ -49,7 +49,7 @@ bool block_sum(T& value) {
     static thread_local T values[THREADS];
     values[threadIdx.x] = value;
     if (threadIdx.x < THREADS - 1) return false;
-    value = 0;
+    value = {};
     for (T v : values) value += v;
     return true;
 }

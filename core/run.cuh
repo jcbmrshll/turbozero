@@ -83,7 +83,7 @@ class Run {
         StateFile file(path, false);
         keep(file);
         settings = started = given, random = {uint64_t(settings.seed)}, owed = 0, begun = false;
-        now.clear(), made.clear();
+        now.clear(), made.clear(), reports.clear();
         if (epoch >= settings.epochs)
             throw std::runtime_error("epochs must be over " + std::to_string(epoch) + ", those " + path + " has had");
         printf("starting from %s, after its %d epochs\n", path.c_str(), epoch);
@@ -144,19 +144,14 @@ class Run {
     void take_steps() {
         activity("training");
         trainer.settings = settings.trainer;
-        int steps = 0;
-        for (; training() && !stop_asked; steps++) {
+        while (training() && !stop_asked) {
             replay.draw(random, settings.trainer.batch, batch);
             trainer.step(batch, settings.learning_rate);
             owed -= settings.trainer.batch;
         }
-        if (steps) {
-            now["steps"] += steps;
-            const std::vector<float> means = trainer.read_losses();
-            for (int h = 0; h <= H::COUNT; h++) {
-                if (!std::isfinite(means[h])) throw std::runtime_error("a loss or the gradient isn't finite");
-                now[h < H::COUNT ? std::string(H::NAMES[h]) + "_loss" : "grad_norm"] += double(means[h]) * steps;
-            }
+        for (double number : trainer.read_reports()) {
+            if (!std::isfinite(number)) throw std::runtime_error("a loss, the gradient or a weight isn't finite");
+            reports.push_back(number);
         }
         now["train_seconds"] += lap();
     }
@@ -205,17 +200,10 @@ class Run {
             now["own_metrics_seconds"] = lap();  // a part of the others
             now["other_seconds"] += now["own_metrics_seconds"];
         }
-        const double steps = now["steps"];
-        now.erase("steps");
-        for (int h = 0; h < H::COUNT; h++) {
-            double& loss = now[std::string(H::NAMES[h]) + "_loss"];
-            loss /= steps;
-            now["loss"] += loss * settings.trainer.head_weights[h];
-        }
-        now["grad_norm"] /= steps;
+        add_step_metrics();
         now["learning_rate"] = settings.learning_rate;
+        now["weight_decay"] = settings.trainer.weight_decay;
         now["buffer_samples"] = replay.size();
-        now["positions_trained"] = steps * settings.trainer.batch;
         now["epoch_seconds"] = now["selfplay_seconds"] + now["train_seconds"] + now["other_seconds"];
         now["positions_per_second"] = now["positions_made"] / now["epoch_seconds"];
         now.insert(owned.begin(), owned.end());
@@ -226,7 +214,36 @@ class Run {
         for (const auto& [name, value] : now)  // a game's own, which can be many, are only in the file
             if (!owned.count(name)) printf(" %s %.4g", name.c_str(), value);
         printf("\n");
-        now.clear(), made.clear();
+        now.clear(), made.clear(), reports.clear();
+    }
+    // The means over the epoch's steps, and what a mean hides: the spikes that come before training blows up
+    void add_step_metrics() {
+        constexpr int NUMBERS = Trainer<G, N, H>::NUMBERS;
+        const int steps = reports.size() / NUMBERS;
+        std::vector<double> losses, grads;
+        for (int s = 0; s < steps; s++) {
+            const double *heads = &reports[s * NUMBERS], *errors = heads + H::COUNT, *norms = errors + H::COUNT + 1;
+            const double entropy = errors[H::COUNT];
+            double loss = 0;
+            for (int h = 0; h < H::COUNT; h++) {
+                loss += heads[h] * settings.trainer.head_weights[h];
+                now[std::string(H::NAMES[h]) + "_loss"] += heads[h] / steps;
+                if (has_error<G>(H{}, h)) now[std::string(H::NAMES[h]) + "_error"] += errors[h] / steps;
+            }
+            losses.push_back(loss), grads.push_back(norms[trainer::GRAD_NORM]);
+            now["loss"] += loss / steps;
+            now["grad_norm"] += grads.back() / steps;
+            now["policy_target_entropy"] += entropy / steps;
+            now["policy_kl"] += (heads[0] - entropy) / steps;  // of what it learns to the network's
+            now["weight_norm"] += norms[trainer::WEIGHT_NORM] / steps;
+            now["update_ratio"] += norms[trainer::UPDATE_NORM] / norms[trainer::WEIGHT_NORM] / steps;
+        }
+        std::sort(losses.begin(), losses.end()), std::sort(grads.begin(), grads.end());
+        auto median = [&](const std::vector<double>& v) { return (v[(steps - 1) / 2] + v[steps / 2]) / 2; };
+        now["grad_norm_max"] = grads.back(), now["grad_norm_median"] = median(grads);
+        now["grad_norm_spike"] = grads.back() / median(grads);
+        now["loss_spike"] = losses.back() / median(losses);
+        now["positions_trained"] = double(steps) * settings.trainer.batch;
     }
 
     void save() {
@@ -257,6 +274,10 @@ class Run {
         file("the epoch's new positions", &count, 1);
         made.resize(count);
         file("them", made.data(), count);
+        count = reports.size();
+        file("numbers its steps reported", &count, 1);
+        reports.resize(count);
+        file("those", reports.data(), count);
         file("trainer's steps", &trainer.state.steps, 1);
         file.on_gpu("weights", trainer.state.weights, size);
         file.on_gpu("mean gradients", trainer.state.mu, size);
@@ -301,7 +322,8 @@ class Run {
     bool begun = false;    // the epoch: its settings are taken, and a change to `live` is for the next
     size_t logged[2]{};    // bytes in metrics.jsonl and changes.jsonl, at the last save
     double owed = 0;  // positions to train on, for those made
-    Metrics now;      // the epoch's so far; the losses summed over its steps
+    Metrics now;      // the epoch's so far
+    std::vector<double> reports;  // of its steps so far (Trainer::read_reports)
     std::vector<Sample<G>> made;  // by the epoch's self-play
     double clock = seconds_now();
 };

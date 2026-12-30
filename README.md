@@ -56,6 +56,8 @@ uv run cloud.py sync runs/a --all       # every epoch's weights, and the save to
 
 `--dollars` is for the whole run, all its starts together: it saves and ends before that is spent. The count is `cloud.py`'s own, from the prices at its top, for the GPU, 2 cores and 8 GiB of memory (`--cores`, `--memory`). Building the program, on a CPU, and storage come on top. To change the limit of a run under way, stop it and start it again.
 
+`sync --follow` does that every 30 seconds until the run has ended, so that anything which reads a run's directory as it is written (`core/files.h`) shows it as it goes. Interrupting it leaves the run alone. Its exit status says whether the run ended well.
+
 A run that Modal moves to another machine goes on by itself. One that crashed, or whose container is gone, goes on with `start`, from its last save (`--save-every`). `sync` says which it is.
 
 Runs are kept in a Modal Volume named `turbozero`, a folder each, named like the directory here. `uv run modal volume rm -r turbozero a` deletes one.
