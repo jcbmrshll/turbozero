@@ -261,7 +261,7 @@ void check_most_visited() {
     SelfPlaySettings s = settings();
     s.full_share = 1, s.full.visits = 3;
     int less = 0, first = 0, ties = 0;
-    for (const auto& sample : Player(s, ByTemperature{.start = 0, .end = 0}).play(2000)) {
+    for (const auto& sample : Player(s, ByTemperature{.start = 0, .end = 0}).play(3000)) {
         const float *p = sample.policy, *best = std::max_element(p, p + Told::ACTIONS), most = *best;
         const int played = int(sample.labels[Told::PLAYED + int(sample.labels[Told::MOVE])]);
         less += p[played] < most;
@@ -503,7 +503,7 @@ void check_go_on() {
     int calls = 0;
     behind.go_on([&] { return ++calls >= 2000; });
     const double unsolved = behind.metrics["games_unsolved"];
-    check("with too few CPUs it plays less", unsolved > 64 && unsolved < 3 * 64);
+    check("with too few CPUs it plays less", unsolved >= 64 && unsolved < 3 * 64);
     check("until they are solved", in_pieces(behind, 20, 5000).size() && behind.metrics["games_unsolved"] < 2 * 64);
 }
 

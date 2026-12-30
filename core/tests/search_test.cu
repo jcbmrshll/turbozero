@@ -96,11 +96,32 @@ void make_network() {
 // The search again, as plainly as it can be written
 struct Node {
     int visits = 0;
-    double sum = 0;  // of their values
+    double own = 0;  // the sum of the values found here, not below
+    double lower = -INFINITY, upper = INFINITY;  // proven
     std::unique_ptr<Node> below[6];
     Node& after(int a) {
         if (!below[a]) below[a] = std::make_unique<Node>();
         return *below[a];
+    }
+    double sum() const {
+        double sum = own;
+        for (const auto& n : below)
+            if (n && n->visits) sum -= n->value() * n->visits;
+        return sum;
+    }
+    double value() const { return std::clamp(sum() / visits, lower, upper); }
+    // The least and the most its moves can give. One that can't be better than the best proven one, and isn't that, is closed
+    void prove(const Nim::State& s) {
+        lower = upper = -INFINITY;
+        for (int a = 0; a < 6; a++)
+            if (Nim::legal(s, a)) lower = std::max(lower, -after(a).upper), upper = std::max(upper, -after(a).lower);
+    }
+    bool closed(int a) { return -after(a).lower < lower || (-after(a).lower == lower && -after(a).upper < lower); }
+    void become_root() {  // the visits that went no further are forgotten, but for its evaluation
+        const double mean = sum() / visits;
+        int on = 1;
+        for (const auto& n : below) on += n ? n->visits : 0;
+        own += mean * on - sum(), visits = on;
     }
 };
 struct Plain {
@@ -108,40 +129,44 @@ struct Plain {
     int leaves;                 // solved, but for the root, with so many counters or fewer
     Node root;
 
-    double visit(const Nim::State& s, Node& node, bool is_root = true) {
-        const int visits = node.visits;
-        const double sum = node.sum;
-        double value;
-        if (Nim::over(s)) value = scale ? s.moves - 20. : -1;
+    void visit(const Nim::State& s, Node& node, bool is_root = true) {
+        const int visits = node.visits++;
+        if (Nim::over(s)) node.lower = node.upper = scale ? s.moves - 20. : -1;
         else if (!is_root && s.piles[0] + s.piles[1] <= leaves) {
             const Nim::State end = NimEndgame<>::Solver().end(s);
-            value = scale ? Counters::outcome(end, s.player) : Nim::wins(s) ? 1 : -1;
+            node.lower = node.upper = scale ? Counters::outcome(end, s.player) : Nim::wins(s) ? 1 : -1;
         }
-        else if (!visits) value = scale ? counters.at({s.piles[0], s.piles[1]}) : answers.at({s.piles[0], s.piles[1]}).value;
-        else {
-            const Evaluation<Nim>& answer = answers.at({s.piles[0], s.piles[1]});
-            double all = 0, most = -1;
-            for (int a = 0; a < 6; a++)
-                if (Nim::legal(s, a)) all += exp(answer.logits[a] / temperature);
-            int next = 0;
-            for (int a = 0; a < 6; a++) {
-                if (!Nim::legal(s, a)) continue;
-                const int n = node.after(a).visits;
-                const double w = node.after(a).sum;
-                const double q = !n ? -1 : scale ? tanh((-w / n - sum / visits) / scale) : -w / n;
-                const double c = 1.25 + log((visits + 19652 + 1) / 19652.);
-                const double score = (q + 1) / 2 + c * exp(answer.logits[a] / temperature) / all * sqrt(visits) / (1 + n);
-                if (score > most) most = score, next = a;
-            }
-            Nim::State after = s;
-            Nim::play(after, next);
-            value = -visit(after, node.after(next), false);
+        if (Nim::over(s) || (!is_root && node.lower == node.upper)) {
+            node.own += node.lower;
+            return;
         }
-        node.visits++, node.sum += value;
-        return value;
+        const Evaluation<Nim>& answer = answers.at({s.piles[0], s.piles[1]});
+        if (!visits) {
+            node.own = scale ? counters.at({s.piles[0], s.piles[1]}) : answer.value;
+            return;
+        }
+        node.visits--;
+        const double value = node.value();
+        node.visits++;
+        double all = 0, most = -1;
+        for (int a = 0; a < 6; a++)
+            if (Nim::legal(s, a)) all += exp(answer.logits[a] / temperature);
+        int next = 0;
+        for (int a = 0; a < 6; a++) {
+            if (!Nim::legal(s, a) || (!is_root && node.closed(a))) continue;
+            const int n = node.after(a).visits;
+            const double q = !n ? -1 : scale ? tanh((-node.after(a).value() - value) / scale) : -node.after(a).value();
+            const double c = 1.25 + log((visits + 19652 + 1) / 19652.);
+            const double score = (q + 1) / 2 + c * exp(answer.logits[a] / temperature) / all * sqrt(visits) / (1 + n);
+            if (score > most) most = score, next = a;
+        }
+        Nim::State after = s;
+        Nim::play(after, next);
+        visit(after, node.after(next), false);
+        node.prove(s);
     }
     static bool agrees(const SearchResult<Nim>& r, Node& node) {  // whether `r` is what this found there
-        bool ok = fabs(r.value - node.sum / node.visits) < 1e-4;
+        bool ok = fabs(r.value - node.value()) < 1e-4;
         for (int a = 0; a < 6; a++) ok &= r.visits[a] == node.after(a).visits;
         return ok;
     }
@@ -187,6 +212,7 @@ void check_formula(float scale, int leaves = 0) {
         Nim::play(after, move);
         // a solved leaf has nothing below it: as the root it is searched from nothing
         if (!Nim::over(after) && after.piles[0] + after.piles[1] <= leaves) node = {}, plain[i].visit(after, node);
+        else node.become_root();
         kept &= Plain::agrees(below[i], node);
         for (int v = 0; v < options.visits; v++) plain[i].visit(after, node);
         longer &= Plain::agrees(second[i], node);
@@ -226,16 +252,16 @@ void check_counts() {
         const Results results = search.run_all({.visits = 20, .noise = 0.25f});
         for (size_t i = 0; i < at.size(); i++) {
             const bool over = Nim::over(at[i]);
-            whole &= total(results[i]) == (over ? 0 : kept[i] + 20);
+            whole &= over ? !total(results[i]) : total(results[i]) >= 20 && total(results[i]) <= kept[i] + 20;
             for (int a = 0; a < 6; a++) legal &= Nim::legal(at[i], a) || !results[i].visits[a];
             if (over) continue;
             const int a = most_visited(results[i]);
-            kept[i] = results[i].visits[a] - 1;  // the first of them evaluated the position itself
+            kept[i] = results[i].visits[a] - 1;  // the first of them evaluated it. Those that ended at a proven value are gone
             search.advance(int(i), a);
             Nim::play(at[i], a);
         }
     }
-    check("visits add up, those kept by advance among them", whole);
+    check("visits add up, with no more kept by advance than there were", whole);
     check("illegal moves get none", legal);
     // a move made before any search, against a start from the position after it
     Searcher moved, started;
@@ -376,6 +402,29 @@ void check_priors() {
     }
     check("each of six equal moves is tried first about as often", *std::min_element(first, first + 6) > 60);
 }
+
+// one game by hand: at a pile of 2 the network is far off, where taking both is proven to give 1
+void check_proven() {
+    SearchTree<Nim> tree;
+    Nim::Input input;
+    auto search = [&](int visits) {
+        tree.begin({.visits = visits, .value_scale = 8});
+        while (tree.next_leaf(input)) {
+            const int left = input.piles[0];
+            const float first[6] = {20}, both[6] = {0, 0.1f};
+            tree.evaluated(left == 3 ? 0 : left == 2 ? -5 : -20, left == 3 ? first : both);
+        }
+        return tree.result().value;
+    };
+    tree.start({{3, 0}, 0, 0});
+    search(2);  // one from the pile, then both of those left
+    tree.advance(0);
+    check("a value isn't below what is proven, also as the root's", search(0) == 1);
+    check("and the mean behind it is kept", fabs(search(2) - (-5 + 1 + 1 + 20) / 4.) < 1e-4);
+    tree.start({{0, 0}, 0, 0});
+    check("a root that is over has its result as its value", search(3) == -1);
+}
+
 void check_cache() {
     AnswerCache<Nim::Input, int> one(1), many(64);  // one place, and 64
     const Nim::Input a{{1, 2}}, b{{2, 1}};
@@ -407,6 +456,7 @@ int main() {
     check_networks();
     check_threads();
     check_priors();
+    check_proven();
     check_cache();
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;
