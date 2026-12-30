@@ -1,0 +1,42 @@
+// Exact outcomes for the end of self-play's games, in place of the ones their players went on to get.
+// The first position with `solve_empties` or fewer empty squares is solved, or for a share of games,
+// `solve_later`, the one after it: then either colour is to move there as often. That labels the positions
+// before the first. The game plays on to a number of empty squares drawn from stop_low to stop_high. The
+// position there is its last: it is searched, and solved for itself and those since the first, so that a
+// mistake between the two still counts. The search solves its leaves of `leaf_empties` or fewer.
+#pragma once
+#include "../../core/endgame.h"
+#include "game.h"
+#include "solver.h"
+
+struct OthelloEndgame {
+    int solve_empties = 18, stop_low = 13, stop_high = 14, leaf_empties = 12;  // 0 for none
+    float solve_later = 0.5f;
+
+    std::vector<Setting> list() {
+        return {{"solve_empties", &solve_empties, 0, 60, true},
+                {"solve_later", &solve_later, 0, 1, true},
+                {"stop_low", &stop_low, 0, 60, true},
+                {"stop_high", &stop_high, 0, 60, true},
+                {"leaf_empties", &leaf_empties, 0, 60, true}};
+    }
+    static int empties(const Othello::State& s) { return __builtin_popcountll(~(s.me | s.opp)); }
+    bool leaf(const Othello::State& at) const { return empties(at) <= leaf_empties; }
+    Find find(const Othello::State& at, int found, Random random) const {
+        if (empties(at) > solve_empties) return Find::NOTHING;
+        const bool later = random.uniform() < solve_later;
+        const int stop = stop_low + int(random.uniform() * (stop_high - stop_low + 1));
+        if (!found && later) return Find::NEXT;
+        return empties(at) <= stop ? Find::END : found ? Find::NOTHING : Find::HERE;
+    }
+
+    struct Solver {
+        ::Solver solver;
+        // A full board with that margin
+        Othello::State end(const Othello::State& at) {
+            const int mine = (64 + solver.solve(at.me, at.opp)) / 2;
+            const uint64_t me = mine ? ~0ull >> (64 - mine) : 0;
+            return {me, ~me, 0, at.player, false, true};
+        }
+    };
+};

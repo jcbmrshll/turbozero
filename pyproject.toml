@@ -1,41 +1,36 @@
 [project]
 name = "turbozero"
 version = "0.1.1"
-description = "vectorized alphazero/mcts in JAX"
+description = "AlphaZero in C++ and CUDA, for any two-player game"
 authors = [{ name = "jcbmrshll", email = "92640744+jcbmrshll@users.noreply.github.com" }]
 license = "Apache-2.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "equinox>=0.13.8",
-    "jax>=0.11.2",
-    "optax>=0.2.8",
-    "seaglass",
-    "zstandard>=0.23",
+    "modal>=1.6.3",
+    "numpy>=2",
 ]
 
 [project.optional-dependencies]
-# GPU build of jax; ./install.sh adds this when it finds an NVIDIA GPU
-cuda = ["jax[cuda13]"]
+# nvcc, cuBLAS and their headers, which toolchain.sh builds with. ./install.sh adds this when it finds an
+# NVIDIA GPU
+cuda = [
+    "nvidia-cublas>=13.8,<14; sys_platform == 'linux'",
+    "nvidia-cuda-cccl>=13.3,<14; sys_platform == 'linux'",
+    "nvidia-cuda-nvcc>=13.4,<14; sys_platform == 'linux'",
+]
 
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
-
-[tool.hatch.build.targets.wheel]
-packages = ["core"]
+[tool.uv]
+# programs and scripts, nothing to import
+package = false
 
 [tool.pyright]
-include = ["core", "tests", "examples"]
+include = ["cloud.py", "cloud_container.py", "tests", "games"]
 venvPath = "."
 venv = ".venv"
-# the examples' scripts import their sibling modules
+# scripts import those beside them, and the tests import them the same way
 executionEnvironments = [
-    { root = "examples/othello", extraPaths = ["examples/othello"] },
-    { root = "examples/hex", extraPaths = ["examples/hex"] },
-    { root = "examples/connect_four", extraPaths = ["examples/connect_four"] },
-    # tests of the Othello example's modules import them as its scripts do
-    { root = "tests", extraPaths = ["examples/othello"] },
+    { root = "tests", extraPaths = [".", "games/othello", "games/connect_four"] },
 ]
 
 [tool.ruff]
@@ -43,11 +38,6 @@ executionEnvironments = [
 
 [dependency-groups]
 dev = [
-    # environments + pretrained baselines used by the examples (pgx's baseline models need haiku)
-    "dm-haiku>=0.0.17",
-    "google-cloud-storage>=3.17.1",
-    "modal>=1.6.3",
-    "pgx>=2.6.0",
     "pre-commit>=4.6.2",
     "pyright>=1.1.414",
     "pytest>=9.1.1",
@@ -57,10 +47,8 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = [".", "games/othello", "games/connect_four"]
 # summarise xfails/xpasses/skips at the end of the run; run the tests in parallel, on up
 # to 8 processes (`-n0` runs them in this one, e.g. to debug with --pdb)
 addopts = "-ra -n auto --maxprocesses 8 --dist worksteal"
 xfail_strict = true
-
-[tool.uv.sources]
-seaglass = { git = "https://github.com/jcbmrshll/seaglass", rev = "v0.3.0" }
