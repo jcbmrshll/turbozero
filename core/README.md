@@ -232,7 +232,7 @@ older than the replay buffer reaches back. The metrics say so:
 | `weights_lag`, `weights_lag_max` | how many epochs old the weights were that searched the epoch's positions |
 | `fleet_actors`, `fleet_evals_per_s`, `fleet_samples_per_s` | the actors heard from in the last minute, and what they do together. `play/actors` lists each |
 | `fleet_gpu_idle_share`, `fleet_gpu_idle_share_max` | the share of the time in which an actor's GPU had nothing to do, on average and at worst |
-| `fleet_cores_needed` | the cores that would keep an actor's GPU busy, on average, as `cores_needed` below. If games wait for their outcomes, the time to solve them is in it |
+| `fleet_cores_needed` | the cores that would keep an actor's GPU busy, on average, as `cores_needed` above. If games wait for their outcomes, the time to solve them is in it |
 | `games_unsolved` | those that have ended and wait for their outcomes, an actor's on average. If they are more than it plays at once, it plays no further until some are solved |
 
 Positions wait in an actor's unfinished games, so many games at once make them old: 13 GPUs with 4,096 games of
@@ -324,10 +324,10 @@ the game can say which inputs must differ in their outputs: see `check_sight` in
 ## Rules
 
 - Change an interface (`game.h`, `network.h`, `heads.cuh`, and the declarations in `trainer.cuh`,
-  `replay.cuh`, `search.cuh`, `selfplay.cuh`, `move_choice.h`, `endgame.h`) only with the lead's agreement: others
-  build on it.
+  `replay.cuh`, `search.cuh`, `selfplay.cuh`, `move_choice.h`, `endgame.h`) only for a good reason: every game
+  builds on it.
 - Every gradient written by hand has a float64 check, and a new check is shown to fail on a
   mistake made on purpose.
 - The same seed gives the same bits. No atomics on floating-point sums.
-- A test takes seconds. Time and test on the GPU briefly: it is shared.
+- A test takes a second at most.
 - Less code. No option, layer or fallback without a user today, and no compatibility with old files.
