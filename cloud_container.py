@@ -155,6 +155,14 @@ def best_fleet(
     return order[0], why
 
 
+def best_cores(row: dict[str, Any], sizes: list[int]) -> tuple[int, str] | None:
+    """How many cores an actor should have, by an epoch's metrics, and why."""
+    if not (needed := row.get("fleet_cores_needed")):
+        return None
+    enough = [n for n in sizes if n >= needed] or [max(sizes)]
+    return min(enough), f"its GPU keeps {needed:.1f} busy"
+
+
 class Ended(Exception):
     """Why a container leaves the run alone."""
 
@@ -313,10 +321,10 @@ class Container:
 class Actor(Container):
     """Plays for the run while there is a learner, and brings it the positions."""
 
-    def __init__(self, *args: Any, who: str):
+    def __init__(self, *args: Any, who: str, cores: int):
         super().__init__(*args)
         self.who, self.kind, self.pause = who, who.split("-")[0], PLAY
-        self.rate = self.job["actors"][self.kind]["rate"]
+        self.rate = self.job["actors"][self.kind]["rates"][str(cores)]
         self.learner: tuple[Path, dict[str, Any]] = Path(), {}  # its part and record
         self.heard = self.began  # when that last changed
 
@@ -389,7 +397,9 @@ class Learner(Container):
             "saves": {},
             "calls": {},  # the actors', and when they were made
             "again": [],  # when one was made in the place of one that had ended
-            "auto": 2,  # how many GPU actors there should be, if that is for `choose` to say
+            # how many GPU actors there should be, and the cores of the next, if `choose` is to say
+            "auto": 2,
+            "cores": self.job["actors"]["gpu"]["cores"] if "actors" in self.job else 0,
         }
         self.stamps: dict[str, Any] = {}  # of the files as last copied
         self.saves = 0
@@ -434,7 +444,8 @@ class Learner(Container):
             time.sleep(5)
             self.volume.reload()
         if before and before.get("token") == self.token:  # its actors go on
-            self.record |= {key: before[key] for key in ("calls", "again", "auto")}
+            kept = ("calls", "again", "auto", "cores")
+            self.record |= {key: before[key] for key in kept}
         number = int(parts[-1].name[:4]) + 1 if parts else 1
         self.part = self.run / "parts" / f"{number:04}-{self.me}"
         place([dump(self.record)], self.part / "record.json")
@@ -520,9 +531,7 @@ class Learner(Container):
         self.count()
         rate = self.rate + rate_of(self.others)
         money = f"dollars_spent {self.dollars()}\ndollars_per_hour {rate * 3600}\n"
-        if self.wanted["gpu"] == "auto":
-            money += f"fleet_actors_wanted {self.choose()}\n"
-        place([money.encode()], self.dir / "add")
+        place([(money + self.choose()).encode()], self.dir / "add")
         # The program deletes a file of positions here once a save has it, so before the look at the save
         gone = {name for name in self.carried if not (self.dir / name).exists()}
         saves = self.record["saves"]
@@ -590,30 +599,43 @@ class Learner(Container):
                 copy(path, self.dir / name)
                 self.carried.add(name)
 
-    def choose(self) -> int:
-        """How many GPU actors there should be. Another number once three epochs in a row say so."""
-        path, on = self.dir / "metrics.jsonl", self.job["actors"]["gpu"]
+    def choose(self) -> str:
+        """How many GPU actors there should be, and the cores of those that start from now on, where
+        that is left to the run. Returns the metrics that say so."""
+        path, text = self.dir / "metrics.jsonl", ""
         lines = path.read_text().split("\n")[-4:-1] if path.exists() else []
-        found = [
-            best_fleet(json.loads(line), self.rate, on["rate"], on["most"])
-            for line in lines
-        ]
-        counts = {one[0] if one else None for one in found}
-        if len(found) == 3 and len(counts) == 1 and found[2]:
-            count, why = found[2]
-            if count != self.record["auto"]:
-                self.record["auto"] = count
+        rows, on = (
+            [json.loads(line) for line in lines],
+            self.job.get("actors", {}).get("gpu"),
+        )
+        if on and len(sizes := [int(n) for n in on["rates"]]) > 1:
+            found = [best_cores(row, sizes) for row in rows]
+            cores = self.agreed("cores", found, "cores for each new actor")
+            text += f"fleet_cores_wanted {cores}\n"
+        if self.wanted["gpu"] == "auto":
+            rate = on["rates"][str(self.record["cores"])]
+            found = [best_fleet(row, self.rate, rate, on["most"]) for row in rows]
+            text += f"fleet_actors_wanted {self.agreed('auto', found, 'actors')}\n"
+        return text
+
+    def agreed(self, key: str, found: list[tuple[int, str] | None], what: str) -> int:
+        """The number in the record: another once three epochs in a row say so."""
+        numbers = {one[0] if one else None for one in found}
+        if len(found) == 3 and len(numbers) == 1 and found[2]:
+            number, why = found[2]
+            if number != self.record[key]:
+                self.record[key] = number
                 with open(self.dir / "log", "a") as log:
-                    log.write(f"{count} actors from now on: {why}\n")
-        return self.record["auto"]
+                    log.write(f"{number} {what} from now on: {why}\n")
+        return self.record[key]
 
     def tend(self) -> None:
         """Starts actors where some are missing, and ends those that are too many. One that waits for a
         machine is a call that runs, and costs nothing."""
         now, calls, again = time.time(), self.record["calls"], self.record["again"]
         wanted, before = self.wanted, dump(self.record)
-        counts = {k: wanted[k] for k in self.functions}
-        if counts["gpu"] == "auto":
+        counts = {k: wanted[k] for k in self.job.get("actors", {})}
+        if counts.get("gpu") == "auto":
             counts["gpu"] = self.record["auto"]
         names = [f"{k}-{i + 1}" for k in counts for i in range(counts[k])]
         again[:] = [at for at in again if at > now - 3600]
@@ -637,13 +659,15 @@ class Learner(Container):
                         print("too many actors ended in an hour", flush=True)
                         break
                     again.append(now)
-                kind = name.split("-")[0]
+                kind, cores = name.split("-")[0], self.record["cores"]
+                if kind == "cpu":
+                    cores = self.job["actors"]["cpu"]["cores"]
                 call = self.cloud.spawn(
-                    self.functions[kind],
+                    self.functions[f"{kind}-{cores}"],
                     self.run.name,
                     self.token,
                     name,
-                    self.job["actors"][kind]["cores"],
+                    cores,
                 )
                 calls[name] = {"id": call, "at": now}
         except Exception as e:  # noqa: BLE001 - the network's; the next time does it
@@ -703,6 +727,6 @@ def train(name: str, token: str, cores: int, functions: dict[str, str]) -> str:
 
 def play(name: str, token: str, who: str, cores: int) -> str:
     """What the learner calls, once for each actor."""
-    actor = Actor(*container(name, token, cores), who=who)
+    actor = Actor(*container(name, token, cores), who=who, cores=cores)
     threading.Thread(target=actor.guard, daemon=True).start()
     return actor.main()

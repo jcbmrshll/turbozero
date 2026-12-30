@@ -456,6 +456,17 @@ void check_go_on() {
         late.insert(late.end(), more.begin(), more.end());
     }
     check("it doesn't wait for outcomes, and their games come later", quick && early.size() > 100 && all_in(early, late));
+
+    // but not more games than it plays, and one thread alone solves them itself
+    s.games = 64, s.full.visits = 4;
+    Player behind(s, FADING, 1, 1, Slow{{.solve = 8, .stop = 4}});
+    Slow::stuck = true;
+    const double until = seconds_now() + 0.1;
+    behind.go_on([&] { return seconds_now() > until; });
+    const double unsolved = behind.metrics["games_unsolved"];
+    Slow::stuck = false;
+    check("with too few CPUs it plays less", unsolved > 64 && unsolved < 3 * 64);
+    check("until they are solved", in_pieces(behind, 20, 5000).size() && behind.metrics["games_unsolved"] < 2 * 64);
 }
 
 int main() {

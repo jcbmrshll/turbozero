@@ -188,10 +188,11 @@ void check_choice() {
         RunSettings s;
         s.selfplay.games = 1024;
         std::vector<int> tried;
-        choose_sizes(s, {}, [&](const std::string&, const RunSettings& s, double) {
+        const double speed = choose_sizes(s, {}, [&](const std::string&, const RunSettings& s, double) {
             tried.push_back(s.selfplay.play_batch);
             return s.selfplay.play_batch == 256 ? speed_of_256 : 100;
         });
+        report("the speed returned isn't that of the batch taken", speed != 1000 * (s.selfplay.play_batch == 256 ? speed_of_256 : 100), 0);
         return std::pair{s.selfplay.play_batch, tried};
     };
     report("batches tried, other than 1024, 256 and 384", batches(109).second != std::vector{1024, 256, 384}, 0);

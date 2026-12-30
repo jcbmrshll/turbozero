@@ -152,6 +152,7 @@ class World:
         self.calls, self.running = [], set()
         self.actors = {}  # by their call: the container, and its thread
         self.spawned = []  # who, each time one was asked for
+        self.cores = []  # and with how many
         self.has_machines = True
         self.waits = set()  # the calls of those without a machine
         self.lives = []  # what `apps` says
@@ -187,9 +188,9 @@ class World:
         return f"call-{len(self.calls)}"
 
     def spawn(self, function, name, token, who, cores):
-        assert cores == 8 if who.startswith("gpu") else 16
-        assert function == f"function-{who.split('-')[0]}"
+        assert function == f"function-{who.split('-')[0]}-{cores}"
         self.spawned.append(who)
+        self.cores.append(cores)
         call = f"actor-{len(self.spawned)}"
         self.running.add(call)
         if not self.has_machines:
@@ -197,7 +198,7 @@ class World:
             return call
         volume = Volume(self.server, self.tmp / call / "volume")
         args = volume, volume.mount / name, token, call, self.tmp / call / "work"
-        actor = cloud_container.Actor(*args, who=who)
+        actor = cloud_container.Actor(*args, who=who, cores=cores)
 
         def runs():
             try:
@@ -255,7 +256,8 @@ class World:
         built = self.toy if build else self.tmp / "nothing"
         work = self.tmp / me / "work"
         args = volume, volume.mount / name, token, me, work
-        functions = {kind: f"function-{kind}" for kind in ("gpu", "cpu")}
+        kinds = [*(f"gpu-{cores}" for cores in cloud.CORES), "cpu-16"]
+        functions = {which: f"function-{which}" for which in kinds}
         return cloud_container.Learner(
             *args, built=built, cloud=self, functions=functions
         )
@@ -890,15 +892,16 @@ def test_what_modal_is_asked_for(monkeypatch):
     assert train["cpu"] == (2, 2) and train["memory"] == (8192, 8192)
     assert train["timeout"] == 24 * 3600 and train["retries"] == 10
     job["actors"] = {
-        "gpu": {**cloud.machine("L40S", 6, 8), "most": 9},
-        "cpu": {**cloud.machine(None, 16, 8), "most": 100},
+        "gpu": cloud.actors("L40S", (6, 12), 8, most=9),
+        "cpu": cloud.actors(None, (16,), 8, most=100),
     }
     ours.start("a", job, "token", False)
-    ids = {"gpu": "function-play-gpu", "cpu": "function-play-cpu"}
-    assert asked["spawn"][-1] == ids
-    train, gpu, cpu = asked["train"], asked["play-gpu"], asked["play-cpu"]
+    kinds = ("gpu-6", "gpu-12", "cpu-16")
+    assert asked["spawn"][-1] == {kind: f"function-play-{kind}" for kind in kinds}
+    train, gpu, cpu = asked["train"], asked["play-gpu-6"], asked["play-cpu-16"]
     assert (train["gpu"], gpu["gpu"], cpu["gpu"]) == ("H100", "L40S", None)
     assert gpu["cpu"] == (6, 6) and cpu["cpu"] == (16, 16)
+    assert asked["play-gpu-12"]["cpu"] == (12, 12)
     assert gpu["max_containers"] == 9 and gpu["timeout"] == cloud.SHIFT
     assert ours.spawn("x", "a", "token", "gpu-1") == "function-call"
     assert asked["spawn"] == ("function-x", "a", "token", "gpu-1")
@@ -979,7 +982,7 @@ def test_actors_from_start_to_finish(world, capsys):
         world.begin("--actors", 10, "--", *LONG)
     world.begin("--actors", 2, "--actor-gpu", "L4", "--", *LONG)
     world.running.add("call-1")
-    assert "a: L40S and 2 L4 actors, $4.51" in capsys.readouterr().out
+    assert "a: L40S and 2 L4 actors, $5.27" in capsys.readouterr().out
     learner = world.container("c1")
 
     def has(condition):
@@ -1094,13 +1097,14 @@ def test_actors_without_a_learner(world, monkeypatch):
 def test_the_dollars_of_all(world):
     """One limit, and every container stops before it."""
     world.clock.fast = 100
-    world.begin("--actors", 3, "--", *LONG, dollars=0.8)
+    world.begin("--actors", 3, "--actor-cores", 8, "--", *LONG, dollars=0.8)
     learner = world.container("c1")
     ended = learner.main()
     assert ended.startswith("stopped: $0.") and ended.endswith("of $0.80 are spent")
     world.ends()
+    assert world.cores == [8] * 3
     job = cloud_container.read(world.run / "job.json")
-    rate = job["rate"] + 3 * job["actors"]["gpu"]["rate"]
+    rate = job["rate"] + 3 * job["actors"]["gpu"]["rates"]["8"]
     assert 0.8 - rate * (cloud_container.SPARE + 30) < total(world) < 0.8
     # one that fell silent is paid for as long as it may have run
     now, path = world.clock.now, next((world.run / "spent").glob("actor-1*"))
@@ -1214,7 +1218,7 @@ def test_what_an_actor_brings(world):
     world.write({"a/home/x/set": b"a set"})  # what --with sent
     volume = Volume(world.server, world.tmp / "x/volume")
     args = volume, volume.mount / "a", learner.token, "x", world.tmp / "x/work"
-    actor = cloud_container.Actor(*args, who="gpu-1")
+    actor = cloud_container.Actor(*args, who="gpu-1", cores=16)
     assert (Path.home() / "x/set").read_text() == "a set"
     learner.exchange()
     actor.exchange()
@@ -1408,9 +1412,43 @@ def test_the_best_number_of_actors():
     assert not cloud_container.best_fleet(an_epoch(fleet_samples_per_s=0), 1, 1, 9)
 
 
+def test_the_cores_of_an_actor(world):
+    learner = begun(world, "auto")
+
+    def epochs(*needed, play=0):
+        fields = {"fleet_samples_per_s": play}
+        rows = [an_epoch(fleet_cores_needed=n, **fields) for n in needed]
+        text = "".join(json.dumps(row) + "\n" for row in rows)
+        (learner.dir / "metrics.jsonl").write_text(text)
+        learner.exchange()
+        added = (learner.dir / "add").read_text()
+        return int(added.split("fleet_cores_wanted ")[1].split()[0])
+
+    assert epochs() == 16
+    assert epochs(8.7, 8.7) == 16  # too soon
+    assert epochs(8.7, 7, 8.7) == 16  # they don't agree
+    assert epochs(0, 0, 0) == 16  # nothing is known
+    # those that run keep theirs, and more have the new number, at its price
+    assert epochs(8.7, 9, 12, play=4) == 12
+    assert world.cores == [16, 16, 12, 12, 12]
+    log = (learner.dir / "log").read_text()
+    assert "12 cores for each new actor from now on: its GPU keeps 12.0 busy" in log
+    rate = learner.rate + 5 * learner.job["actors"]["gpu"]["rates"]["12"]
+    assert f"with 5: 100.0 s and ${100 * rate:.4f}" in log
+    # and so has one in the place of another, in the next container too
+    world.running.discard("actor-2")
+    learner.exchange()
+    assert (world.spawned[-1], world.cores[-1]) == ("gpu-2", 12)
+    world.clock.now += cloud_container.SILENT
+    second = world.container("c2")
+    second.take_over()
+    assert second.record["cores"] == 12
+    assert epochs(50, 50, 50) == 32  # the most there is
+
+
 def test_a_fleet_that_sizes_itself(world, capsys):
     learner = begun(world, "auto")
-    assert "L40S and up to 9 L40S actors, $24.04" in capsys.readouterr().out
+    assert "L40S and up to 9 L40S actors, $27.43" in capsys.readouterr().out
     metrics = learner.dir / "metrics.jsonl"
 
     def epochs(*rates):
@@ -1443,7 +1481,7 @@ def test_a_fleet_that_sizes_itself(world, capsys):
     world.running.add("call-1")
     second = world.container("c2")
     second.take_over()
-    assert second.choose() == 1
+    assert "fleet_actors_wanted 1\n" in second.choose()
     world("sync", world.here)
     assert "0 of 1 GPU actors run" in capsys.readouterr().out
     # a number given wins

@@ -68,6 +68,8 @@ GPUS = {
 CORE, GIB = 0.0000131, 0.00000222
 # pip's nvidia-*, for nvcc and cuBLAS
 NVIDIA = ("cublas", "cuda-cccl", "cuda-crt", "cuda-nvcc", "cuda-runtime", "nvvm")
+# a GPU actor's cores, if the run chooses them, and those it begins with
+CORES, FIRST_CORES = (8, 12, 16, 24, 32), 16
 # an actor's call at most, in seconds: one that hangs with no learner to end it costs no more
 SHIFT = 4 * 3600
 
@@ -141,17 +143,18 @@ class Modal(Calls):
             max_containers=1,
         )
         actors = {
-            kind: function(
+            f"{kind}-{cores}": function(
                 play,
-                on,
-                name=f"play-{kind}",
+                {**on, "cores": int(cores)},
+                name=f"play-{kind}-{cores}",
                 timeout=SHIFT,
                 max_containers=on["most"],
             )
             for kind, on in job.get("actors", {}).items()
+            for cores in on["rates"]
         }
         with app.run(detach=True):
-            ids = {kind: function.object_id for kind, function in actors.items()}
+            ids = {which: function.object_id for which, function in actors.items()}
             return learner.spawn(name, token, job["cores"], ids).object_id
 
     def image(self, job: dict[str, Any], build: bool) -> Any:
@@ -206,6 +209,15 @@ def machine(gpu: str | None, cores: int, memory: int) -> dict[str, Any]:
     return {"gpu": gpu, "cores": cores, "memory": memory, "rate": rate}
 
 
+def actors(
+    gpu: str | None, cores: tuple[int, ...], memory: int, most: int
+) -> dict[str, Any]:
+    """Up to `most` machines of one kind, with a rate for each number of cores they may have."""
+    first = FIRST_CORES if FIRST_CORES in cores else cores[0]
+    rates = {str(n): machine(gpu, n, memory)["rate"] for n in cores}
+    return {"gpu": gpu, "cores": first, "memory": memory, "most": most, "rates": rates}
+
+
 def new_job(
     cloud: Modal, args: argparse.Namespace
 ) -> tuple[dict[str, Any], dict[str, Path | bytes]]:
@@ -257,12 +269,14 @@ def set_actors(job: dict[str, Any], args: argparse.Namespace, is_new: bool) -> N
     if args.actors is None and not any(given):
         return
     on = job.setdefault("actors", {})
-    last = on.get("gpu", {"gpu": job["gpu"], "cores": 8, "most": 9})
-    gpu, cores = args.actor_gpu or last["gpu"], args.actor_cores or last["cores"]
+    last = on.get("gpu", {"gpu": job["gpu"], "rates": CORES, "most": 9})
+    cores = (args.actor_cores,) if args.actor_cores else tuple(map(int, last["rates"]))
+    if args.actor_cores == "auto":
+        cores = CORES
     most = args.most_gpus - 1 if args.most_gpus else last["most"]  # one is the run's
-    on["gpu"] = {**machine(gpu, cores, job["memory"]), "most": most}
+    on["gpu"] = actors(args.actor_gpu or last["gpu"], cores, job["memory"], most)
     if args.cpu_actors and (is_new or "cpu" in on):
-        on["cpu"] = {**machine(None, args.cpu_actor_cores, job["memory"]), "most": 100}
+        on["cpu"] = actors(None, (args.cpu_actor_cores,), job["memory"], 100)
 
 
 def wanted(
@@ -297,7 +311,7 @@ def price(cloud: Modal, name: str, job: dict[str, Any], new: dict[str, Any]) -> 
             else:
                 text += " and"
             text += f" {count} {on['gpu'] or str(on['cores']) + '-core'} actors"
-            rate += count * on["rate"]
+            rate += count * on["rates"][str(on["cores"])]
     so_far = dollars_of(spent(cloud, name), time.time())
     left = new["dollars"] - so_far
     text += f", ${rate * 3600:.2f} an hour. ${so_far:.2f} of ${new['dollars']:.2f} are spent"
@@ -482,7 +496,7 @@ def main(argv: list[str], cloud: Any = Modal) -> None:
             sub.add_argument("--cores", type=int, help="2 if not given")
             sub.add_argument("--memory", type=int, help="GiB, 8 if not given")
             sub.add_argument("--actor-gpu", choices=GPUS, help="--gpu if not given")
-            sub.add_argument("--actor-cores", type=int, help="8 if not given")
+            sub.add_argument("--actor-cores", type=count_of, help="auto if not given")
             sub.add_argument(
                 "--cpu-actor-cores", type=int, default=16, help="16 if not given"
             )

@@ -100,9 +100,11 @@ class Actors {
         double heard = -INFINITY;              // from it
         int awaited = 0;                       // a file that wasn't whole or wasn't there, and since when
         double since = 0;
-        // since the last epoch: evaluations, positions, seconds and those spent waiting for the GPU
-        double evaluations = 0, made = 0, seconds = 0, waited = 0;
-        double evals_per_s = 0, samples_per_s = 0, wait = 0;
+        // since the last epoch: evaluations, positions, seconds and those spent waiting for the GPU; games that
+        // ended, and CPU time, of which the solving of their outcomes is a part
+        double evaluations = 0, made = 0, seconds = 0, waited = 0, games = 0, cpu = 0, solving = 0;
+        double unsolved = 0, unsolved_before = 0, gpu_evals_per_s = 0;
+        double evals_per_s = 0, samples_per_s = 0, wait = 0, cores = 0;
     };
 
     // Reads what has arrived, removes what a save covers, and drops what is too much or too old
@@ -158,6 +160,10 @@ class Actors {
                     good.metrics[name] = file->number(name);
             actor.evaluations += good.metrics["positions_evaluated"], actor.made += good.positions.samples.size();
             actor.seconds += file->number("seconds"), actor.waited += good.metrics["gpu_wait_seconds"];
+            actor.games += good.metrics["games_finished"], actor.cpu += good.metrics["cpu_seconds"];
+            actor.solving += good.metrics["solve_cpu_seconds"], actor.unsolved = good.metrics["games_unsolved"];
+            actor.gpu_evals_per_s = good.metrics["gpu_evals_per_s"];
+            good.metrics.erase("gpu_evals_per_s"), good.metrics.erase("games_unsolved");  // no sums
             waiting += good.positions.samples.size();
             actor.files.push_back(std::move(good));
         } catch (const std::exception& e) {
@@ -185,19 +191,29 @@ class Actors {
 
     void count_fleet() {
         const double now = seconds_now();
-        std::string rows = "actor                evaluations/s  positions/s  waiting for the GPU\n";
-        double count = 0, evals = 0, samples = 0;
+        std::string rows = "actor                evaluations/s  positions/s  waiting for the GPU  cores needed  games unsolved\n";
+        double count = 0, evals = 0, samples = 0, unsolved = 0, cores = 0, with_cores = 0;
         for (auto& [name, a] : actors) {
             if (a.seconds > 0)
                 a.evals_per_s = a.evaluations / a.seconds, a.samples_per_s = a.made / a.seconds, a.wait = a.waited / a.seconds;
-            a.evaluations = a.made = a.seconds = a.waited = 0;
+            // its CPU time, with what it would have taken not to fall behind, at the GPU's full speed. And the two
+            // threads that Threads keeps free of long jobs, which are idle most of the time
+            if (a.evaluations > 0 && a.gpu_evals_per_s > 0)
+                a.cores = 2 + a.gpu_evals_per_s / a.evaluations *
+                                  (a.cpu + (a.unsolved - a.unsolved_before) * a.solving / std::max(1., a.games));
+            a.unsolved_before = a.unsolved;
+            a.evaluations = a.made = a.seconds = a.waited = a.games = a.cpu = a.solving = 0;
             if (now - a.heard > patience) continue;
-            count++, evals += a.evals_per_s, samples += a.samples_per_s;
+            count++, evals += a.evals_per_s, samples += a.samples_per_s, unsolved += a.unsolved;
+            if (a.cores > 0) cores += a.cores, with_cores++;
             char row[256];
-            snprintf(row, sizeof row, "%-20s %13.0f %12.0f %19.0f%%\n", name.c_str(), a.evals_per_s, a.samples_per_s, 100 * a.wait);
+            snprintf(row, sizeof row, "%-20s %13.0f %12.0f %19.0f%% %13.1f %15.0f\n", name.c_str(), a.evals_per_s, a.samples_per_s,
+                     100 * a.wait, a.cores, a.unsolved);
             rows += row;
         }
         metrics["fleet_actors"] = count, metrics["fleet_evals_per_s"] = evals, metrics["fleet_samples_per_s"] = samples;
+        if (count) metrics["games_unsolved"] = unsolved / count;
+        if (with_cores) metrics["fleet_cores_needed"] = cores / with_cores;
         replace_file(table, rows);
     }
 
@@ -255,7 +271,7 @@ void act(const std::string& run, S settings, std::string flags, std::set<std::st
     Positions<G> made;
     Metrics metrics;
     int written = 0, epoch = 0;
-    double last = seconds_now();
+    double last = seconds_now(), gpu_evals_per_s = 0;  // by its start-up timing
     size_t most = 1;  // positions in a file
 
     auto write = [&](bool all) {
@@ -264,6 +280,7 @@ void act(const std::string& run, S settings, std::string flags, std::set<std::st
             char file[16];
             snprintf(file, sizeof file, "/%06d", ++written);
             std::filesystem::create_directories(folder);
+            if (gpu_evals_per_s) metrics["gpu_evals_per_s"] = gpu_evals_per_s;
             made.write(folder + file, std::min(made.samples.size(), most), epoch, now - last, metrics);
             metrics.clear(), last = now, all &= !made.samples.empty();
         }
@@ -284,7 +301,7 @@ void act(const std::string& run, S settings, std::string flags, std::set<std::st
                 if constexpr (!std::is_void_v<Speed>) {
                     for (const Size& size : settings.sizes) given.insert(size.name);  // for training
                     settings.selfplay.games = 1 << 20;
-                    choose_sizes(settings, given, Speed());
+                    gpu_evals_per_s = choose_sizes(settings, given, Speed());
                 }
 #ifndef __CUDACC__
                 // a larger batch makes a CPU no faster, and the positions older

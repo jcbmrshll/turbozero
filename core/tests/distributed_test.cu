@@ -195,6 +195,25 @@ void check_taking() {
     check("the actors are told that it is over", network && network->number("finished") == 1 && network->number("epoch") == 2);
 }
 
+// What the metrics say of the CPUs that an actor needs
+void check_cores() {
+    forget();
+    const fs::path run = root / "cores";
+    // an actor's CPU time is 4 ms an evaluation, and its GPU could do 2000 a second. It falls behind by 20 games
+    // in the first epoch, of 0.05 s of solving each, which is 0.5 ms more an evaluation, and then no more.
+    // Two cores more are for the searches
+    const std::string work = "positions_evaluated 1000\ngames_finished 10\ncpu_seconds 4\nsolve_cpu_seconds 0.5\n"
+                             "gpu_evals_per_s 2000\ngames_unsolved 20\n";
+    auto two = [&](int epoch) { for (int i : {3, 4}) send(run, "x", 2 * epoch + i, {.epoch = epoch, .more = work}); };
+    two(-1), after = two;
+    check("a run with an actor that solves", learn(run, {"--epochs", "2"}));
+    const std::vector<std::string> rows = rows_of(run);
+    if (rows.size() != 2) return check("two rows of metrics", false);
+    check("fleet_cores_needed, also while it falls behind", fabs(field(rows[0], "fleet_cores_needed") - 11) < 1e-6 &&
+          fabs(field(rows[1], "fleet_cores_needed") - 10) < 1e-6, rows[0]);
+    check("games_unsolved", field(rows[0], "games_unsolved") == 20 && field(rows[1], "games_unsolved") == 20, rows[1]);
+}
+
 // The learner crashes in epoch 3, after the save at 2, and goes on
 void check_going_on() {
     forget();
@@ -440,7 +459,7 @@ int main(int argc, char** argv) {
     // side by side, as they share nothing
     const double from = seconds_now();
     std::vector<pid_t> parts;
-    for (auto part : {check_format, check_taking, check_going_on, check_stop, check_damage, check_gaps, check_old_games,
+    for (auto part : {check_format, check_taking, check_cores, check_going_on, check_stop, check_damage, check_gaps, check_old_games,
                       check_dropping, check_actor, check_alone, check_together}) {
         parts.push_back(fork());
         if (parts.back()) continue;

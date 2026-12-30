@@ -80,7 +80,8 @@ class SelfPlay {
     // Plays on until pause() is true, which it asks between two batches, so every few milliseconds. The
     // searches stay as they are and go on at the next call, by another network if there is one. Returns the
     // positions of the games that have ended and whose outcomes are solved. For players on several
-    // machines: which positions it returns depends on the time
+    // machines: which positions it returns depends on the time. When more games wait for outcomes than are
+    // played, no batch begins until some are solved: with too few CPUs it plays less, and nothing gets old
     template <class Pause>
     std::vector<Sample<G>> go_on(const Pause& pause) {
         auto next = [&](int g, const SearchResult<G>* found) {
@@ -89,11 +90,22 @@ class SelfPlay {
         };
         count_from_here();
         if (!std::exchange(begun, true)) search.begin(next);
-        search.go_on(next, pause);
+        const auto behind = [&] {
+            return ended.size() > games.size() &&
+                   std::count_if(ended.begin(), ended.end(), [](const Game& g) { return !g.solved(); }) > int64_t(games.size());
+        };
+        search.go_on(next, [&] {
+            while (!pause())
+                if (!behind()) return false;
+                else if (!search.threads.help(true)) usleep(200);
+            return true;
+        });
         const auto rest = std::stable_partition(ended.begin(), ended.end(), [](const Game& g) { return g.solved(); });
         const std::vector<Game> done(std::make_move_iterator(ended.begin()), std::make_move_iterator(rest));
         ended.erase(ended.begin(), rest);
-        return collect(done);
+        const std::vector<Sample<G>> samples = collect(done);
+        if (metrics.count("outcomes_solved") || !ended.empty()) metrics["games_unsolved"] = ended.size();
+        return samples;
     }
     int epoch = 0;            // of the network's weights: a position remembers it
     std::vector<int> epochs;  // of those that searched each of the positions last returned
@@ -102,7 +114,7 @@ class SelfPlay {
     // Saves or loads all that the next play() depends on: the random state and the games still
     // going. A run stopped and resumed anywhere then has the bits of one that never stopped. Of the
     // outcomes found only the positions are saved, and solved again: which are done depends on the time.
-    // After go_on(), games that ended and still wait for an outcome are not saved: a handful at most
+    // After go_on(), games that ended and still wait for an outcome are not saved
     void keep(StateFile& file) {
         for (size_t g = 0; g < games.size(); g++) {
             Game& game = games[g];
@@ -172,7 +184,7 @@ class SelfPlay {
     void count_from_here() {
         made = moves = solved = 0;
         since = {double(search.evaluated), double(search.reused), double(search.solved), search.waited, search.held,
-                  search.leaves.cpu_seconds(), solves.cpu_seconds()};
+                  search.leaves.cpu_seconds(), solves.cpu_seconds(), process_seconds()};
         search.endgame = endgame;
         if (!begun)
             for (size_t g = 0; g < games.size(); g++) search.start(g, games[g].state);
@@ -196,7 +208,8 @@ class SelfPlay {
                    {"games_drawn", drawn / ended.size()}, {"moves_played", moves},
                    {"positions_evaluated", search.evaluated - since.evaluated},
                    {"evaluations_reused", search.reused - since.reused},
-                   {"gpu_wait_seconds", search.waited - since.waited}};
+                   {"gpu_wait_seconds", search.waited - since.waited},
+                   {"cpu_seconds", process_seconds() - since.process}};
         if (search.solved > since.leaves)
             metrics.insert({{"leaves_solved", search.solved - since.leaves}, {"leaf_wait_seconds", search.held - since.held},
                             {"leaf_cpu_seconds", search.leaves.cpu_seconds() - since.on_leaves}});
@@ -234,6 +247,6 @@ class SelfPlay {
     bool begun = false;  // by go_on()
     int64_t moves = 0, solved = 0;
     struct {
-        double evaluated, reused, leaves, waited, held, on_leaves, solving;
+        double evaluated, reused, leaves, waited, held, on_leaves, solving, process;
     } since{};  // as count_from_here() found them
 };
