@@ -375,12 +375,15 @@ void check_together() {
     check("the actors end with it", end_of(actors[0]) == 0 && end_of(actors[2]) == 0, read_file(root / "actors.log"));
     const std::vector<std::string> rows = rows_of(run);
     bool each = rows.size() == 30;
-    double own = 0, made = 0;
+    double own = 0, made = 0, trained = 0;
     for (size_t e = 0; e < rows.size(); e++) {
         each &= field(rows[e], "step") == e && fabs(field(rows[e], "passes_per_position_epoch") - 8) < 1;
         own += field(rows[e], "positions_own"), made += field(rows[e], "positions_made");
+        trained += field(rows[e], "positions_trained");
     }
-    check("each epoch is there once, and trains 8 times on each position", each);
+    // on those that came beyond an epoch's number too, but for less than a batch at the end
+    check("each epoch is there once, and trains 8 times on each position", each && fabs(trained - 8 * made) < 256,
+          std::to_string(trained) + " " + std::to_string(made));
     check("most positions come from the actors", own < made / 2, std::to_string(own / made));
     const auto network = Parcel::read(run / "play/network");
     check("the change of settings reached them", network && network->number("full_visits") == 24);

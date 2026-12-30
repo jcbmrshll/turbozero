@@ -436,7 +436,8 @@ void check_go_on() {
 
     // another network, while batches of the last are on their way: the games begun since know only the new one
     Player changes(s, FADING);
-    in_pieces(changes, 20, 1);
+    int asked = 0;
+    changes.go_on([&] { return ++asked > 3; });  // later on hardly a position is new
     make_network(8);
     changes.set_network(weights, statistics);
     in_pieces(changes, 150, 1);  // in which those of before end
@@ -446,7 +447,7 @@ void check_go_on() {
     Player waits(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}}), never(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}});
     Slow::stuck = true;
     const double from = seconds_now();
-    int asked = 0;
+    asked = 0;
     waits.go_on([&] { return ++asked > 60; });
     const bool quick = seconds_now() - from < 1;
     Slow::stuck = false;
