@@ -15,6 +15,7 @@ struct Points {  // a value in other units
     static constexpr int OUTPUTS = 1;
     HD static real_t value(const real_t* out) { return *out; }
     static float outcome(const Nim::State& end, int player) { return 8 * Nim::result(end, player); }
+    static constexpr float MOST = 8;
     static float as_result(float points) { return points / 8; }
 };
 struct Unused {

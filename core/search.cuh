@@ -38,7 +38,7 @@ void set_outcome(SearchTree<G>& tree, Heads<H...>, int head) {
     auto one = [&]<class Head>() {
         if constexpr (HasOutcome<Head>)
             if (h == head)
-                tree.outcome = [](const typename G::State& end, int player) { return Head::outcome(end, player); };
+                tree.outcome = [](const typename G::State& end, int player) { return Head::outcome(end, player); }, tree.most = Head::MOST;
         h++;
     };
     (one.template operator()<H>(), ...);

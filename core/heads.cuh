@@ -23,10 +23,11 @@ template <class H>
 concept HasValue = requires(const real_t* out) { { H::value(out) } -> std::same_as<real_t>; };
 // A head whose value is in other units, such as points. `static float outcome(const State& end, int
 // player)`, on the CPU, says what a game that is over was worth to a player in them: minus what it
-// was to the other. The search takes it in the place of G::result, and needs a value_scale. And
-// `static float as_result(float value)`, on the CPU, what a value says of the result: from -1 to 1
+// was to the other. `static constexpr float MOST` is the most that can be. The search takes these in the
+// place of G::result, and needs a value_scale. And `static float as_result(float value)`, on the CPU, is
+// what a value says of the result: from -1 to 1
 template <class H>
-concept HasOutcome = requires { H::outcome; };
+concept HasOutcome = requires { H::outcome, H::MOST; };
 // A head that says how far its output for a position is from what it learns, in its own units. The mean
 // over the positions trained on is the metric <NAME>_error
 template <class H, class G>

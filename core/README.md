@@ -116,10 +116,13 @@ paid for `passes` times; the average moves, and its weights are published.
 
 - **Search by another value**, such as the margin in points. The search uses the first head with a
   `value()`. Give that head `outcome(end, player)` too, what a finished game was worth in the same
-  units, and set `--full-value-scale` and `--fast-value-scale`: a move about one scale better than the
+  units, and `MOST`, the most that can be, and set `--full-value-scale` and `--fast-value-scale`: a move about one scale better than the
   position scores near the top. A win, draw or loss stays what `Game::result` says, in the metrics
   and for the `Value` head. `as_result(value)` says what a value in those units means for the result, from
   -1 to 1, for the metrics that compare the two. See `HasOutcome` in `heads.cuh`.
+- **Positions that several orders of moves lead to.** With `position()`, `level()` and `may_follow()` the search
+  knows such a position again, and all visits to it count together, however the game came there. Without them each
+  way to it is searched by itself. See `HasPositions` in `game.h`; Othello and Connect Four have them.
 - **A head's error in its own units**, such as how many points it is off by: `error(out, sample)`. Its
   mean over the positions trained on is the metric `<name>_error`. See `HasError` in `heads.cuh`.
 - **Groups of positions**, such as the phases of a game: `GROUPS` and `in_group(input, group)`. What an
@@ -323,6 +326,8 @@ the game can say which inputs must differ in their outputs: see `check_sight` in
 
 ## Rules
 
+- The search's rules are donnager's, visit for visit, and `games/othello/tests/search_test.cu` holds them to it. A
+  search that finds other visits there is another search: that has to be meant, and measured in games.
 - Change an interface (`game.h`, `network.h`, `heads.cuh`, and the declarations in `trainer.cuh`,
   `replay.cuh`, `search.cuh`, `selfplay.cuh`, `move_choice.h`, `endgame.h`) only for a good reason: every game
   builds on it.

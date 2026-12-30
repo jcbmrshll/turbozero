@@ -1,8 +1,10 @@
 // What a game gives the core: a struct of constants and static functions, in games/<name>/game.h.
 // Two players take turns. core/tests/toy/game.h is a whole one in a page.
 #pragma once
+#include <algorithm>
 #include <concepts>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <type_traits>
 
@@ -55,7 +57,31 @@ concept HasGroups = requires(const typename G::Input& input, int group) {
     std::size(G::GROUPS);
     { G::in_group(input, group) } -> std::same_as<bool>;
 };
+// A game whose moves can lead to one position in several ways says so by these, and the search keeps such a
+// position once, with all that it found by any of the ways:
+template <class G>
+concept HasPositions = requires(const typename G::State& state) {
+    // all that the rest of the game and its outcome depend on, in a struct of numbers without padding
+    { G::position(state) == G::position(state) } -> std::same_as<bool>;
+    // how far on in the game it is: more after every move, and the same for the same position
+    { G::level(state) } -> std::same_as<int>;
+    // whether a game that is at the first state may still come to the second. If in doubt true: it is only
+    // asked for what the search can forget
+    { G::may_follow(state, state) } -> std::same_as<bool>;
+};
 // clang-format on
+
+template <class Position>
+uint64_t hash_of(const Position& position) {
+    static_assert(std::has_unique_object_representations_v<Position>);
+    Random mixed;
+    for (size_t at = 0; at < sizeof position; at += 8) {
+        uint64_t word = 0;
+        memcpy(&word, reinterpret_cast<const char*>(&position) + at, std::min<size_t>(8, sizeof position - at));
+        mixed.state = mixed.next() ^ word;
+    }
+    return mixed.next();
+}
 
 // A training position: what self-play makes, the replay buffer holds and the losses read.
 template <class G>

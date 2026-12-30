@@ -31,6 +31,18 @@ struct ConnectFour {
     static Input input(const State& s) { return {s.me, s.opp}; }
     static void labels(const State&, const State&, float*) {}
 
+    // for the search (HasPositions): whose discs are whose follows from their number
+    struct Position {
+        uint64_t me, opp;
+        bool operator==(const Position&) const = default;
+    };
+    static Position position(const State& s) { return {s.me, s.opp}; }
+    static int level(const State& s) { return s.moves; }
+    static bool may_follow(const State& s, const State& later) {
+        const bool same = player(s) == player(later);
+        return !(s.me & ~(same ? later.me : later.opp)) && !(s.opp & ~(same ? later.opp : later.me));
+    }
+
     // symmetry 1 is the mirror image
     HD static Input turn(const Input& x, int i) { return i ? Input{mirror(x.me), mirror(x.opp)} : x; }
     HD static int turn_action(int column, int i) { return i ? COLUMNS - 1 - column : column; }
@@ -53,4 +65,4 @@ struct ConnectFour {
         return m;
     }
 };
-static_assert(GameLike<ConnectFour>);
+static_assert(GameLike<ConnectFour> && HasPositions<ConnectFour>);

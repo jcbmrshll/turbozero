@@ -164,6 +164,7 @@ struct Points {  // a value in other units
     static constexpr int OUTPUTS = 1;
     HD static real_t value(const real_t* out) { return *out; }
     static float outcome(const Nim::State& end, int player) { return 5 * Nim::result(end, player); }
+    static constexpr float MOST = 5;
 };
 // what is chosen for a size of 64 by default, of 16, 32, 64 and 128, by their speeds, one list a round
 int chosen(const std::vector<std::map<int, double>>& rounds, const std::set<std::string>& given = {}) {

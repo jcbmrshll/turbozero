@@ -1,12 +1,14 @@
 // The search on Nim, where every position's right answer is known, with an untrained network.
 #include <unistd.h>
 
+#include <array>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <numeric>
 
 #include "../checks.cuh"
+#include "../move_choice.h"
 #include "../search.cuh"
 #include "toy/endgame.h"
 #include "toy/toy.cuh"
@@ -26,6 +28,7 @@ struct Counters {
     static constexpr int OUTPUTS = 1;
     HD static real_t value(const real_t* out) { return 10 * *out; }
     static float outcome(const Nim::State& end, int player) { return Nim::result(end, player) * (20 - end.moves); }
+    static constexpr float MOST = 20;
 };
 using TwoValues = Heads<Policy<Nim>, Value<Nim>, Counters>;
 int most_visited(const SearchResult<Nim>& r) { return int(std::max_element(r.visits, r.visits + Nim::ACTIONS) - r.visits); }
@@ -97,7 +100,8 @@ void make_network() {
 struct Node {
     int visits = 0;
     double own = 0;  // the sum of the values found here, not below
-    double lower = -INFINITY, upper = INFINITY;  // proven
+    static inline double most = 1;  // that a game can be worth
+    double lower = -most, upper = most;  // proven
     std::unique_ptr<Node> below[6];
     Node& after(int a) {
         if (!below[a]) below[a] = std::make_unique<Node>();
@@ -191,6 +195,7 @@ void check_formula(float scale, int leaves = 0) {
     printf("by the %s, with leaves solved at %d counters:\n", scale ? "value in counters" : "value", leaves);
     Searcher search(4, 1, scale ? 2 : 1);
     search.endgame.leaves = leaves;
+    Node::most = scale ? Counters::MOST : 1;
     const SearchOptions options{.visits = scale ? 50 : 200, .prior_temperature = 1.5f, .value_scale = scale};
     const Results first = search.run_all(options);
     std::vector<Plain> plain(positions.size());
@@ -210,8 +215,8 @@ void check_formula(float scale, int leaves = 0) {
         Node& node = plain[i].root.after(move);
         Nim::State after = positions[i];
         Nim::play(after, move);
-        // a solved leaf has nothing below it: as the root it is searched from nothing
-        if (!Nim::over(after) && after.piles[0] + after.piles[1] <= leaves) node = {}, plain[i].visit(after, node);
+        // a solved leaf has nothing below it: as the root it is searched from nothing, but its value is known
+        if (!Nim::over(after) && after.piles[0] + after.piles[1] <= leaves) node.visits = 0, node.own = 0, plain[i].visit(after, node);
         else node.become_root();
         kept &= Plain::agrees(below[i], node);
         for (int v = 0; v < options.visits; v++) plain[i].visit(after, node);
@@ -406,6 +411,7 @@ void check_priors() {
 // one game by hand: at a pile of 2 the network is far off, where taking both is proven to give 1
 void check_proven() {
     SearchTree<Nim> tree;
+    tree.most = 64;
     Nim::Input input;
     auto search = [&](int visits) {
         tree.begin({.visits = visits, .value_scale = 8});
@@ -423,6 +429,81 @@ void check_proven() {
     check("and the mean behind it is kept", fabs(search(2) - (-5 + 1 + 1 + 20) / 4.) < 1e-4);
     tree.start({{0, 0}, 0, 0});
     check("a root that is over has its result as its value", search(3) == -1);
+}
+
+// Nim where the search may know a position again
+struct NimGraph : Nim {
+    struct Position {
+        uint8_t piles[2], player, moves;
+        bool operator==(const Position&) const = default;
+    };
+    static Position position(const State& s) { return {{s.piles[0], s.piles[1]}, s.player, s.moves}; }
+    static int level(const State& s) { return s.moves; }
+    static bool may_follow(const State& s, const State& later) {
+        const int first = s.piles[0] - later.piles[0], second = s.piles[1] - later.piles[1], moves = later.moves - s.moves;
+        return first >= 0 && second >= 0 && moves <= first + second && first + second <= 3 * moves;
+    }
+};
+static_assert(HasPositions<NimGraph>);
+
+struct Memory {  // in the place of a file
+    bool saving = true;
+    std::vector<char> bytes{};
+    size_t at = 0;
+    template <class T>
+    void operator()(const char*, T* values, size_t n) {
+        const char* from = reinterpret_cast<const char*>(values);
+        if (saving) return void(bytes.insert(bytes.end(), from, from + n * sizeof(T)));
+        memcpy(static_cast<void*>(values), bytes.data() + at, n * sizeof(T)), at += n * sizeof(T);
+    }
+};
+
+// Games from {7, 7}, by made up answers: each position is asked for once in a game, whatever led to it and when. Then
+// more visits than there are positions find the value of each game's start
+void check_graph() {
+    bool once = true, legal = true, right = true, repeats = true, small = true;
+    for (int game = 0; game < 40; game++) {
+        SearchTree<NimGraph> tree, copy;
+        std::map<std::array<int, 3>, int> asked;
+        auto search = [&](SearchTree<NimGraph>& tree, int visits) {
+            NimGraph::Input input;
+            tree.begin({.visits = visits});
+            while (tree.next_leaf(input)) {
+                const auto* leaf = tree.below_root();
+                if (leaf) once &= !asked[{leaf->piles[0], leaf->piles[1], leaf->moves}]++;
+                Random random{uint64_t(input.piles[0] * 8 + input.piles[1])};
+                float logits[6];
+                for (float& l : logits) l = 2 * random.uniform();
+                tree.evaluated(random.uniform() - 0.5f, logits);
+            }
+            return tree.result();
+        };
+        Random random{uint64_t(game)};
+        NimGraph::State at{{7, 7}, 0, 0};
+        tree.random = copy.random = {uint64_t(game)};
+        for (tree.start(at); !Nim::over(at);) {
+            const auto found = search(tree, 60);
+            int visits[6];
+            for (int a = 0; a < 6; a++) visits[a] = found.visits[a], legal &= Nim::legal(at, a) || !visits[a];
+            const int action = draw_by_visits(found, 1, random);
+            tree.advance(action), Nim::play(at, action);
+            small &= tree.size() < 400;
+        }
+        tree.start({{7, 6}, 0, 0}), asked.clear();
+        right &= search(tree, 3000).value > 0.9f;
+        // a tree that was saved goes on as it would have
+        Memory file;
+        tree.start({{7, 7}, 0, 0}), asked.clear(), search(tree, 100), tree.advance(2);
+        tree.keep(file), file.saving = false, copy.keep(file), copy.random = tree.random;
+        const auto one = search(tree, 100);
+        asked.clear();
+        const auto two = search(copy, 100);
+        repeats &= !memcmp(&one, &two, sizeof one);
+    }
+    check("a position that several moves lead to is evaluated once", once && legal);
+    check("the right value is found there too", right);
+    check("what the game can't come to again is forgotten", small);
+    check("a saved tree goes on as the one it was saved from", repeats);
 }
 
 void check_cache() {
@@ -457,6 +538,7 @@ int main() {
     check_threads();
     check_priors();
     check_proven();
+    check_graph();
     check_cache();
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;

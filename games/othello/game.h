@@ -51,6 +51,18 @@ struct Othello {
         return (m > 0) - (m < 0);
     }
     static Input input(const State& s) { return {s.me, s.opp}; }
+
+    // for the search (HasPositions)
+    struct Position {
+        uint64_t me, opp, rest;  // the player; and whether a pass came before where another one is due, as that ends it
+        bool operator==(const Position&) const = default;
+    };
+    static Position position(const State& s) { return {s.me, s.opp, uint64_t(s.player | (s.passed && !s.moves) << 1)}; }
+    static int level(const State& s) {
+        return 3 * __builtin_popcountll(s.me | s.opp) + (s.over ? 2 : s.passed || s.moves ? 1 : 0);
+    }
+    static bool may_follow(const State& s, const State& later) { return !((s.me | s.opp) & ~(later.me | later.opp)); }
+
     static bool possible(const Sample<Othello>& s) {
         const uint64_t me = s.input.me, opp = s.input.opp, squares = me & opp ? 0 : moves(me, opp);
         const float margin = s.labels[0];
@@ -205,4 +217,4 @@ struct Othello::Starts {
     std::string loaded;
     std::shared_ptr<const std::vector<Input>> positions;
 };
-static_assert(GameLike<Othello> && HasGroups<Othello>);
+static_assert(GameLike<Othello> && HasGroups<Othello> && HasPositions<Othello>);

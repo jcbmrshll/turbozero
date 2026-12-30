@@ -18,6 +18,7 @@ struct Margin {
         return sum / total;
     }
     static float outcome(const Othello::State& end, int player) { return Othello::margin(end, player); }
+    static constexpr float MOST = 64;
     static constexpr float CLEAR_WIN = 6.5f;  // discs; what the JAX runs' metrics divide by
     static float as_result(float margin) { return std::tanh(margin / CLEAR_WIN); }
     __device__ static real_t error(const real_t* logits, const Sample<Othello>& s) {
