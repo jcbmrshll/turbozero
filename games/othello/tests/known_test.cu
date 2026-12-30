@@ -76,7 +76,7 @@ void check_known_games(Report& report) {
 
 // Every start has 12 discs, none on a corner or beside one, at least 4 of each player's, and a move: in one of
 // 10,000 only the second player's. About half lie in the central 4x4: the scattered ones all do, and 3% of those
-// played, by examples/othello/ggs.py's count
+// played, by the count of ggs_set.py's random_setup_2
 void check_starts(Report& report) {
     constexpr int COUNT = 100'000;
     constexpr uint64_t BOX = 0x00003c3c3c3c0000, NEAR_CORNERS = 0xc3c300000000c3c3;

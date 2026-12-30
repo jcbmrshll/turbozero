@@ -1,0 +1,62 @@
+diff --git a/crates/cli/src/main.rs b/crates/cli/src/main.rs
+index a30ab15..daddde2 100644
+--- a/crates/cli/src/main.rs
++++ b/crates/cli/src/main.rs
+@@ -108,6 +108,15 @@ enum SubCommands {
+         )]
+         all_moves: bool,
+ 
++        #[arg(
++            long,
++            value_name = "EMPTIES",
++            value_parser = parse_usize_range::<1, 60>,
++            help = "Solve exactly only up to this many empties, searching deeper positions \
++                    --level plies deep (default: the level's own end depth)"
++        )]
++        end_depth: Option<usize>,
++
+         #[command(flatten)]
+         engine_params: EngineParams,
+     },
+@@ -197,10 +206,11 @@ fn main() {
+             file,
+             exact,
+             all_moves,
++            end_depth,
+             engine_params,
+         }) => {
+             let config = EngineConfig::from(engine_params);
+-            if let Err(e) = solve::solve(&file, &config, exact, all_moves) {
++            if let Err(e) = solve::solve(&file, &config, exact, all_moves, end_depth) {
+                 eprintln!("Error solving game: {e}");
+                 std::process::exit(1);
+             }
+diff --git a/crates/cli/src/solve.rs b/crates/cli/src/solve.rs
+index 61ea8ab..002e33d 100644
+--- a/crates/cli/src/solve.rs
++++ b/crates/cli/src/solve.rs
+@@ -12,6 +12,7 @@ use reversi_core::{
+     obf::ObfPosition,
+     search::{Search, SearchRunOptions, SearchSharedResources},
+     square::Square,
++    types::Depth,
+ };
+ 
+ use crate::config::EngineConfig;
+@@ -30,6 +31,7 @@ pub fn solve(
+     config: &EngineConfig,
+     exact: bool,
+     all_moves: bool,
++    end_depth: Option<usize>,
+ ) -> Result<(), Box<dyn std::error::Error>> {
+     let file = File::open(file_path)?;
+     let reader = BufReader::new(file);
+@@ -43,6 +45,8 @@ pub fn solve(
+     let mut search = Search::from_shared_resources(&shared);
+     let level_config = if exact {
+         Level::perfect()
++    } else if let Some(end_depth) = end_depth {
++        Level::uniform(get_level(config.level).mid_depth, end_depth as Depth)
+     } else {
+         get_level(config.level)
+     };
