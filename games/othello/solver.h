@@ -1,11 +1,12 @@
 // The exact result of an Othello position near the end of a game: the final disc margin when both
 // sides play perfectly, the empty squares going to the winner.
 //
-//     Solver solver;                      // a thread's own
-//     int margin = solver.solve(me, opp);   // of the player to move
+//     Solver solver;                               // a thread's own
+//     int margin = solver.solve(me, opp);          // of the player to move
+//     int margin = solver.solve(me, opp, guess);   // the same, a little sooner if the guess is close
 //
-// Meant for up to about 20 empty squares. It takes any position, but the time grows about threefold
-// with each empty square. What it learns of one position it keeps for the next ones.
+// Meant for up to about 20 empty squares. It takes any position, but the time more than doubles with
+// each empty square. What it learns of one position it keeps for the next ones.
 //
 // The search itself is in solver_search.h, compiled here for three kinds of processor. The one that
 // suits the machine is chosen as it runs, as a program may be built on another.
@@ -22,11 +23,12 @@ namespace solver {
 constexpr uint64_t NOT_A = 0xfefefefefefefefe, NOT_H = 0x7f7f7f7f7f7f7f7f;  // all but a column
 constexpr uint64_t COLUMN_A = ~NOT_A, CORNERS = 0x8100000000000081, BORDER = 0xff818181818181ff;
 constexpr int NONE = 64, INF = 65;  // no square; beyond any margin
+constexpr int MAX_MOVES = 60;       // an empty square each
 
 // Up to MID empties a table keeps bounds only, one position to a slot, the newest. Those with SMALL
 // or fewer have their own: there are so many that they would crowd out the others
 constexpr int SHALLOW = 5, SMALL = 6, MID = 12;
-constexpr int SMALL_BITS = 13, MID_BITS = 15, DEEP_BITS = 16;
+constexpr int SMALL_BITS = 13, MID_BITS = 15, DEEP_BITS = 14;
 
 struct __attribute__((packed)) Slot {
     uint64_t me, opp;
@@ -182,7 +184,7 @@ namespace solver::plain {
 
 struct Processor {  // a kind of it, and the search compiled for that
     const char* name;
-    int (*search)(solver::Tables&, uint64_t me, uint64_t opp);
+    int (*search)(solver::Tables&, uint64_t me, uint64_t opp, int guess);
 };
 
 class Solver {
@@ -190,8 +192,8 @@ class Solver {
     explicit Solver(decltype(Processor::search) search = processors()[0].search)
         : search(search), tables(new solver::Tables{}) {}
 
-    // the margin for the player to move, whose discs are `me`
-    int solve(uint64_t me, uint64_t opp) { return search(*tables, me, opp); }
+    // The margin for the player to move, whose discs are `me`. One close to `guess` is found sooner
+    int solve(uint64_t me, uint64_t opp, int guess = 0) { return search(*tables, me, opp, guess); }
     uint64_t nodes() const { return tables->nodes; }  // positions the last solve looked at
 
     // Those this machine can run, the fastest first

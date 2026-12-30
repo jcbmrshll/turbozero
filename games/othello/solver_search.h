@@ -33,12 +33,15 @@ INLINE uint64_t legal_moves(uint64_t me, uint64_t opp) {
 // if that one is mine
 INLINE uint64_t flips(int s, uint64_t me, uint64_t opp) {
 #ifdef SOLVER_AVX512
-    const __m256i up = _mm256_load_si256((const __m256i*)RAYS.up[s]), down = _mm256_load_si256((const __m256i*)RAYS.down[s]);
+    const __m256i up = _mm256_load_si256((const __m256i*)RAYS.up[s]);
+    const __m256i down = _mm256_load_si256((const __m256i*)RAYS.down[s]);
     const __m256i mine = _mm256_set1_epi64x(me), others = _mm256_set1_epi64x(~opp), zero = _mm256_setzero_si256();
     const __m256i x = _mm256_and_si256(others, up);
     const __m256i end = _mm256_ternarylogic_epi64(x, _mm256_sub_epi64(zero, x), mine, 0x80);
-    const __m256i past = _mm256_min_epi64(_mm256_sub_epi64(zero, end), _mm256_set1_epi64x(-1));  // the end and above; or all
-    const __m256i top = _mm256_srlv_epi64(_mm256_set1_epi64x(1ll << 63), _mm256_lzcnt_epi64(_mm256_and_si256(others, down)));
+    // the end and above; or all
+    const __m256i past = _mm256_min_epi64(_mm256_sub_epi64(zero, end), _mm256_set1_epi64x(-1));
+    const __m256i above_top = _mm256_lzcnt_epi64(_mm256_and_si256(others, down));
+    const __m256i top = _mm256_srlv_epi64(_mm256_set1_epi64x(1ll << 63), above_top);
     const __m256i low = _mm256_and_si256(top, mine);
     const __m256i turned = _mm256_ternarylogic_epi64(_mm256_sub_epi64(zero, low), low, down, 0x28);
     return any((Lines)_mm256_ternarylogic_epi64(turned, past, up, 0xf2));
@@ -91,12 +94,16 @@ static __attribute__((noinline)) int last2(Tables& t, uint64_t me, uint64_t opp,
 
 // 3 or 4 empty squares, a byte each in `squares`, in the order to try them
 template <int N>
-static __attribute__((noinline)) int last(Tables& t, uint64_t me, uint64_t opp, int alpha, uint32_t squares, bool passed = false) {
+static __attribute__((noinline)) int last(Tables& t, uint64_t me, uint64_t opp, int alpha, uint32_t squares,
+                                          bool passed = false) {
     t.nodes++;
     int best = -INF;
+    uint64_t f, next = 0;  // found two at a time: the next move's are then ready when the first doesn't do
+#pragma GCC unroll 4
     for (int i = 0; i < N; i++) {
         const int s = squares >> 8 * i & 255;
-        const uint64_t f = flips_near(s, me, opp);
+        f = i % 2 ? next : flips_near(s, me, opp);
+        if (i % 2 == 0 && i + 1 < N) next = flips_near(squares >> 8 * (i + 1) & 255, me, opp);
         if (!f) continue;
         const uint32_t below = (1u << 8 * i) - 1, rest = (squares & below) | (squares >> 8 & ~below);
         int v;
@@ -163,7 +170,8 @@ static __attribute__((noinline)) int most_left_by_stable(uint64_t me, uint64_t o
     for (uint64_t before = 0; before != stable;) {
         before = stable;
         stable |= opp & (rows | (stable << 1 & NOT_A) | (stable >> 1 & NOT_H)) & (columns | stable << 8 | stable >> 8) &
-                  (a | (stable << 9 & NOT_A) | (stable >> 9 & NOT_H)) & (b | (stable << 7 & NOT_H) | (stable >> 7 & NOT_A));
+                  (a | (stable << 9 & NOT_A) | (stable >> 9 & NOT_H)) &
+                  (b | (stable << 7 & NOT_H) | (stable >> 7 & NOT_A));
     }
     return 64 - 2 * count(stable);
 }
@@ -200,9 +208,10 @@ static int search5(Tables& t, uint64_t me, uint64_t opp, int alpha, uint64_t leg
     Slot& s = slot(t, me, opp, 5);
     int margin;
     if (known(s, me, opp, alpha, margin) || held_down(me, opp, 5, alpha, margin)) return margin;
-    const uint64_t empty = ~(me | opp), odd = odd_quarters(empty), alone = legal & ~around(empty), rest = legal & ~alone;
+    const uint64_t empty = ~(me | opp), odd = odd_quarters(empty);
+    const uint64_t alone = legal & ~around(empty), first = legal & odd & ~alone, rest = legal & ~odd & ~alone;
     int best = -INF;
-    for (uint64_t group : {alone, rest & odd & CORNERS, rest & odd & ~CORNERS, rest & ~odd & CORNERS, rest & ~odd & ~CORNERS})
+    for (uint64_t group : {alone, first & CORNERS, first & ~CORNERS, rest & CORNERS, rest & ~CORNERS})
         for (; group; group &= group - 1) {
             const int sq = __builtin_ctzll(group);
             const uint64_t f = flips(sq, me, opp), bit = 1ull << sq;
@@ -215,7 +224,7 @@ static int search5(Tables& t, uint64_t me, uint64_t opp, int alpha, uint64_t leg
 
 struct Child {  // a move made: the position after it, for the other player
     uint64_t me, opp, replies;
-    int value, square;
+    int square;
 };
 // The moves made; false if one takes all the opponent's discs
 INLINE bool make(uint64_t me, uint64_t opp, uint64_t legal, Child* list) {
@@ -223,17 +232,9 @@ INLINE bool make(uint64_t me, uint64_t opp, uint64_t legal, Child* list) {
         const int s = __builtin_ctzll(legal);
         const uint64_t f = flips(s, me, opp);
         if (f == opp) return false;
-        *list = {opp ^ f, me ^ f ^ 1ull << s, 0, 0, s};
+        *list = {opp ^ f, me ^ f ^ 1ull << s, 0, s};
     }
     return true;
-}
-// the best of those left to try, moved to place i
-INLINE Child& pick(Child* list, int i, int count) {
-    int best = i;
-    for (int j = i + 1; j < count; j++)
-        if (list[j].value > list[best].value) best = j;
-    if (best != i) std::swap(list[i], list[best]);
-    return list[i];
 }
 // The mover's discs in the corners and beside those on the edges: nothing can turn them
 INLINE int safe_by_corners(uint64_t x) {
@@ -241,6 +242,29 @@ INLINE int safe_by_corners(uint64_t x) {
     return count(x & (CORNERS | beside | (x & 0x81) << 8 | (x & 0x8100000000000000) >> 8));
 }
 INLINE int moves_and_corners(uint64_t x) { return count(x) + count(x & CORNERS); }
+
+// The order to try moves in: first those that leave few replies, are in a quarter with an odd number
+// of empty squares or have none beside them. The numbers are those that took the fewest positions
+struct Order {
+    int keys[MAX_MOVES];  // a move's worth, then its place, the first highest
+    const int moves;
+    const uint64_t odd, alone;
+
+    INLINE Order(uint64_t me, uint64_t opp, int moves)
+        : moves(moves), odd(odd_quarters(~(me | opp))), alone(~around(~(me | opp))) {}
+    INLINE void add(int i, const Child& m, int more) {
+        const int worth = SQUARE_VALUE[m.square] + 160 * safe_by_corners(m.opp) - 512 * moves_and_corners(m.replies) +
+                          256 * int(odd >> m.square & 1) + 160 * int(alone >> m.square & 1);
+        keys[i] = (worth + more) * 64 + 63 - i;
+    }
+    INLINE int next() {  // the place of the best move left
+        int best = keys[0];
+        for (int i = 1; i < moves; i++) best = std::max(best, keys[i]);
+        const int i = 63 - (best & 63);
+        keys[i] = INT32_MIN;
+        return i;
+    }
+};
 
 static int search_mid(Tables& t, uint64_t me, uint64_t opp, int alpha, int n, uint64_t legal) {
     t.nodes++;
@@ -259,16 +283,17 @@ static int search_mid(Tables& t, uint64_t me, uint64_t opp, int alpha, int n, ui
     if (n >= MID - 1)
         for (int i = 0; i < moves; i++) {
             const Slot& child = slot(t, list[i].me, list[i].opp, n - 1);
-            if (child.is(list[i].me, list[i].opp) && -child.upper > alpha) return learn(s, me, opp, alpha, -child.upper);
+            if (child.is(list[i].me, list[i].opp) && -child.upper > alpha)
+                return learn(s, me, opp, alpha, -child.upper);
         }
+    Order order(me, opp, moves);
     for (int i = 0; i < moves; i++) {
-        Child& m = list[i];
-        m.replies = legal_moves(m.me, m.opp);
-        m.value = SQUARE_VALUE[m.square] + 32 * safe_by_corners(m.opp) - 512 * moves_and_corners(m.replies);
+        list[i].replies = legal_moves(list[i].me, list[i].opp);
+        order.add(i, list[i], 0);
     }
     int best = -INF;
     for (int i = 0; i < moves && best <= alpha; i++) {
-        const Child& m = pick(list, i, moves);
+        const Child& m = list[order.next()];
         best = std::max(best, n - 1 == SHALLOW ? -search5(t, m.me, m.opp, -alpha - 1, m.replies)
                                                : -search_mid(t, m.me, m.opp, -alpha - 1, n - 1, m.replies));
     }
@@ -313,7 +338,7 @@ static int search(Tables& t, uint64_t me, uint64_t opp, int alpha, int n, uint64
         if (e->upper <= alpha) return e->upper;
         first = e->move;
     }
-    Child list[34];
+    Child list[MAX_MOVES];
     if (!make(me, opp, legal, list)) return 64;
     const int moves = count(legal);
     for (int i = 0; i < moves; i++)
@@ -327,28 +352,28 @@ static int search(Tables& t, uint64_t me, uint64_t opp, int alpha, int n, uint64
         } else if (const Slot& s = slot(t, m.me, m.opp, n - 1); s.is(m.me, m.opp)) upper = s.upper;
         if (-upper > alpha) return store(t, me, opp, alpha, n, -upper, m.square);
     }
-    for (int i = 0; i < moves; i++) {
+    Order order(me, opp, moves);
+    for (int i = 0; i < moves; i++) {  // the known best first; else also those that leave few squares to open up
         Child& m = list[i];
         m.replies = legal_moves(m.me, m.opp);
-        m.value = m.square == first ? 1 << 30
-                                    : SQUARE_VALUE[m.square] + 32 * safe_by_corners(m.opp) - 512 * moves_and_corners(m.replies) -
-                                          128 * moves_and_corners(around(m.opp) & ~(m.me | m.opp));
+        order.add(i, m, m.square == first ? 1 << 24 : -128 * moves_and_corners(around(m.opp) & ~(m.me | m.opp)));
     }
     int best = -INF, move = NONE;
     for (int i = 0; i < moves && best <= alpha; i++) {
-        const Child& m = pick(list, i, moves);
+        const Child& m = list[order.next()];
         const int v = -search(t, m.me, m.opp, -alpha - 1, n - 1, m.replies);
         if (v > best) best = v, move = m.square;
     }
     return store(t, me, opp, alpha, n, best, move);
 }
 
-inline int solve(Tables& t, uint64_t me, uint64_t opp) {
+inline int solve(Tables& t, uint64_t me, uint64_t opp, int guess) {
     t.nodes = 0, t.solve++;
     const uint64_t empty = ~(me | opp), legal = legal_moves(me, opp);
     const int n = count(empty);
     int lower = -64, upper = 64;
-    for (int alpha = 0; lower < upper;) {
+    // a guess that is right takes two searches: is the margin that much, and is it more?
+    for (int alpha = std::clamp(guess, -63, 64) - 1; lower < upper;) {
         int v;
         const uint32_t squares = n <= 4 ? in_order(empty, odd_quarters(empty)) : 0;
         if (n == 0) v = final_margin(me, opp);
