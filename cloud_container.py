@@ -575,7 +575,7 @@ class Learner(Container):
             logs = [self.dir / name for name in ("metrics.jsonl", "changes.jsonl")]
             saves[f"save-{self.saves:05}"] = {
                 path.name: copy(path, self.part / f"save-{self.saves:05}" / path.name)
-                for path in (self.dir / "state", *logs)
+                for path in (self.dir / "state", self.dir / "trees", *logs)
                 if path.exists()
             }
         names = ("status", "warnings", "config.json", "metrics.jsonl", "changes.jsonl")

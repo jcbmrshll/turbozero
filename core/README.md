@@ -62,6 +62,11 @@ saved. Lines for a setting that were changed or added since then win over the fl
 epochs, as `states/000100` and so on. The setting can change in `live`. A save is large when the replay buffer
 is full: 711 MB for Othello's 12x128 with 2.2 million positions.
 
+**The search trees of a save.** Games keep what was searched of them from one epoch to the next. The newest save
+has it in a file of its own, `trees`, which a run needs to go on with the same bits: 0.9 MB a game for Othello at
+1024 and 256 visits, so about 3.5 GB for 4096 games. Without that file the games go on with new trees. So they do
+with `--distributed`, where nothing repeats to the bit anyway.
+
 **Two weight decays.** `--weight-decay` is for weights that a normalization follows. It is often lowered with the
 learning rate, as the two together set how long those weights get. Weights that no normalization follows would grow
 then, so they have `--head-weight-decay`, 0.15 unless given, which stays as it is. A network says which of the two

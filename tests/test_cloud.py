@@ -235,8 +235,8 @@ class World:
     def begin(self, *flags, dollars=None):
         # with actors a second here is 250 there: a busy machine would spend 5 in a test
         dollars = dollars or (100 if "--actors" in flags else 5)
-        game = ("othello", "--gpu", "L40S", "--cores", 2, "--dollars", dollars)
-        flags = flags or FLAGS
+        game = ("othello", "--gpu", "L40S", "--cores", 2, "--memory", 8)
+        game, flags = (*game, "--dollars", dollars), flags or FLAGS
         self("start", self.here, *game, *(flags if "--" in flags else ("--", *flags)))
 
     def stops(self):
@@ -405,6 +405,16 @@ def test_a_run_from_start_to_finish(world, capsys):
     assert cloud_container.read(world.run / "job.json")["rate"] * 3600 == pytest.approx(
         2.149, abs=1e-3
     )
+
+
+def test_memory(world):
+    """Enough for the search trees of 4096 games of Othello, of which one that plays alone has two."""
+    for flags, gib in (((), 24), (("--actors", 2), 16), (("--memory", 4), 4)):
+        game = ("othello", "--gpu", "L40S", "--dollars", 90, *flags)
+        world("start", world.here.parent / f"m{gib}", *game)
+        job = cloud_container.read(world.run.parent / f"m{gib}/job.json")
+        assert job["memory"] == gib
+        assert not flags or gib == 4 or job["actors"]["gpu"]["memory"] == gib
 
 
 def test_goes_on_after_any_end(world, capsys):

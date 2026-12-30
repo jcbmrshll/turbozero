@@ -49,7 +49,7 @@ uv run cloud.py sync runs/a --all       # every epoch's weights, and the save to
 
 With `--keep-every 100` the saves after 100, 200, ... epochs stay on Modal, 711 MB each at that size. `--from runs/a/states/000400` begins at one of them. `sync` lists them and brings none, but for the one that `--state 400` asks for.
 
-`--dollars` is for the whole run, all its starts together: it saves and ends before that is spent. The count is `cloud.py`'s own, from the prices at its top, for the GPU, 16 cores (8 if others play for it) and 8 GiB of memory (`--cores`, `--memory`). Building the program, on a CPU, and storage come on top. `change --dollars` sets another limit while the run goes on. It sends `live` too, whose settings hold from the next epoch, and so does `sync`.
+`--dollars` is for the whole run, all its starts together: it saves and ends before that is spent. The count is `cloud.py`'s own, from the prices at its top, for the GPU, 16 cores and 24 GiB of memory, or 8 and 16 GiB if others play for it (`--cores`, `--memory`). Building the program, on a CPU, and storage come on top. `change --dollars` sets another limit while the run goes on. It sends `live` too, whose settings hold from the next epoch, and so does `sync`.
 
 `stop` waits until nothing of the run is left on Modal, and fails if something still is.
 

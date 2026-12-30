@@ -107,6 +107,15 @@ class Search {
     void start(int game, const typename G::State& position) { trees[game].start(position); }  // forgets the game's tree
     void advance(int game, int action) { trees[game].advance(action); }  // keeps what is below the move
     Random& random(int game) { return trees[game].random; }  // the game's own; a saved run keeps it
+    // Between two searches: a game's tree, saved or loaded, but for its random numbers, and all of them with those,
+    // to be put back later
+    void keep(int game, StateFile& file) { trees[game].keep(file); }
+    std::vector<SearchTree<G>> copy_trees() {
+        std::vector<SearchTree<G>> copy(trees.size());
+        threads.each(int(trees.size()), [&](int game) { copy[game] = trees[game]; });
+        return copy;
+    }
+    void put_back(std::vector<SearchTree<G>>&& copy) { trees = std::move(copy); }
 
     // Searches every game, again and again: next(game, result) takes the result of a game's last
     // search, null at first, and returns the options of its next, or null for none. Between the two

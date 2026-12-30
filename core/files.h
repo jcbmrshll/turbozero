@@ -8,6 +8,8 @@
 //     changes.jsonl   what `live` changed, or the command line of a run that goes on, and when
 //     from.json       of a run that began with --from: which run, after how many epochs, which settings differ
 //     state           the newest save
+//     trees           what was searched of its unfinished games, unless others play too. Without it, or with that of
+//                     another save, the run goes on, but with other bits
 //     states/         000400/state: the save after 400 epochs, by --keep-every. --from takes states/000400 too
 //     weights/        000003.weights: the averaged weights after epoch 3
 //     add             yours to write: numbers for the next line of metrics.jsonl, "name value" a line

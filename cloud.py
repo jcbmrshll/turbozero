@@ -69,6 +69,9 @@ GPUS = {
     "H100": (0.001192, "sm_90"),
 }
 CORE, GIB = 0.0000131, 0.00000222
+# GiB, for each machine of a run with actors, and for one that plays alone, which has each game's search tree
+# twice, to begin an epoch again. That is up to 2.1 MiB a game of Othello at 1024 visits, or 3.4, for 4096 games
+MEMORY, MEMORY_ALONE = 16, 24
 # pip's nvidia-*, for nvcc and cuBLAS
 NVIDIA = ("cublas", "cuda-cccl", "cuda-crt", "cuda-nvcc", "cuda-runtime", "nvvm")
 # a GPU actor's cores, if the run chooses them, and those it begins with
@@ -265,9 +268,10 @@ def new_job(
         if isinstance(path, Path) and not path.is_file():
             raise SystemExit(f"there is no {path}")
     lock = (REPO / "uv.lock").read_text()
+    is_alone = args.actors is None and not args.cpu_actors
     job = {
         "gpu": args.gpu,
-        "memory": args.memory or 8,
+        "memory": args.memory or (MEMORY_ALONE if is_alone else MEMORY),
         "game": args.game,
         "flags": flags,
         "from": source,
@@ -484,7 +488,8 @@ def bring_home(cloud: Modal, args: argparse.Namespace) -> str:
         record = fetch(cloud, f"{folder}/record.json")
         for save, inside in record.get("saves", {}).items():
             if args.all and not (args.follow and running):  # a large file: once
-                files["state"] = f"{folder}/{save}/state", inside["state"]
+                for file in {"state", "trees"} & inside.keys():
+                    files[file] = f"{folder}/{save}/{file}", inside[file]
     weights = sorted(file for file in files if file.startswith("weights/"))
     for file in [] if args.all else weights[:-1]:
         del files[file]
@@ -585,7 +590,9 @@ def main(argv: list[str], cloud: Any = Modal) -> None:
             sub.add_argument("game", nargs="?", help="its folder in games/")
             sub.add_argument("--gpu", choices=GPUS)
             sub.add_argument("--cores", type=int, help="16 if not given, 8 with actors")
-            sub.add_argument("--memory", type=int, help="GiB, 8 if not given")
+            sub.add_argument(
+                "--memory", type=int, help="GiB, 24 if not given, 16 with actors"
+            )
             sub.add_argument("--actor-gpu", choices=GPUS, help="--gpu if not given")
             sub.add_argument("--actor-cores", type=count_of, help="auto if not given")
             sub.add_argument(
