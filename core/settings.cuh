@@ -77,6 +77,7 @@ struct Settings : RunSettings {
             {"batch", &trainer.batch, 1, MANY},
             {"learning_rate", &learning_rate, 0, 1, LIVE},
             {"weight_decay", &trainer.weight_decay, 0, 100, LIVE},
+            {"head_weight_decay", &trainer.head_weight_decay, 0, 100, LIVE},
             {"momentum", &trainer.momentum, 0, 0.9999},
             {"average_epochs", &average_epochs, 1, 1000, LIVE},
             {"statistics_batches", &statistics_batches, 1, MANY},

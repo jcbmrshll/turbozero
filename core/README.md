@@ -62,6 +62,12 @@ saved. Lines for a setting that were changed or added since then win over the fl
 epochs, as `states/000100` and so on. The setting can change in `live`. A save is large when the replay buffer
 is full: 711 MB for Othello's 12x128 with 2.2 million positions.
 
+**Two weight decays.** `--weight-decay` is for weights that a normalization follows. It is often lowered with the
+learning rate, as the two together set how long those weights get. Weights that no normalization follows would grow
+then, so they have `--head-weight-decay`, 0.15 unless given, which stays as it is. A network says which of the two
+each tensor takes (`Param::decay` in `network.h`). Of those here only Othello's 12x128 uses the second, for its
+heads, its pooling and its pattern tables. Both can change in `live`.
+
 ### From a run of the JAX code
 
 `games/othello/convert_state.py` turns the state that such a run of the 12x128 saved into one for `--from`: network,
@@ -72,9 +78,21 @@ uv run --with zstandard==0.26.0 games/othello/convert_state.py state-1106.npz av
 build/12x128 --dir runs/a --from runs/old --epochs 1200 --start-file starts.bin
 ```
 
-The run goes on by the old one's last settings. The converter prints them, and those that have no counterpart
-here. Some of these change how training goes on: the JAX code could give the weights that no normalization follows
-a decay of their own, for one, where here they take 0.3 of `--weight-decay`.
+The run then needs no flags for the old one's last settings, which are in that save. For run #1780 of the JAX code:
+
+| | |
+|---|---|
+| training | `learning_rate` 0.00001, `weight_decay` 0.005, `head_weight_decay` 0.15, `momentum` 0.9, `batch` 4096, `margin_weight` 0.5 |
+| averaging | `average_epochs` 16, `statistics_batches` 64 |
+| an epoch | `positions` 65,536, `passes` 8, `buffer` 2,211,840 |
+| search | `full_visits` 1024, `fast_visits` 256, `full_share` 0.25, `full_noise` 0.25, `full_noise_alpha` 0.3, `fast_noise` 0, both prior temperatures 1.5, both value scales 6 |
+| moves | `temperature_start` 0.5, `temperature_end` 0.05, `temperature_halflife` 8 |
+| solving | `solve_empties` 18, `solve_later` 0.5, `stop_low` 12, `stop_high` 13, `leaf_empties` 12 |
+| start file | `start_file_share` 0.15 |
+
+Two have to be given: `--epochs`, over the 1106 it has had, and `--start-file`, as the save has no path to one. Without
+the file all games begin at the random positions. All others are the program's defaults. The converter prints the
+settings too, and those that have no counterpart here.
 
 ### Sizes that depend on the GPU
 

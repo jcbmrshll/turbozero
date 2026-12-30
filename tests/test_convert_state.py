@@ -86,7 +86,7 @@ def made_up() -> tuple[dict[str, np.ndarray], list[np.ndarray]]:
             "revive_dead_every": 5, "loss_fn": {"score_weight": 0.5},
             "optimizer": {"learning_rate": 1e-5, "weight_decay": 0.005},
             "distributed": {"epoch_positions": 65536.0, "buffer_positions": 2211840},
-            "args": {"head_weight_decay": 0.15},
+            "args": {"head_weight_decay": 0.15, "norm_weight_decay": 0.0},
         },
     }  # fmt: skip
     arrays = {"meta": np.array(json.dumps(meta))}
@@ -169,8 +169,9 @@ def test_state():
     settings = dict(map(str.split, fields["the settings"].decode().splitlines()))
     wanted = {"full_visits": "1024", "learning_rate": "0.00001", "stop_high": "13"}
     wanted |= {"temperature_end": "0.05", "start_file_share": "0.15"}
+    wanted |= {"weight_decay": "0.005", "head_weight_decay": "0.15"}
     assert settings.items() >= wanted.items()
-    assert "head_weight_decay 0.15" in said and "x.npz" in said
+    assert "x.npz" in said
 
 
 def test_what_it_refuses():

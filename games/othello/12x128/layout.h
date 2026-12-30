@@ -72,14 +72,13 @@ struct Rays {
     static std::vector<Param> params() {
         using W = Weights;
         using N = Norms;
-        constexpr float HEAD_DECAY = 0.3f;  // of weights that no normalization follows
         std::vector<Param> all;
         // uniform within 1 / sqrt(inputs)
-        auto linear = [&](const std::string& name, int offset, std::vector<int> shape, int inputs, float decay = 1) {
+        auto linear = [&](const std::string& name, int offset, std::vector<int> shape, int inputs, Decay decay = Decay::WEIGHT) {
             all.push_back({name, offset, shape, 1 / sqrtf(inputs), 0, decay});
         };
         auto constant = [&](const std::string& name, int offset, std::vector<int> shape, float value = 0,
-                            float decay = 0, bool frozen = false) {
+                            Decay decay = Decay::NONE, bool frozen = false) {
             all.push_back({name, offset, shape, 0, value, decay, frozen});
         };
         auto block = [](int i) { return "b" + std::to_string(i); };
@@ -93,41 +92,41 @@ struct Rays {
         if (PATTERNED) linear("patterns.w", W::patterns, {C, WIDE}, WIDE);
         for (int i = 0; i < BLOCKS; i++) {
             linear(block(i) + ".rays.w", W::filter(i), {C, TAPS}, TAPS);
-            linear(block(i) + ".pool_add.w", W::film(i), {H, 2 * MIXED}, 2 * MIXED, HEAD_DECAY);
-            constant(block(i) + ".pool_scale.w", W::film(i) + H * 2 * MIXED, {H, 2 * MIXED}, 0, HEAD_DECAY);
+            linear(block(i) + ".pool_add.w", W::film(i), {H, 2 * MIXED}, 2 * MIXED, Decay::HEAD);
+            constant(block(i) + ".pool_scale.w", W::film(i) + H * 2 * MIXED, {H, 2 * MIXED}, 0, Decay::HEAD);
         }
         linear("stem.w", W::stem, {C, 2, 3, 3}, 18);
         constant("parity", W::parity, {C});
         constant("orbits", W::orbits, {ORBITS, C});
-        linear("pool_linear.w", W::pool_linear, {HEAD, POOLED}, POOLED, HEAD_DECAY);
-        linear("square.w", W::square, {1, HEAD}, HEAD, HEAD_DECAY);
-        linear("pass.b", W::pass_b, {1}, POOLED, 0);
-        linear("pass.w", W::pass_w, {1, POOLED}, POOLED, HEAD_DECAY);
-        linear("hidden.w", W::hidden_w, {HIDDEN, FEATURES}, FEATURES, HEAD_DECAY);
-        linear("hidden.b", W::hidden_b, {HIDDEN}, FEATURES, 0);
-        linear("margin.w", W::margin_w, {MARGINS, HIDDEN}, HIDDEN, HEAD_DECAY);
-        linear("margin.b", W::margin_b, {MARGINS}, HIDDEN, 0);
+        linear("pool_linear.w", W::pool_linear, {HEAD, POOLED}, POOLED, Decay::HEAD);
+        linear("square.w", W::square, {1, HEAD}, HEAD, Decay::HEAD);
+        linear("pass.b", W::pass_b, {1}, POOLED, Decay::NONE);
+        linear("pass.w", W::pass_w, {1, POOLED}, POOLED, Decay::HEAD);
+        linear("hidden.w", W::hidden_w, {HIDDEN, FEATURES}, FEATURES, Decay::HEAD);
+        linear("hidden.b", W::hidden_b, {HIDDEN}, FEATURES, Decay::NONE);
+        linear("margin.w", W::margin_w, {MARGINS, HIDDEN}, HIDDEN, Decay::HEAD);
+        linear("margin.b", W::margin_b, {MARGINS}, HIDDEN, Decay::NONE);
         if (ATTENTIVE) {
-            all.push_back({"queries", W::queries, {QUERIES, HEAD}, sqrtf(3), 0, 0});  // a variance of 1
+            all.push_back({"queries", W::queries, {QUERIES, HEAD}, sqrtf(3), 0, Decay::NONE});  // a variance of 1
             constant("query_scales", W::queries + QUERIES * HEAD, {QUERIES}, logf(4));
-            constant("phase_add.w", W::phase, {HIDDEN, PHASES}, 0, HEAD_DECAY);
-            constant("phase_scale.w", W::phase + HIDDEN * PHASES, {HIDDEN, PHASES}, 0, HEAD_DECAY);
+            constant("phase_add.w", W::phase, {HIDDEN, PHASES}, 0, Decay::HEAD);
+            constant("phase_scale.w", W::phase + HIDDEN * PHASES, {HIDDEN, PHASES}, 0, Decay::HEAD);
         }
         if (PATTERNED) {
             const Patterns& p = HOST_PATTERNS;
             for (int f = 0; f < FAMILIES; f++)
                 linear(std::string("patterns.") + p.NAMES[f] + ".w", W::matrices + p.slots[f] * WIDE * WIDE,
                        {p.SIZES[f] * WIDE, WIDE}, WIDE);
-            // A fifth of the run's decay, so 0.1 of 0.5. In a study with 2 million positions the tables raised
-            // the share where an engine's best move is the network's first by 1.59 points with it, 1.02 without
+            // Decayed though a normalization follows. In a study with 2 million positions the tables raised the
+            // share where an engine's best move is the network's first by 1.59 points with a decay, 1.02 without
             for (int f = 0; f < FAMILIES; f++)
                 all.push_back({std::string("patterns.") + p.NAMES[f] + ".table", W::tables + p.rows[f] * WIDE,
-                               {p.rows[f + 1] - p.rows[f], WIDE}, 0.087f, 0, 0.2f});
+                               {p.rows[f + 1] - p.rows[f], WIDE}, 0.087f, 0, Decay::HEAD});
         }
 
         for (const bool offsets : {false, true}) {
             auto norm = [&](const std::string& name, int at, int channels, float start, bool frozen = false) {
-                constant(name + (offsets ? ".b" : ".a"), (offsets ? W::offsets : W::scales) + at, {channels}, start, 0,
+                constant(name + (offsets ? ".b" : ".a"), (offsets ? W::offsets : W::scales) + at, {channels}, start, Decay::NONE,
                          offsets && frozen);
                 if (!offsets) all.back().statistics = at;
             };

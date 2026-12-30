@@ -5,12 +5,14 @@
 
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 
 // The test looks on as each training step launches the optimizer: the launch with these arguments
+enum class Decay : uint8_t;
 namespace {
-void launches_step(real_t*, real_t*, real_t*, const real_t* grads, const float*, int, float learning_rate, float, double,
-                   double, void*);
+void launches_step(real_t*, real_t*, real_t*, const real_t* grads, const Decay*, int, float learning_rate, float, float,
+                   double, double, void*);
 void launches_step(...) {}  // any other
 }  // namespace
 #undef LAUNCH
@@ -45,8 +47,8 @@ int stop_in = 0;  // training steps until a signal
 int unweighed;    // steps whose length head had another weight than `live` gave it: none from epoch 3
 int unhurried;    // steps by another learning rate than its
 std::map<int, std::vector<double>> norms;  // of the steps' gradients, by the calls of play before
-void launches_step(real_t*, real_t*, real_t*, const real_t* grads, const float*, int, float learning_rate, float, double,
-                   double, void*) {
+void launches_step(real_t*, real_t*, real_t*, const real_t* grads, const Decay*, int, float learning_rate, float, float,
+                   double, double, void*) {
     double square = 0;
     for (real_t g : to_host(grads, nim::SIZE)) square += double(g) * g;
     norms[plays].push_back(sqrt(square));

@@ -219,7 +219,7 @@ class ResidualNetwork {
             all.push_back({name, at, shape, 1 / sqrtf(inputs)});
         };
         auto undecayed = [&](const std::string& name, int at, int size, float start) {
-            all.push_back({name, at, {size}, 0, start, 0});
+            all.push_back({name, at, {size}, 0, start, Decay::NONE});
         };
         for (int i = 0; i <= LAST; i++) {
             std::string name = i ? "heads" : "stem";
