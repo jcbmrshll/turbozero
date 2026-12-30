@@ -147,7 +147,8 @@ older than the replay buffer reaches back. The metrics say so:
 | `fleet_actors`, `fleet_evals_per_s`, `fleet_samples_per_s` | the actors heard from in the last minute, and what they do together. `play/actors` lists each |
 
 Positions wait in an actor's unfinished games, so many games at once make them old: 13 GPUs with 4,096 games of
-Othello each hold ten epochs. An actor therefore plays only two batches at once, or `--games`.
+Othello each hold ten epochs. An actor therefore plays only two batches at once, or `--games`. Without a GPU a
+batch is 8 positions a core, or `--play-batch`.
 
 A learner that was stopped or lost goes on from its save with the same command. A file of positions is deleted
 only once a save has it, so those since the save are used again, and none twice. The same seed doesn't give the
