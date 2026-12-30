@@ -3,6 +3,7 @@
 #pragma once
 #include <sched.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -70,14 +71,23 @@ class Threads {
         round++;
         round.notify_one();
     }
-    // Does an urgent job, or one of the others too if this thread has the time; false if there is none
-    bool help(bool others = false) { return work_off(others || count == 1); }
+    // Does an urgent job, or any if this thread is the only one; false if there is none
+    bool help() { return work_off(count == 1); }
+    // Does jobs until `done`, with all the threads: for a caller that has no loop to run before that. It asks
+    // between two jobs, so it can be late by as long as one takes
+    void help_until(const std::function<bool()>& done) {
+        spared = 0;
+        announce();
+        while (!done())
+            if (!work_off(true)) usleep(200);
+        spared = 2;
+    }
 
   private:
     bool work_off(bool others) {
         std::unique_lock lock(mutex);
         const bool urgent = !jobs[1].empty();
-        if (!urgent && (!others || jobs[0].empty() || long_ones >= std::max(1, count - 2))) return false;
+        if (!urgent && (!others || jobs[0].empty() || long_ones >= std::max(1, count - spared))) return false;
         const std::function<void()> job = std::move(jobs[urgent].front());
         jobs[urgent].pop_front(), long_ones += !urgent;
         lock.unlock();
@@ -116,6 +126,7 @@ class Threads {
     std::atomic<int> chunk = 0, left = 0, done = 0;
     std::atomic<unsigned> round = 0;
     std::atomic<bool> ending = false;
+    std::atomic<int> spared = 2;  // threads that do no long jobs
     std::mutex mutex;  // of the next two
     std::deque<std::function<void()>> jobs[2];  // the urgent ones second
     int long_ones = 0;                          // under way, of the others

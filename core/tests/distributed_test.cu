@@ -206,12 +206,16 @@ void check_cores() {
                              "gpu_evals_per_s 2000\ngames_unsolved 20\n";
     auto two = [&](int epoch) { for (int i : {3, 4}) send(run, "x", 2 * epoch + i, {.epoch = epoch, .more = work}); };
     two(-1), after = two;
+    send(run, "y", 1, {.epoch = -1, .more = "games_unsolved 40\n"});  // it says no more
     check("a run with an actor that solves", learn(run, {"--epochs", "2"}));
     const std::vector<std::string> rows = rows_of(run);
     if (rows.size() != 2) return check("two rows of metrics", false);
     check("fleet_cores_needed, also while it falls behind", fabs(field(rows[0], "fleet_cores_needed") - 11) < 1e-6 &&
           fabs(field(rows[1], "fleet_cores_needed") - 10) < 1e-6, rows[0]);
-    check("games_unsolved", field(rows[0], "games_unsolved") == 20 && field(rows[1], "games_unsolved") == 20, rows[1]);
+    check("games_unsolved", field(rows[0], "games_unsolved") == 30 && field(rows[1], "games_unsolved") == 30, rows[1]);
+    Metrics two_calls{{"games_unsolved", 5}};
+    add(two_calls, {{"games_unsolved", 3}});
+    check("of two calls the last counts", two_calls["games_unsolved"] == 3);
 }
 
 // The learner crashes in epoch 3, after the save at 2, and goes on

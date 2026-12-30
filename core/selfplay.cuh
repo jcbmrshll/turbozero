@@ -62,9 +62,9 @@ class SelfPlay {
             return stop_asked || made >= positions ? nullptr : next_search(g);
         });
         const double from = seconds_now();
-        for (const Game& game : ended)
-            while (!game.solved() && !stop_asked)
-                if (!search.threads.help(true)) usleep(200);
+        search.threads.help_until([&] {
+            return stop_asked || std::all_of(ended.begin(), ended.end(), [](const Game& game) { return game.solved(); });
+        });
         const double solve_wait = seconds_now() - from;
         if (stop_asked) {
             games = games_before, ended.clear();
@@ -95,10 +95,8 @@ class SelfPlay {
                    std::count_if(ended.begin(), ended.end(), [](const Game& g) { return !g.solved(); }) > int64_t(games.size());
         };
         search.go_on(next, [&] {
-            while (!pause())
-                if (!behind()) return false;
-                else if (!search.threads.help(true)) usleep(200);
-            return true;
+            if (behind()) search.threads.help_until([&] { return pause() || !behind(); });
+            return pause();
         });
         const auto rest = std::stable_partition(ended.begin(), ended.end(), [](const Game& g) { return g.solved(); });
         const std::vector<Game> done(std::make_move_iterator(ended.begin()), std::make_move_iterator(rest));

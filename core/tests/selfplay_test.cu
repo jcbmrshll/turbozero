@@ -84,10 +84,13 @@ struct AnyThenLast {
 
 // Nim's endgame, by a solver that takes any time and says where it began
 struct Slow : NimEndgame<Told> {
-    static inline std::atomic<bool> stuck = false;  // for up to 3 s, at a solve point and not at a leaf
+    // for up to 3 s, at a solve point and not at a leaf, and not on the thread that plays, which helps out
+    static inline std::atomic<bool> stuck = false;
+    static inline const std::thread::id player = std::this_thread::get_id();
     struct Solver : NimEndgame<Told>::Solver {
         Told::State end(const Told::State& at) {
-            for (int i = 0; i < 3000 && stuck && counters(at) > 5; i++) usleep(1000);
+            for (int i = 0; i < 3000 && stuck && counters(at) > 5 && std::this_thread::get_id() != player; i++)
+                usleep(1000);
             if (at.id % 128 == 0) usleep(uintptr_t(this) / 64 % 200);
             Told::State end = NimEndgame<Told>::Solver::end(at);
             end.solved = at.moves;
@@ -344,13 +347,14 @@ void check_endgame() {
 template <class P>
 void check_stop(P& one, P& stopped) {
     stopped.play(500);  // as `one` has had
+    constexpr int LONG = 1500;  // so that games it is stuck on end
     Slow::stuck = true;
     std::jthread person([] { usleep(40'000), stop_asked = 1; });
     const double from = seconds_now();
-    const bool none = stopped.play(500).empty();
+    const bool none = stopped.play(LONG).empty();
     check("a stop doesn't wait for the solver", none && stop_asked && seconds_now() - from < 1);
     Slow::stuck = false, stop_asked = 0;
-    check("and changes nothing either", same(one.play(500), stopped.play(500)));
+    check("and changes nothing either", same(one.play(LONG), stopped.play(LONG)));
 }
 template <class C, class E = NoEndgame>
 void check_repeats(const C& choice, const E& endgame = {}) {
@@ -457,15 +461,15 @@ void check_go_on() {
     }
     check("it doesn't wait for outcomes, and their games come later", quick && early.size() > 100 && all_in(early, late));
 
-    // but not more games than it plays, and one thread alone solves them itself
+    // but not more games than it plays. One thread alone solves them itself, so this doesn't depend on the time
     s.games = 64, s.full.visits = 4;
-    Player behind(s, FADING, 1, 1, Slow{{.solve = 8, .stop = 4}});
-    Slow::stuck = true;
-    const double until = seconds_now() + 0.1, before = process_seconds();
-    behind.go_on([&] { return seconds_now() > until; });
-    const double unsolved = behind.metrics["games_unsolved"];
+    Player behind(s, FADING, 1, 1, NimEndgame<Told>{.solve = 8, .stop = 4});
+    int calls = 0;
+    const double before = process_seconds();
+    behind.go_on([&] { return ++calls == 1000; });
     const double took = process_seconds() - before, counted = behind.metrics["cpu_seconds"];
-    Slow::stuck = false;
+    const double unsolved = behind.metrics["games_unsolved"];
+    printf("DEBUG %g\n", unsolved);
     check("cpu_seconds", counted > took / 2 && counted <= took);
     check("with too few CPUs it plays less", unsolved > 64 && unsolved < 3 * 64);
     check("until they are solved", in_pieces(behind, 20, 5000).size() && behind.metrics["games_unsolved"] < 2 * 64);
