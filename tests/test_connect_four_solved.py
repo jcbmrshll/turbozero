@@ -79,8 +79,8 @@ def test_mirror_images_and_move_orders_count_once():
 def test_positions_are_distinct_and_have_a_choice(monkeypatch):
     monkeypatch.setattr(solved, "GAMES", 16)
     solver = OneMove()
-    positions = solved.sample(solver, [0.5, 1.0], 20, seed=0)
-    assert len({solved.canonical(p) for p, _ in positions}) == 40
+    positions = solved.sample(solver, [0.5, 1.0], 200, seed=0)
+    assert len({solved.canonical(p) for p, _ in positions}) == 400
     for position, scores in positions:
         assert (scores != FULL).sum() >= 2
         assert scores.tolist() == solver.scores(position).tolist()
@@ -89,7 +89,7 @@ def test_positions_are_distinct_and_have_a_choice(monkeypatch):
             solved.wins_now(solver.scores(position[:n])[int(position[n]) - 1], n)
             for n in range(len(position))
         )
-    again = solved.sample(solver, [0.5, 1.0], 20, seed=0)
+    again = solved.sample(solver, [0.5, 1.0], 200, seed=0)
     assert [p for p, _ in again] == [p for p, _ in positions]
     assert solved.text([("", np.array([1, -2, 0, 0, 0, 0, FULL]))]).endswith(
         "column x. A third each from games with 10%, 30% and 100% of moves at random.\n"

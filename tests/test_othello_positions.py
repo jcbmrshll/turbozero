@@ -18,7 +18,7 @@ from neural_reversi import MoveScores, NeuralReversi
 
 ENGINE_SET = Path(__file__).parent.parent / "games/othello/engine_set.py"
 START = (1 << 28 | 1 << 35, 1 << 27 | 1 << 36)  # black's discs, to move, and white's
-# scores a move by its square, less 30, and says it searched up to 26 moves ahead
+# scores a move by its square, less 30, and says it searched up to 26 moves ahead, pruning if that many are left
 FAKE = """#!{python}
 import sys
 sys.path.insert(0, {games!r})
@@ -29,7 +29,7 @@ for number, line in enumerate(open(sys.argv[2]), 1):
     empty = line[:64].count("-")
     if empty == 1:
         sys.exit("no more")
-    print(f"Position #{{number}}  Depth: {{min(empty, 26)}}{{'@73%' * (empty > 26)}}")
+    print(f"Position #{{number}}  Depth: {{min(empty, 26)}}{{'@73%' * (empty >= 26)}}")
     print("| Score | Principal variation |")
     for move in legal_moves(me, opp):
         print(f"|  {{move - 30:+03d}}  | {{'abcdefgh'[move % 8]}}{{move // 8 + 1}} A1 b2")
@@ -156,20 +156,20 @@ def archive(path: Path, games: int) -> None:
         blob = zlib.compress(json.dumps(moves).encode())
         row = [game, ggs_set.SINCE, "s8r14", cells + marks[0], blob, 2700, 2600, ""]
         db.execute("INSERT INTO games VALUES (?, ?, ?, ?, ?, ?, ?, ?)", row)
-        others = {1: ggs_set.SINCE - 1, 2: "8", 5: 2599, 6: 2599, 7: "timeout", 0: -1}
-        for i, (column, value) in enumerate(
-            others.items()
-        ):  # the last: the start again
-            other = [*row]
-            other[0] = 1000 * (i + 1) + game
-            other[column] = value if column else other[0]
+        # with the same start, and before it by id: one that isn't to be used would take its place
+        others = {1: ggs_set.SINCE - 1, 2: "8", 5: 2599, 6: 2599, 7: "timeout"}
+        for column, value in others.items():
+            other = [-100 * column - game, *row[1:]]
+            other[column] = value
             db.execute("INSERT INTO games VALUES (?, ?, ?, ?, ?, ?, ?, ?)", other)
+        again = [1000 + game, *row[1:]]
+        db.execute("INSERT INTO games VALUES (?, ?, ?, ?, ?, ?, ?, ?)", again)
     db.commit()
     db.close()
 
 
 def test_sampling(tmp_path, engine_dir, monkeypatch):
-    archive(tmp_path / "ggs.sqlite", 40)
+    archive(tmp_path / "ggs.sqlite", 26)
     out = tmp_path / "positions.npz"
     args = [
         "",
@@ -199,11 +199,21 @@ def test_sampling(tmp_path, engine_dir, monkeypatch):
         keys.add(ggs_set.canonical_key(me, opp))
     assert len(keys) == 100
     old = positions["game"] < 1000
+    assert positions["game"].min() >= 0
     assert (old == (empty <= 50)).all()
     assert (positions["game"][~old] > ggs_set.S8R12_GAMES).all()
     assert np.unique(positions["game"], return_counts=True)[1].max() <= 4
     assert (positions["source"][old] == 0).all()  # the archive's starts here are boxed
     assert sorted(positions["source"][~old]) == [2, 2, 2, 3, 3, 3]
+
+
+def test_a_position_without_a_choice_is_not_sampled():
+    me, opp = START
+    args = [(60, 60, 1)], np.random.default_rng(0)
+    picked = ggs_set.sample_archive([(7, 1, [(me, opp, 2)])], *args, set())
+    assert picked == [(me, opp, 7, 1)]
+    with pytest.raises(ValueError, match="60-60 empty squares: 0 positions, not 1"):
+        ggs_set.sample_archive([(7, 1, [(me, opp, 1)])], *args, set())
 
 
 def test_the_engine(engine_dir):
@@ -241,7 +251,7 @@ def test_labels_become_the_training_programs_file(tmp_path, engine_dir, monkeypa
     legal = np.unpackbits(positions["mask"], axis=1)[:, :65].astype(bool)
     scores = np.where(legal, np.arange(65) - 30, label_positions.ILLEGAL)
     np.testing.assert_array_equal(labelled["scores"], scores)
-    np.testing.assert_array_equal(labelled["exact"], labelled["empties"] <= 26)
+    np.testing.assert_array_equal(labelled["exact"], labelled["empties"] < 26)
     np.testing.assert_array_equal(labelled["depth"], labelled["empties"].clip(max=26))
     assert labelled["labeller_names"].tolist() == ["neural-reversi level 26"]
 
