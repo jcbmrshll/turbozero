@@ -304,6 +304,15 @@ class Run {
         file.text("the settings it started with", first);  // first: main reads it alone
         file.text("the settings", text);
         file.text("the epoch's metrics so far", metrics);
+        const std::string tensors = tensor_list();
+        std::string theirs = tensors;
+        file.text("the network's tensors", theirs);
+        if (theirs != tensors) {
+            const size_t at = std::mismatch(tensors.begin(), tensors.end(), theirs.begin(), theirs.end()).first - tensors.begin();
+            const size_t line = at ? tensors.rfind('\n', at - 1) + 1 : 0;
+            throw std::runtime_error("the save is of another network: this program's differs from \"" +
+                                     tensors.substr(line, tensors.find('\n', line) - line) + "\" on");
+        }
         file("sizes of the logs", logged, 2);
         file("epoch", &epoch, 1), file("whether it has begun", &begun, 1);
         file("owed", &owed, 1), file("random", &random, 1);
@@ -330,6 +339,17 @@ class Run {
         to_device(gpu_average, average.data(), size);
         std::istringstream lines(metrics);
         for (std::string name, value; lines >> name >> value;) now[name] = std::stod(value);
+    }
+
+    // each tensor's name, its place in the weights, means and variances, and its shape
+    static std::string tensor_list() {
+        std::string text;
+        for (const Param& p : in_files) {
+            text += p.name + " " + std::to_string(p.offset);
+            for (int d : p.shape) text += " " + std::to_string(d);
+            text += "\n";
+        }
+        return text;
     }
 
     void activity(const char* what) {

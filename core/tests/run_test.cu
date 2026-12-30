@@ -485,6 +485,18 @@ int main() {
     report("it plays before it can go on after a crash", unsaved, 0);
     report("its epochs, other than the ninth", lines(branch / "metrics.jsonl").size() != 1 ||
            field(lines(branch / "metrics.jsonl")[0], "step") != 8, 0);
+    // nor from a save of another network, or one from before saves had the list of its tensors
+    const std::string list = "the network's tensors";
+    const size_t named = saved.find(list), text = named + 64, length = saved.find("sizes of the logs") - text;
+    std::string renamed = saved, older = saved;
+    renamed[text] ^= 1, older.erase(named - 72, 72 + 64 + length);
+    int started = named == saved.npos;
+    for (const std::string& other : {renamed, older}) {
+        fs::create_directories(root / "other");
+        replace_file(root / "other/state", other);
+        started += launch(root / "refused", {"--from", root / "other", "--epochs", "9"}, last) == 0;
+    }
+    report("runs from another network's save, or an older one", started, 0);
     // a new run from its last weights
     const fs::path fresh = root / "fresh";
     report("a run from a file of weights fails", launch(fresh, {"--from", last, "--epochs", "1"}, last), 0);

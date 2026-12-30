@@ -94,13 +94,20 @@ struct AnyThenLast {
 
 // Nim's endgame, by a solver that takes any time and says where it began
 struct Slow : NimEndgame<Told> {
-    // for up to 3 s, at a solve point and not at a leaf, and not on the thread that plays, which helps out
+    // until that is over or 10 s have passed, at a solve point and not at a leaf, and not on the thread that plays,
+    // which helps out. Whoever waits for an outcome meanwhile goes on only after one has given up
     static inline std::atomic<bool> stuck = false;
+    static inline std::atomic<int> gave_up = 0;
     static inline const std::thread::id player = std::this_thread::get_id();
     struct Solver : NimEndgame<Told>::Solver {
         Told::State end(const Told::State& at) {
-            for (int i = 0; i < 3000 && stuck && counters(at) > 5 && std::this_thread::get_id() != player; i++)
+            for (int i = 0; stuck && counters(at) > 5 && std::this_thread::get_id() != player; i++) {
+                if (i == 10'000) {
+                    gave_up++;
+                    break;
+                }
                 usleep(1000);
+            }
             if (at.id % 128 == 0) usleep(uintptr_t(this) / 64 % 200);
             Told::State end = NimEndgame<Told>::Solver::end(at);
             end.solved = at.moves;
@@ -381,9 +388,8 @@ void check_stop(P& one, P& stopped) {
     constexpr int LONG = 1500;  // so that games it is stuck on end
     Slow::stuck = true;
     std::jthread person([] { usleep(40'000), stop_asked = 1; });
-    const double from = seconds_now();
     const bool none = stopped.play(LONG).empty();
-    check("a stop doesn't wait for the solver", none && stop_asked && seconds_now() - from < 1);
+    check("a stop doesn't wait for the solver", none && stop_asked && !Slow::gave_up);
     Slow::stuck = false, stop_asked = 0;
     check("and changes nothing either", same(one.play(LONG), stopped.play(LONG)));
 }
@@ -480,17 +486,16 @@ void check_go_on() {
     // outcomes that take long hold up nothing but their own games
     Player waits(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}}), never(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}});
     Slow::stuck = true;
-    const double from = seconds_now();
     int asked = 0;
     Samples late = waits.go_on([&] { return ++asked > 20; });
-    const bool quick = seconds_now() - from < 2;
+    const bool waited = Slow::gave_up;
     Slow::stuck = false;
-    const Samples early = in_pieces(never, 12, 1);
+    const Samples early = in_pieces(never, 12, 101);  // how many come at once depends on when they are solved
     while (late.size() < 100000 && !all_in(early, late)) {
         const Samples more = in_pieces(waits, 20, 1);
         late.insert(late.end(), more.begin(), more.end());
     }
-    check("it doesn't wait for outcomes, and their games come later", quick && early.size() > 100 && all_in(early, late));
+    check("it doesn't wait for outcomes, and their games come later", !waited && all_in(early, late));
 
     // but not more games than it plays. One thread alone solves them itself, so this doesn't depend on the time
     s.games = 64, s.full.visits = 4;
