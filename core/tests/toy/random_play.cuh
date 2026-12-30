@@ -1,6 +1,8 @@
 // Positions of Nim from random play, in place of self-play. The policy to learn is the move that
 // wins, if one does.
 #pragma once
+#include <unistd.h>
+
 #include "../../files.h"
 #include "../../selfplay.cuh"
 #include "toy.cuh"
@@ -46,6 +48,26 @@ class RandomPlay {
             metrics["games_finished"]++;
         }
         if (stop_asked) return random = before, std::vector<Sample<Nim>>();
+        return samples;
+    }
+    // For runs on several machines: a few games at a time, or none, until it is told to pause
+    static inline bool idle = false;
+    int epoch = 0;
+    int64_t made = 0;
+    std::vector<int> epochs;
+    template <class Pause>
+    std::vector<Sample<Nim>> go_on(const Pause& pause) {
+        std::vector<Sample<Nim>> samples;
+        double games = 0;
+        for (made = 0; !pause(); made = samples.size()) {
+            if (idle) usleep(200);
+            else {
+                const std::vector<Sample<Nim>> more = play(1);
+                samples.insert(samples.end(), more.begin(), more.end()), games += metrics["games_finished"];
+            }
+        }
+        metrics = {{"games_finished", games}};
+        epochs.assign(samples.size(), epoch);
         return samples;
     }
     void keep(StateFile& file) { file("random play", &random, 1); }

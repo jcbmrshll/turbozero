@@ -1,6 +1,9 @@
 // Self-play: games the network plays against itself, as training positions.
 #pragma once
+#include <algorithm>
 #include <csignal>
+#include <iterator>
+#include <utility>
 
 #include "endgame.h"
 #include "files.h"
@@ -54,74 +57,53 @@ class SelfPlay {
         const std::vector<Game> games_before = games;
         std::vector<Random> random_before;
         for (size_t g = 0; g < games.size(); g++) random_before.push_back(search.random(g));
-        const int64_t evaluated = search.evaluated, reused = search.reused, leaves = search.solved;
-        const double waited = search.waited, held = search.held, on_leaves = search.leaves.cpu_seconds();
-        const double solving = solves.cpu_seconds();
-        int64_t moves = 0, made = 0, solved = 0;
-        std::vector<Game> ended;
-        search.endgame = endgame;
-        for (size_t g = 0; g < games.size(); g++) search.start(g, games[g].state);
+        count_from_here();
         search.run([&](int g, const SearchResult<G>* found) -> const SearchOptions* {
-            Game& game = games[g];
-            Random& random = search.random(g);
-            if (found) {
-                if (game.full) game.positions.push_back(position(game.state, *found));
-                const int action = choice.choose(*found, game.moves++, game.state, random);
-                const typename G::State before = game.state;
-                G::play(game.state, action);
-                moves++;
-                const bool over = G::over(game.state);
-                const Find find = over ? Find::END : endgame.find(before, game.state, game.found.size(), game.same);
-                if (!over && find != Find::NOTHING)
-                    game.found.push_back({game.positions.size(), solves.ask(game.state)}), solved++;
-                if (find != Find::END) search.advance(g, action);
-                else {
-                    made += game.positions.size();
-                    ended.push_back(std::exchange(game, begin(random)));
-                    search.start(g, game.state);
-                }
-            }
-            if (stop_asked || made >= positions) return nullptr;
-            game.full = random.uniform() < settings.full_share;
-            return game.full ? &settings.full : &settings.fast;
+            if (found) moved(g, *found);
+            return stop_asked || made >= positions ? nullptr : next_search(g);
         });
         const double from = seconds_now();
         for (const Game& game : ended)
-            for (const Found& found : game.found)
-                while (!found.solve->done && !stop_asked) usleep(200);
+            while (!game.solved() && !stop_asked) usleep(200);
         const double solve_wait = seconds_now() - from;
         if (stop_asked) {
-            games = games_before;
+            games = games_before, ended.clear();
             for (size_t g = 0; g < games.size(); g++) search.random(g) = random_before[g];
             return {};
         }
-        std::vector<Sample<G>> samples;
-        double length = 0, drawn = 0, changed = 0;
-        for (const Game& game : ended) {
-            size_t p = 0;
-            for (const Found& found : game.found)
-                for (; p < found.before; p++) samples.push_back(sample(game.positions[p], found.solve->end));
-            for (; p < game.positions.size(); p++) samples.push_back(sample(game.positions[p], game.state));
-            const float result = G::result(G::over(game.state) ? game.state : game.found.back().solve->end, 0);
-            length += game.moves, drawn += result == 0;
-            changed += !game.found.empty() && G::result(game.found[0].solve->end, 0) != result;
-        }
-        metrics = {{"games_finished", ended.size()}, {"game_length", length / ended.size()},
-                   {"games_drawn", drawn / ended.size()}, {"moves_played", moves},
-                   {"positions_evaluated", search.evaluated - evaluated},
-                   {"evaluations_reused", search.reused - reused}, {"gpu_wait_seconds", search.waited - waited}};
-        if (search.solved > leaves)
-            metrics.insert({{"leaves_solved", search.solved - leaves}, {"leaf_wait_seconds", search.held - held},
-                            {"leaf_cpu_seconds", search.leaves.cpu_seconds() - on_leaves}});
-        if (solved)
-            metrics.insert({{"outcomes_solved", solved}, {"outcomes_changed", changed / ended.size()},
-                            {"solve_wait_seconds", solve_wait}, {"solve_cpu_seconds", solves.cpu_seconds() - solving}});
+        const std::vector<Sample<G>> samples = collect(ended);
+        ended.clear();
+        if (metrics.count("outcomes_solved")) metrics["solve_wait_seconds"] = solve_wait;
         return samples;
     }
 
+    // Plays on until pause() is true, which it asks between two batches, so every few milliseconds. The
+    // searches stay as they are and go on at the next call, by another network if there is one. Returns the
+    // positions of the games that have ended and whose outcomes are solved. For players on several
+    // machines: which positions it returns depends on the time
+    template <class Pause>
+    std::vector<Sample<G>> go_on(const Pause& pause) {
+        auto next = [&](int g, const SearchResult<G>* found) {
+            if (found) moved(g, *found);
+            return next_search(g);
+        };
+        count_from_here();
+        if (!std::exchange(begun, true)) search.begin(next);
+        else search.forget();
+        search.go_on(next, pause);
+        const auto rest = std::stable_partition(ended.begin(), ended.end(), [](const Game& g) { return g.solved(); });
+        const std::vector<Game> done(std::make_move_iterator(ended.begin()), std::make_move_iterator(rest));
+        ended.erase(ended.begin(), rest);
+        return collect(done);
+    }
+    int epoch = 0;            // of the network's weights: a position remembers it
+    std::vector<int> epochs;  // of those that searched each of the positions last returned
+    int64_t made = 0;         // positions, in the games that ended during this call
+
     // Saves or loads all that the next play() depends on: the random state and the games still
     // going. A run stopped and resumed anywhere then has the bits of one that never stopped. Of the
-    // outcomes found only the positions are saved, and solved again: which are done depends on the time
+    // outcomes found only the positions are saved, and solved again: which are done depends on the time.
+    // After go_on(), games that ended and still wait for an outcome are not saved: a handful at most
     void keep(StateFile& file) {
         for (size_t g = 0; g < games.size(); g++) {
             Game& game = games[g];
@@ -144,6 +126,7 @@ class SelfPlay {
     struct Position {  // searched in full, in a game still going
         typename G::State state;
         float policy[G::ACTIONS];
+        int epoch;
     };
     struct Found {  // the outcome of the positions before number `before`, but for those with an earlier one
         size_t before;
@@ -156,15 +139,77 @@ class SelfPlay {
         std::vector<Position> positions;
         std::vector<Found> found;
         bool full = false;  // whether the search under way is
+        bool solved() const {
+            return std::all_of(found.begin(), found.end(), [](const Found& f) { return bool(f.solve->done); });
+        }
     };
     static Game begin(Random& random) {
         const Random same{~random.state};  // not a draw, so that games without solves don't change by it
         return {G::start(random), same};
     }
 
+    void moved(int g, const SearchResult<G>& found) {  // plays game g's move, once its search is done
+        Game& game = games[g];
+        Random& random = search.random(g);
+        if (game.full) game.positions.push_back(position(game.state, found));
+        const int action = choice.choose(found, game.moves++, game.state, random);
+        const typename G::State before = game.state;
+        G::play(game.state, action);
+        moves++;
+        const bool over = G::over(game.state);
+        const Find find = over ? Find::END : endgame.find(before, game.state, game.found.size(), game.same);
+        if (!over && find != Find::NOTHING)
+            game.found.push_back({game.positions.size(), solves.ask(game.state)}), solved++;
+        if (find != Find::END) return search.advance(g, action);
+        made += game.positions.size();
+        ended.push_back(std::exchange(game, begin(random)));
+        search.start(g, game.state);
+    }
+    const SearchOptions* next_search(int g) {
+        games[g].full = search.random(g).uniform() < settings.full_share;
+        return games[g].full ? &settings.full : &settings.fast;
+    }
+
+    void count_from_here() {
+        made = moves = solved = 0;
+        since = {double(search.evaluated), double(search.reused), double(search.solved), search.waited, search.held,
+                  search.leaves.cpu_seconds(), solves.cpu_seconds()};
+        search.endgame = endgame;
+        if (!begun)
+            for (size_t g = 0; g < games.size(); g++) search.start(g, games[g].state);
+    }
+    // the positions of games that ended, and the metrics since count_from_here()
+    std::vector<Sample<G>> collect(const std::vector<Game>& ended) {
+        std::vector<Sample<G>> samples;
+        epochs.clear();
+        double length = 0, drawn = 0, changed = 0;
+        for (const Game& game : ended) {
+            size_t p = 0;
+            for (const Found& found : game.found)
+                for (; p < found.before; p++) samples.push_back(sample(game.positions[p], found.solve->end));
+            for (; p < game.positions.size(); p++) samples.push_back(sample(game.positions[p], game.state));
+            for (const Position& position : game.positions) epochs.push_back(position.epoch);
+            const float result = G::result(G::over(game.state) ? game.state : game.found.back().solve->end, 0);
+            length += game.moves, drawn += result == 0;
+            changed += !game.found.empty() && G::result(game.found[0].solve->end, 0) != result;
+        }
+        metrics = {{"games_finished", ended.size()}, {"game_length", length / ended.size()},
+                   {"games_drawn", drawn / ended.size()}, {"moves_played", moves},
+                   {"positions_evaluated", search.evaluated - since.evaluated},
+                   {"evaluations_reused", search.reused - since.reused},
+                   {"gpu_wait_seconds", search.waited - since.waited}};
+        if (search.solved > since.leaves)
+            metrics.insert({{"leaves_solved", search.solved - since.leaves}, {"leaf_wait_seconds", search.held - since.held},
+                            {"leaf_cpu_seconds", search.leaves.cpu_seconds() - since.on_leaves}});
+        if (solved)
+            metrics.insert({{"outcomes_solved", solved}, {"outcomes_changed", changed / ended.size()},
+                            {"solve_cpu_seconds", solves.cpu_seconds() - since.solving}});
+        return samples;
+    }
+
     // The policy learns the shares of all the root's visits, those kept from the move before too
-    static Position position(const typename G::State& state, const SearchResult<G>& result) {
-        Position p{state, {}};
+    Position position(const typename G::State& state, const SearchResult<G>& result) const {
+        Position p{state, {}, epoch};
         float total = 0;
         for (int visits : result.visits) total += visits;
         for (int a = 0; a < G::ACTIONS; a++) p.policy[a] = result.visits[a] / total;
@@ -185,5 +230,11 @@ class SelfPlay {
 
     Search<G, N, H, E> search;
     std::vector<Game> games;
+    std::vector<Game> ended;  // in this call or, after go_on(), those that wait for an outcome
     Solves<G, E> solves;
+    bool begun = false;  // by go_on()
+    int64_t moves = 0, solved = 0;
+    struct {
+        double evaluated, reused, leaves, waited, held, on_leaves, solving;
+    } since{};  // as count_from_here() found them
 };

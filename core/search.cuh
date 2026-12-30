@@ -106,7 +106,14 @@ class Search {
     // The same seed, calls and network give the same results, whatever the number of threads
     template <class Next>
     void run(const Next& next) {
-        known.forget();  // the weights may have changed, and a resumed run has none of them
+        begin(next);
+        go_on(next, [] { return false; });
+    }
+    // The same in two parts. go_on() also returns when pause() is true, which it asks between two steps,
+    // and goes on from there when it is called again: the network may be another one by then
+    template <class Next>
+    void begin(const Next& next) {
+        forget();  // the weights may have changed, and a resumed run has none of the answers
         for (size_t k = 0; k < groups.size(); k++) {
             Group& g = groups[k];
             g.searches.clear();
@@ -114,10 +121,14 @@ class Search {
                 if (const SearchOptions* options = next(game, nullptr)) g.searches.push_back({game, options});
             step(g, next);
         }
+    }
+    template <class Next, class Pause>
+    void go_on(const Next& next, const Pause& pause) {
         for (bool more = true; more;) {
             more = false;
             for (Group& g : groups) {
                 if (g.searches.empty()) continue;
+                if (pause()) return;
                 const double before = seconds_now();
                 CHECK_CUDA(cudaEventSynchronize(g.answered));
                 waited += seconds_now() - before;
@@ -127,6 +138,7 @@ class Search {
             }
         }
     }
+    void forget() { known.forget(); }  // the answers, as the network is another one
 
     int64_t evaluated = 0;  // positions, by the network
     int64_t reused = 0;     // those whose answer was known

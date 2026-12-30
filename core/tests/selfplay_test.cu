@@ -388,6 +388,68 @@ void check_repeats(const C& choice, const E& endgame = {}) {
 }
 }  // namespace
 
+// Playing with pauses: the same games, whenever the pauses are
+template <class P>
+Samples in_pieces(P& player, int steps, size_t positions, const std::function<void()>& between = [] {}) {
+    Samples all;
+    while (all.size() < positions) {
+        int asked = 0;
+        const Samples more = player.go_on([&] { return ++asked > steps; });
+        all.insert(all.end(), more.begin(), more.end());
+        between();
+    }
+    return all;
+}
+void check_go_on() {
+    SelfPlaySettings s = settings();
+    s.full_share = 1;
+    Player often(s, FADING), seldom(s, FADING);
+    std::vector<int> epochs;
+    bool one_each = true, fresh = true;
+    const Samples a = in_pieces(often, 3, 5000, [&] {
+        one_each &= often.epochs.size() == size_t(often.made);
+        fresh &= often.metrics["positions_evaluated"] > 0;
+        epochs.insert(epochs.end(), often.epochs.begin(), often.epochs.end());
+        often.epoch++;
+    });
+    const Samples b = in_pieces(seldom, 500, 5000);
+    check_rules(a);
+    check_search(a, s);
+    Games ours = games_of(a), theirs = games_of(b);
+    size_t common = 0, equal = 0;
+    for (const auto& [id, game] : ours)
+        if (theirs.count(id)) {
+            common++;
+            Samples x, y;
+            for (const auto& [move, sample] : game) x.push_back(sample);
+            for (const auto& [move, sample] : theirs[id]) y.push_back(sample);
+            equal += same(x, y);
+        }
+    check("games with many pauses are those with few", common > ours.size() / 2 && equal == common);
+    check("the network's answers are asked for anew after each", fresh);
+    // a game's positions are of the epochs in which they were searched
+    bool order = one_each && epochs.size() == a.size(), several = false;
+    for (size_t i = 1; order && i < a.size(); i++) {
+        if (a[i].labels[Told::ID] != a[i - 1].labels[Told::ID]) continue;
+        order &= epochs[i] >= epochs[i - 1], several |= epochs[i] > epochs[i - 1];
+    }
+    check("each position has the epoch it was searched in", order && several && epochs[0] < often.epoch);
+
+    // outcomes that take long hold up nothing but their own games
+    Player waits(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}}), never(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}});
+    Slow::stuck = true;
+    const double from = seconds_now();
+    int asked = 0;
+    waits.go_on([&] { return ++asked > 60; });
+    const bool quick = seconds_now() - from < 1;
+    Slow::stuck = false;
+    const Samples late = in_pieces(waits, 100, 6000), early = in_pieces(never, 100, 3000);
+    ours = games_of(late), theirs = games_of(early);
+    size_t missing = 0;
+    for (const auto& [id, game] : theirs) missing += !ours.count(id);
+    check("it doesn't wait for outcomes, and their games come later", quick && missing < theirs.size() / 20);
+}
+
 int main() {
     make_network();
     for (const float share : {0.25f, 1.f}) {
@@ -408,6 +470,7 @@ int main() {
     check_own_choice();
     check_repeats(FADING), check_repeats(SampleThenBest{2}), check_repeats(AnyThenLast{});
     check_endgame();
+    check_go_on();
     check_repeats(FADING, Slow{{.solve = 8, .stop = 4, .leaves = 5}});
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;

@@ -4,6 +4,7 @@
 #include <functional>
 #include <utility>
 
+#include "distributed.cuh"
 #include "files.h"
 #include "replay.cuh"
 #include "selfplay.cuh"
@@ -24,7 +25,8 @@ template <class G>
 using OwnMetrics = std::function<void(const EpochEnd<G>& end, Metrics& metrics)>;
 
 // `Source` makes the positions: SelfPlay, or a test's own class with its constructor, `settings`,
-// `choice`, `endgame`, `metrics`, set_network, play and keep. Its play may return none if a stop was asked for
+// `choice`, `endgame`, `metrics`, set_network, play and keep. Its play may return none if a stop was asked for.
+// For runs on several machines go_on, `made`, `epoch` and `epochs` too
 template <GameLike G, NetworkLike<G> N, class H, class C, class E, class Source>
 class Run {
     static_assert(value_head(H{}) < H::COUNT, "no head has a value for the search");
@@ -37,6 +39,7 @@ class Run {
         to_device(trainer.state.weights, average.data(), size);
         to_device(gpu_average, average.data(), size);
         to_device(statistics.var, std::vector<real_t>(N::STATISTICS, 1).data(), N::STATISTICS);
+        if (settings.distributed) actors.emplace(directory);
     }
 
     void train() {
@@ -62,6 +65,7 @@ class Run {
             epoch++, begun = false;
         }
         save();
+        if (actors && !stop_asked) send_network(directory, epoch - 1, settings.text(), published(), true);
         ended(stop_asked ? "stopped" : "finished");
     }
 
@@ -69,6 +73,7 @@ class Run {
     void resume(const std::string& path) {
         StateFile file(path, false);
         keep(file), source.keep(file);
+        if (actors) actors->keep(file);
         saved = epoch;
         // What was logged after the save goes, half a line too, as those epochs come again
         for (auto [name, size] : {std::pair{"/metrics.jsonl", logged[0]}, {"/changes.jsonl", logged[1]}}) {
@@ -91,11 +96,7 @@ class Run {
 
     // a new run, but from a file of weights
     void start(const std::string& path) {
-        std::vector<Tensor> tensors = published();
-        read_weights(path, tensors);
-        std::vector<real_t> all(size + 2 * N::STATISTICS);
-        for (size_t i = 0; i < tensors.size(); i++)
-            std::copy(tensors[i].values.begin(), tensors[i].values.end(), all.begin() + in_files[i].offset);
+        const std::vector<real_t> all = from_tensors(read_weights(path), path, in_files);
         std::copy_n(all.begin(), size, average.begin());
         to_device(trainer.state.weights, average.data(), size);
         to_device(gpu_average, average.data(), size);
@@ -131,10 +132,14 @@ class Run {
         activity("self-play");
         source.settings = settings.selfplay, source.choice = settings.choice, source.endgame = settings.endgame;
         source.set_network(gpu_average, statistics);
-        made = source.play(settings.positions);
+        if (actors) {
+            send_network(directory, epoch - 1, settings.text(), published(), false);
+            made = actors->gather(source, settings, epoch);
+        } else made = source.play(settings.positions);
         now["selfplay_seconds"] += lap();
         if (made.empty()) return;
-        now.insert(source.metrics.begin(), source.metrics.end());
+        const Metrics metrics = actors ? std::exchange(actors->metrics, {}) : source.metrics;
+        now.insert(metrics.begin(), metrics.end());
         replay.add(made.data(), made.size());
         owed += made.size() * double(settings.passes);
         now["positions_made"] += made.size();
@@ -181,10 +186,7 @@ class Run {
             const std::vector<real_t> host = to_host(values, N::STATISTICS);
             all.insert(all.end(), host.begin(), host.end());
         }
-        std::vector<Tensor> tensors;
-        for (const Param& p : in_files)
-            tensors.push_back({p.name, p.shape, {all.begin() + p.offset, all.begin() + p.offset + p.size()}});
-        return tensors;
+        return to_tensors(all, in_files);
     }
     void publish() {
         char name[32];
@@ -206,6 +208,9 @@ class Run {
         now["buffer_samples"] = replay.size();
         now["epoch_seconds"] = now["selfplay_seconds"] + now["train_seconds"] + now["other_seconds"];
         now["positions_per_second"] = now["positions_made"] / now["epoch_seconds"];
+        if (actors) now["passes_per_position_epoch"] = now["positions_trained"] / now["positions_made"];
+        std::istringstream more(read_file(directory + "/add"));
+        for (std::string name, value; more >> name >> value;) now[name] = atof(value.c_str());
         now.insert(owned.begin(), owned.end());
         std::map<std::string, std::string> fields;
         for (const auto& [name, value] : now) fields[name] = std::isfinite(value) ? shortest(float(value)) : "null";
@@ -253,7 +258,9 @@ class Run {
         logged[1] = read_file(directory + "/changes.jsonl").size();
         StateFile file(directory + "/state", true);
         keep(file), source.keep(file);
+        if (actors) actors->keep(file);
         file.place();
+        if (actors) actors->saved();
         saved = epoch;
         const double seconds = lap();
         now["other_seconds"] += seconds;
@@ -314,6 +321,7 @@ class Run {
     Trainer<G, N, H> trainer;
     Replay<G> replay;
     Source source;
+    std::optional<Actors<G>> actors;  // if other machines play too
     Sample<G>* batch = device<Sample<G>>(settings.trainer.batch);
     std::vector<real_t> average;
     real_t* gpu_average = device<real_t>(size);
@@ -341,21 +349,23 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
     for (int s : {SIGTERM, SIGINT}) std::signal(s, [](int) { stop_asked = 1; });
     Settings<H, C, E> settings(defaults, choice, endgame);
     if constexpr (requires { N::sizes(); }) settings.sizes = N::sizes();
-    std::string directory, flags;
+    std::string directory, plays_for, flags;
     std::set<std::string> given;
     try {
         for (int i = 1; i < argc || argc == 1; i += 2) {
             std::string name = argc == 1 ? "" : argv[i];
             if (!name.starts_with("--") || i + 1 == argc) {
-                printf("usage: %s --dir DIRECTORY [--NAME VALUE ...]\n\nThe settings and their defaults:\n%s", argv[0],
-                       settings.text().c_str());
+                printf("usage: %s --dir DIRECTORY [--NAME VALUE ...], or --play DIRECTORY to play for a run\n\n"
+                       "The settings and their defaults:\n%s", argv[0], settings.text().c_str());
                 return 2;
             }
             name.erase(0, 2);
             std::replace(name.begin(), name.end(), '-', '_');
             if (name == "dir") directory = argv[i + 1];
+            else if (name == "play") plays_for = argv[i + 1];
             else flags += name + " " + argv[i + 1] + "\n", given.insert(name);
         }
+        if (!plays_for.empty()) return act<G, N, H, Source, Speed>(plays_for, settings, flags, given), 0;
         if (directory.empty()) throw std::runtime_error("--dir is needed: the run's directory");
         const std::string state = directory + "/state";
         const bool resumes = std::filesystem::exists(state);

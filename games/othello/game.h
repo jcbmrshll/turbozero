@@ -1,6 +1,8 @@
 // Othello on bitboards: square 8 * row + column, row by row from a1 to h8.
 #pragma once
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 
 #include "../../core/game.h"
 
@@ -46,6 +48,12 @@ struct Othello {
         return (m > 0) - (m < 0);
     }
     static Input input(const State& s) { return {s.me, s.opp}; }
+    static bool possible(const Sample<Othello>& s) {
+        const uint64_t me = s.input.me, opp = s.input.opp, squares = me & opp ? 0 : moves(me, opp);
+        const float margin = s.labels[0];
+        return !(me & opp) && !memcmp(s.legal, &squares, 8) && s.legal[8] == !squares && fabsf(margin) <= 64 &&
+               margin == floorf(margin) && s.result == (margin > 0) - (margin < 0);
+    }
     // the final disc margin
     static void labels(const State& at, const State& end, float* out) { *out = margin(end, at.player); }
 

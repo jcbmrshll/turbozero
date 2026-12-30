@@ -39,6 +39,9 @@ concept GameLike = requires(const typename G::State& state, typename G::State& m
     { G::turn(input, i) } -> std::same_as<typename G::Input>;
     { G::turn_action(i, i) } -> std::same_as<int>;            // (action, symmetry)
     { G::turn_labels(labels, i, out) } -> std::same_as<void>;
+
+    // It may have one more, static bool possible(const Sample<G>& s): whether such a position can come
+    // from this game, as far as that is cheap to tell. Other programs may send positions (exchange.h)
 };
 // clang-format on
 
