@@ -499,6 +499,7 @@ struct NetworkBench : Bench<G, H> {
         for (int h = 0; h < H::COUNT; h++)
             CHECK_CUDA(cudaMemset(outputs.host[h], 0xff, size_t(count) * H::OUTPUTS[h] * sizeof(real_t)));
         Answer a;
+        if (mode == Mode::PLAY) prepare(net, weights);
         auto launches = [&] {
             if (mode == Mode::TRAIN) train(net, n);
             else net.forward(mode, weights, statistics, inputs, n, outputs.host);
@@ -650,6 +651,11 @@ void check_modes(Report& report) {
     bench.set_statistics({});
     net.forward(Mode::TRAIN, bench.weights, bench.statistics, bench.inputs, COUNT, nullptr);
     report("modes: statistics alone, without outputs, off by", off_by(bench.get_statistics(), train.statistics), NEAR);
+
+    to_device(bench.weights, wide_weights(bench.params, random).data(), bench.size);
+    const Answer after = bench.answer(small, Mode::TRAIN, FEW);
+    report("modes: PLAY after the weights change, off by",
+           off_by(bench.answer(player, Mode::PLAY, FEW, after.statistics).outputs, after.outputs), NEAR);
 }
 #ifdef __CUDACC__
 // Recorded from its first call, as the trainer and the search do, the network must go on to give what a
@@ -688,11 +694,13 @@ void check_waits(Report& report) {
     constexpr int COUNT = 16;
     Random random{7};
     NetworkBench<G, N, H> bench(COUNT, random);
+    prepare(bench.net, bench.weights);
     bench.train(bench.net, COUNT);  // the first call loads the kernels
     cudaEvent_t busy;
     CHECK_CUDA(cudaEventCreate(&busy));
     LAUNCH(1, 1, k_busy, 100'000'000);  // about 40 ms
     CHECK_CUDA(cudaEventRecord(busy));
+    prepare(bench.net, bench.weights);
     bench.train(bench.net, COUNT);
     report("modes: forward or backward waited for the GPU", cudaEventQuery(busy) != cudaErrorNotReady);
     CHECK_CUDA(cudaDeviceSynchronize());

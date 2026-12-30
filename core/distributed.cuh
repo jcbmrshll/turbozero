@@ -288,7 +288,7 @@ void act(const std::string& run, S settings, std::string flags, std::set<std::st
                 }
 #ifndef __CUDACC__
                 // a larger batch makes a CPU no faster, and the positions older
-                if (!given.count("play_batch")) settings.selfplay.play_batch = std::min(settings.selfplay.play_batch, 8 * all_cpus());
+                if (!given.count("play_batch")) settings.selfplay.play_batch = std::min(settings.selfplay.play_batch, 8 * cpus());
 #endif
                 const int batch = settings.selfplay.play_batch;
                 settings.selfplay.games = given.count("games") ? games : std::min(games, 2 * batch);

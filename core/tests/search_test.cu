@@ -1,4 +1,6 @@
 // The search on Nim, where every position's right answer is known, with an untrained network.
+#include <unistd.h>
+
 #include <cstring>
 #include <map>
 #include <memory>
@@ -78,7 +80,9 @@ void make_network() {
     auto* x = device<Nim::Input>(count);
     to_device(x, inputs.data(), count);
     real_t* outputs[] = {device<real_t>(count * 6), device<real_t>(count), device<real_t>(count)};
-    NimNetwork(count, Mode::PLAY).forward(Mode::PLAY, weights, statistics, x, count, outputs);
+    NimNetwork net(count, Mode::PLAY);
+    prepare(net, weights);
+    net.forward(Mode::PLAY, weights, statistics, x, count, outputs);
     const auto logits = to_host(outputs[0], count * 6), values = to_host(outputs[1], count),
                third = to_host(outputs[2], count);
     for (int i = 0; i < count; i++) {
@@ -303,6 +307,36 @@ void check_networks() {
     check("and by new weights in the same ones", same(by(search, there), first));
 }
 
+// jobs that take long never hold up a loop or an urgent job, however few threads there are
+void check_threads() {
+    for (int count : {1, 2, 3, 6}) {
+        Threads threads(count);
+        std::atomic<bool> free = count == 1;  // alone, a thread can only do one after the other
+        std::atomic<int> ended = 0, urgent = 0, looped = 0;
+        for (int i = 0; i < 8; i++) threads.later(false, [&] {
+            for (int ms = 0; ms < 200 && !free; ms++) usleep(1000);
+            ended += free;
+        });
+        for (int i = 0; i < 20; i++) threads.later(true, [&] { urgent++; });
+        while (urgent < 20) threads.help();
+        threads.each(1000, [&](int) { looped++; });
+        const bool ahead = count == 1 || !ended;
+        free = true;
+        threads.help_until([&] { return ended == 8; });
+        std::atomic<int> begun = 0, together = 0, over = 0;
+        for (int i = 0; i < count; i++) threads.later(false, [&] {
+            begun++;
+            for (int ms = 0; ms < 200 && begun < count; ms++) usleep(1000);
+            together += begun == count, over++;
+        });
+        threads.help_until([&] { return over == count; });
+        char what[72];
+        snprintf(what, sizeof what, "%d threads: loops and urgent jobs pass by the long ones", count);
+        check(what, ahead && looped == 1000 && ended == 8);
+        check("and all of them do those when nothing else is to be done", together == count);
+    }
+}
+
 void check_priors() {
     constexpr float SHARE = 0.25f, ALPHA = 0.3f, LOGITS[] = {1, 0, -1, 0.5f, 0.2f, 2};
     constexpr int DRAWS = 20000;
@@ -371,6 +405,7 @@ int main() {
     check_counts();
     check_repeats();
     check_networks();
+    check_threads();
     check_priors();
     check_cache();
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);

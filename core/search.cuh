@@ -44,13 +44,22 @@ void set_outcome(SearchTree<G>& tree, Heads<H...>, int head) {
     (one.template operator()<H>(), ...);
 }
 
-// a thread a position. `value` is the output of head `value_head`
+#ifdef __CUDACC__
+constexpr int ANSWER_LANES = 32;  // a warp a position, so its reads and writes of logits coalesce
+#else
+constexpr int ANSWER_LANES = 1;
+#endif
+
+// ANSWER_LANES threads a position. `value` is the output of head `value_head`
 template <class G, class... H>
 __global__ void k_answers(Heads<H...>, int value_head, const real_t* policy, const real_t* value, int count,
                           Evaluation<G>* answers) {
-    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = tid / ANSWER_LANES, lane = tid % ANSWER_LANES;
     if (n >= count) return;
-    for (int a = 0; a < G::ACTIONS; a++) answers[n].logits[a] = float(policy[size_t(n) * G::ACTIONS + a]);
+    for (int a = lane; a < G::ACTIONS; a += ANSWER_LANES)
+        answers[n].logits[a] = float(policy[size_t(n) * G::ACTIONS + a]);
+    if (lane) return;
     int h = 0;
     auto one = [&]<class Head>() {
         if constexpr (HasValue<Head>)
@@ -71,10 +80,9 @@ class Search {
     E endgame;  // which leaves are solved. May change between searches
 
     // `batch` is the most positions evaluated together. The value comes from head `value_head`, which must have one (HasValue)
-    Search(int games, int batch, int value_head, uint64_t seed, int threads = cpus(),
-           int solvers = all_cpus())
-        : leaves(solvers, false), value_head(value_head), trees(games), groups(group_count(games, batch)),
-          size(group_size(games, batch)), threads(threads), net(size, Mode::PLAY), known(KNOWN) {
+    Search(int games, int batch, int value_head, uint64_t seed, int threads = cpus())
+        : threads(threads), leaves(this->threads, true), value_head(value_head), trees(games),
+          groups(group_count(games, batch)), size(group_size(games, batch)), net(size, Mode::PLAY), known(KNOWN) {
         if (!has_value(H{}, value_head)) fprintf(stderr, "head %d has no value to search by\n", value_head), exit(1);
         Random seeds{seed};
         for (auto& tree : trees) tree.random.state = seeds.next(), set_outcome(tree, H{}, value_head);
@@ -93,6 +101,7 @@ class Search {
         if (weights != this->weights || statistics.mean != this->statistics.mean || statistics.var != this->statistics.var)
             graphs = std::vector<Graph>(32);  // the old ones read the arrays of before
         this->weights = weights, this->statistics = statistics;
+        prepare(net, weights);
         forget();
     }
     void start(int game, const typename G::State& position) { trees[game].start(position); }  // forgets the game's tree
@@ -134,6 +143,8 @@ class Search {
             }
             if (pause()) return;
             const double before = seconds_now();
+            while (cudaEventQuery(g.answered) == cudaErrorNotReady)
+                if (!threads.help()) std::this_thread::yield();
             CHECK_CUDA(cudaEventSynchronize(g.answered));
             waited += seconds_now() - before;
             if (!g.old) keep_answers(g);
@@ -145,8 +156,9 @@ class Search {
     int64_t evaluated = 0;  // positions, by the network
     int64_t reused = 0;     // those whose answer was known
     int64_t solved = 0;     // and those solved
-    double waited = 0;      // seconds in which run() had nothing to do until the GPU was done
+    double waited = 0;      // seconds until the GPU was done, in which run() only solved leaves
     double held = 0;        // or until leaves were solved, which the GPU may then wait for too
+    Threads threads;
     Solves<G, E> leaves;
 
   private:
@@ -182,7 +194,8 @@ class Search {
         std::atomic<int64_t> found = 0;
         const double before = seconds_now();
         for (const Searching& s : g.searches)
-            while (s.solve && !s.solve->done) std::this_thread::yield();
+            while (s.solve && !s.solve->done)
+                if (!threads.help()) std::this_thread::yield();
         held += seconds_now() - before;
         threads.each(int(g.searches.size()), [&](int i) {
             const Searching& s = g.searches[i];
@@ -244,8 +257,8 @@ class Search {
         CHECK_CUDA(cudaMemcpyAsync(inputs, g.inputs, g.waiting * sizeof(*inputs), cudaMemcpyHostToDevice, stream()));
         graphs[halved].run(inputs, [&] {
             net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs);
-            LAUNCH(blocks_of(count, 256), 256, (k_answers<G>), H{}, value_head, outputs[0], outputs[value_head], count,
-                   answers);
+            LAUNCH(blocks_of(count * ANSWER_LANES, 256), 256, (k_answers<G>), H{}, value_head, outputs[0],
+                   outputs[value_head], count, answers);
         });
         CHECK_CUDA(cudaMemcpyAsync(g.answers, answers, g.waiting * sizeof(*answers), cudaMemcpyDeviceToHost, stream()));
         CHECK_CUDA(cudaEventRecord(g.answered, stream()));
@@ -256,7 +269,6 @@ class Search {
     std::vector<Group> groups;
     const int size;   // of a group, in games
     size_t turn = 0;  // the group that go_on() goes on with
-    Threads threads;
     N net;
     std::vector<Graph> graphs;  // of an evaluation of `size` positions, of half as many, and so on
     AnswerCache<typename G::Input, Evaluation<G>> known;

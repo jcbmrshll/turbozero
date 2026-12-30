@@ -21,6 +21,7 @@ struct Right {
         for (int h = 0; h < GameHeads::COUNT; h++) outputs[h] = device<real_t>(COUNT * GameHeads::OUTPUTS[h]);
     }
     void measure(const real_t* weights, Statistics statistics, Metrics& metrics) {
+        prepare(net, weights);
         net.forward(Mode::PLAY, weights, statistics, inputs, COUNT, outputs);
         const std::vector<real_t> logits = to_host(outputs[0], COUNT * Game::ACTIONS);
         const std::vector<real_t> values = to_host(outputs[1], COUNT);

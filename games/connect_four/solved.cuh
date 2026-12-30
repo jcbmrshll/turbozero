@@ -120,6 +120,7 @@ class SolvedScore {
 
     // adds the metrics of a network whose weights and statistics are on the GPU
     void operator()(const real_t* weights, Statistics statistics, std::map<std::string, double>& metrics) {
+        prepare(net, weights);
         std::vector<real_t> logits;
         std::vector<double> values;
         for (int at = 0; at < int(positions.size()); at += BATCH) {

@@ -30,12 +30,14 @@ class Answers {
     std::vector<Evaluation<G>> operator()(const real_t* weights, Statistics statistics,
                                           const std::vector<typename G::Input>& positions) {
         constexpr int v = value_head(H{});
+        prepare(net, weights);
         std::vector<Evaluation<G>> all;
         for (size_t from = 0; from < positions.size(); from += BATCH) {
             const int count = std::min<size_t>(BATCH, positions.size() - from);
             to_device(inputs, &positions[from], count);
             net.forward(Mode::PLAY, weights, statistics, inputs, count, outputs);
-            LAUNCH(blocks_of(count, 128), 128, (k_answers<G>), H{}, v, outputs[0], outputs[v], count, answers);
+            LAUNCH(blocks_of(count * ANSWER_LANES, 256), 256, (k_answers<G>), H{}, v, outputs[0], outputs[v], count,
+                   answers);
             const std::vector<Evaluation<G>> some = to_host(answers, count);
             all.insert(all.end(), some.begin(), some.end());
         }
