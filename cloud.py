@@ -420,8 +420,8 @@ def start(cloud: Modal, args: argparse.Namespace) -> None:
     if is_new or "actors" in job:
         set_actors(job, args, is_new)
     new = wanted(job, args, fetch(cloud, f"{name}/wanted.json"))
-    # one that plays alone needs as many cores as an actor
-    usual = job.get("cores") or (2 if new["gpu"] or new["cpu"] else FIRST_CORES)
+    # one that plays alone needs as many cores as an actor. With actors it plays only while it waits for games
+    usual = job.get("cores") or (8 if new["gpu"] or new["cpu"] else FIRST_CORES)
     job |= machine(job["gpu"], args.cores or usual, job["memory"])
     text = price(cloud, name, job, new)
     print(f"{name}: {text}", flush=True)
@@ -584,7 +584,7 @@ def main(argv: list[str], cloud: Any = Modal) -> None:
             sub.epilog = "The program's own flags come after --"
             sub.add_argument("game", nargs="?", help="its folder in games/")
             sub.add_argument("--gpu", choices=GPUS)
-            sub.add_argument("--cores", type=int, help="16 if not given, 2 with actors")
+            sub.add_argument("--cores", type=int, help="16 if not given, 8 with actors")
             sub.add_argument("--memory", type=int, help="GiB, 8 if not given")
             sub.add_argument("--actor-gpu", choices=GPUS, help="--gpu if not given")
             sub.add_argument("--actor-cores", type=count_of, help="auto if not given")

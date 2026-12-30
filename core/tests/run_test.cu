@@ -313,9 +313,9 @@ void check_idle() {
     int epoch = 0;
     bool awaited = false;
     // an epoch of 10 s in which the GPU stood still for `idle`, most of it because of `why`
-    auto after = [&](double idle, const char* why = "leaf_wait_seconds", double own = 0) {
+    auto after = [&](double idle, const char* why = "leaf_wait_seconds", double own = 0, double needed = 8.7) {
         watch.begin(epoch++, awaited);
-        watch.look("gpu-1", {{"seconds", 10}, {"gpu_busy_seconds", 10 - idle}, {why, 0.9 * idle}, {"cpus", 8}, {"cores_needed", 8.7}}, 0.1, own);
+        watch.look("gpu-1", {{"seconds", 10}, {"gpu_busy_seconds", 10 - idle}, {why, 0.9 * idle}, {"cpus", 8}, {"cores_needed", needed}}, 0.1, own);
         return watch.starved("gpu-1");
     };
     auto says = [&](const char* text) { return watch.warnings.find(text) != std::string::npos; };
@@ -335,8 +335,9 @@ void check_idle() {
                              {"solve_wait_seconds", "outcomes of games that had ended. Too few cores: give it 9 cores"},
                              {"outside_seconds", "files, metrics and saves. Give it longer epochs"},
                              {"", "the searches couldn't keep up. Too few cores: give it 9 cores"},
-                             {"has_players", "training waits for games. Start more players"}})
+                             {"has_players", "it played too, as games came too slowly, and the searches couldn't keep up. Too few cores: give it 9"}})
         after(2, why), wrong += !says(text);
+    after(2, "has_players", 0, 8), wrong += !says("training waits for games. Start more players");
     report("causes that aren't named", wrong, 0);
 }
 // A run that leaves a GPU without work ends by itself, with a save that it goes on from

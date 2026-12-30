@@ -1506,17 +1506,26 @@ def test_changes_while_it_runs(world):
 
 
 def test_other_flags_reach_the_actors(world):
-    world.begin("--actors", 1, "--", *LONG)
-    for actor, flags in ("actor-1", ()), ("actor-2", ("--", "--full-visits", "24")):
+    def has_them(actor):
+        network = world.tmp / actor / "work/run/play/network"
+        return network.exists() and b"\nfull_visits 24\n" in network.read_bytes()
+
+    def begins(actor, when, *flags):
         if flags:
-            world("start", world.here, *flags)
+            world("start", world.here, "--", *flags)
         learner = world.container(f"learner-of-{actor}")
-        world.clock.when(plays(world, actor), world.stops)
+        too_late = world.published(learner, 100)
+        world.clock.when(lambda: when() or too_late(), world.stops)
         assert learner.main() == "stopped"
         world.stopped()
         world.ends()
-        network = (world.actors[actor][0].dir / "play/network").read_bytes()
-        assert (b"\nfull_visits 24\n" in network) == bool(flags)
+
+    world.begin("--actors", 1, "--", *LONG)
+    begins("actor-1", plays(world, "actor-1"))
+    assert not has_them("actor-1")
+    # it may have the network of the start before at first
+    begins("actor-2", lambda: has_them("actor-2"), "--full-visits", "24")
+    assert has_them("actor-2")
 
 
 def an_epoch(**fields) -> dict[str, Any]:
@@ -1536,7 +1545,7 @@ def an_epoch(**fields) -> dict[str, Any]:
 
 
 def test_cores_that_are_not_given(world, tmp_path):
-    """A machine that plays alone has as many as an actor, and one that others play for has two."""
+    """A machine that plays alone has as many as an actor, and one that others play for has eight."""
 
     def cores(run, *flags):
         game = ("othello", "--gpu", "L40S", "--dollars", 50, *flags)
@@ -1544,7 +1553,8 @@ def test_cores_that_are_not_given(world, tmp_path):
         return cloud_container.read(world.server / run / "job.json")["cores"]
 
     assert cores("b") == 16 and cores("c", "--actors", 0) == 16
-    assert cores("d", "--actors", 1) == 2 and cores("e", "--cpu-actors", 1) == 2
+    assert cores("d", "--actors", 1) == 8 and cores("e", "--cpu-actors", 1) == 8
+    assert cores("f", "--actors", "auto") == 8
 
 
 def test_actors_of_another_kind(world):
