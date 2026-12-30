@@ -327,16 +327,25 @@ def two_cpus():
 
 
 @pytest.fixture(autouse=True)
-def programs_end_with_the_tests(monkeypatch):
-    """However these end: the containers' programs are in sessions of their own."""
+def programs(monkeypatch):
+    """They end with the tests, however these end, though they are in sessions of their own. And none
+    starts while a file is written: it would hold that open for a moment, and if the file is another
+    container's program, which are all in this one process here, that couldn't start."""
+    one_at_a_time, place = threading.Lock(), cloud_container.place
+
+    def places(pieces, to):
+        with one_at_a_time:
+            return place(pieces, to)
 
     class Bound(subprocess.Popen):
         def __init__(self, command, **options):
             if options.get("start_new_session"):
                 command = ["setpriv", "--pdeathsig", "KILL", *command]
-            super().__init__(command, **options)
+            with one_at_a_time:
+                super().__init__(command, **options)
 
     monkeypatch.setattr(subprocess, "Popen", Bound)
+    monkeypatch.setattr(cloud_container, "place", places)
 
 
 @pytest.fixture
