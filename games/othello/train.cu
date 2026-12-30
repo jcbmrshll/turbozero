@@ -10,6 +10,7 @@ int main(int argc, char** argv) {
     defaults.selfplay.full.noise = 0.25f;
     defaults.selfplay.fast.visits = 32;
     for (SearchOptions* search : {&defaults.selfplay.full, &defaults.selfplay.fast}) search->prior_temperature = 1.5f;
+    // Solved later than the 12x128's: this network plays so fast that solves from 18 empties would hold it up
     return run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame>(
-        argc, argv, defaults, othello::engine_score<GameNetwork, GameHeads>());
+        argc, argv, defaults, othello::engine_score<GameNetwork, GameHeads>(), {}, {.solve_empties = 16});
 }
