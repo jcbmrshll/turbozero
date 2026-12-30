@@ -12,6 +12,7 @@ that hears nothing of the learner for LOST seconds ends.
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -30,17 +31,14 @@ CYCLE = 30  # between two copies to the Volume
 PLAY = 5  # between two looks at what the learner and its actors sent
 SILENT = 90  # a container that has written nothing for as long is gone
 PATIENCE = 180  # how long a new one waits for the one before it
-LOST = (
-    600  # and an actor for its learner, or the learner for an actor that says nothing
-)
+# an actor that has heard nothing of its learner for as long ends, and is ended if it says nothing
+LOST = 600
 STARTING = 60  # paid for before a container's Python runs, at most
 SPARE = 90  # to stop and save in, before the dollars are spent
 ATTEMPT = 23.5 * 3600  # Modal ends a call after 24 hours
 
-GOES_ON = (
-    "interrupted",
-    "a day is over",
-)  # the run does after these, in another container
+# the run does after these, in another container
+GOES_ON = ("interrupted", "a day is over")
 
 Signature = list[Any]  # a file's size and SHA-256
 
@@ -125,6 +123,36 @@ def dollars_of(spent: Iterable[dict[str, Any]], read_at: float) -> float:
 def rate_of(spent: Iterable[dict[str, Any]]) -> float:
     """Dollars a second, of those that run."""
     return sum(one["rate"] for one in spent if one and time.time() - one["at"] < SILENT)
+
+
+def best_fleet(
+    row: dict[str, Any], learner: float, actor: float, most: int
+) -> tuple[int, str] | None:
+    """How many actors make an epoch cheapest, by an epoch's metrics and what a learner and an actor
+    cost a second, and why. It is one of the two whole numbers around what the training can use: with
+    the lower the learner plays too, and with the higher some positions are dropped."""
+    if not row.get("fleet_samples_per_s"):
+        return None
+    each = row["fleet_samples_per_s"] / row["fleet_actors"]
+    busy, wait = (
+        row["train_seconds"] + row["other_seconds"],
+        row["learner_wait_seconds"],
+    )
+    made, own = row["positions_made"], row["positions_own"]
+    here = own / wait if own and wait else each  # what the learner plays a second
+
+    def seconds(count: int) -> float:
+        return busy + max(0, made - count * each * busy) / (count * each + here)
+
+    def dollars(count: int) -> float:
+        return (learner + count * actor) * seconds(count)
+
+    needed = made / (each * busy)
+    around = {min(max(n, 1), most) for n in (math.floor(needed), math.ceil(needed))}
+    order = sorted(around, key=dollars)
+    prices = [f"{n}: {seconds(n):.1f} s and ${dollars(n):.4f}" for n in order]
+    why = f"training can use {needed:.1f}; an epoch with {', with '.join(prices)}"
+    return order[0], why
 
 
 class Ended(Exception):
@@ -361,6 +389,7 @@ class Learner(Container):
             "saves": {},
             "calls": {},  # the actors', and when they were made
             "again": [],  # when one was made in the place of one that had ended
+            "auto": 2,  # how many GPU actors there should be, if that is for `choose` to say
         }
         self.stamps: dict[str, Any] = {}  # of the files as last copied
         self.saves = 0
@@ -405,7 +434,7 @@ class Learner(Container):
             time.sleep(5)
             self.volume.reload()
         if before and before.get("token") == self.token:  # its actors go on
-            self.record |= {key: before[key] for key in ("calls", "again")}
+            self.record |= {key: before[key] for key in ("calls", "again", "auto")}
         number = int(parts[-1].name[:4]) + 1 if parts else 1
         self.part = self.run / "parts" / f"{number:04}-{self.me}"
         place([dump(self.record)], self.part / "record.json")
@@ -491,6 +520,8 @@ class Learner(Container):
         self.count()
         rate = self.rate + rate_of(self.others)
         money = f"dollars_spent {self.dollars()}\ndollars_per_hour {rate * 3600}\n"
+        if self.wanted["gpu"] == "auto":
+            money += f"fleet_actors_wanted {self.choose()}\n"
         place([money.encode()], self.dir / "add")
         # The program deletes a file of positions here once a save has it, so before the look at the save
         gone = {name for name in self.carried if not (self.dir / name).exists()}
@@ -559,14 +590,32 @@ class Learner(Container):
                 copy(path, self.dir / name)
                 self.carried.add(name)
 
+    def choose(self) -> int:
+        """How many GPU actors there should be. Another number once three epochs in a row say so."""
+        path, on = self.dir / "metrics.jsonl", self.job["actors"]["gpu"]
+        lines = path.read_text().split("\n")[-4:-1] if path.exists() else []
+        found = [
+            best_fleet(json.loads(line), self.rate, on["rate"], on["most"])
+            for line in lines
+        ]
+        counts = {one[0] if one else None for one in found}
+        if len(found) == 3 and len(counts) == 1 and found[2]:
+            count, why = found[2]
+            if count != self.record["auto"]:
+                self.record["auto"] = count
+                with open(self.dir / "log", "a") as log:
+                    log.write(f"{count} actors from now on: {why}\n")
+        return self.record["auto"]
+
     def tend(self) -> None:
         """Starts actors where some are missing, and ends those that are too many. One that waits for a
         machine is a call that runs, and costs nothing."""
         now, calls, again = time.time(), self.record["calls"], self.record["again"]
         wanted, before = self.wanted, dump(self.record)
-        names = [
-            f"{k}-{i + 1}" for k in self.functions for i in range(wanted.get(k, 0))
-        ]
+        counts = {k: wanted[k] for k in self.functions}
+        if counts["gpu"] == "auto":
+            counts["gpu"] = self.record["auto"]
+        names = [f"{k}-{i + 1}" for k in counts for i in range(counts[k])]
         again[:] = [at for at in again if at > now - 3600]
         try:
             for name in calls.keys() - set(names):
@@ -588,8 +637,14 @@ class Learner(Container):
                         print("too many actors ended in an hour", flush=True)
                         break
                     again.append(now)
-                function = self.functions[name.split("-")[0]]
-                call = self.cloud.spawn(function, self.run.name, self.token, name)
+                kind = name.split("-")[0]
+                call = self.cloud.spawn(
+                    self.functions[kind],
+                    self.run.name,
+                    self.token,
+                    name,
+                    self.job["actors"][kind]["cores"],
+                )
                 calls[name] = {"id": call, "at": now}
         except Exception as e:  # noqa: BLE001 - the network's; the next time does it
             print(f"the actors can't be seen to: {e!r}", flush=True)
@@ -630,6 +685,7 @@ def container(name: str, token: str, cores: int) -> tuple[Any, Path, str, str, P
 
     # the program starts a thread for each CPU it may use: more than are paid for would only wait
     os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:cores])
+    print(f"{len(os.sched_getaffinity(0))} CPUs, {cores} asked for", flush=True)
     volume, me = modal.Volume.from_name(VOLUME), os.environ["MODAL_TASK_ID"]
     return volume, Path("/volume") / name, token, me, Path("/work")
 
@@ -645,8 +701,8 @@ def train(name: str, token: str, cores: int, functions: dict[str, str]) -> str:
         return str(e)
 
 
-def play(name: str, token: str, who: str) -> str:
+def play(name: str, token: str, who: str, cores: int) -> str:
     """What the learner calls, once for each actor."""
-    actor = Actor(*container(name, token, os.cpu_count() or 1), who=who)
+    actor = Actor(*container(name, token, cores), who=who)
     threading.Thread(target=actor.guard, daemon=True).start()
     return actor.main()
