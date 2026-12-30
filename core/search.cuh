@@ -72,8 +72,8 @@ class Search {
 
     // `batch` is the most positions evaluated together. The value comes from head `value_head`, which must have one (HasValue)
     Search(int games, int batch, int value_head, uint64_t seed, int threads = cpus())
-        : threads(threads), leaves(this->threads, true), value_head(value_head), trees(games), groups(group_count(games, batch)),
-          size(group_size(games, batch)), net(size, Mode::PLAY), known(KNOWN) {
+        : threads(threads), leaves(this->threads, true), value_head(value_head), trees(games),
+          groups(group_count(games, batch)), size(group_size(games, batch)), net(size, Mode::PLAY), known(KNOWN) {
         if (!has_value(H{}, value_head)) fprintf(stderr, "head %d has no value to search by\n", value_head), exit(1);
         Random seeds{seed};
         for (auto& tree : trees) tree.random.state = seeds.next(), set_outcome(tree, H{}, value_head);
@@ -146,7 +146,7 @@ class Search {
     int64_t evaluated = 0;  // positions, by the network
     int64_t reused = 0;     // those whose answer was known
     int64_t solved = 0;     // and those solved
-    double waited = 0;      // seconds in which run() had nothing to do until the GPU was done
+    double waited = 0;      // seconds until the GPU was done, in which run() only solved leaves
     double held = 0;        // or until leaves were solved, which the GPU may then wait for too
     Threads threads;
     Solves<G, E> leaves;

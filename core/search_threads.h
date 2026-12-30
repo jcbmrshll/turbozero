@@ -47,7 +47,8 @@ class Threads {
     }
 
     // Has `job` done by a thread that no loop needs, oldest first, the `urgent` ones before the others. Those may
-    // take long, so only half of the threads take them. The jobs not begun when this ends are dropped
+    // take long, so two threads are left for loops and urgent jobs, the caller of each() among them. The jobs
+    // not begun when this ends are dropped
     void later(bool urgent, std::function<void()> job) {
         {
             std::lock_guard lock(mutex);
@@ -56,14 +57,14 @@ class Threads {
         round++;
         round.notify_one();
     }
-    // Does one of the urgent jobs, or of the others too if there is no other thread; false if there is none
-    bool help() { return work_off(count == 1); }
+    // Does an urgent job, or one of the others too if this thread has the time; false if there is none
+    bool help(bool others = false) { return work_off(others || count == 1); }
 
   private:
     bool work_off(bool others) {
         std::unique_lock lock(mutex);
         const bool urgent = !jobs[1].empty();
-        if (!urgent && (!others || jobs[0].empty() || long_ones >= std::max(1, count / 2))) return false;
+        if (!urgent && (!others || jobs[0].empty() || long_ones >= std::max(1, count - 2))) return false;
         const std::function<void()> job = std::move(jobs[urgent].front());
         jobs[urgent].pop_front(), long_ones += !urgent;
         lock.unlock();

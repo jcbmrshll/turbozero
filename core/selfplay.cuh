@@ -64,7 +64,7 @@ class SelfPlay {
         const double from = seconds_now();
         for (const Game& game : ended)
             while (!game.solved() && !stop_asked)
-                if (!search.threads.help()) usleep(200);
+                if (!search.threads.help(true)) usleep(200);
         const double solve_wait = seconds_now() - from;
         if (stop_asked) {
             games = games_before, ended.clear();

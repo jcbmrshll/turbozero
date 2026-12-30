@@ -80,9 +80,11 @@ paid for `passes` times; the average moves, and its weights are published.
   folder says at which positions self-play is to find one, for the positions before it, whether the game
   ends there, and which leaves the search is to have solved. Its `Solver` answers with a game that is over,
   so results, labels and the search's values all follow from it: see `endgame.h`, `tests/toy/endgame.h` and
-  Othello's, `run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame>`. Solves run on threads of
-  their own beside self-play. An epoch waits for those of its ended games (`solve_wait_seconds`), and the
-  search for its leaves (`leaf_wait_seconds`), so give a run enough CPUs that both stay near 0.
+  Othello's, `run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame>`. Solves run on
+  the search's threads, when it doesn't need them. An epoch waits for those of its ended games
+  (`solve_wait_seconds`), and the search for its leaves (`leaf_wait_seconds`), so give a run enough CPUs that
+  both stay near 0. It has as many threads as it may use CPUs, and no more: a container with a limit on their
+  time would stop them all, for tens of milliseconds, each time they used it up.
 - **A network that tends its own weights**: `between_epochs()`, called after each epoch's training
   steps and before the average moves. See `network.h`.
 

@@ -345,7 +345,7 @@ template <class P>
 void check_stop(P& one, P& stopped) {
     stopped.play(500);  // as `one` has had
     Slow::stuck = true;
-    std::jthread person([] { usleep(60'000), stop_asked = 1; });
+    std::jthread person([] { usleep(40'000), stop_asked = 1; });
     const double from = seconds_now();
     const bool none = stopped.play(500).empty();
     check("a stop doesn't wait for the solver", none && stop_asked && seconds_now() - from < 1);
@@ -355,7 +355,7 @@ void check_stop(P& one, P& stopped) {
 template <class C, class E = NoEndgame>
 void check_repeats(const C& choice, const E& endgame = {}) {
     SelfPlaySettings s = settings();
-    s.full.noise = 0.25f, s.full_share = 1;
+    s.full.visits = 12, s.full.noise = 0.25f, s.full_share = 1;
     Player one(s, choice, 5, 1, endgame), several(s, choice, 5, 7, endgame), other(s, choice, 6, 4, endgame),
         copy(s, choice, 7, 4, endgame);
     const Samples first = one.play(500);
@@ -415,7 +415,7 @@ bool all_in(const Samples& some, const Samples& all) {
 }
 void check_go_on() {
     SelfPlaySettings s = settings();
-    s.full_share = 1;
+    s.full.visits = 12, s.full_share = 1;
     Player often(s, FADING), seldom(s, FADING);
     // the network changes while batches of the last are on their way, so early: later on hardly a position is
     // new. Then come steps in which the games of before end, as those begun since must know only the new one
@@ -476,7 +476,7 @@ int main() {
     check_most_visited();
     check_sample_then_best();
     check_own_choice();
-    check_repeats(FADING), check_repeats(SampleThenBest{2}), check_repeats(AnyThenLast{});
+    check_repeats(SampleThenBest{2}), check_repeats(AnyThenLast{});
     check_endgame();
     check_go_on();
     check_repeats(FADING, Slow{{.solve = 8, .stop = 4, .leaves = 5}});
