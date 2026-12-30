@@ -144,7 +144,7 @@ class SelfPlay {
   private:
     struct Position {  // searched in full, in a game still going
         typename G::State state;
-        float policy[G::ACTIONS];
+        float policy[G::ACTIONS], value;
     };
     struct Found {  // the outcome of the positions before number `before`, but for those with an earlier one
         size_t before;
@@ -165,7 +165,7 @@ class SelfPlay {
 
     // The policy learns the shares of all the root's visits, those kept from the move before too
     static Position position(const typename G::State& state, const SearchResult<G>& result) {
-        Position p{state, {}};
+        Position p{state, {}, result.value};
         float total = 0;
         for (int visits : result.visits) total += visits;
         for (int a = 0; a < G::ACTIONS; a++) p.policy[a] = result.visits[a] / total;
@@ -179,7 +179,7 @@ class SelfPlay {
             s.policy[a] = p.policy[a];
             s.legal[a / 8] |= G::legal(p.state, a) << a % 8;
         }
-        s.result = G::result(end, G::player(p.state));
+        s.result = G::result(end, G::player(p.state)), s.search_value = p.value;
         G::labels(p.state, end, s.labels);
         return s;
     }

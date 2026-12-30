@@ -63,9 +63,13 @@ paid for `passes` times; the average moves, and its weights are published.
   `value()`. Give that head `outcome(end, player)` too, what a finished game was worth in the same
   units, and set `--full-value-scale` and `--fast-value-scale`: a move about one scale better than the
   position scores near the top. A win, draw or loss stays what `Game::result` says, in the metrics
-  and for the `Value` head. See `HasOutcome` in `heads.cuh`.
+  and for the `Value` head. `as_result(value)` says what a value in those units means for the result, from
+  -1 to 1, for the metrics that compare the two. See `HasOutcome` in `heads.cuh`.
 - **A head's error in its own units**, such as how many points it is off by: `error(out, sample)`. Its
   mean over the positions trained on is the metric `<name>_error`. See `HasError` in `heads.cuh`.
+- **Groups of positions**, such as the phases of a game: `GROUPS` and `in_group(input, group)`. What an
+  epoch's new positions are like, the `data_*` metrics that `data_metrics.cuh` lists, then comes for each
+  group too, as `data_target_entropy_opening`. See `HasGroups` in `game.h`.
 - **How self-play picks its moves.** `run<Game, GameNetwork, GameHeads, SampleThenBest>` draws the
   first `--sampled-moves` moves by their visits, then plays the most visited one, ties drawn evenly.
   The default, `ByTemperature`, fades from one to the other. A game can bring its own, a struct with a

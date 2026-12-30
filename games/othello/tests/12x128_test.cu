@@ -75,6 +75,7 @@ void check_margin(Report& report) {
     Othello::labels(OPENING, end, &label);
     const float mine = Margin::outcome(end, OPENING.player), other = Margin::outcome(end, !OPENING.player);
     report("a game's outcome isn't its label, or the label is 0", !label || mine != label || other != -label);
+    report("13 discs as a result, off by", fabs(Margin::as_result(13) - 0.9640276), 1e-6);
 }
 
 // More boards than a tile
