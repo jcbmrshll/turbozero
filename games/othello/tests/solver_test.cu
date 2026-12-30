@@ -88,7 +88,8 @@ const Known KNOWN[] = {
     {0x183d7e2018182062, 0x0000005f67671d0c, -10},
     {0x0001cde9f5390d04, 0x383c32160a060210, -22},
 };
-// No empty square, three times; nobody can move, twice; a player without discs, twice; a move that takes them all; a pass, then that move
+// No empty square, three times; nobody can move, twice; a player without discs,
+// twice; a move that takes them all; a pass, then that move
 const Known ENDS[] = {
     {~0ull, 0, 64},
     {0xffffffff00000000, 0x00000000ffffffff, 0},
@@ -153,7 +154,8 @@ int main() {
     for (const Processor& processor : processors) {
         Solver solver(processor.search), other(processor.search);
         const auto all = [&](const char* what, const auto& positions) {
-            for (const Known& k : positions) check(processor.name, what, k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
+            for (const Known& k : positions)
+                check(processor.name, what, k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
         };
         all("against trying everything", tried);
         all("an end", ENDS);
@@ -164,10 +166,11 @@ int main() {
             check(processor.name, "the same again", k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
             const Othello::Input turned = Othello::turn({k.me, k.opp}, 1 + random.below(7));
             const int guess = k.margin + int(random.below(41)) - 20;  // changes the time, never the margin
-            check(processor.name, "a turned board", turned.me, turned.opp, other.solve(turned.me, turned.opp, guess), k.margin);
+            const int margin = other.solve(turned.me, turned.opp, guess);
+            check(processor.name, "a turned board", turned.me, turned.opp, margin, k.margin);
         }
     }
     if (failed) return printf("%d wrong\n", failed), 1;
-    printf("solver: %zu positions right, on %zu kinds of processor\n", tried.size() + std::size(ENDS) + std::size(KNOWN),
-           processors.size());
+    printf("solver: %zu positions right, on %zu kinds of processor\n",
+           tried.size() + std::size(ENDS) + std::size(KNOWN), processors.size());
 }

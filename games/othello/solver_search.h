@@ -33,12 +33,15 @@ INLINE uint64_t legal_moves(uint64_t me, uint64_t opp) {
 // if that one is mine
 INLINE uint64_t flips(int s, uint64_t me, uint64_t opp) {
 #ifdef SOLVER_AVX512
-    const __m256i up = _mm256_load_si256((const __m256i*)RAYS.up[s]), down = _mm256_load_si256((const __m256i*)RAYS.down[s]);
+    const __m256i up = _mm256_load_si256((const __m256i*)RAYS.up[s]);
+    const __m256i down = _mm256_load_si256((const __m256i*)RAYS.down[s]);
     const __m256i mine = _mm256_set1_epi64x(me), others = _mm256_set1_epi64x(~opp), zero = _mm256_setzero_si256();
     const __m256i x = _mm256_and_si256(others, up);
     const __m256i end = _mm256_ternarylogic_epi64(x, _mm256_sub_epi64(zero, x), mine, 0x80);
-    const __m256i past = _mm256_min_epi64(_mm256_sub_epi64(zero, end), _mm256_set1_epi64x(-1));  // the end and above; or all
-    const __m256i top = _mm256_srlv_epi64(_mm256_set1_epi64x(1ll << 63), _mm256_lzcnt_epi64(_mm256_and_si256(others, down)));
+    // the end and above; or all
+    const __m256i past = _mm256_min_epi64(_mm256_sub_epi64(zero, end), _mm256_set1_epi64x(-1));
+    const __m256i above_top = _mm256_lzcnt_epi64(_mm256_and_si256(others, down));
+    const __m256i top = _mm256_srlv_epi64(_mm256_set1_epi64x(1ll << 63), above_top);
     const __m256i low = _mm256_and_si256(top, mine);
     const __m256i turned = _mm256_ternarylogic_epi64(_mm256_sub_epi64(zero, low), low, down, 0x28);
     return any((Lines)_mm256_ternarylogic_epi64(turned, past, up, 0xf2));
@@ -91,7 +94,8 @@ static __attribute__((noinline)) int last2(Tables& t, uint64_t me, uint64_t opp,
 
 // 3 or 4 empty squares, a byte each in `squares`, in the order to try them
 template <int N>
-static __attribute__((noinline)) int last(Tables& t, uint64_t me, uint64_t opp, int alpha, uint32_t squares, bool passed = false) {
+static __attribute__((noinline)) int last(Tables& t, uint64_t me, uint64_t opp, int alpha, uint32_t squares,
+                                          bool passed = false) {
     t.nodes++;
     int best = -INF;
     uint64_t f, next = 0;  // found two at a time: the next move's are then ready when the first doesn't do
@@ -166,7 +170,8 @@ static __attribute__((noinline)) int most_left_by_stable(uint64_t me, uint64_t o
     for (uint64_t before = 0; before != stable;) {
         before = stable;
         stable |= opp & (rows | (stable << 1 & NOT_A) | (stable >> 1 & NOT_H)) & (columns | stable << 8 | stable >> 8) &
-                  (a | (stable << 9 & NOT_A) | (stable >> 9 & NOT_H)) & (b | (stable << 7 & NOT_H) | (stable >> 7 & NOT_A));
+                  (a | (stable << 9 & NOT_A) | (stable >> 9 & NOT_H)) &
+                  (b | (stable << 7 & NOT_H) | (stable >> 7 & NOT_A));
     }
     return 64 - 2 * count(stable);
 }
@@ -203,9 +208,10 @@ static int search5(Tables& t, uint64_t me, uint64_t opp, int alpha, uint64_t leg
     Slot& s = slot(t, me, opp, 5);
     int margin;
     if (known(s, me, opp, alpha, margin) || held_down(me, opp, 5, alpha, margin)) return margin;
-    const uint64_t empty = ~(me | opp), odd = odd_quarters(empty), alone = legal & ~around(empty), rest = legal & ~alone;
+    const uint64_t empty = ~(me | opp), odd = odd_quarters(empty);
+    const uint64_t alone = legal & ~around(empty), first = legal & odd & ~alone, rest = legal & ~odd & ~alone;
     int best = -INF;
-    for (uint64_t group : {alone, rest & odd & CORNERS, rest & odd & ~CORNERS, rest & ~odd & CORNERS, rest & ~odd & ~CORNERS})
+    for (uint64_t group : {alone, first & CORNERS, first & ~CORNERS, rest & CORNERS, rest & ~CORNERS})
         for (; group; group &= group - 1) {
             const int sq = __builtin_ctzll(group);
             const uint64_t f = flips(sq, me, opp), bit = 1ull << sq;
@@ -277,7 +283,8 @@ static int search_mid(Tables& t, uint64_t me, uint64_t opp, int alpha, int n, ui
     if (n >= MID - 1)
         for (int i = 0; i < moves; i++) {
             const Slot& child = slot(t, list[i].me, list[i].opp, n - 1);
-            if (child.is(list[i].me, list[i].opp) && -child.upper > alpha) return learn(s, me, opp, alpha, -child.upper);
+            if (child.is(list[i].me, list[i].opp) && -child.upper > alpha)
+                return learn(s, me, opp, alpha, -child.upper);
         }
     Order order(me, opp, moves);
     for (int i = 0; i < moves; i++) {
