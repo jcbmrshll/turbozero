@@ -20,6 +20,7 @@ class RandomPlay {
     std::vector<Sample<Nim>> play(int positions) {
         std::vector<Sample<Nim>> samples;
         const Random before = random;
+        random.state += searched++;
         metrics = {{"games_finished", 0}};
         while (int(samples.size()) < positions) {
             std::vector<Nim::State> game{Nim::start(random)};
@@ -48,7 +49,7 @@ class RandomPlay {
             }
             metrics["games_finished"]++;
         }
-        if (stop_asked) return random = before, std::vector<Sample<Nim>>();
+        if (stop_asked) return random = before, searched--, std::vector<Sample<Nim>>();
         return samples;
     }
     // For runs on several machines: a few games at a time, or none, until it is told to pause
@@ -71,8 +72,16 @@ class RandomPlay {
         epochs.assign(samples.size(), epoch);
         return samples;
     }
-    void keep(StateFile& file) { file("random play", &random, 1); }
+    void keep(StateFile& file) { file("random play", &random, 1), searched = file.saving ? searched : 0; }
+    bool keep_trees(StateFile& file) {
+        Random of = random;
+        file("the moment", &of, 1);
+        if (of.state != random.state) return false;
+        file("calls", &searched, 1);
+        return true;
+    }
 
   private:
     Random random;
+    int searched = 0;  // in the place of search trees: calls of play() so far, which change the games to come
 };

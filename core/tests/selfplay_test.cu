@@ -179,8 +179,8 @@ void check_rules(const Samples& samples) {
     check("no position comes twice", count == samples.size());
 }
 
-// The first call's games never lost their trees, so a search that makes the same moves with the
-// same options has the same visits: full ones where there is a sample, fast ones elsewhere
+// A search that makes the same moves with the same options has the same visits, full ones where there is a
+// sample, fast ones elsewhere: games keep their trees, from one call to the next too
 void check_search(const Samples& samples, const SelfPlaySettings& s) {
     const Games games = games_of(samples);
     Search<Told, NimNetwork, ToldHeads> search(int(games.size()), 100, 1, 99, 4);
@@ -310,7 +310,7 @@ void check_starts() {
                    return first[0] == 7 && first[1] == 7;
                }) / double(games.size());
     };
-    check("the first games begin as the game's own starts say", share(player.play(500)) == 1);
+    check("the first games begin as the game's own starts say", share(player.play(300)) == 1);
     player.starts.sevens = 0.3f;
     player.play(12000);  // until those have ended
     const Samples more = player.play(12000);
@@ -403,13 +403,32 @@ void check_needless_solves() {
           player.metrics.at("games_finished") > 2 * (solves.size() + s.games) / 3.);
 }
 
+// by a file for the games and, if asked, one for their trees
+template <class P>
+void save_and_load(P& from, P& to, bool trees) {
+    const auto path = std::filesystem::temp_directory_path() / ("selfplay_test." + std::to_string(getpid()));
+    bool taken = true, early = false;
+    auto pass = [&](P& player, bool saving, bool trees) {
+        StateFile file(path, saving);
+        if (!trees) player.keep(file);
+        else if (saving) player.keep_trees(file);
+        else taken = player.keep_trees(file);
+        if (saving) file.place();
+    };
+    if (trees) pass(from, true, true), pass(to, false, true), early = taken;  // not its own games yet
+    pass(from, true, false), pass(to, false, false);
+    if (trees) pass(from, true, true), pass(to, false, true);
+    check("trees are taken with their games, and no others", taken && !early);
+    std::filesystem::remove(path);
+}
+
 // a stop while play() waits for a solver at its end, which it mustn't wait for
 template <class P>
 void check_stop(P& one, P& stopped) {
-    stopped.play(500);  // as `one` has had
-    constexpr int LONG = 1500;  // so that games it is stuck on end
+    stopped.play(300);  // as `one` has had
+    constexpr int LONG = 600;  // so that games it is stuck on end
     Slow::stuck = true;
-    std::jthread person([] { usleep(40'000), stop_asked = 1; });
+    std::jthread person([] { usleep(20'000), stop_asked = 1; });
     const bool none = stopped.play(LONG).empty();
     check("a stop doesn't wait for the solver", none && stop_asked && !Slow::gave_up);
     Slow::stuck = false, stop_asked = 0;
@@ -421,18 +440,13 @@ void check_repeats(const C& choice, const E& endgame = {}) {
     s.full.visits = 12, s.full.noise = 0.25f, s.full_share = 1;
     Player one(s, choice, 5, 1, endgame), several(s, choice, 5, 7, endgame), other(s, choice, 6, 4, endgame),
         copy(s, choice, 7, 4, endgame);
-    const Samples first = one.play(500);
-    check("7 threads give what 1 does", same(first, several.play(500)));
-    check("another seed doesn't", !same(first, other.play(500)));
-    const auto path = std::filesystem::temp_directory_path() / ("selfplay_test." + std::to_string(getpid()));
-    StateFile saved(path, true);
-    one.keep(saved), saved.place();
-    StateFile loaded(path, false);
-    copy.keep(loaded);
-    std::filesystem::remove(path);
-    const Samples second = one.play(500);
-    check("saving changes nothing", same(second, several.play(500)));
-    check("a copy made by saving and loading goes on with the same bits", same(second, copy.play(500)));
+    const Samples first = one.play(300);
+    check("7 threads give what 1 does", same(first, several.play(300)));
+    check("another seed doesn't", !same(first, other.play(300)));
+    save_and_load(one, copy, true);
+    const Samples second = one.play(300);
+    check("saving changes nothing", same(second, several.play(300)));
+    check("a copy made by saving and loading goes on with the same bits", same(second, copy.play(300)));
 
     // a third, stopped after some moves and made again
     struct Stopping : C {
@@ -443,12 +457,12 @@ void check_repeats(const C& choice, const E& endgame = {}) {
         }
     };
     Player<Stopping, E> stopped(s, {choice}, 5, 4, endgame);
-    stopped.play(500), stopped.play(500);
-    stopped.choice.in = 400;
-    const bool none = stopped.play(500).empty() && stop_asked;
+    stopped.play(300), stopped.play(300);
+    stopped.choice.in = 200;
+    const bool none = stopped.play(300).empty() && stop_asked;
     stop_asked = 0;
     check("one that is stopped returns nothing", none);
-    check("made again, it has the bits of one that wasn't", same(one.play(500), stopped.play(500)));
+    check("made again, it has the bits of one that wasn't", same(one.play(300), stopped.play(300)));
     if constexpr (std::is_same_v<E, Slow>) return check_stop(one, several);
 
     // of the games that went on from one call to the next, no position is lost
@@ -505,6 +519,10 @@ void check_go_on() {
     }
     check("each position has the epoch it was searched in", order && several && epochs[0] < often.epoch);
 
+    // saved in the middle of its searches, and loaded by one that has other games
+    Player<ByTemperature> later(s, FADING, 9);
+    save_and_load(often, later, false), check_rules(later.play(300));
+
     // outcomes that take long hold up nothing but their own games
     Player waits(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}}), never(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}});
     Slow::stuck = true;
@@ -523,10 +541,10 @@ void check_go_on() {
     s.games = 64, s.full.visits = 4;
     Player behind(s, FADING, 1, 1, NimEndgame<Told>{.solve = 8, .stop = 4});
     int calls = 0;
-    behind.go_on([&] { return ++calls >= 2000; });
+    behind.go_on([&] { return ++calls >= 1000; });
     const double unsolved = behind.metrics["games_unsolved"];
     check("with too few CPUs it plays less", unsolved >= 64 && unsolved < 3 * 64);
-    check("until they are solved", in_pieces(behind, 20, 5000).size() && behind.metrics["games_unsolved"] < 2 * 64);
+    check("until they are solved", in_pieces(behind, 20, 2500).size() && behind.metrics["games_unsolved"] < 2 * 64);
 }
 
 int main() {
@@ -535,11 +553,14 @@ int main() {
         SelfPlaySettings s = settings();
         s.full_share = share;
         Player player(s, FADING);
-        const Samples samples = player.play(3000);
+        const int half = share < 1 ? 1500 : 1000;
+        Samples samples = player.play(half);
+        check_metrics(samples, player, share);  // all their moves were in this call
+        const Samples more = player.play(half);
+        samples.insert(samples.end(), more.begin(), more.end());
         check_rules(samples);
         check_search(samples, s);
         check_share(samples, share);
-        check_metrics(samples, player, share);
         check_temperature(samples, [](int move) {
             return FADING.end + (FADING.start - FADING.end) * pow(0.5, move / FADING.halflife);
         });

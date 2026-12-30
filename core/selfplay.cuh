@@ -29,7 +29,7 @@ class SelfPlay {
     SelfPlay(const SelfPlaySettings& settings, const Starts<G>& starts, int value_head, uint64_t seed, int threads = cpus())
         : settings(settings), starts(starts), search(settings.games, settings.play_batch, value_head, seed, threads),
           solves(search.threads, false) {
-        for (int g = 0; g < settings.games; g++) games.push_back(begin(search.random(g)));
+        for (int g = 0; g < settings.games; g++) games.push_back(begin(search.random(g))), search.start(g, games[g].state);
     }
 
     SelfPlaySettings settings;  // may change between calls, but for `games` and `play_batch`
@@ -42,7 +42,7 @@ class SelfPlay {
 
     // Plays on until at least `positions` more have come from games that ended, and returns them. No
     // search begins after that, but those under way are finished and their moves played. Games still
-    // going are kept for the next call, but not their search trees.
+    // going are kept for the next call, with what was searched of them.
     //
     // Short games end first, and those that need few evaluations, so the first calls return too many
     // of them. It evens out: no game is dropped, so the others come in the calls after. Where games are
@@ -56,8 +56,7 @@ class SelfPlay {
     // the call: made again, in this program or a resumed one, the call gives what it would have given
     std::vector<Sample<G>> play(int positions) {
         const std::vector<Game> games_before = games;
-        std::vector<Random> random_before;
-        for (size_t g = 0; g < games.size(); g++) random_before.push_back(search.random(g));
+        std::vector<SearchTree<G>> trees_before = search.copy_trees();
         count_from_here();
         search.run([&](int g, const SearchResult<G>* found) -> const SearchOptions* {
             if (found) moved(g, *found);
@@ -69,8 +68,7 @@ class SelfPlay {
         });
         const double solve_wait = seconds_now() - from;
         if (stop_asked) {
-            games = games_before, ended.clear();
-            for (size_t g = 0; g < games.size(); g++) search.random(g) = random_before[g];
+            games = games_before, search.put_back(std::move(trees_before)), ended.clear();
             return {};
         }
         const std::vector<Sample<G>> samples = collect(ended);
@@ -117,10 +115,11 @@ class SelfPlay {
     std::vector<int> epochs;  // of those that searched each of the positions last returned
     int64_t made = 0;         // positions, in the games that ended during this call
 
-    // Saves or loads all that the next play() depends on: the random state and the games still
-    // going. A run stopped and resumed anywhere then has the bits of one that never stopped. Of the
-    // outcomes found only the positions are saved, and solved again: which are done depends on the time.
-    // After go_on(), games that ended and still wait for an outcome are not saved
+    // Saves or loads the random state and the games still going, which begin new search trees then. With
+    // keep_trees() too that is all the next play() depends on: a run stopped and resumed anywhere then has
+    // the bits of one that never stopped. Of the outcomes found only the positions are saved, and solved
+    // again: which are done depends on the time. After go_on(), games that ended and still wait for an
+    // outcome are not saved
     void keep(StateFile& file) {
         for (size_t g = 0; g < games.size(); g++) {
             Game& game = games[g];
@@ -137,7 +136,19 @@ class SelfPlay {
                 file("the positions before", &f.before, 1), file("the one solved", &position, 1);
                 if (!file.saving) f.solve = solves.ask(position);
             }
+            if (!file.saving) search.start(g, game.state);
         }
+    }
+    // Saves the games' trees, or loads them after keep(): false if they are of another moment than its
+    // games. Not after go_on(), whose searches are under way
+    bool keep_trees(StateFile& file) {
+        Random moment;  // each search draws, so no two moments have the same random states
+        for (size_t g = 0; g < games.size(); g++) moment.state = moment.next() ^ search.random(g).state;
+        const uint64_t now = moment.state;
+        file("the moment the trees are of", &moment.state, 1);
+        if (moment.state != now) return false;
+        for (size_t g = 0; g < games.size(); g++) search.keep(g, file);
+        return true;
     }
 
   private:
@@ -205,8 +216,6 @@ class SelfPlay {
         since = {double(search.evaluated), double(search.reused), double(search.solved), search.waited, search.held,
                   search.leaves.cpu_seconds(), solves.cpu_seconds()};
         search.endgame = endgame;
-        if (!begun)
-            for (size_t g = 0; g < games.size(); g++) search.start(g, games[g].state);
     }
     // the positions of games that ended, and the metrics since count_from_here()
     std::vector<Sample<G>> collect(const std::vector<Game>& ended) {

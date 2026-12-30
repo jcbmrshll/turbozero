@@ -288,6 +288,22 @@ void check_changes(const fs::path& root) {
     report("a change is lost in a crash after its save", wrong || field(lines(run / "changes.jsonl")[9], "momentum") != 0.7, 0);
     report("the lines beside a refused one are lost", (passes(7) != 5) + (passes(8) != 4) + (rate(8) != 0.001f), 0);
 }
+// Without its search trees, or with those of another save, a run goes on, but not as the same games
+void check_trees(const fs::path& root) {
+    const fs::path run = root / "trees", bare = root / "bare", old = root / "old";
+    int wrong = launch(run, {"--epochs", "1"});
+    const std::string first = read_file(run / "trees");
+    wrong += launch(run, {"--epochs", "2"});
+    for (const fs::path& to : {bare, old}) fs::copy(run, to, fs::copy_options::recursive);
+    fs::remove(bare / "trees"), replace_file(old / "trees", first);
+    std::vector<std::string> made;
+    for (const fs::path& each : {run, bare, old}) {
+        wrong += launch(each, {"--epochs", "4"}, run / "weights/000001.weights");
+        made.push_back(read_file(each / "weights/000003.weights"));
+    }
+    report("runs without the trees of their save fail", wrong || first.empty(), 0);
+    report("or take those of another", made[1] != made[2] || made[0] == made[1] || made[0].empty(), 0);
+}
 // Every second save stays, and a run can start from it
 void check_kept(const fs::path& root) {
     const fs::path run = root / "kept", second = run / "states/000002", next = root / "from kept";
@@ -302,6 +318,8 @@ void check_kept(const fs::path& root) {
     wrong = launch(run) + (std::distance(fs::directory_iterator(run / "states"), fs::directory_iterator()) != 2);
     wrong += read_file(run / "states/000004/state") != read_file(run / "state") || before != read_file(second / "state");
     report("saves kept, other than after 2 and 4 epochs", wrong, 0);
+    wrong = std::distance(fs::directory_iterator(second), fs::directory_iterator()) != 1 || !fs::exists(run / "trees");
+    report("a kept one has its search trees too, or the newest doesn't", wrong, 0);
     const std::string fourth = read_file(run / "states/000004/state");
     wrong = launch(run, {"--buffer", "300"}) + (read_file(run / "state").size() >= fourth.size());
     report("other settings change a kept save", wrong + (read_file(run / "states/000004/state") != fourth), 0);
@@ -646,7 +664,7 @@ int main() {
     report("settings wrongly taken or refused", taken, 0);
 
     check_changes(root);
-    check_kept(root);
+    check_kept(root), check_trees(root);
     check_choice();
     check_sizes(root);
     check_idle();

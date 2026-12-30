@@ -27,7 +27,7 @@ template <class G>
 using OwnMetrics = std::function<void(const EpochEnd<G>& end, Metrics& metrics)>;
 
 // `Source` makes the positions: SelfPlay, or a test's own class with its constructor, `settings`, `starts`,
-// `choice`, `endgame`, `metrics`, set_network, play and keep. Its play may return none if a stop was asked for.
+// `choice`, `endgame`, `metrics`, set_network, play, keep and keep_trees. Its play may return none if a stop was asked for.
 // For runs on several machines go_on, `made`, `epoch` and `epochs` too
 template <GameLike G, NetworkLike<G> N, class H, class C, class E, class Source>
 class Run {
@@ -92,6 +92,12 @@ class Run {
         else if (had.distributed) Actors<G>(directory).keep(file);  // only to read past it
         const bool same_games = had.selfplay.games == settings.selfplay.games;
         if (same_games) source.keep(file);
+        if (same_games && !actors) {
+            std::optional<StateFile> trees;
+            if (std::filesystem::exists(directory + "/trees")) trees.emplace(directory + "/trees", false);
+            if (!trees || !source.keep_trees(*trees))
+                printf("the save's search trees aren't here: its games go on with new ones\n");
+        }
         saved = epoch;
         // What was logged after the save goes, half a line too, as those epochs come again
         for (auto [name, size] : {std::pair{"/metrics.jsonl", logged[0]}, {"/changes.jsonl", logged[1]}}) {
@@ -330,6 +336,12 @@ class Run {
         keep(file);
         if (actors) actors->keep(file);
         source.keep(file);
+        // Large, so only the newest save has them. A crash between the two leaves trees of another moment than
+        // the state, which are not taken
+        if (!actors) {
+            StateFile trees(directory + "/trees", true);
+            source.keep_trees(trees), trees.place();
+        }
         file.place();
         if (actors) actors->saved();
         if (keeps()) {
