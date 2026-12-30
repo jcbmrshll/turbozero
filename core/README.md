@@ -28,8 +28,10 @@ network (`tests/toy/train.cu` does both).
 build/othello --dir runs/a --epochs 400 --learning-rate 0.001 --value-weight 0.5
 echo "learning_rate 0.0005" >> runs/a/live                    # from the next epoch
 build/othello --dir runs/a                                    # goes on after a stop, with the same bits
-build/othello --dir runs/b --from runs/a --epochs 800         # another run, from a's save
-build/othello --dir runs/c --from old.weights                 # a new run, from those weights
+build/othello --dir runs/a --epochs 600 --buffer 1000000      # or by other settings from there on
+build/othello --dir runs/b --from runs/a --epochs 800         # another run, from a's save, by its settings
+build/othello --dir runs/c --from runs/a/states/000400        # or from an earlier one, if a had --keep-every
+build/othello --dir runs/d --from old.weights                 # a new run, from those weights
 ```
 
 SIGTERM or Ctrl-C saves and exits; the same command again resumes. It ends the training step first,
@@ -38,10 +40,27 @@ or the searches under way: an epoch's self-play begins again when the run goes o
 goes on from the last save, and what it logged since is dropped, as those epochs come again. Without
 arguments the program lists its settings (`settings.cuh`). `files.h` describes the run's directory
 and the published weights, where a normalization's statistics are named beside its scale and offset:
-`stem.mean` and `stem.var`. `--epochs` counts the epochs before `--from` too. From a `.weights` file
-only the network is taken: the run starts at epoch 0, with no positions and no Adam moments.
+`stem.mean` and `stem.var`.
 
-A state is large when the replay buffer is full: 711 MB for Othello's 12x128 with 2.2 million positions.
+**Another run from a save.** `--from runs/a` takes the network, the optimizer, the replay buffer and the
+settings, as they were at a's newest save, with what `live` had changed. The flags go on top. Not taken are
+`--distributed` and the sizes that depend on the GPU, which are chosen anew. `--epochs` counts a's epochs too,
+so it must be over those, and `--seed` stays a's unless given. The new run says what differs, and writes it to
+`runs/b/from.json`, with the run it is from and how many epochs that had. A setting of a's that the program no
+longer has is left out, with a warning, and is in `from.json` too. From a `.weights` file only the network is
+taken: the run starts at epoch 0 with the program's defaults, no positions and no Adam moments.
+
+**Other settings for a stopped run.** A flag that is new, or has another value than when it was last given,
+holds from where the run goes on, and `changes.jsonl` has it. That goes for every setting but the seed, as the
+run goes on with the random numbers it has. With another `--games` the unfinished games begin anew, and a smaller
+`--buffer` keeps the newest positions. The same flags again change nothing.
+
+**A flag or `live`: the later one wins.** A new flag wins over the lines that `live` had when the run was
+saved. Lines for a setting that were changed or added since then win over the flag, from the next epoch on.
+
+**Saves that stay.** Only the newest save is kept, but with `--keep-every 100` also those after 100, 200, ...
+epochs, as `states/000100` and so on. The setting can change in `live`. A save is large when the replay buffer
+is full: 711 MB for Othello's 12x128 with 2.2 million positions.
 
 ### From a run of the JAX code
 
@@ -50,12 +69,12 @@ optimizer, averaged weights and replay buffer. Its first lines have the command,
 
 ```
 uv run --with zstandard==0.26.0 games/othello/convert_state.py state-1106.npz avg16/1105.eqx runs/old
-build/12x128 --dir runs/a --from runs/old --epochs 1200 --learning-rate 0.00001
+build/12x128 --dir runs/a --from runs/old --epochs 1200 --start-file starts.bin
 ```
 
-It prints the old run's last settings, and those that have no counterpart here. Some of these change how training
-goes on: the JAX code could give the weights that no normalization follows a decay of their own, for one, where
-here they take 0.3 of `--weight-decay`.
+The run goes on by the old one's last settings. The converter prints them, and those that have no counterpart
+here. Some of these change how training goes on: the JAX code could give the weights that no normalization follows
+a decay of their own, for one, where here they take 0.3 of `--weight-decay`.
 
 ### Sizes that depend on the GPU
 

@@ -4,6 +4,7 @@
     uv run cloud.py sync runs/a     # its progress, metrics and newest weights; sends runs/a/live
     uv run cloud.py stop runs/a     # it saves and ends
     uv run cloud.py start runs/a    # it goes on, with a new limit if --dollars is given
+    uv run cloud.py start runs/a -- --learning-rate 0.0005      # and with another setting
 
     uv run cloud.py start runs/b othello/12x128 --gpu H100 --actors 9 --actor-gpu L40S --dollars 80
     uv run cloud.py change runs/b --actors 5 --dollars 90    # while it goes on; sends runs/b/live too
@@ -17,8 +18,9 @@ Its files are copied to a Modal Volume, where a run's folder has
     wanted.json          the limit in dollars, and how many actors there should be of each kind
     spent/<id>.json      each container's dollars: up to when, how many a second since, and whose
     play/                what the learner and its actors pass each other (core/exchange.h)
-    parts/0001-<id>/     what one container wrote: metrics, weights, its two newest saves, the
-                         program, and record.json, which has the size and SHA-256 of each file
+    parts/0001-<id>/     what one container wrote: metrics, weights, its two newest saves, those that
+                         stay (--keep-every), the program, and record.json, which has the size and
+                         SHA-256 of each file
 
 With --actors the run's container is the learner, and others play for it. cloud_container.py has what
 runs in them.
@@ -238,19 +240,21 @@ def new_job(
     if "--from" in flags:
         at = flags.index("--from")
         given = Path(flags[at + 1])
-        flags, source = flags[:at] + flags[at + 2 :], given.name
+        flags = flags[:at] + flags[at + 2 :]
+        source, there = source_of(cloud, given)
         if given.suffix == ".weights":
             files[f"given/{source}"] = given
-        elif not cloud.names(f"{source}/parts"):
-            source = "state"
-            files["given/state"] = given / "state"
-    flags = list(flags)
-    for i, (flag, value) in enumerate(pairwise(flags)):
-        if flag.startswith("--") and not is_number(value) and Path(value).is_file():
-            # beside the program's own folder in every container, so that the actors find it there too
-            to = f"files/{flag[2:]}/{Path(value).name}"
-            files[to], flags[i + 1] = Path(value), f"../{to}"
-            print(f"{flag} is a file, {value}: it goes with the run", flush=True)
+        elif not there:
+            if not (given / "state").is_file():
+                raise SystemExit(f"there is no {given}/state")
+            files[f"given/{source}/state"] = given / "state"
+            # the files that its settings name, but for those that a flag has another for
+            for name, value in settings_in(given / "state").items():
+                flag, is_file = f"--{name.replace('_', '-')}", Path(value).is_file()
+                if is_file and not is_number(value) and flag not in ("--from", *flags):
+                    flags = [*flags, flag, value]
+    flags, named = files_of(flags)
+    files |= named
     for path in args.files:
         if not path.absolute().is_relative_to(Path.home()):
             raise SystemExit("--with is for files in the home directory")
@@ -273,6 +277,56 @@ def new_job(
         },
     }
     return job, files
+
+
+def files_of(flags: list[str]) -> tuple[list[str], dict[str, Path | bytes]]:
+    """The flags as the program gets them, and the files here that some name."""
+    flags, files = list(flags), {}
+    for i, (flag, value) in enumerate(pairwise(flags)):
+        if flag.startswith("--") and not is_number(value) and Path(value).is_file():
+            # beside the program's own folder in every container, so that the actors find it there too
+            to = f"files/{flag[2:]}/{Path(value).name}"
+            files[to], flags[i + 1] = Path(value), f"../{to}"
+            print(f"{flag} is a file, {value}: it goes with the run", flush=True)
+    return flags, files
+
+
+def source_of(cloud: Modal, given: Path) -> tuple[str, bool]:
+    """The run that --from names, or one of its saves that stay, a/states/000400. And whether that is on
+    Modal."""
+    if given.suffix == ".weights":
+        return given.name, False
+    if given.parent.name != "states":
+        return given.name, bool(cloud.names(f"{given.name}/parts"))
+    run = given.parent.parent.name
+    kept = [file.split("/")[1] for file in files_there(cloud, run) if "states/" in file]
+    if given.name not in kept and not (given / "state").is_file():
+        raise SystemExit(
+            f"{run} has no save {given.name}. On Modal it has {', '.join(kept) or 'none that stay'}"
+        )
+    return f"{run}/states/{given.name}", given.name in kept
+
+
+def files_there(cloud: Modal, name: str) -> dict[str, tuple[str, Signature]]:
+    """A run's files on the Volume but for its newest saves, each from the last part that has it."""
+    return {
+        file: (f"{name}/parts/{part}/{file}", signature)
+        for part in cloud.names(f"{name}/parts")
+        for file, signature in fetch(cloud, f"{name}/parts/{part}/record.json")
+        .get("files", {})
+        .items()
+    }
+
+
+def settings_in(state: Path) -> dict[str, str]:
+    """The settings in a save: the second of its texts (Run::keep), each after its size."""
+    with open(state, "rb") as file:
+        text = b""
+        for _ in range(2):
+            size = int.from_bytes(file.read(64 + 8)[64:], "little")
+            text = file.read(64 + size)[64:]
+    lines = [line.partition(" ") for line in text.decode().splitlines()]
+    return {name: value for name, _, value in lines}
 
 
 def set_actors(job: dict[str, Any], args: argparse.Namespace, is_new: bool) -> None:
@@ -348,13 +402,21 @@ def start(cloud: Modal, args: argparse.Namespace) -> None:
     files: dict[str, Path | bytes] = {}
     if is_new := not job:
         job, files = new_job(cloud, args)
-    elif args.game or args.gpu or args.memory or args.files or args.flags:
+    elif args.game or args.gpu or args.memory or args.files or "--from" in args.flags:
         raise SystemExit(
-            f"{name} is on Modal already, and goes on as it is: only --dollars, --cores and its actors can"
-            " be given. Its `live` changes what can change, and --from starts another run"
+            f"{name} is on Modal already: only --dollars, --cores, its actors and the program's flags can be"
+            " given. It goes on from its own save: --from it, with another name, starts another run"
         )
     elif "call" in last and cloud.is_running(last["call"]):
         raise SystemExit(f"{name} is running: `change` is for meanwhile")
+    has_saved = not is_new and any(
+        fetch(cloud, f"{name}/parts/{part}/record.json").get("saves")
+        for part in cloud.names(f"{name}/parts")
+    )
+    if not is_new:
+        # a save has the flags so far. So one that the program refuses is only this start's
+        flags, files = files_of(args.flags)
+        job["flags"] = flags if has_saved else [*job["flags"], *flags]
     if is_new or "actors" in job:
         set_actors(job, args, is_new)
     new = wanted(job, args, fetch(cloud, f"{name}/wanted.json"))
@@ -369,10 +431,6 @@ def start(cloud: Modal, args: argparse.Namespace) -> None:
     cloud.write({f"{name}/start.json": dump(beginning)})
     cloud.write({f"{name}/wanted.json": dump(new)})
     cloud.write({f"{name}/job.json": dump(job)})  # last: without it there is no run
-    has_saved = not is_new and any(
-        fetch(cloud, f"{name}/parts/{part}/record.json").get("saves")
-        for part in cloud.names(f"{name}/parts")
-    )
     call = cloud.start(name, job, beginning["token"], not has_saved)
     cloud.write({f"{name}/start.json": dump({**beginning, "call": call})})
     print("started")
@@ -420,18 +478,23 @@ def bring_home(cloud: Modal, args: argparse.Namespace) -> str:
     if (here / "live").exists():
         cloud.write({f"{name}/live": here / "live"})
     record: dict[str, Any] = {}
-    files: dict[str, tuple[str, Signature]] = {}  # each from the last part that has it
+    files = files_there(cloud, name)
     for part in cloud.names(f"{name}/parts"):
         folder = f"{name}/parts/{part}"
         record = fetch(cloud, f"{folder}/record.json")
-        for file, wanted in record.get("files", {}).items():
-            files[file] = f"{folder}/{file}", wanted
         for save, inside in record.get("saves", {}).items():
             if args.all and not (args.follow and running):  # a large file: once
                 files["state"] = f"{folder}/{save}/state", inside["state"]
     weights = sorted(file for file in files if file.startswith("weights/"))
     for file in [] if args.all else weights[:-1]:
         del files[file]
+    states = [file for file in files if file.startswith("states/")]
+    wanted_state = f"states/{args.state:06}/state" if args.state is not None else ""
+    if wanted_state and wanted_state not in states and not args.follow:
+        raise SystemExit(f"{name} has no save that stays after {args.state} epochs")
+    for file in states:
+        if file != wanted_state:
+            del files[file]
     for file, (path, wanted) in files.items():
         if is_whole(here / file, wanted):
             continue
@@ -459,6 +522,8 @@ def bring_home(cloud: Modal, args: argparse.Namespace) -> str:
     if metrics.exists() and (rows := metrics.read_text().splitlines()):
         row = json.loads(rows[-1])
         print(f"epoch {row['step']}: loss {row['loss']}, {row['epoch_seconds']:.0f} s")
+    if states:
+        print("saves that stay on Modal: " + ", ".join(s.split("/")[1] for s in states))
     containers = spent(cloud, name)
     limit = fetch(cloud, f"{name}/wanted.json")
     for kind in ("gpu", "cpu") if running else ():
@@ -540,6 +605,11 @@ def main(argv: list[str], cloud: Any = Modal) -> None:
         if command is sync:
             sub.add_argument(
                 "--all", action="store_true", help="all weights, and the save"
+            )
+            sub.add_argument(
+                "--state",
+                type=int,
+                help="the save after so many epochs, by --keep-every",
             )
             sub.add_argument(
                 "--follow", action="store_true",

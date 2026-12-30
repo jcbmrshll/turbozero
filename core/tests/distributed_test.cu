@@ -387,6 +387,27 @@ bool until(const std::function<bool()>& happens, double seconds = 20) {
     return false;
 }
 
+// It plays alone, then others play for it, then not: each time it was stopped and started with other flags
+void check_changing() {
+    forget();
+    const fs::path run = root / "changing";
+    RandomPlay::idle = false;
+    check("a run that plays alone", learn(run, {"--epochs", "2", "--distributed", "0"}));
+    for (int i = 1; i <= 2; i++) send(run, "x", i, {.epoch = 1, .searched = 1});
+    check("goes on with others", learn(run, {"--epochs", "3"}) && taken.size() == 1 && taken[0] == from_to(1, 512));
+    check("and alone again", learn(run, {"--epochs", "4", "--distributed", "0"}) && rows_of(run).size() == 4 &&
+          field(rows_of(run)[3], "buffer_samples") > 3 * 512);
+    const fs::path games = root / "games", log = root / "games.log";
+    const std::vector<std::string> flags = {"--dir", games, "--positions", "256", "--epochs"};
+    auto more = [&](const std::string& epochs, const std::string& count) {
+        std::vector<std::string> all = flags;
+        all.insert(all.end(), {epochs, "--games", count});
+        return end_of(start(all, log, 6, 1)) == 0;
+    };
+    check("a run goes on with fewer games at a time, or more", more("1", "64") && more("2", "16") && more("3", "80") &&
+          rows_of(games).size() == 3, read_file(log));
+}
+
 void check_actor() {
     const fs::path run = root / "actor", folder = run / "play/positions";
     fs::create_directories(folder);
@@ -492,7 +513,7 @@ int main(int argc, char** argv) {
     // side by side, as they share nothing
     const double from = seconds_now();
     std::vector<pid_t> parts;
-    for (auto part : {check_format, check_taking, check_cores, check_starved, check_going_on, check_stop, check_damage, check_gaps, check_old_games,
+    for (auto part : {check_format, check_taking, check_cores, check_starved, check_going_on, check_stop, check_changing, check_damage, check_gaps, check_old_games,
                       check_dropping, check_actor, check_alone, check_together}) {
         parts.push_back(fork());
         if (parts.back()) continue;

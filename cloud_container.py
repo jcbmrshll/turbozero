@@ -193,6 +193,20 @@ def newest_save(run: Path) -> tuple[Path, str] | None:
     return None
 
 
+def source_state(runs: Path, source: str) -> Path:
+    """The save of another run to start from: its newest, or of a/states/000400 that one."""
+    name, _, kept = source.partition("/")
+    if not kept:
+        if not (found := newest_save(runs / name)):
+            raise Ended(f"{name} has no save to start from")
+        return found[0] / found[1] / "state"
+    for part in reversed(parts_of(runs / name)):
+        wanted = read(part / "record.json").get("files", {}).get(f"{kept}/state")
+        if wanted and is_whole(part / kept / "state", wanted):
+            return part / kept / "state"
+    raise Ended(f"{source} isn't there, or isn't whole")
+
+
 class Container:
     """Runs a program until it ends or has to, and counts the dollars, its own and the others'."""
 
@@ -501,15 +515,21 @@ class Learner(Container):
         else:
             shutil.copytree(self.built, program)
             if source := self.job["from"]:
-                given = self.run / "given" / source
+                given, to = self.run / "given" / source, self.work / "from" / source
                 if not given.exists():
-                    other = newest_save(self.run.parent / source)
-                    if not other:
-                        raise Ended(f"{source} has no save to start from")
-                    given = other[0] / other[1] / "state"
-                copy(given, self.work / "from" / given.name)
-                weights = given.name if given.suffix == ".weights" else ""
-                flags += ["--from", str(self.work / "from" / weights)]
+                    given = source_state(self.run.parent, source).parent
+                    # and the files that its settings name, which the actors need too
+                    other = self.run.parent / source.partition("/")[0]
+                    for path in (other / "files").glob("*/*"):
+                        name = path.relative_to(other)
+                        if not (self.run / name).exists():
+                            copy(path, self.run / name)
+                            copy(path, self.work / name)
+                if given.suffix == ".weights":
+                    copy(given, to)
+                else:
+                    copy(given / "state", to / "state")
+                flags += ["--from", f"../from/{source}"]
         # it stays with the run, which goes on with the same one
         self.record["program"] = {
             str(path.relative_to(program)): copy(
@@ -559,8 +579,10 @@ class Learner(Container):
                 if path.exists()
             }
         names = ("status", "warnings", "config.json", "metrics.jsonl", "changes.jsonl")
-        names += ("log",)
+        names += ("log", "from.json")
+        kept = list(self.dir.glob("states/*/state"))
         for path in (
+            *kept,
             *self.dir.glob("weights/*.weights"),
             *map(self.dir.joinpath, names),
         ):
@@ -572,6 +594,8 @@ class Learner(Container):
         for name in list(saves)[:-2]:
             del saves[name]
         self.vouch()
+        for path in kept:  # large, and safe there from now on
+            path.unlink()
         if mine and len(saves) == 2:
             own = [self.part / name for name in saves]
             for save in self.run.glob("parts/*/save-*"):
@@ -603,9 +627,9 @@ class Learner(Container):
     def is_new(self, path: Path) -> bool:
         if not path.exists():
             return False
-        stat, last = path.stat(), self.stamps.get(path.name)
-        self.stamps[path.name] = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
-        return self.stamps[path.name] != last
+        stat, last = path.stat(), self.stamps.get(str(path))
+        self.stamps[str(path)] = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        return self.stamps[str(path)] != last
 
     # The actors
 

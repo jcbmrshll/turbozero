@@ -5,8 +5,10 @@
 //     status          what it is doing ("epoch 3/200: training"), or how it ended ("finished")
 //     metrics.jsonl   a line an epoch: {"step": 3, "time": 1765700000.2, "loss": 2.64, ...}
 //     live            yours to write: settings to change at the next epoch, "name value" a line
-//     changes.jsonl   what `live` changed, and when
+//     changes.jsonl   what `live` changed, or the command line of a run that goes on, and when
+//     from.json       of a run that began with --from: which run, after how many epochs, which settings differ
 //     state           the newest save
+//     states/         000400/state: the save after 400 epochs, by --keep-every. --from takes states/000400 too
 //     weights/        000003.weights: the averaged weights after epoch 3
 //     add             yours to write: numbers for the next line of metrics.jsonl, "name value" a line
 //     play/           what passes between a learner and its players on other machines (exchange.h)
@@ -27,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <iomanip>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -188,6 +191,11 @@ inline void read_weights(const std::string& path, std::vector<Tensor>& wanted) {
 using Metrics = std::map<std::string, double>;
 
 // a line of a .jsonl file: `fields` are JSON already
+inline std::string in_quotes(const std::string& text) {
+    std::ostringstream quoted;
+    quoted << std::quoted(text);
+    return quoted.str();
+}
 inline void append_row(const std::string& path, int step, const std::map<std::string, std::string>& fields) {
     char start[64];
     snprintf(start, sizeof start, "{\"step\": %d, \"time\": %.3f", step, unix_time());

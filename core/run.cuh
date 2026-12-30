@@ -34,8 +34,9 @@ class Run {
     static_assert(value_head(H{}) < H::COUNT, "no head has a value for the search");
 
   public:
-    Run(const std::string& directory, const Settings<G, H, C, E>& settings, const OwnMetrics<G>& own)
-        : directory(directory), started(settings), settings(settings), own(own), random{uint64_t(settings.seed)},
+    // `flags` are those of the command lines so far, "name value" a line
+    Run(const std::string& directory, const Settings<G, H, C, E>& settings, const std::string& flags, const OwnMetrics<G>& own)
+        : directory(directory), flags(flags), settings(settings), own(own), random{uint64_t(settings.seed)},
           trainer(settings.trainer), replay(settings.buffer), source(settings.selfplay, settings.starts, value_head(H{}), random.next()) {
         average = initial_weights(N::params(), random);
         to_device(trainer.state.weights, average.data(), size);
@@ -58,7 +59,7 @@ class Run {
                     if (epoch >= settings.epochs) break;
                     begun = true;
                     // first of all, so that a new run too can go on after a crash
-                    if (saved < 0 || (epoch > saved && epoch % settings.save_every == 0)) save();
+                    if (saved < 0 || (epoch > saved && (epoch % settings.save_every == 0 || keeps()))) save();
                 }
                 play();
                 if (made.empty()) break;  // asked to stop
@@ -78,11 +79,19 @@ class Run {
         return starved ? STARVED : 0;
     }
 
-    // goes on where the run that saved `path` was
+    // goes on where the run that saved `path` was, by this run's settings from here on
     void resume(const std::string& path) {
+        const std::string given = flags;
+        Settings<G, H, C, E> next = settings;
         StateFile file(path, false);
-        keep(file), source.keep(file);
-        if (actors) actors->keep(file);
+        keep(file);
+        Settings<G, H, C, E> had = std::exchange(settings, next);
+        flags = given;
+        const auto changes = settings.json(&had);
+        if (had.distributed && actors) actors->keep(file);
+        else if (had.distributed) Actors<G>(directory).keep(file);  // only to read past it
+        const bool same_games = had.selfplay.games == settings.selfplay.games;
+        if (same_games) source.keep(file);
         saved = epoch;
         // What was logged after the save goes, half a line too, as those epochs come again
         for (auto [name, size] : {std::pair{"/metrics.jsonl", logged[0]}, {"/changes.jsonl", logged[1]}}) {
@@ -90,17 +99,40 @@ class Run {
             if (log.size() > size) replace_file(directory + name, log.substr(0, size));
         }
         printf("resuming at epoch %d of %d\n", epoch, settings.epochs);
+        if (changes.empty()) return;
+        if (!same_games) printf("the games under way begin anew, as there are %d now\n", settings.selfplay.games);
+        record(changes);
+        save();  // or a crash would undo them
     }
-    // starts from its networks, positions and epoch, with this run's settings and new games
-    void branch(const std::string& path) {
-        const Settings<G, H, C, E> given = settings;
-        StateFile file(path, false);
+    // starts from another run's networks, positions and epoch, with this run's settings and new games
+    void branch() {
+        Settings<G, H, C, E> next = settings;
+        const std::string given = flags;
+        StateFile file(next.from + "/state", false);
         keep(file);
-        settings = started = given, random = {uint64_t(settings.seed)}, owed = 0, begun = false;
+        Settings<G, H, C, E> theirs = std::exchange(settings, next);
+        flags = given, live.clear(), random = {uint64_t(settings.seed)}, owed = 0, begun = false;
         now.clear(), made.clear(), reports.clear();
         if (epoch >= settings.epochs)
-            throw std::runtime_error("epochs must be over " + std::to_string(epoch) + ", those " + path + " has had");
-        printf("starting from %s, after its %d epochs\n", path.c_str(), epoch);
+            throw std::runtime_error("epochs must be over " + std::to_string(epoch) + ", those " + next.from +
+                                     " has had: --epochs counts them too");
+        printf("starting from %s, after its %d epochs, with its settings\n", next.from.c_str(), epoch);
+        theirs.from = next.from;
+        auto before = theirs.json(&next);
+        std::string changed, gone;
+        auto field = [](std::string& all, const std::string& name, const std::string& value) {
+            all += (all.empty() ? "" : ", ") + ("\"" + name + "\": ") + value;
+        };
+        for (const auto& [name, value] : next.json(&theirs)) {
+            printf("%s is %s, there it was %s\n", name.c_str(), value.c_str(), before[name].c_str());
+            field(changed, name, "[" + before[name] + ", " + value + "]");
+        }
+        for (const auto& [name, line] : lines_by_name(unknown)) {
+            printf("WARNING: %s has a setting that this program hasn't: %s", next.from.c_str(), line.c_str());
+            field(gone, name, in_quotes(last_value(line)));
+        }
+        replace_file(directory + "/from.json", "{\"from\": " + in_quotes(next.from) + ", \"epochs\": " + std::to_string(epoch) +
+                                                   ",\n \"changed\": {" + changed + "},\n \"unknown\": {" + gone + "}}\n");
     }
 
     // a new run, but from a file of weights
@@ -123,18 +155,23 @@ class Run {
 
     void change_settings() {
         const std::string text = read_file(directory + "/live");
-        if (text == live) return;
-        live = text;
+        if (text == live || text == refused) return;
         try {
-            Settings<G, H, C, E> next = settings.changed(text, true);
+            // only what is new in it, as a flag may have changed the others since
+            Settings<G, H, C, E> next = settings.changed(new_lines(text, live), true);
+            live = text;
             const auto changes = next.json(&settings);
             if (changes.empty()) return;
-            append_row(directory + "/changes.jsonl", epoch, changes);
-            for (const auto& [name, value] : changes) printf("epoch %d: %s is now %s\n", epoch, name.c_str(), value.c_str());
+            record(changes);
             settings = next;
         } catch (const std::exception& e) {
+            refused = text;
             printf("epoch %d: nothing in %s/live was taken: %s\n", epoch, directory.c_str(), e.what());
         }
+    }
+    void record(const std::map<std::string, std::string>& changes) {
+        append_row(directory + "/changes.jsonl", epoch, changes);
+        for (const auto& [name, value] : changes) printf("epoch %d: %s is now %s\n", epoch, name.c_str(), value.c_str());
     }
 
     void play() {
@@ -281,16 +318,28 @@ class Run {
         now["positions_trained"] = double(steps) * settings.trainer.batch;
     }
 
+    // Whether the next save stays. Not a new run's first, which it has from another, nor a second one after as
+    // many epochs, as when a run goes on by other settings: those may have cut its buffer
+    bool keeps() const { return settings.keep_every && saved >= 0 && saved != epoch && epoch % settings.keep_every == 0; }
     void save() {
         replace_file(directory + "/status", doing + ", saving");
         now["other_seconds"] += lap();
         logged[0] = read_file(directory + "/metrics.jsonl").size();
         logged[1] = read_file(directory + "/changes.jsonl").size();
         StateFile file(directory + "/state", true);
-        keep(file), source.keep(file);
+        keep(file);
         if (actors) actors->keep(file);
+        source.keep(file);
         file.place();
         if (actors) actors->saved();
+        if (keeps()) {
+            char name[32];
+            snprintf(name, sizeof name, "/states/%06d", epoch);
+            const std::string kept = directory + name;
+            std::filesystem::create_directories(kept), std::filesystem::remove(kept + "/state");
+            std::filesystem::create_hard_link(directory + "/state", kept + "/state");  // one file under two names
+            printf("it stays as %s\n", kept.c_str());
+        }
         saved = epoch;
         const double seconds = lap();
         now["other_seconds"] += seconds;
@@ -299,10 +348,10 @@ class Run {
 
     // everything a run goes on from but self-play's, which a branch leaves behind
     void keep(StateFile& file) {
-        std::string first = started.text(), text = settings.text(), metrics;
+        std::string text = settings.text(), metrics;
         for (const auto& [name, value] : now) metrics += name + " " + shortest(value) + "\n";
-        file.text("the settings it started with", first);  // first: main reads it alone
-        file.text("the settings", text);
+        file.text("the flags it was given", flags), file.text("the settings", text);  // first: read alone too
+        file.text("`live` as last read", live);
         file.text("the epoch's metrics so far", metrics);
         const std::string tensors = tensor_list();
         std::string theirs = tensors;
@@ -335,7 +384,7 @@ class Run {
         file.on_gpu("average's variances", statistics.var, N::STATISTICS);
         replay.keep(file);
         if (file.saving) return;
-        settings = settings.changed(text, false);
+        unknown.clear(), settings = settings.changed(text, false, &unknown);
         to_device(gpu_average, average.data(), size);
         std::istringstream lines(metrics);
         for (std::string name, value; lines >> name >> value;) now[name] = std::stod(value);
@@ -364,8 +413,9 @@ class Run {
     static inline const int size = size_of(N::params());
     static inline const std::vector<Param> in_files = file_tensors(N::params(), N::STATISTICS);
     const std::string directory;
-    Settings<G, H, C, E> started, settings;
-    std::string live, doing = "starting";  // the file as last read; the status
+    std::string flags, unknown;  // the second: the lines of a save's settings that this program hasn't
+    Settings<G, H, C, E> settings;
+    std::string live, refused, doing = "starting";  // the file as last taken, and as not; the status
     const OwnMetrics<G> own;
     Random random;
     Trainer<G, N, H> trainer;
@@ -390,6 +440,48 @@ class Run {
     IdleWatch watch;
     std::string warned;  // as in the file `warnings`
 };
+
+inline void read_settings(const std::string& state, std::string& flags, std::string& settings) {
+    StateFile file(state, false);
+    file.text("the flags it was given", flags), file.text("the settings", settings);
+}
+// Those of a new run: with --from, the other run's as they are in its save, but for what suits the machine.
+// Then the flags
+template <class S>
+S settings_to_begin(const S& defaults, const std::string& flags) {
+    S settings = defaults.changed(flags, false);
+    if (!settings.from.empty() && !settings.from.ends_with(".weights")) {
+        std::string theirs, text, unknown;
+        read_settings(settings.from + "/state", theirs, text);
+        settings = defaults.changed(text, false, &unknown);
+        settings.sizes = defaults.sizes, settings.selfplay.play_batch = defaults.selfplay.play_batch;
+        settings.distributed = defaults.distributed;
+        settings = settings.changed(flags, false);
+    }
+    settings.starts.load();
+    return settings;
+}
+// Those of the run in `directory` as it goes on: as they are in its save, and then the flags that are new. One
+// it was given before changes nothing, as `live` may have changed that since. `flags` becomes all of them
+template <class S>
+S settings_to_go_on(const S& defaults, const std::string& directory, std::string& flags) {
+    std::string before, text;
+    read_settings(directory + "/state", before, text);
+    S had = defaults.changed(text, false), asked = had, settings = had.changed(new_lines(flags, before), false);
+    settings.starts.load();
+    for (const auto& [name, value] : settings.json(&had))
+        if (name == "seed" || name == "from")
+            throw std::runtime_error(name + " can't be " + value + ": the run in " + directory + " goes on from its own save, " +
+                                     (name == "seed" ? "with the random numbers it has" : "wherever it began") + ". --from " +
+                                     directory + " in another directory starts another run");
+    auto all = lines_by_name(before);
+    for (const auto& [name, lines] : lines_by_name(flags)) all[name] = lines, asked.set(name, last_value(lines));
+    flags.clear();
+    for (const auto& [name, lines] : all) flags += lines;
+    for (const auto& [name, value] : settings.json(&asked))
+        printf("%s stays %s: `live` changed it after that flag was given\n", name.c_str(), value.c_str());
+    return settings;
+}
 
 // The program: starts the run in --dir, or goes on with it if it has a saved state. `C` picks
 // self-play's moves (move_choice.h) and `E` finds outcomes before a game is over (endgame.h), by the
@@ -426,16 +518,9 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
         const std::string state = directory + "/state";
         const bool resumes = std::filesystem::exists(state);
         if (resumes) {
-            std::string text;
-            StateFile(state, false).text("the settings it started with", text);
-            settings = settings.changed(text, false), settings.starts.load();
-            Settings<G, H, C, E> asked = settings.changed(flags, false);
-            for (const auto& [name, value] : asked.json(&settings))
-                throw std::runtime_error(name + " can't be " + value + ": the run in " + directory + " started with " +
-                                         settings.json()[name] + ". " + directory +
-                                         "/live changes what can change; --from starts another run");
+            settings = settings_to_go_on(settings, directory, flags);
         } else {
-            settings = settings.changed(flags, false), settings.starts.load();
+            settings = settings_to_begin(settings, flags);
             if constexpr (!std::is_void_v<Speed>) choose_sizes(settings, given, Speed());
             std::filesystem::create_directories(directory + "/weights");
             std::string config;
@@ -444,10 +529,10 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
             replace_file(directory + "/config.json", config + "\n}\n");
         }
         settings.place_sizes();
-        Run<G, N, H, C, E, Source> run(directory, settings, own);
+        Run<G, N, H, C, E, Source> run(directory, settings, flags, own);
         if (resumes) run.resume(state);
         else if (settings.from.ends_with(".weights")) run.start(settings.from);
-        else if (!settings.from.empty()) run.branch(settings.from + "/state");
+        else if (!settings.from.empty()) run.branch();
         try {
             return run.train();
         } catch (...) {

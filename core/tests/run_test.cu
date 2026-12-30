@@ -209,11 +209,101 @@ void check_sizes(const fs::path& root) {
     };
     report("a new run goes by another size than the fastest", start(run, {{32, 120}}, {"--epochs", "1"}, 32, true), 0);
     report("resumed, it chooses again", start(run, {{128, 120}}, {}, 32, false), 0);
-    report("it takes another size", launch(run, {"--tile", "128"}) == 0, 0);
+    report("or stays with it if another is given", launch(run, {"--tile", "16"}) || Network::made_with != 16, 0);
     const std::string last = run / "weights/000000.weights";
     report("a run from it keeps its size", start(next, {{128, 120}}, {"--from", run, "--epochs", "2"}, 128, true, last), 0);
     report("a given size isn't taken as it is",
            start(root / "given", {{32, 120}}, {"--epochs", "1", "--tile", "16", "--play-batch", "512"}, 16, false), 0);
+}
+// A stopped run goes on by other settings, and another one starts by those it has by then
+void check_changes(const fs::path& root) {
+    const fs::path run = root / "changed", live = run / "live", part = run / "state.part";
+    auto row = [&](size_t epoch, const fs::path& run) {
+        const std::vector<std::string> rows = lines(run / "metrics.jsonl");
+        return epoch < rows.size() ? rows[epoch] : "";
+    };
+    auto rate = [&](int epoch) { return float(field(row(epoch, run), "learning_rate")); };
+    auto passes = [&](int epoch) { return round(field(row(epoch, run), "positions_trained") / field(row(epoch, run), "positions_made")); };
+    fs::create_directories(run);
+    replace_file(live, "learning_rate 0.003\n");
+    int wrong = launch(run, {"--epochs", "1", "--learning-rate", "0.01"});
+    wrong += launch(run, {"--epochs", "2", "--learning-rate", "0.01"});
+    report("a flag given again undoes what `live` changed", wrong + (rate(0) != 0.003f) + (rate(1) != 0.003f), 0);
+    wrong = launch(run, {"--epochs", "3", "--learning-rate", "0.005", "--positions", "256", "--batch", "64", "--buffer", "600",
+                         "--momentum", "0.8", "--statistics-batches", "2", "--save-every", "1"});
+    report("a new one doesn't win over `live`, or not all change", wrong + (rate(2) != 0.005f) +
+           (field(row(2, run), "buffer_samples") != 600) + !(field(row(2, run), "positions_made") < 400), 0);
+    std::vector<std::string> changes = lines(run / "changes.jsonl");
+    report("the change isn't recorded", changes.size() != 3 || field(changes[2], "step") != 2 || field(changes[2], "batch") != 64 ||
+           field(changes[2], "learning_rate") != 0.005 || field(changes[2], "buffer") != 600, 0);
+    replace_file(live, "learning_rate 0.003\npasses 2\n");
+    wrong = launch(run, {"--epochs", "4"}) + (rate(3) != 0.005f) + (passes(3) != 2);
+    replace_file(live, "learning_rate 0.003\npasses 2\nlearning_rate 0.003\n");
+    report("an old line of `live` wins over the flag, or a new one doesn't", wrong + launch(run, {"--epochs", "5"}) + (rate(4) != 0.003f), 0);
+
+    // it crashes after the change is recorded and before a save has it
+    auto crash = [&] {
+        fs::create_directories(part / "in the way");
+        const bool crashed = launch(run, {"--epochs", "6", "--passes", "5"}) == 1 && lines(run / "changes.jsonl").size() == 8;
+        fs::remove_all(part);
+        return crashed;
+    };
+    wrong = !crash() + launch(run, {"--epochs", "6"}) + (passes(5) != 2);
+    changes = lines(run / "changes.jsonl");
+    report("a change that crashed is half there without its flag", wrong + (changes.size() != 8) + !std::isnan(field(changes.back(), "passes")), 0);
+    fs::create_directories(part / "in the way");
+    wrong = launch(run, {"--epochs", "7", "--passes", "5"}) != 1;
+    fs::remove_all(part);
+    wrong += launch(run, {"--epochs", "7", "--passes", "5"}) + (passes(6) != 5);
+    changes = lines(run / "changes.jsonl");
+    report("or not there once with it", wrong + (changes.size() != 9) + (field(changes.back(), "passes") != 5), 0);
+    wrong = !launch(run, {"--seed", "3"}) + !launch(run, {"--from", root / "whole"}) + launch(run, {"--seed", "0"});
+    report("the seed or the source can change, or the same is refused", wrong, 0);
+
+    // a program that has another name for one of its settings
+    const fs::path source = root / "renamed", next = root / "by its settings";
+    fs::create_directories(source);
+    std::string state = read_file(run / "state");
+    state[state.find("\nmomentum", state.find("the settings, ")) + 1] = 'M', replace_file(source / "state", state);
+    wrong = launch(next, {"--from", source, "--epochs", "8", "--passes", "3"}, run / "weights/000006.weights");
+    const std::string config = read_file(next / "config.json");
+    for (const char* line : {"\"learning_rate\": 0.003,", "\"batch\": 64,", "\"buffer\": 600,", "\"passes\": 3,", "\"momentum\": 0.9,", "\"epochs\": 8,"})
+        wrong += config.find(line) == std::string::npos;
+    report("settings that aren't the source's with the flags on top", wrong, 0);
+    const std::string from = read_file(next / "from.json"), want = "{\"from\": \"" + source.string() + "\", \"epochs\": 7,\n"
+        " \"changed\": {\"epochs\": [7, 8], \"passes\": [5, 3]},\n \"unknown\": {\"Momentum\": \"0.8\"}}\n";
+    report("from.json doesn't say what differs", from != want, 0);
+    if (from != want) printf("%s%s", from.c_str(), want.c_str());
+
+    // it crashes once a save has the change; and `live` is refused for one line, which is then put right
+    on_play = [](const RandomPlay&) { throw std::runtime_error("made to crash"); };
+    wrong = launch(run, {"--epochs", "9", "--momentum", "0.7"}) != 1;
+    replace_file(live, "learning_rate 2\npasses 4\n");
+    on_play = [&](const RandomPlay&) { replace_file(live, "learning_rate 0.001\npasses 4\n"); };
+    wrong += launch(run) + (lines(run / "changes.jsonl").size() != 11);
+    on_play = nullptr;
+    report("a change is lost in a crash after its save", wrong || field(lines(run / "changes.jsonl")[9], "momentum") != 0.7, 0);
+    report("the lines beside a refused one are lost", (passes(7) != 5) + (passes(8) != 4) + (rate(8) != 0.001f), 0);
+}
+// Every second save stays, and a run can start from it
+void check_kept(const fs::path& root) {
+    const fs::path run = root / "kept", second = run / "states/000002", next = root / "from kept";
+    std::string before;
+    on_play = [&](const RandomPlay&) {
+        if (before.empty() && fs::exists(second)) before = read_file(second / "state"), stop_in = 3;
+    };
+    int wrong = launch(run, {"--epochs", "4", "--keep-every", "2", "--save-every", "3"});
+    on_play = nullptr;
+    wrong += before.empty() || before == read_file(run / "state") || before != read_file(second / "state");
+    report("a save from inside an epoch takes the place of a kept one", wrong, 0);
+    wrong = launch(run) + (std::distance(fs::directory_iterator(run / "states"), fs::directory_iterator()) != 2);
+    wrong += read_file(run / "states/000004/state") != read_file(run / "state") || before != read_file(second / "state");
+    report("saves kept, other than after 2 and 4 epochs", wrong, 0);
+    const std::string fourth = read_file(run / "states/000004/state");
+    wrong = launch(run, {"--buffer", "300"}) + (read_file(run / "state").size() >= fourth.size());
+    report("other settings change a kept save", wrong + (read_file(run / "states/000004/state") != fourth), 0);
+    wrong = launch(next, {"--from", second, "--epochs", "3"}, run / "weights/000001.weights");
+    report("a run from a kept save doesn't go on from there, or keeps it too", wrong || fs::exists(next / "states") || field(read_file(next / "metrics.jsonl"), "step") != 2, 0);
 }
 // The watch over a GPU that has nothing to do, by itself
 void check_idle() {
@@ -477,7 +567,7 @@ int main() {
     auto launch_branch = [&](const char* epochs) {
         return launch(branch, {"--from", whole, "--epochs", epochs, "--buffer", "300", "--seed", "5", "--save-every", "3"}, last);
     };
-    report("a branch past its epochs starts", launch_branch("8") == 0, 0);
+    report("a branch past its epochs starts", launch_branch("8") == 0 || !launch(branch, {"--from", whole}, last), 0);
     int unsaved = 0;
     on_play = [&](const RandomPlay&) { unsaved += !fs::exists(directory / "state"); };
     report("a branch fails", launch_branch("9"), 0);
@@ -537,8 +627,7 @@ int main() {
     report("files of other networks taken, or refused without the tensor", unnamed, 0);
 
     // refusals
-    int taken = launch(whole, {"--passes", "3"}) == 0;
-    taken += launch(root / "none", {"--wieght", "3"}) == 0;
+    int taken = launch(root / "none", {"--wieght", "3"}) == 0;
     taken += launch(root / "none", {"--batch"}) == 0;
     for (const std::string bad : {"wieght 3", "learning_rate 2", "learning_rate nan", "learning_rate 0.1x", "learning_rate",
                                   "batch 1.5", "batch 0"})
@@ -552,6 +641,8 @@ int main() {
     taken += !refusal<Heads<Policy<Nim>, Points>>(scales, false).empty();
     report("settings wrongly taken or refused", taken, 0);
 
+    check_changes(root);
+    check_kept(root);
     check_choice();
     check_sizes(root);
     check_idle();
