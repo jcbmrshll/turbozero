@@ -46,7 +46,7 @@ __global__ void k_draw(const Sample<G>* rows, int capacity, int oldest, int size
     const int symmetry = mix(key, 6, n) % G::SYMMETRIES;
     Sample<G>& to = out[n];
     to.input = G::turn(from.input, symmetry);
-    to.result = from.result, to.search_value = from.search_value;
+    to.moves_to_outcome = from.moves_to_outcome, to.result = from.result, to.search_value = from.search_value;
     G::turn_labels(from.labels, symmetry, to.labels);
     for (uint8_t& eight : to.legal) eight = 0;
     for (int a = 0; a < G::ACTIONS; a++) {

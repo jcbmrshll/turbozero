@@ -9,7 +9,15 @@
 #include "toy/toy.cuh"
 
 namespace {
-constexpr int BATCH = 300, BATCHES = 8, HEADS = GameHeads::COUNT, STATISTICS = GameNetwork::STATISTICS;
+// the toy's own head, but one that can learn a share of the search's value
+struct Learning : Length {
+    __device__ static real_t loss(const real_t* out, const Sample<Nim>& s, real_t* grad, real_t share = 0) {
+        *grad = *out - (1 - share) * s.labels[0] - (share ? share * s.search_value : 0);
+        return *grad * *grad / 2;
+    }
+};
+using TestHeads = Heads<Policy<Nim>, Value<Nim>, Learning>;
+constexpr int BATCH = 300, BATCHES = 8, HEADS = TestHeads::COUNT, STATISTICS = GameNetwork::STATISTICS;
 constexpr bool DOUBLE = sizeof(real_t) == 8;
 
 // Nim's network with the normalization's scale frozen, which still takes no weight decay, and the
@@ -22,7 +30,7 @@ struct Network : GameNetwork {
         return params;
     }
 };
-using NimTrainer = Trainer<Game, Network, GameHeads>;
+using NimTrainer = Trainer<Game, Network, TestHeads>;
 
 int failed = 0;
 void report(const char* what, double off, double most) {
@@ -60,6 +68,8 @@ std::vector<Sample<Nim>> positions(Random& random, int count) {
         s.policy[best] = 1;
         s.result = Nim::wins(at) ? 1 : -1;
         s.labels[0] = (at.piles[0] + at.piles[1]) / 3.f;
+        s.moves_to_outcome = samples.size() ? &s - &samples[0] : 0;
+        s.moves_to_outcome %= 20, s.search_value = s.moves_to_outcome == 19 ? NAN : s.moves_to_outcome / 4.f;
     }
     return samples;
 }
@@ -100,13 +110,15 @@ struct Plain {
         real_t *w = device<real_t>(size), *grads = device<real_t>(size), *gpu_losses = device<real_t>(BATCH * HEADS);
         real_t *outputs[HEADS], *output_grads[HEADS], *head_weights = device<real_t>(HEADS);
         for (int h = 0; h < HEADS; h++)
-            for (real_t** a : {outputs, output_grads}) a[h] = device<real_t>(BATCH * GameHeads::OUTPUTS[h]);
+            for (real_t** a : {outputs, output_grads}) a[h] = device<real_t>(BATCH * TestHeads::OUTPUTS[h]);
         real_t **gpu_outputs = device<real_t*>(HEADS), **gpu_grads = device<real_t*>(HEADS);
         to_device(gpu_outputs, outputs, HEADS), to_device(gpu_grads, output_grads, HEADS);
         to_device(w, start.data(), size), to_device(head_weights, each.data(), HEADS);
         const Statistics normal{device<real_t>(STATISTICS), device<real_t>(STATISTICS)};
         net.forward(Mode::TRAIN, w, normal, inputs, BATCH, outputs);
-        LAUNCH(1, BATCH, k_head_losses, batch, BATCH, GameHeads{}, gpu_outputs, head_weights, gpu_grads, gpu_losses);
+        auto* share = device<SearchShare>(1);
+        to_device(share, &settings.search_share, 1);
+        LAUNCH(1, BATCH, k_head_losses, batch, BATCH, TestHeads{}, gpu_outputs, head_weights, share, gpu_grads, gpu_losses);
         net.backward(w, inputs, BATCH, output_grads, grads);
 
         steps++;
@@ -175,6 +187,14 @@ int main() {
         to_device(t->state.weights, start.data(), t->size);
         return t;
     };
+    {  // the search's share, by the moves to the outcome
+        const SearchShare half{0.5f, 6, 14};
+        double off = fabs(SearchShare{}.of(20, 1)) + fabs(half.of(20, NAN));
+        const double want[] = {0, 0, 0.0625, 0.25, 0.5, 0.5};
+        const int moves[] = {0, 6, 7, 10, 14, 255};
+        for (int i = 0; i < 6; i++) off += fabs(half.of(moves[i], 1) - want[i]);
+        report("the search's share, off by", off, 0);
+    }
     {  // training learns
         NimTrainer& t = *trainer();
         t.step(batch(0), 0.01f);
@@ -186,7 +206,7 @@ int main() {
         for (int h = 0; h < HEADS; h++) {
             double mean = 0;
             for (int i = 0; i < BATCHES; i++) mean += last[i * NimTrainer::NUMBERS + h] / BATCHES;
-            report((std::string(GameHeads::NAMES[h]) + "'s loss after 300 steps, of the first").c_str(), mean / first[h], 0.1);
+            report((std::string(TestHeads::NAMES[h]) + "'s loss after 300 steps, of the first").c_str(), mean / first[h], 0.1);
         }
         const std::vector<real_t> w = to_host(t.state.weights, t.size);
         double moved = 0;
@@ -220,7 +240,8 @@ int main() {
         for (int i = 0; i < 6; i++) {
             if (i == 0) t.settings.head_weights = {1e-6f, 5e-7f, 1e-7f};
             if (i == 3) t.settings.head_weights = settings.head_weights, t.settings.weight_decay = 0.25f;
-            if (i == 4) t.settings.head_weight_decay = 2;
+            if (i == 4) t.settings.head_weight_decay = 2, t.settings.search_share.most = 0.5f;
+            if (i == 5) t.settings.search_share.none_to = 3;
             plain.step(to_host(t.state.weights, t.size), batch(i), t.settings, 0.01f);
             t.step(batch(i), 0.01f);
             wanted.insert(wanted.end(), plain.report.begin(), plain.report.end());

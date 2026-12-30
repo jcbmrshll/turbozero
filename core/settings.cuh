@@ -79,6 +79,9 @@ struct Settings : RunSettings {
             {"weight_decay", &trainer.weight_decay, 0, 100, LIVE},
             {"head_weight_decay", &trainer.head_weight_decay, 0, 100, LIVE},
             {"momentum", &trainer.momentum, 0, 0.9999},
+            {"search_share", &trainer.search_share.most, 0, 1, LIVE},
+            {"search_share_none_to", &trainer.search_share.none_to, 0, 255, LIVE},
+            {"search_share_most_from", &trainer.search_share.most_from, 1, 256, LIVE},
             {"average_epochs", &average_epochs, 1, 1000, LIVE},
             {"statistics_batches", &statistics_batches, 1, MANY},
             {"save_every", &save_every, 1, MANY},
@@ -168,6 +171,10 @@ struct Settings : RunSettings {
             throw std::runtime_error("positions must be at least batch: the first epoch trains on them");
         if (buffer < trainer.batch) throw std::runtime_error("buffer must be at least batch");
         if (positions * double(passes) < trainer.batch) throw std::runtime_error("passes is too low for a step an epoch");
+        if (trainer.search_share.most > 0 && !learns_search<G>(H{}))
+            throw std::runtime_error("search_share is over 0, and no head here learns from the search's value");
+        if (trainer.search_share.most_from <= trainer.search_share.none_to)
+            throw std::runtime_error("search_share_most_from must be over search_share_none_to");
         if (own_units(H{}) && !(selfplay.full.value_scale > 0 && selfplay.fast.value_scale > 0))
             throw std::runtime_error("full_value_scale and fast_value_scale must be over 0: the values the search uses, "
                                      "the " + std::string(H::NAMES[value_head(H{})]) + " head's, are not from -1 to 1");

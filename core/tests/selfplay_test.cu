@@ -329,7 +329,7 @@ void check_endgame(int solve, int stop_at) {
     s.full_share = 1;
     Player player(s, FADING, 3, 4, endgame);
     const Samples samples = player.play(solve < 4 ? 1500 : 4000);
-    bool whole = true, places = true, results = true, labels = true;
+    bool whole = true, places = true, results = true, labels = true, distances = true;
     int later = 0, games = 0, unsolved = 0, solved = 0, changed = 0, ended = 0;
     for (const auto& [id, game] : games_of(samples)) {
         // the moves up to the solve point, then those up to the stop, are the start of what each half was told
@@ -369,6 +369,7 @@ void check_endgame(int solve, int stop_at) {
             const float worth = over || !Told::wins(states[at]) ? -1 : 1;  // to the player to move there
             results &= sample.result == (states[at].player == states[move].player ? worth : -worth);
             labels &= over ? told[Told::LENGTH] == at : told[Told::LENGTH] > at;
+            distances &= sample.moves_to_outcome == at - move;
             results_of[move >= reached] = move % 2 ? -sample.result : sample.result;
         }
         unsolved += !last[Told::SOLVED], solved += (reached && reached < stop) + (last[Told::SOLVED] > 0);
@@ -378,6 +379,7 @@ void check_endgame(int solve, int stop_at) {
     check("each has its outcome from the right place", places);
     check("and with the right sign", results);
     check("its labels are of the end played from there", labels);
+    check("it knows how many moves away that was", distances);
     check("half of the solve points are a move later",
           games > 100 && fabs(later - games / 2.) < 4.5 * sqrt(games / 4.));
     // with few counters left, by the move after which the other half are solved

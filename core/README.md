@@ -260,7 +260,7 @@ positions, whose format is in `exchange.h`. What a position holds depends on the
 ```python
 import numpy as np, os, zlib
 
-LAYOUT = "input 0 16, policy 16 260, legal 276 9, result 288 4, search_value 292 4, labels 296 4, size 304"
+LAYOUT = "input 0 16, policy 16 260, legal 276 9, moves_to_outcome 285 1, result 288 4, search_value 292 4, labels 296 4, size 304"
 SAMPLE = np.dtype(
     {
         "names": ["me", "opp", "policy", "legal", "result", "search_value", "margin"],

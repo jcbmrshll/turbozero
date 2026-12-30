@@ -35,7 +35,7 @@ struct Fields {  // a position as exchange.h lays it out: 4 bytes pad `legal`
     uint8_t legal[4] = {0b001111, 0, 0, 0};
     float result = 1, search_value = NAN, id = 0;
 };
-const std::string LAYOUT = "input 0 2, policy 4 24, legal 28 1, result 32 4, search_value 36 4, labels 40 4, size 44";
+const std::string LAYOUT = "input 0 2, policy 4 24, legal 28 1, moves_to_outcome 29 1, result 32 4, search_value 36 4, labels 40 4, size 44";
 
 struct Made {  // what an actor sends
     int count = 256, epoch = -1, searched = -1;
