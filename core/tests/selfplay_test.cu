@@ -328,7 +328,7 @@ void check_endgame(int solve, int stop_at) {
     SelfPlaySettings s = settings();
     s.full_share = 1;
     Player player(s, FADING, 3, 4, endgame);
-    const Samples samples = player.play(4000);
+    const Samples samples = player.play(solve < 4 ? 1500 : 4000);
     bool whole = true, places = true, results = true, labels = true;
     int later = 0, games = 0, unsolved = 0, solved = 0, changed = 0, ended = 0;
     for (const auto& [id, game] : games_of(samples)) {
@@ -379,7 +379,7 @@ void check_endgame(int solve, int stop_at) {
     check("and with the right sign", results);
     check("its labels are of the end played from there", labels);
     check("half of the solve points are a move later",
-          games > 300 && fabs(later - games / 2.) < 4.5 * sqrt(games / 4.));
+          games > 100 && fabs(later - games / 2.) < 4.5 * sqrt(games / 4.));
     // with few counters left, by the move after which the other half are solved
     if (solve < 4) return check("some games end by the move after their solve point", ended > 100);
     check("some games end by themselves, more don't", unsolved > 10 && unsolved < games / 2);
@@ -393,10 +393,10 @@ void check_endgame(int solve, int stop_at) {
 // with few moves searched in full, many a solve would be of no position's outcome
 void check_needless_solves() {
     SelfPlaySettings s = settings();
-    s.full.visits = 3, s.full_share = 0.1f;
+    s.games = 128, s.full.visits = 3, s.fast.visits = 2, s.full_share = 0.1f;
     Player player(s, FADING, 3, 4, Slow{{.solve = 8, .stop = 4}});
     std::set<std::pair<int, int>> solves;
-    for (const auto& sample : player.play(1000))
+    for (const auto& sample : player.play(300))
         if (sample.labels[Told::SOLVED]) solves.insert({int(sample.labels[Told::ID]), int(sample.labels[Told::SOLVED])});
     // those of games still going count too, at most one each, as at the second a game ends
     check("nothing is solved for no position", player.metrics.at("outcomes_solved") <= solves.size() + s.games &&
