@@ -1,6 +1,7 @@
 // Self-play: games the network plays against itself, as training positions.
 #pragma once
 #include <csignal>
+#include <utility>
 
 #include "endgame.h"
 #include "files.h"
