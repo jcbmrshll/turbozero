@@ -83,6 +83,8 @@ paid for `passes` times; the average moves, and its weights are published.
   Othello's, `run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame>`. Solves run on threads of
   their own beside self-play. An epoch waits for those of its ended games (`solve_wait_seconds`), and the
   search for its leaves (`leaf_wait_seconds`), so give a run enough CPUs that both stay near 0.
+  Othello's solver is about 1.7 times as fast at 17 empty squares, and twice at 18, with the 11 MB that
+  `./install.sh` fetches for it (`games/othello/fetch.sh`). Its answers are the same without.
 - **A network that tends its own weights**: `between_epochs()`, called after each epoch's training
   steps and before the average moves. See `network.h`.
 

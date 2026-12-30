@@ -158,9 +158,13 @@ class Modal(Calls):
         """Has the cuBLAS of the run's program and, for a new run, builds that by build.sh."""
         image = (
             self.modal.Image.from_registry("ubuntu:24.04", add_python="3.12")
-            .apt_install("g++")
+            .apt_install("g++", "curl", "ca-certificates")
             .pip_install(*(f"nvidia-{n}=={v}" for n, v in job["nvidia"].items()))
         )
+        fetch = f"games/{Path(job['game']).parts[0]}/fetch.sh"
+        if (REPO / fetch).exists():  # what the game keeps elsewhere
+            image = image.add_local_file(REPO / fetch, "/fetch.sh", copy=True)
+            image = image.run_commands("sh /fetch.sh")
         if not build:
             return image
         for name in ("core", "games"):

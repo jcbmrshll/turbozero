@@ -5,6 +5,8 @@
 //     int margin = solver.solve(me, opp);          // of the player to move
 //     int margin = solver.solve(me, opp, guess);   // the same, a little sooner if the guess is close
 //
+// A network says which moves to try first, if fetch.sh has got its weights: solver_network.h.
+//
 // Meant for up to about 20 empty squares. It takes any position, but the time more than doubles with
 // each empty square. What it learns of one position it keeps for the next ones.
 //
@@ -19,15 +21,17 @@
 #include <memory>
 #include <vector>
 
+#include "solver_network.h"
+
 namespace solver {
 constexpr uint64_t NOT_A = 0xfefefefefefefefe, NOT_H = 0x7f7f7f7f7f7f7f7f;  // all but a column
 constexpr uint64_t COLUMN_A = ~NOT_A, CORNERS = 0x8100000000000081, BORDER = 0xff818181818181ff;
-constexpr int NONE = 64, INF = 65;  // no square; beyond any margin
+constexpr int NONE = 64, INF = 65, UNKNOWN = INT32_MIN;  // no square; beyond any margin; no value or guess
 constexpr int MAX_MOVES = 60;       // an empty square each
 
 // Up to MID empties a table keeps bounds only, one position to a slot, the newest. Those with SMALL
 // or fewer have their own: there are so many that they would crowd out the others
-constexpr int SHALLOW = 5, SMALL = 6, MID = 12;
+constexpr int SHALLOW = 5, SMALL = 6, MID = 11;
 constexpr int SMALL_BITS = 13, MID_BITS = 15, DEEP_BITS = 14;
 
 struct __attribute__((packed)) Slot {
@@ -41,6 +45,7 @@ struct alignas(32) Entry {
     uint64_t me, opp;
     int8_t lower, upper;
     uint8_t move, empties;
+    uint8_t pass;    // the one the bounds are from, 0 if they are certain
     uint32_t solve;  // the solve that stored it
 };
 
@@ -49,6 +54,8 @@ struct Tables {
     alignas(64) Entry deep[1 << DEEP_BITS];
     uint32_t solve = 0;
     uint64_t nodes = 0;
+    const Network* network = nullptr;
+    int pass = 0, margin = 0;  // which of a solve's first passes, and how far from alpha it trusts values; or 0
 };
 
 inline int count(uint64_t x) { return __builtin_popcountll(x); }
@@ -84,36 +91,39 @@ inline constexpr std::array<uint64_t, 64> NEIGHBOURS = [] {
     return t;
 }();
 
-// The last empty square's flips are counted line by line. [x][mine]: on a line of 8, what a move at x
-// turns, all but `mine` being the other's. A diagonal is read as 8 squares too: those past its ends
-// count as the other's, which turns nothing
+// The last empty square's flips are counted line by line. [x << 8 | mine]: on a line of 8, what a move at
+// x turns, all but `mine` being the other's. Shorter lines go on as the other's, which turns nothing
 inline constexpr auto FLIPS_IN_LINE = [] {
-    std::array<std::array<uint8_t, 256>, 8> t{};
+    std::array<uint8_t, 8 * 256> t{};
     for (int x = 0; x < 8; x++)
         for (int mine = 0; mine < 256; mine++)
             for (int step : {1, -1}) {
                 int y = x + step, n = 0;
                 while (y >= 0 && y < 8 && !(mine >> y & 1)) y += step, n++;
-                if (y >= 0 && y < 8) t[x][mine] += n;
+                if (y >= 0 && y < 8) t[x << 8 | mine] += n;
             }
     return t;
 }();
-struct Diagonals {
-    uint64_t a, b;       // through the square, 0 if of 1 or 2 squares: nothing can turn there
-    uint8_t in_a, in_b;  // their columns, but for the square's
+struct Line {
+    uint64_t squares;  // none if there are only 1 or 2: nothing can turn there
+    uint64_t gather;   // times this, they are in the top byte: by column, or by row if it's a column
+    uint16_t at;       // where a square's part of FLIPS_IN_LINE starts,
+    uint16_t packed;   // and where if they are gathered one next to the other
 };
-inline constexpr std::array<Diagonals, 64> DIAGONALS = [] {
-    std::array<Diagonals, 64> t{};
-    for (int s = 0; s < 64; s++) {
-        for (int d = 0; d < 64; d++) {
-            const int r = d / 8 - s / 8, c = d % 8 - s % 8;
-            if (r == c) t[s].a |= 1ull << d;
-            if (r == -c) t[s].b |= 1ull << d;
+inline constexpr auto LINES = [] {  // a square's row, column and diagonals
+    std::array<std::array<Line, 4>, 64> t{};
+    for (int s = 0; s < 64; s++)
+        for (int i = 0; i < 4; i++) {
+            Line& line = t[s][i];
+            for (int d = 0; d < 64; d++) {
+                const int r = d / 8 - s / 8, c = d % 8 - s % 8;
+                if (i == 0 ? r == 0 : i == 1 ? c == 0 : i == 2 ? r == c : r == -c) line.squares |= 1ull << d;
+            }
+            if (std::popcount(line.squares) < 3) line.squares = 0;
+            line.gather = i == 1 ? 0x0102040810204080 >> s % 8 : COLUMN_A;
+            line.at = (i == 1 ? s / 8 : s % 8) << 8;
+            line.packed = std::popcount(line.squares & ((1ull << s) - 1)) << 8;
         }
-        if (std::popcount(t[s].a) < 3) t[s].a = 0;
-        if (std::popcount(t[s].b) < 3) t[s].b = 0;
-        t[s].in_a = (t[s].a * COLUMN_A >> 56) & ~(1 << s % 8), t[s].in_b = (t[s].b * COLUMN_A >> 56) & ~(1 << s % 8);
-    }
     return t;
 }();
 
@@ -189,11 +199,14 @@ struct Processor {  // a kind of it, and the search compiled for that
 
 class Solver {
   public:
-    explicit Solver(decltype(Processor::search) search = processors()[0].search)
-        : search(search), tables(new solver::Tables{}) {}
+    explicit Solver(decltype(Processor::search) search = processors()[0].search,
+                    const solver::Network* network = solver::Network::fetched())
+        : search(search), tables(new solver::Tables{}) {
+        tables->network = network;
+    }
 
     // The margin for the player to move, whose discs are `me`. One close to `guess` is found sooner
-    int solve(uint64_t me, uint64_t opp, int guess = 0) { return search(*tables, me, opp, guess); }
+    int solve(uint64_t me, uint64_t opp, int guess = solver::UNKNOWN) { return search(*tables, me, opp, guess); }
     uint64_t nodes() const { return tables->nodes; }  // positions the last solve looked at
 
     // Those this machine can run, the fastest first
