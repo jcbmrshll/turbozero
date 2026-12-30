@@ -81,7 +81,7 @@ bool same(const std::vector<real_t>& a, const std::vector<real_t>& b) {
 // the network and the heads
 struct Plain {
     Network net{BATCH, Mode::TRAIN};
-    std::vector<double> weights, mu, nu, mean, var, losses;
+    std::vector<double> weights, mu, nu, mean, var, report;  // what the last step reports
     int steps = 0;
 
     explicit Plain(const std::vector<real_t>& start)
@@ -110,18 +110,30 @@ struct Plain {
         net.backward(w, inputs, BATCH, output_grads, grads);
 
         steps++;
-        losses.assign(HEADS + 1, 0);
+        report.assign(NimTrainer::NUMBERS, 0);
+        double *errors = &report[HEADS], *norms = errors + HEADS + 1;
+        const std::vector<real_t> lengths = to_host(outputs[2], BATCH);  // the one head with an error
+        for (int i = 0; i < BATCH; i++) {
+            errors[2] += fabs(lengths[i] - samples[i].labels[0]) / BATCH;
+            for (float p : samples[i].policy) errors[HEADS] -= p > 0 ? p * std::log(p) / BATCH : 0;
+        }
         const std::vector<real_t> all = to_host(gpu_losses, BATCH * HEADS), g = to_host(grads, size);
-        for (int i = 0; i < BATCH * HEADS; i++) losses[i % HEADS] += all[i] / BATCH;
+        for (int i = 0; i < BATCH * HEADS; i++) report[i % HEADS] += all[i] / BATCH;
         for (const Param& p : Network::params())
             for (int i = p.offset; i < p.offset + p.size() && !p.frozen; i++) {
-                losses[HEADS] += double(g[i]) * g[i];
+                norms[trainer::GRAD_NORM] += double(g[i]) * g[i];
                 mu[i] = 0.9 * mu[i] + 0.1 * g[i];
                 nu[i] = 0.999 * nu[i] + 0.001 * g[i] * g[i];
                 const double m = mu[i] / (1 - pow(0.9, steps)), v = nu[i] / (1 - pow(0.999, steps));
-                weights[i] -= learning_rate * (m / (sqrt(v) + 1e-8) + p.decay * settings.weight_decay * weights[i]);
+                const double update =
+                    learning_rate * (m / (sqrt(v) + 1e-8) + p.decay * settings.weight_decay * weights[i]);
+                if (p.decay > 0) {
+                    norms[trainer::WEIGHT_NORM] += weights[i] * weights[i];
+                    norms[trainer::UPDATE_NORM] += update * update;
+                }
+                weights[i] -= update;
             }
-        losses[HEADS] = sqrt(losses[HEADS]);
+        for (int n = 0; n < trainer::NORMS; n++) norms[n] = sqrt(norms[n]);
         const std::vector<real_t> m = to_host(normal.mean, STATISTICS), v = to_host(normal.var, STATISTICS);
         for (int c = 0; c < STATISTICS; c++) {
             mean[c] = settings.momentum * mean[c] + (1 - settings.momentum) * m[c];
@@ -166,13 +178,16 @@ int main() {
     {  // training learns
         NimTrainer& t = *trainer();
         t.step(batch(0), 0.01f);
-        const std::vector<float> first = t.read_losses();
+        const std::vector<double> first = t.read_reports();
         for (int i = 1; i < 300; i++) t.step(batch(i), 0.01f);
-        t.read_losses();
+        report("steps without a report", 299 - double(t.read_reports().size()) / NimTrainer::NUMBERS, 0);
         for (int i = 0; i < BATCHES; i++) t.step(batch(i), 0.001f);
-        const std::vector<float> last = t.read_losses();
-        for (int h = 0; h < HEADS; h++)
-            report((std::string(GameHeads::NAMES[h]) + "'s loss after 300 steps, of the first").c_str(), last[h] / first[h], 0.1);
+        const std::vector<double> last = t.read_reports();
+        for (int h = 0; h < HEADS; h++) {
+            double mean = 0;
+            for (int i = 0; i < BATCHES; i++) mean += last[i * NimTrainer::NUMBERS + h] / BATCHES;
+            report((std::string(GameHeads::NAMES[h]) + "'s loss after 300 steps, of the first").c_str(), mean / first[h], 0.1);
+        }
         const std::vector<real_t> w = to_host(t.state.weights, t.size);
         double moved = 0;
         for (int i = params[1].offset; i < params[1].offset + params[1].size(); i++) moved += w[i] != start[i];
@@ -181,7 +196,7 @@ int main() {
     {  // the same bits again, and from a copied state
         NimTrainer &a = *trainer(), &b = *trainer(), &c = *trainer();
         for (int i = 0; i < 40; i++) a.step(batch(i), 0.01f), b.step(batch(i), 0.01f);
-        report("a second run differs", !same(held(a), held(b)) || a.read_losses() != b.read_losses(), 0);
+        report("a second run differs", !same(held(a), held(b)) || a.read_reports() != b.read_reports(), 0);
         NimTrainer& d = *trainer();
         for (int i = 0; i < 20; i++) c.step(batch(i), 0.01f);
         const TrainerState &from = c.state, &to = d.state;
@@ -197,19 +212,23 @@ int main() {
     {  // the formulas. Gradients near AdamW's epsilon at first, which would hide otherwise
         NimTrainer& t = *trainer();
         Plain plain(start);
-        std::vector<float> means(HEADS + 1);
-        double losses = 0;
+        std::vector<Sample<Nim>> unsure = samples;  // policies of more than one move
+        for (auto& s : unsure)
+            for (float& p : s.policy) p = p ? 0.75f : 0.05f;
+        to_device(data, unsure.data(), unsure.size());
+        std::vector<double> wanted;
         for (int i = 0; i < 6; i++) {
             if (i == 0) t.settings.head_weights = {1e-6f, 5e-7f, 1e-7f};
             if (i == 3) t.settings.head_weights = settings.head_weights, t.settings.weight_decay = 0.5f;
             plain.step(to_host(t.state.weights, t.size), batch(i), t.settings, 0.01f);
             t.step(batch(i), 0.01f);
-            for (int h = 0; h <= HEADS; h++) means[h] += plain.losses[h] / 2;
-            if (i % 2 == 0) continue;
-            losses = checks::worse(losses, off_by(t.read_losses(), std::vector<double>(means.begin(), means.end())));
-            means.assign(HEADS + 1, 0);
+            wanted.insert(wanted.end(), plain.report.begin(), plain.report.end());
         }
-        report("losses and the gradient's norm, off by", losses, 1e-5);
+        const std::vector<double> got = t.read_reports();
+        double off = fabs(double(got.size()) - wanted.size());
+        for (size_t i = 0; i < std::min(got.size(), wanted.size()); i++)
+            off = checks::worse(off, wanted[i] ? fabs(got[i] / wanted[i] - 1) : fabs(got[i]));
+        report("a step's losses, errors, entropy and norms, off by", off, 1e-5);
         report("AdamW's weights, off by", off_by(to_host(t.state.weights, t.size), plain.weights), DOUBLE ? 1e-8 : 1e-5);
         report("AdamW's mean gradients, off by", off_by(to_host(t.state.mu, t.size), plain.mu), DOUBLE ? 1e-8 : 1e-4);
         report("AdamW's mean squares, off by", off_by(to_host(t.state.nu, t.size), plain.nu), DOUBLE ? 1e-8 : 1e-4);
@@ -265,12 +284,12 @@ int main() {
 #ifdef __CUDACC__
     {  // a step returns while the GPU is busy with what came before
         NimTrainer& t = *trainer();
-        t.step(batch(0), 0.01f), t.read_losses();
+        t.step(batch(0), 0.01f), t.read_reports();
         const double from = seconds_now();
         LAUNCH(1, 1, k_wait, 100'000'000);
         t.step(batch(1), 0.01f);
         const double returned = seconds_now() - from;
-        t.read_losses();
+        t.read_reports();
         report("a step's return, of the time the GPU was busy", returned / (seconds_now() - from), 0.2);
     }
 #endif

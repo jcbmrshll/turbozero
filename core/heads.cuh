@@ -26,6 +26,10 @@ concept HasValue = requires(const real_t* out) { { H::value(out) } -> std::same_
 // was to the other. The search takes it in the place of G::result, and needs a value_scale
 template <class H>
 concept HasOutcome = requires { H::outcome; };
+// A head that says how far its output for a position is from what it learns, in its own units. The mean
+// over the positions trained on is the metric <NAME>_error
+template <class H, class G>
+concept HasError = requires(const real_t* out, const Sample<G>& s) { { H::error(out, s) } -> std::same_as<real_t>; };
 // clang-format on
 
 // Cross-entropy with the search's visits, over the legal moves. A game's first head is its policy.
@@ -68,6 +72,11 @@ struct Heads {
     static constexpr const char* NAMES[] = {H::NAME...};
     static constexpr int OUTPUTS[] = {H::OUTPUTS...};
 };
+template <class G, class... H>
+constexpr bool has_error(Heads<H...>, int head) {
+    const bool each[] = {HasError<H, G>...};
+    return each[head];
+}
 
 // Position n's loss under each head, to losses[n, head], and the gradients of the batch's mean
 // loss, each head's times its weight, to grads[head][n]

@@ -64,6 +64,8 @@ paid for `passes` times; the average moves, and its weights are published.
   units, and set `--full-value-scale` and `--fast-value-scale`: a move about one scale better than the
   position scores near the top. A win, draw or loss stays what `Game::result` says, in the metrics
   and for the `Value` head. See `HasOutcome` in `heads.cuh`.
+- **A head's error in its own units**, such as how many points it is off by: `error(out, sample)`. Its
+  mean over the positions trained on is the metric `<name>_error`. See `HasError` in `heads.cuh`.
 - **How self-play picks its moves.** `run<Game, GameNetwork, GameHeads, SampleThenBest>` draws the
   first `--sampled-moves` moves by their visits, then plays the most visited one, ties drawn evenly.
   The default, `ByTemperature`, fades from one to the other. A game can bring its own, a struct with a

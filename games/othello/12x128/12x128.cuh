@@ -18,6 +18,9 @@ struct Margin {
         return sum / total;
     }
     static float outcome(const Othello::State& end, int player) { return Othello::margin(end, player); }
+    __device__ static real_t error(const real_t* logits, const Sample<Othello>& s) {
+        return fabs(value(logits) - s.labels[0]);
+    }
     __device__ static real_t loss(const real_t* logits, const Sample<Othello>& s, real_t* grad) {
         const int margin = (int(s.labels[0]) + 64) / 2;
         real_t most = logits[0], total = 0;

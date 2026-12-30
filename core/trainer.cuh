@@ -1,6 +1,7 @@
 // The training step for any game and network: heads' losses, AdamW, and the weights' average.
 #pragma once
 #include <cmath>
+#include <utility>
 #include <vector>
 
 #include "files.h"
@@ -25,6 +26,14 @@ namespace trainer {
 constexpr int THREADS = 256;  // a block
 constexpr float FROZEN = -1;  // in the place of a weight's share of the decay
 
+// A step reports each head's mean loss, each one's mean error, the mean entropy of the policies it
+// learns, and then the norms of the gradient, of the weights that decay and of how far it moves those
+enum { GRAD_NORM, WEIGHT_NORM, UPDATE_NORM, NORMS };
+struct Squares {  // sums over a block's weights
+    real_t grad, weight, update;
+    HD void operator+=(const Squares& s) { grad += s.grad, weight += s.weight, update += s.update; }
+};
+
 template <class G>
 __global__ void k_inputs(const Sample<G>* samples, int count, typename G::Input* inputs) {
     const int n = blockIdx.x * THREADS + threadIdx.x;
@@ -43,32 +52,59 @@ static __global__ void k_running(Statistics batch, int size, real_t momentum, St
     running.var[i] = running.var[i] * momentum + batch.var[i] * (1 - momentum);
 }
 
-// AdamW; and each block's sum of squared gradients, to squares[block]
+// AdamW; and each block's sums, to squares[block]
 static __global__ void k_adamw(real_t* __restrict__ w, real_t* __restrict__ mu, real_t* __restrict__ nu,
                                const real_t* __restrict__ grads, const float* __restrict__ decays, int size,
                                real_t learning_rate, real_t weight_decay, real_t debias1, real_t debias2,
-                               real_t* squares) {
+                               Squares* squares) {
     constexpr real_t BETA1 = 0.9, BETA2 = 0.999, EPSILON = 1e-8;
     const int i = blockIdx.x * THREADS + threadIdx.x;
-    real_t square = 0;
+    Squares sums{};
     if (i < size && decays[i] != FROZEN) {
         const real_t g = grads[i];
         const real_t m = mu[i] = BETA1 * mu[i] + (1 - BETA1) * g;
         const real_t v = nu[i] = BETA2 * nu[i] + (1 - BETA2) * g * g;
+        const real_t before = w[i];
         w[i] -= learning_rate * (m / debias1 / (sqrt(v / debias2) + EPSILON) + weight_decay * decays[i] * w[i]);
-        square = g * g;
+        const real_t update = w[i] - before;
+        sums.grad = g * g;
+        if (decays[i] > 0) sums.weight = before * before, sums.update = update * update;
     }
-    if (block_sum<THREADS>(square)) squares[blockIdx.x] = square;
+    if (block_sum<THREADS>(sums)) squares[blockIdx.x] = sums;
 }
 
-// A block a number: head b's mean loss is added to totals[b], the gradient's norm to the last
-static __global__ void k_tally(const real_t* losses, int count, int heads, const real_t* squares, int parts,
-                               double* totals) {
-    const int b = blockIdx.x;
+// Position n's error under each head, 0 if it has none, and the entropy of the policy it teaches, to
+// measures[n]. A thread a position: 65 moves of each are too many for the few threads of k_report
+template <class G, class... H>
+__global__ void k_measure(const Sample<G>* samples, int count, Heads<H...>, const real_t* const* outputs,
+                          real_t* measures) {
+    const int n = blockIdx.x * THREADS + threadIdx.x;
+    if (n >= count) return;
+    measures += size_t(n) * (sizeof...(H) + 1);
+    int h = 0;
+    auto one = [&]<class Head>() {
+        measures[h] = 0;
+        if constexpr (HasError<Head, G>) measures[h] = Head::error(outputs[h] + size_t(n) * Head::OUTPUTS, samples[n]);
+        h++;
+    };
+    (one.template operator()<H>(), ...);
+    real_t entropy = 0;
+    for (float p : samples[n].policy) entropy -= p > 0 ? p * log(p) : 0;
+    measures[h] = entropy;
+}
+
+// A block a number, to report[block]: the means of the losses and measures, then the norms
+static __global__ void k_report(const real_t* losses, const real_t* measures, int count, int heads,
+                                const Squares* squares, int parts, double* report) {
+    const int b = blockIdx.x, measure = b - heads, norm = measure - heads - 1;
     double sum = 0;
-    for (int i = threadIdx.x; i < (b < heads ? count : parts); i += THREADS)
-        sum += b < heads ? losses[size_t(i) * heads + b] : squares[i];
-    if (block_sum<THREADS>(sum)) totals[b] += b < heads ? sum / count : sqrt(sum);
+    for (int i = threadIdx.x; i < (norm < 0 ? count : parts); i += THREADS)
+        sum += measure < 0         ? losses[size_t(i) * heads + b]
+               : norm < 0          ? measures[size_t(i) * (heads + 1) + measure]
+               : norm == GRAD_NORM ? squares[i].grad
+               : norm == WEIGHT_NORM ? squares[i].weight
+                                     : squares[i].update;
+    if (block_sum<THREADS>(sum)) report[b] = norm < 0 ? sum / count : sqrt(sum);
 }
 
 // Welford's update: `mean` of the n batches so far, `spread` the squared distances of their means
@@ -102,6 +138,7 @@ class Trainer {
         to_device(gpu_outputs, outputs, H::COUNT), to_device(gpu_output_grads, output_grads, H::COUNT);
     }
 
+    static constexpr int NUMBERS = 2 * H::COUNT + 1 + trainer::NORMS;  // a step reports
     const int size = size_of(N::params());
     TrainerState state{device<real_t>(size), device<real_t>(size), device<real_t>(size), statistics()};
     TrainerSettings settings;  // head weights and weight decay may change between steps
@@ -118,23 +155,23 @@ class Trainer {
             forward(state.weights, batch, outputs);
             LAUNCH(blocks_of(count, trainer::THREADS), trainer::THREADS, k_head_losses, batch, count, H{}, gpu_outputs,
                    gpu_head_weights, gpu_output_grads, losses);
+            LAUNCH(blocks_of(count, trainer::THREADS), trainer::THREADS, trainer::k_measure, batch, count, H{},
+                   gpu_outputs, measures);
             net.backward(state.weights, inputs, count, output_grads, grads);
         });
         LAUNCH(BLOCKS, trainer::THREADS, trainer::k_running, normal, N::STATISTICS, settings.momentum, state.running);
         state.steps++;
         LAUNCH(parts, trainer::THREADS, trainer::k_adamw, state.weights, state.mu, state.nu, grads, decays, size,
                learning_rate, settings.weight_decay, 1 - pow(0.9, state.steps), 1 - pow(0.999, state.steps), squares);
-        LAUNCH(H::COUNT + 1, trainer::THREADS, trainer::k_tally, losses, count, H::COUNT, squares, parts, totals);
-        tallied++;
+        if (reported == REPORTS) fetch_reports();
+        LAUNCH(NUMBERS, trainer::THREADS, trainer::k_report, losses, measures, count, H::COUNT, squares, parts,
+               gpu_reports + reported * NUMBERS);
+        reported++;
     }
-    // Since the last call, the means over the steps: each head's loss, then the gradient's norm.
-    // Waits for the steps
-    std::vector<float> read_losses() {
-        std::vector<float> means;
-        for (double total : to_host(totals, H::COUNT + 1)) means.push_back(total / tallied);
-        CHECK_CUDA(cudaMemset(totals, 0, (H::COUNT + 1) * sizeof(double)));
-        tallied = 0;
-        return means;
+    // What the steps since the last call report, NUMBERS each. Waits for them
+    std::vector<double> read_reports() {
+        fetch_reports();
+        return std::exchange(reports, {});
     }
 
     void between_epochs(int epoch, Random& random, Metrics& metrics) {  // the network's own, if it has it
@@ -170,6 +207,12 @@ class Trainer {
         net.forward(Mode::TRAIN, weights, normal, inputs, settings.batch, to);
     }
 
+    void fetch_reports() {
+        const std::vector<double> more = to_host(gpu_reports, reported * NUMBERS);
+        reports.insert(reports.end(), more.begin(), more.end());
+        reported = 0;
+    }
+
     N net;
     Graph graph;  // of a step, from the inputs to the gradients
     float* decays = device<float>(size);  // each weight's share of the decay, or FROZEN
@@ -180,9 +223,13 @@ class Trainer {
     std::vector<float> head_weights;  // as last copied to the GPU
     real_t* gpu_head_weights = device<real_t>(H::COUNT);
     real_t* losses = device<real_t>(size_t(settings.batch) * H::COUNT);
-    real_t *grads = device<real_t>(size), *squares = device<real_t>(blocks_of(size, trainer::THREADS));
-    double* totals = device<double>(H::COUNT + 1);  // over the steps since read_losses
-    int tallied = 0;
+    real_t* measures = device<real_t>(size_t(settings.batch) * (H::COUNT + 1));
+    real_t* grads = device<real_t>(size);
+    trainer::Squares* squares = device<trainer::Squares>(blocks_of(size, trainer::THREADS));
+    static constexpr int REPORTS = 256;  // steps between two waits for the GPU, at most
+    double* gpu_reports = device<double>(REPORTS * NUMBERS);
+    int reported = 0;             // of those, since they were last fetched
+    std::vector<double> reports;  // fetched before
     const real_t* pooled_weights = nullptr;
     int pooled_batches = 0;
     Statistics pooled = statistics();

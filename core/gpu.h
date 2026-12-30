@@ -93,7 +93,7 @@ __device__ bool block_sum(T& value) {
     values[threadIdx.x] = value;
     __syncthreads();
     if (threadIdx.x) return false;
-    value = 0;
+    value = {};
     for (T v : values) value += v;
     return true;
 }
