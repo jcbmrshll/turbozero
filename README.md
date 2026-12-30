@@ -25,7 +25,7 @@ build/othello --dir runs/a --epochs 400
 ```
 The same command goes on with a run that was stopped. Without arguments the program lists its settings. `core/README.md` has the rest: changing a run while it goes on, starting from another's weights, training without a GPU.
 
-After each epoch a network is scored on positions whose every move is scored already. Connect Four's, by a perfect solver, are `games/connect_four/solved.txt`, which `solved.py` beside it made. Othello's come from an engine, and `games/othello/label_positions.py` says how to make them. Without them an Othello run has no such score.
+After each epoch a network is scored on positions whose every move is scored already. Connect Four's, by a perfect solver, are `games/connect_four/solved.txt`, which `solved.py` beside it made. Othello's come from an engine, and `games/othello/label_positions.py` says how to make them. Without them an Othello run has no such score. To compare networks by how good their moves are at each number of search visits, `games/othello/visits_curve.py` plots the discs a move loses, for the ray networks.
 
 ## Training on Modal
 `cloud.py` runs the C++ and CUDA training of `core/README.md`, for any game in `games/`, on one of [Modal](https://modal.com)'s GPUs. It needs a Modal account, and no GPU or CUDA here:

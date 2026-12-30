@@ -1,0 +1,52 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Discs lost by search visits</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--ink:#191919;--ink2:#666;--grid:#e8e8e8}
+*{box-sizing:border-box}body{margin:0;padding:18px 20px;background:var(--bg);color:var(--ink);font:13px/1.45 system-ui,sans-serif}
+h1{font-size:16px;margin:0}h2{font-size:13px;margin:18px 0 2px}.sub{color:var(--ink2);font-size:12px}
+.leg{display:flex;gap:18px;margin:10px 0 0;flex-wrap:wrap}.leg span{display:inline-flex;align-items:center;gap:6px}
+#a svg,#b svg{display:block;width:100%;height:auto;overflow:visible}text{font:11px system-ui,sans-serif;fill:var(--ink2)}
+#tip{position:fixed;pointer-events:none;background:#fff;border:1px solid #ccc;border-radius:6px;padding:6px 9px;font-size:12px;display:none;box-shadow:0 2px 8px #0002;white-space:nowrap}
+table{border-collapse:collapse;margin-top:16px;width:100%;font-variant-numeric:tabular-nums}td,th{padding:3px 8px;text-align:right;border-bottom:1px solid var(--grid);font-weight:400}th{color:var(--ink2)}
+</style>
+<h1></h1><div class="sub"></div><div class="leg"></div>
+<h2>Discs lost per move</h2><div id="a"></div>
+<div id="d"><h2></h2><div id="b"></div></div>
+<table id="t"></table><div id="tip"></div>
+<script>
+const D=null /*DATA*/;
+const V=D.visits,[first,...others]=D.names,last=V.length-1;
+const COLORS=['#257de0','#f47230','#00b894','#f2a600','#ee7fac','#008a17','#6a4ce2','#ec4647'];
+const color=n=>n==first?'#777':COLORS[(others.indexOf(n))%COLORS.length];
+const W=900,L=46,R=16,T=10,B=26,X=i=>L+(W-L-R)*i/Math.max(last,1),$=q=>document.querySelector(q);
+const signed=(d,k)=>`${d.mean[k]<0?'\u2212':'+'}${Math.abs(d.mean[k]).toFixed(3)} \u00b1${d.range[k].toFixed(3)}`;
+const swatch=(c,thin)=>`<svg width="18" height="4" style="width:18px"><line x2="18" y1="2" y2="2" stroke="${c}" stroke-width="${thin?1:2}" opacity="${thin?.4:1}"/></svg>`;
+const escaped=s=>s.replace(/[&<]/g,c=>c=='&'?'&amp;':'&lt;');
+$('h1').textContent=document.title=D.title;
+$('.sub').textContent=`${D.positions.toLocaleString()} positions`;
+const several=D.names.some(n=>D.runs[n].length>1);
+$('.leg').innerHTML=D.names.map(n=>`<span>${swatch(color(n))}${escaped(n)}${D.runs[n].length>1?`, mean of ${D.runs[n].length} runs`:''}</span>`).join('')+(several?`<span>${swatch('#777',1)}Each run</span>`:'');
+
+function frame(el,H,lo,hi,step,draw){
+  const Y=y=>T+(H-T-B)*(hi-y)/(hi-lo);let s='';
+  for(let n=Math.ceil(lo/step-1e-9);n*step<=hi+1e-9;n++)s+=`<line x1="${L}" x2="${W-R}" y1="${Y(n*step)}" y2="${Y(n*step)}" stroke="${n?'#e8e8e8':'#999'}"/><text x="${L-7}" y="${Y(n*step)+4}" text-anchor="end">${(n*step).toFixed(step<.1?2:1)}</text>`;
+  V.forEach((v,i)=>{if((last-i)%2==0)s+=`<text x="${X(i)}" y="${H-8}" text-anchor="middle">${v>=1024?v/1024+'k':v}</text>`});
+  el.innerHTML=`<svg viewBox="0 0 ${W} ${H}">${s}${draw(Y)}<line class="c" y1="${T}" y2="${H-B}" stroke="#999" visibility="hidden"/></svg>`;
+  const g=el.firstChild,c=g.querySelector('.c'),tip=$('#tip');
+  g.onmousemove=e=>{
+    const b=g.getBoundingClientRect(),i=Math.max(0,Math.min(last,Math.round(((e.clientX-b.left)*W/b.width-L)/(W-L-R)*last)));
+    for(const x of['x1','x2'])c.setAttribute(x,X(i));c.setAttribute('visibility','visible');
+    tip.innerHTML=`<b>${V[i].toLocaleString()} visits</b><br>`+D.names.map(n=>`${swatch(color(n))} ${escaped(n)} ${D.lost[n][i].toFixed(3)}${n==first?'':` (${signed(D.difference[n],i)})`}`).join('<br>');
+    tip.style.display='block';tip.style.left=Math.min(e.clientX+14,innerWidth-tip.offsetWidth-6)+'px';tip.style.top=e.clientY+14+'px'};
+  g.onmouseleave=()=>{c.setAttribute('visibility','hidden');tip.style.display='none'}}
+const line=(Y,a,c,thin)=>`<polyline fill="none" stroke="${c}" stroke-width="${thin?1:2}" opacity="${thin?.4:1}" stroke-linejoin="round" points="${a.map((y,i)=>X(i)+','+Y(y)).join(' ')}"/>`;
+const most=Math.max(...D.names.flatMap(n=>D.runs[n].flat()));
+frame($('#a'),330,0,Math.ceil(most*5)/5,.2,Y=>D.names.flatMap(n=>D.runs[n].length>1?D.runs[n].map(a=>line(Y,a,color(n),1)):[]).join('')+D.names.map(n=>line(Y,D.lost[n],color(n))).join(''));
+
+$('#d').hidden=!others.length;
+if(others.length){
+  $('#d h2').textContent=`Difference from ${first}, 95% range`;
+  const e=Math.max(.05,Math.ceil(Math.max(...others.flatMap(n=>D.difference[n].mean.map((m,i)=>Math.abs(m)+D.difference[n].range[i])))*20)/20);
+  frame($('#b'),270,-e,e,e>.3?.1:.05,Y=>others.map((n,j)=>D.difference[n].mean.map((m,i)=>{const x=X(i)+8*(j-(others.length-1)/2),r=D.difference[n].range[i];
+    return `<line x1="${x}" x2="${x}" y1="${Y(m-r)}" y2="${Y(m+r)}" stroke="${color(n)}" stroke-width="2" opacity=".45"/><circle cx="${x}" cy="${Y(m)}" r="4" fill="${color(n)}" stroke="#fff" stroke-width="1.5"/>`}).join('')).join(''))}
+$('#t').innerHTML=`<tr><th>Visits${D.names.map(n=>`<th>${escaped(n)}`).join('')}${others.map(n=>`<th>${escaped(n)} \u2212 ${escaped(first)}`).join('')}</tr>`+V.map((v,i)=>`<tr><td>${v.toLocaleString()}${D.names.map(n=>`<td>${D.lost[n][i].toFixed(3)}`).join('')}${others.map(n=>`<td>${signed(D.difference[n],i)}`).join('')}</tr>`).join('');
+</script></html>

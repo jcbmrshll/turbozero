@@ -2,10 +2,13 @@
 #pragma once
 #include "../endgame.h"
 #include "../engine_score.cuh"
+#include "../visits_curve.cuh"
 #include "margin.cuh"
 
 template <class N>
 int train_margin(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "curve")
+        return othello::visits_curve<N, GameHeads, OthelloEndgame>(argc - 1, argv + 1, {});
     RunSettings defaults;  // the core's, but for:
     defaults.buffer = 2'211'840;
     defaults.statistics_batches = 64;
