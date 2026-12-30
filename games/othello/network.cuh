@@ -50,6 +50,10 @@ class OthelloNetwork : othello::Layers {
         sums = device<real_t>(2 * H);
     }
 
+    void prepare(const real_t* weights) {
+        LAUNCH(blocks_of(W::size, 256), 256, othello::k_cast, weights, cast, W::size);
+    }
+
     void forward(Mode mode, const real_t* weights, Statistics s, const Othello::Input* inputs, int count,
                  real_t* const* outputs) {
         using namespace othello;
@@ -65,8 +69,8 @@ class OthelloNetwork : othello::Layers {
             reduce(part, count, 2 * channels, sums);
             normalize(sums, at, channels);
         };
-        if (!train) normalize(nullptr, 0, N::size);
-        LAUNCH(blocks_of(W::size, 256), 256, k_cast, weights, cast, W::size);
+        if (train) prepare(weights);
+        else normalize(nullptr, 0, N::size);
 
         LAUNCH(count, C, k_stem<C>, inputs, weights + W::stem, s.mean + N::added(0), added[0], part);
         ready(N::added(0), C);

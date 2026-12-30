@@ -29,15 +29,17 @@ struct Patterns {
         9,  10, 11, 17, 18, 19, 25, 26, 27,  // b2 to d4
     };
     int slots[FAMILIES + 1], rows[FAMILIES + 1];  // where each pattern's squares and table start
+    int fused[FAMILIES + 1];                      // where each pattern's pre-multiplied table starts, in WIDE rows
     uint8_t family[SLOTS];
     uint8_t square[SLOTS][8];  // where symmetry k puts each
     uint8_t over[64];          // how many lie on a square, and which: slot and symmetry
     uint8_t slot[64][16], symmetry[64][16];
-    constexpr Patterns() : slots{}, rows{}, family{}, square{}, over{}, slot{}, symmetry{} {
+    constexpr Patterns() : slots{}, rows{}, fused{}, family{}, square{}, over{}, slot{}, symmetry{} {
         for (int f = 0; f < FAMILIES; f++) {
             int ways = 1;
             for (int i = 0; i < SIZES[f]; i++) ways *= 3, family[slots[f] + i] = f;
             slots[f + 1] = slots[f] + SIZES[f], rows[f + 1] = rows[f] + ways;
+            fused[f + 1] = fused[f] + ways * SIZES[f];
         }
         for (int s = 0; s < SLOTS; s++)
             for (int k = 0; k < 8; k++) {
@@ -48,6 +50,7 @@ struct Patterns {
 };
 constexpr Patterns HOST_PATTERNS;
 static_assert(HOST_PATTERNS.slots[FAMILIES] == SLOTS && HOST_PATTERNS.rows[FAMILIES] == PATTERN_ROWS);
+constexpr size_t FUSED_SIZE = size_t(HOST_PATTERNS.fused[FAMILIES]) * WIDE;
 __device__ constexpr Patterns PATTERNS;
 
 // the table's row for pattern i / 8 as symmetry i % 8 lays it: base 3, its first square's digit the
@@ -74,19 +77,21 @@ struct Found {
     }
 };
 
-// out is (boards, 64, WIDE); `matrices` (SLOTS, WIDE, WIDE), to a square's numbers from a row's
-__global__ void k_patterns(const Othello::Input* inputs, const real_t* table, const real_t* __restrict__ matrices,
-                           compute_t* __restrict__ out) {
-    __shared__ Found found;
-    found.find(inputs[blockIdx.x], table);
-    const int d = threadIdx.x % WIDE;
-    for (int sq = threadIdx.x / WIDE; sq < 64; sq += blockDim.x / WIDE) {
+// out is (boards, 64, WIDE), looked up from `fused` (each family's table * its squares' matrices). 256 threads
+__global__ void k_patterns(const Othello::Input* inputs, const real_t* __restrict__ fused, compute_t* __restrict__ out) {
+    __shared__ int local_row[FAMILIES * 8];
+    const int t = threadIdx.x;
+    if (t < FAMILIES * 8) local_row[t] = pattern_row(inputs[blockIdx.x], t) - PATTERNS.rows[t / 8];
+    __syncthreads();
+    const int d = t % WIDE;
+    for (int sq = t / WIDE; sq < 64; sq += blockDim.x / WIDE) {
         real_t sum = 0;
         for (int i = 0; i < PATTERNS.over[sq]; i++) {
-            const int s = PATTERNS.slot[sq][i];
-            const real_t* numbers = found.numbers[PATTERNS.family[s] * 8 + PATTERNS.symmetry[sq][i]];
-#pragma unroll
-            for (int e = 0; e < WIDE; e++) sum += numbers[e] * matrices[(s * WIDE + d) * WIDE + e];
+            const int s = PATTERNS.slot[sq][i], f = PATTERNS.family[s];
+            const int sz = PATTERNS.slots[f + 1] - PATTERNS.slots[f];
+            const int lr = local_row[f * 8 + PATTERNS.symmetry[sq][i]];
+            const size_t at = size_t(PATTERNS.fused[f]) + size_t(lr) * sz + (s - PATTERNS.slots[f]);
+            sum += fused[at * WIDE + d];
         }
         out[(size_t(blockIdx.x) * 64 + sq) * WIDE + d] = compute(sum * GRID_GAIN / PATTERNS.over[sq]);
     }

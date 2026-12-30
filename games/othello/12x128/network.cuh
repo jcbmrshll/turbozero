@@ -57,7 +57,10 @@ class RayNetwork : othello::Layers {
         features = device<real_t>(boards * FEATURES), inputs_of_hidden = device<real_t>(boards * FEATURES);
         bias = device<real_t>(boards * HEAD), hidden = device<real_t>(boards * HIDDEN);
         part = device<real_t>(boards * 2 * WIDEST), sums = device<real_t>(2 * WIDEST);
-        if (S::PATTERNED) grid = device<compute_t>(squares * othello::WIDE), placed = device<compute_t>(squares * C);
+        if (S::PATTERNED) {
+            grid = device<compute_t>(squares * othello::WIDE), placed = device<compute_t>(squares * C);
+            fused = device<real_t>(othello::FUSED_SIZE);
+        }
         if (S::ATTENTIVE) {
             unphased = device<real_t>(boards * HIDDEN);
             phases = device<real_t>(boards * PHASES), phased = device<real_t>(boards * 2 * HIDDEN);
@@ -78,6 +81,19 @@ class RayNetwork : othello::Layers {
         tap_part = device<real_t>(tap_size);
         if (S::ATTENTIVE)
             gphased = device<real_t>(boards * 2 * HIDDEN), attended_part = device<real_t>(boards * ATTENDED);
+    }
+
+    void prepare(const real_t* weights) {
+        using namespace othello;
+        LAUNCH(blocks_of(W::cast, 256), 256, k_cast, weights, cast, W::cast);
+        if constexpr (S::PATTERNED)
+            for (int f = 0; f < FAMILIES; f++) {
+                const int s0 = HOST_PATTERNS.slots[f], sz = Patterns::SIZES[f];
+                const int ways = HOST_PATTERNS.rows[f + 1] - HOST_PATTERNS.rows[f];
+                product(TR, NO, sz * WIDE, ways, WIDE, weights + W::matrices + s0 * WIDE * WIDE, WIDE,
+                        weights + W::tables + HOST_PATTERNS.rows[f] * WIDE, WIDE,
+                        fused + size_t(HOST_PATTERNS.fused[f]) * WIDE, sz * WIDE);
+            }
     }
 
     void forward(Mode mode, const real_t* weights, Statistics s, const Othello::Input* inputs, int count,
@@ -103,16 +119,16 @@ class RayNetwork : othello::Layers {
             normalize(sums, at, channels, count * 64);
         };
         auto mean = [&](int at) { return s.mean + at; };
-        if (!train) {
+        if (train) prepare(weights);
+        else {
             normalize(nullptr, 0, N::size, 0);
             normalize(nullptr, N::features, FEATURES, 0, 1e-3);
         }
-        LAUNCH(blocks_of(W::cast, 256), 256, k_cast, weights, cast, W::cast);
 
         LAUNCH(count, C, k_stem<C>, inputs, weights + W::stem, mean(N::added(0)), added[0], part);
         ready(N::added(0), C);
         if (S::PATTERNED) {
-            LAUNCH(count, 256, k_patterns, inputs, weights + W::tables, weights + W::matrices, grid);
+            LAUNCH(count, 256, k_patterns, inputs, fused, grid);
             if (train) LAUNCH(count, WIDE, k_sums<WIDE>, grid, mean(N::grid), part);
             ready(N::grid, WIDE);
             tiles(count, [&](const Tile& t) {
@@ -366,9 +382,9 @@ class RayNetwork : othello::Layers {
     compute_t *added[BLOCKS + 1], *gates[BLOCKS], *filtered[BLOCKS], *expanded[BLOCKS], *heads;
     real_t *mixed[BLOCKS], *film[BLOCKS];
     uint8_t *mixed_ties[BLOCKS], *ties;
-    // of the patterns: what they give each square, and that as the trunk's channels
+    // of the patterns: the pre-multiplied table, what they give each square, and that as the trunk's channels
     compute_t *grid = nullptr, *placed = nullptr;
-    real_t* ggrid = nullptr;
+    real_t *fused = nullptr, *ggrid = nullptr;
     unsigned long long* gtable = nullptr;  // a sum of whole numbers
     // of an ATTENTIVE margin: its hidden layer before the phase moves it, the phases, and what they do
     real_t *unphased = nullptr, *phases = nullptr, *phased = nullptr, *gphased = nullptr, *attended_part = nullptr;
