@@ -11,16 +11,14 @@ constexpr int MARGINS = 65;   // -64, -62 .. 64
 constexpr int QUERIES = 4;    // of the margin's attention
 constexpr int PHASES = 6;     // of the game, by the discs on the board
 
-// GATED: a block's MLP multiplies relu(u) by v, two halves of its first layer's output, in place of
-// the ReLU of the whole. PATTERNED: the stem adds the pattern tables. ATTENTIVE: the margin's features
-// are also pooled by attention, and its hidden layer moves with the phase of the game (margin_head.cuh).
+// PATTERNED: the stem adds the pattern tables. ATTENTIVE: the margin's features are also pooled by
+// attention, and its hidden layer moves with the phase of the game (margin_head.cuh).
 // The tests check a small network: BLOCKS and C are 12 and 128 in training
-template <int BLOCKS_, int C_, bool GATED_, bool PATTERNED_, bool ATTENTIVE_ = false>
+template <int BLOCKS_, int C_, bool PATTERNED_, bool ATTENTIVE_>
 struct Rays {
     static constexpr int BLOCKS = BLOCKS_, C = C_;
-    static constexpr bool GATED = GATED_, PATTERNED = PATTERNED_, ATTENTIVE = ATTENTIVE_;
-    static constexpr int H = 2 * C;              // channels of a block's first layer
-    static constexpr int U = GATED ? C : 2 * C;  // and those its second takes
+    static constexpr bool PATTERNED = PATTERNED_, ATTENTIVE = ATTENTIVE_;
+    static constexpr int H = 2 * C;  // a block's hidden channels
     static constexpr int FEATURES = POOLED + (ATTENTIVE ? QUERIES * HEAD : 0);  // of a board, the margin's
 
     // Every normalization's channels, one after another: in the statistics, and in the weights'
@@ -40,16 +38,16 @@ struct Rays {
     // Offsets into the weights. Matrices are (outputs, inputs), row by row
     struct Weights {
         // those multiplied as compute_t
-        static constexpr int block_size = GATES * C + H * C + C * U;
+        static constexpr int block_size = GATES * C + H * C + C * H;
         static constexpr int gates(int i) { return i * block_size; }          // (GATES, C)
         static constexpr int expand(int i) { return gates(i) + GATES * C; }   // (H, C)
-        static constexpr int project(int i) { return expand(i) + H * C; }     // (C, U)
+        static constexpr int project(int i) { return expand(i) + H * C; }     // (C, H)
         static constexpr int heads = BLOCKS * block_size;                     // (HEADS, C)
         static constexpr int patterns = heads + HEADS * C;                    // (C, WIDE)
         static constexpr int cast = patterns + (PATTERNED ? C * WIDE : 0);
         // the others
-        static constexpr int filter(int i) { return cast + i * (C * TAPS + 2 * U * 2 * MIXED); }  // (C, TAPS)
-        // (2 U, 2 MIXED): what a block's pooled channels add to its U, and what they scale them by
+        static constexpr int filter(int i) { return cast + i * (C * TAPS + 2 * H * 2 * MIXED); }  // (C, TAPS)
+        // (2 H, 2 MIXED): what a block's pooled channels add to its hidden ones, and what they scale them by
         static constexpr int film(int i) { return filter(i) + C * TAPS; }
         static constexpr int stem = filter(BLOCKS);            // (C, 2 planes, 3, 3)
         static constexpr int parity = stem + C * 18;           // (C)
@@ -88,15 +86,15 @@ struct Rays {
         for (int i = 0; i < BLOCKS; i++) {
             linear(block(i) + ".gates.w", W::gates(i), {GATES, C}, C);
             linear(block(i) + ".expand.w", W::expand(i), {H, C}, C);
-            linear(block(i) + ".project.w", W::project(i), {C, U}, U);
+            linear(block(i) + ".project.w", W::project(i), {C, H}, H);
         }
         const char* heads[] = {"policy", "pool", "value"};
         for (int h = 0; h < 3; h++) linear(heads[h] + std::string(".w"), W::heads + h * HEAD * C, {HEAD, C}, C);
         if (PATTERNED) linear("patterns.w", W::patterns, {C, WIDE}, WIDE);
         for (int i = 0; i < BLOCKS; i++) {
             linear(block(i) + ".rays.w", W::filter(i), {C, TAPS}, TAPS);
-            linear(block(i) + ".pool_add.w", W::film(i), {U, 2 * MIXED}, 2 * MIXED, HEAD_DECAY);
-            constant(block(i) + ".pool_scale.w", W::film(i) + U * 2 * MIXED, {U, 2 * MIXED}, 0, HEAD_DECAY);
+            linear(block(i) + ".pool_add.w", W::film(i), {H, 2 * MIXED}, 2 * MIXED, HEAD_DECAY);
+            constant(block(i) + ".pool_scale.w", W::film(i) + H * 2 * MIXED, {H, 2 * MIXED}, 0, HEAD_DECAY);
         }
         linear("stem.w", W::stem, {C, 2, 3, 3}, 18);
         constant("parity", W::parity, {C});

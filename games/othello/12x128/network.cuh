@@ -11,7 +11,7 @@ template <class S>  // othello::Rays<...>
 class RayNetwork : othello::Layers {
     using W = typename S::Weights;
     using N = typename S::Norms;
-    static constexpr int BLOCKS = S::BLOCKS, C = S::C, H = S::H, U = S::U;
+    static constexpr int BLOCKS = S::BLOCKS, C = S::C, H = S::H;
     static constexpr int GATES = othello::GATES, MIXED = othello::MIXED, HIDDEN = othello::HIDDEN;
     static constexpr int HEAD = othello::HEAD, HEADS = othello::HEADS, POOLED = othello::POOLED;
     static constexpr int MARGINS = othello::MARGINS, ACTIONS = Othello::ACTIONS, PASS = Othello::PASS;
@@ -46,7 +46,7 @@ class RayNetwork : othello::Layers {
             keep(expanded[i], i ? expanded[i - 1] : nullptr, squares * H);
             keep(mixed[i], i ? mixed[i - 1] : nullptr, boards * 2 * MIXED);
             keep(mixed_ties[i], i ? mixed_ties[i - 1] : nullptr, boards * MIXED);
-            keep(film[i], i ? film[i - 1] : nullptr, boards * 2 * U);
+            keep(film[i], i ? film[i - 1] : nullptr, boards * 2 * H);
         }
         cast = device<compute_t>(W::cast);
         heads = device<compute_t>(squares * HEADS);
@@ -73,7 +73,7 @@ class RayNetwork : othello::Layers {
         ggates = device<real_t>(squares * GATES);
         gc = device<compute_t>(squares * C), gh = device<compute_t>(squares * H);
         gpooled = device<real_t>(boards * 2 * POOLED), gfeatures = device<real_t>(boards * FEATURES);
-        gfilm = device<real_t>(boards * 2 * U), gmixed = device<real_t>(boards * 2 * MIXED);
+        gfilm = device<real_t>(boards * 2 * H), gmixed = device<real_t>(boards * 2 * MIXED);
         gbias = device<real_t>(boards * HEAD), ghidden = device<real_t>(boards * HIDDEN);
         tap_part = device<real_t>(tap_size);
         if (S::ATTENTIVE)
@@ -149,14 +149,14 @@ class RayNetwork : othello::Layers {
                 product(TR, NO, H, t.rows, C, cast + W::expand(i), C, mixed_x, C, y, H);
                 if (train) LAUNCH(t.boards, H, k_sums<H>, y, mean(n2), part + t.board * 2 * H);
             });
-            product(TR, NO, 2 * U, count, 2 * MIXED, weights + W::film(i), 2 * MIXED, mixed[i], 2 * MIXED, film[i],
-                    2 * U);
+            product(TR, NO, 2 * H, count, 2 * MIXED, weights + W::film(i), 2 * MIXED, mixed[i], 2 * MIXED, film[i],
+                    2 * H);
             ready(n2, H);
             tiles(count, [&](const Tile& t) {
                 compute_t *y = added[i + 1] + t.at * C, *x = expanded[i] + t.at * H;
-                compute_t* hidden_x = train || S::GATED ? tile_b : x;
-                LAUNCH(t.boards, U, (k_hidden<U, S::GATED>), x, norm.at(n2), film[i] + t.board * 2 * U, hidden_x);
-                product(TR, NO, C, t.rows, U, cast + W::project(i), U, hidden_x, U, y, C);
+                compute_t* hidden_x = train ? tile_b : x;
+                LAUNCH(t.boards, H, k_hidden<H>, x, norm.at(n2), film[i] + t.board * 2 * H, hidden_x);
+                product(TR, NO, C, t.rows, H, cast + W::project(i), H, hidden_x, H, y, C);
                 if (train) LAUNCH(t.boards, C, k_sums<C>, y, mean(n3), part + t.board * 2 * C);
             });
             ready(n3, C);
@@ -284,18 +284,18 @@ class RayNetwork : othello::Layers {
             const Norm n3 = norm.at(N::added(i + 1)), n0 = norm.at(N::added(i));
             tiles(count, [&](const Tile& t) {
                 const compute_t* y = expanded[i] + t.at * H;
-                const real_t* f = film[i] + t.board * 2 * U;
+                const real_t* f = film[i] + t.board * 2 * H;
                 LAUNCH(t.boards, C, (k_back_apply<C, false, real_t>), gtrunk + t.at * C, added[i + 1] + t.at * C, n3,
                        tile_a);
-                LAUNCH(t.boards, U, (k_hidden<U, S::GATED>), y, n2, f, tile_b);
-                weights_grad(U, C, t, tile_b, tile_a, grads + W::project(i));
-                product(NO, NO, U, t.rows, C, cast + W::project(i), U, tile_a, C, tile_b, U);
-                LAUNCH(t.boards, U, (k_hidden_back<U, S::GATED>), tile_b, y, n2, f, gh + t.at * H,
-                       gfilm + t.board * 2 * U, part + t.board * 2 * H);
+                LAUNCH(t.boards, H, k_hidden<H>, y, n2, f, tile_b);
+                weights_grad(H, C, t, tile_b, tile_a, grads + W::project(i));
+                product(NO, NO, H, t.rows, C, cast + W::project(i), H, tile_a, C, tile_b, H);
+                LAUNCH(t.boards, H, k_hidden_back<H>, tile_b, y, n2, f, gh + t.at * H, gfilm + t.board * 2 * H,
+                       part + t.board * 2 * H);
             });
             ready(N::expand(i), H, squares);
-            product(NO, TR, 2 * MIXED, 2 * U, count, mixed[i], 2 * MIXED, gfilm, 2 * U, grads + W::film(i), 2 * MIXED);
-            product(NO, NO, 2 * MIXED, count, 2 * U, weights + W::film(i), 2 * MIXED, gfilm, 2 * U, gmixed, 2 * MIXED);
+            product(NO, TR, 2 * MIXED, 2 * H, count, mixed[i], 2 * MIXED, gfilm, 2 * H, grads + W::film(i), 2 * MIXED);
+            product(NO, NO, 2 * MIXED, count, 2 * H, weights + W::film(i), 2 * MIXED, gfilm, 2 * H, gmixed, 2 * MIXED);
             tiles(count, [&](const Tile& t) {
                 const compute_t* y = filtered[i] + t.at * C;
                 LAUNCH(t.boards, H, (k_back_apply<H, false>), gh + t.at * H, expanded[i] + t.at * H, n2, tile_b);

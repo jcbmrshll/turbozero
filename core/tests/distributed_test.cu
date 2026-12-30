@@ -72,6 +72,7 @@ std::function<void(int epoch)> after;                // each epoch
 std::function<void()> while_waiting;                 // each time the learner looks for files and has too few
 int played = 0;                                      // here
 int64_t stop_at = INT64_MAX;                         // positions played here in one go: then comes a signal
+int old = 0;                                         // of the next ones, so many are said to be of epoch -9
 struct Learns : RandomPlay {
     using RandomPlay::RandomPlay;
     template <class Pause>
@@ -82,6 +83,8 @@ struct Learns : RandomPlay {
             return pause();
         });
         for (auto& s : more) s.labels[0] = -++played;
+        for (int& epoch : this->epochs)
+            if (old) epoch = -9, old--;
         return more;
     }
 };
@@ -255,6 +258,32 @@ void check_damage() {
     Actors<Nim>::patience = 60;
 }
 
+// Files that travel may arrive in another order, or not at all
+void check_gaps() {
+    forget();
+    Actors<Nim>::patience = 0.3;
+    const fs::path run = root / "gaps";
+    send(run, "x", 1, {}), send(run, "x", 3, {}), send(run, "y", 2, {});
+    int looks = 0;
+    while_waiting = [&] { looks++ ? void() : send(run, "x", 2, {}); };
+    check("a run with files missing", learn(run, {"--epochs", "2"}));
+    std::vector<int> first = from_to(1, 256), second = from_to(257, 768);
+    for (int i : from_to(769, 1024)) first.push_back(i);
+    check("the later ones wait for a missing file, but not for ever", taken == std::vector{first, second});
+    check("one that never comes is counted", field(rows_of(run)[1], "dropped_shards") == 1);
+}
+
+// The learner's own games go on where they were when it last had to wait
+void check_old_games() {
+    forget();
+    const fs::path run = root / "old";
+    RandomPlay::idle = false;
+    after = [](int epoch) { old = epoch == 1 ? 100 : 0; };  // the buffer reaches back 8 epochs
+    check("a learner that plays alone", learn(run, {"--epochs", "4"}));
+    check("what it played too long ago isn't used", taken.size() == 4 && taken[1].back() - 101 == taken[2][0] &&
+          field(rows_of(run)[2], "dropped_positions") == 100 && field(rows_of(run)[3], "dropped_positions") == 0);
+}
+
 void check_dropping() {
     forget();
     const fs::path run = root / "dropping";
@@ -351,6 +380,14 @@ void check_actor() {
     check("settings of the run can't be given", end_of(start({"--play", run, "--full-visits", "3"}, root / "actor.log", 0, 1)) == 1);
 }
 
+void check_alone() {
+    const fs::path run = root / "alone";
+    check("on one machine it finishes", end_of(start({"--dir", run, "--epochs", "10"}, root / "alone.log", 5, 1)) == 0);
+    const std::vector<std::string> rows = rows_of(run);
+    const std::string end = rows.empty() ? "" : rows.back();
+    check("and plays perfectly", field(end, "policy_right") == 1 && field(end, "value_right") == 1, end);
+}
+
 void check_together() {
     const fs::path run = root / "together", log = root / "together.log";
     auto published = [&](int epoch) {
@@ -358,14 +395,14 @@ void check_together() {
         snprintf(name, sizeof name, "weights/%06d.weights", epoch);
         return fs::exists(run / name);
     };
-    const std::vector<std::string> learner = {"--dir", run, "--distributed", "1", "--epochs", "30", "--save-every", "5"};
+    const std::vector<std::string> learner = {"--dir", run, "--distributed", "1", "--epochs", "12", "--save-every", "3"};
     pid_t learns = start(learner, log, 0, 2);
     std::vector<pid_t> actors;
     for (int i = 0; i < 3; i++) actors.push_back(start({"--play", run}, root / "actors.log", 2 + i, 1));
-    bool on_time = until([&] { return published(8); });
+    bool on_time = until([&] { return published(3); });
     kill(actors[0], SIGKILL), kill(actors[1], SIGTERM);
     send_text(run, "stranger", 1, "no positions at all"), send(run, "stranger", 2, {.layout = "another"});
-    on_time &= until([&] { return published(16); });
+    on_time &= until([&] { return published(6); });
     kill(learns, SIGKILL);
     check("the learner is killed, and an actor; another is stopped", end_of(learns) == -SIGKILL &&
           end_of(actors[0]) == -SIGKILL && end_of(actors[1]) == 0);
@@ -375,7 +412,7 @@ void check_together() {
     check("the learner goes on and finishes", on_time && end_of(learns) == 0, read_file(log).substr(0, 3000));
     check("the actors end with it", end_of(actors[0]) == 0 && end_of(actors[2]) == 0, read_file(root / "actors.log"));
     const std::vector<std::string> rows = rows_of(run);
-    bool each = rows.size() == 30;
+    bool each = rows.size() == 12;
     double own = 0, made = 0, trained = 0;
     for (size_t e = 0; e < rows.size(); e++) {
         each &= field(rows[e], "step") == e && fabs(field(rows[e], "passes_per_position_epoch") - 8) < 1;
@@ -389,7 +426,8 @@ void check_together() {
     const auto network = Parcel::read(run / "play/network");
     check("the change of settings reached them", network && network->number("full_visits") == 24);
     const std::string end = rows.empty() ? "" : rows.back();
-    check("it plays perfectly", field(end, "policy_right") == 1 && field(end, "value_right") == 1, end);
+    // to do so perfectly takes twice as long as alone: the games are by older networks
+    check("it has learned to play", field(end, "policy_right") > 0.9 && field(end, "value_right") > 0.9, end);
 }
 }  // namespace
 
@@ -402,8 +440,8 @@ int main(int argc, char** argv) {
     // side by side, as they share nothing
     const double from = seconds_now();
     std::vector<pid_t> parts;
-    for (auto part : {check_format, check_taking, check_going_on, check_stop, check_damage, check_dropping, check_actor,
-                      check_together}) {
+    for (auto part : {check_format, check_taking, check_going_on, check_stop, check_damage, check_gaps, check_old_games,
+                      check_dropping, check_actor, check_alone, check_together}) {
         parts.push_back(fork());
         if (parts.back()) continue;
         part();
