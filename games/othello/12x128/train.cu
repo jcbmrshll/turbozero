@@ -13,6 +13,6 @@ int main(int argc, char** argv) {
     for (SearchOptions* search : {&defaults.selfplay.full, &defaults.selfplay.fast})
         search->prior_temperature = 1.5f, search->value_scale = 6;  // discs
     // The most visited move is played, as the random starts make games differ. A run can raise the temperatures
-    return run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame>(
+    return run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame<>>(
         argc, argv, defaults, othello::engine_score<GameNetwork, GameHeads>(Margin::CLEAR_WIN), ByTemperature{0, 0});
 }

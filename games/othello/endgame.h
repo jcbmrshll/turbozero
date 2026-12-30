@@ -9,6 +9,11 @@
 #include "game.h"
 #include "solver.h"
 
+// What a solve finds. The winner takes a third of the time. A win is then labelled as one by 2 discs,
+// whatever it is by, so that is for a program in which no head learns the margin
+enum class Exact { MARGIN, WINNER };
+
+template <Exact WHAT = Exact::MARGIN>
 struct OthelloEndgame {
     int solve_empties = 18, stop_low = 12, stop_high = 13, leaf_empties = 12;  // 0 for none
     float solve_later = 0.5f;
@@ -34,7 +39,8 @@ struct OthelloEndgame {
         ::Solver solver;
         // A full board with that margin
         Othello::State end(const Othello::State& at) {
-            const int mine = (64 + solver.solve(at.me, at.opp)) / 2;
+            const int margin = WHAT == Exact::WINNER ? 2 * solver.winner(at.me, at.opp) : solver.solve(at.me, at.opp);
+            const int mine = (64 + margin) / 2;
             const uint64_t me = mine ? ~0ull >> (64 - mine) : 0;
             return {me, ~me, 0, at.player, false, true};
         }

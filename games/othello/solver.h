@@ -4,6 +4,7 @@
 //     Solver solver;                               // a thread's own
 //     int margin = solver.solve(me, opp);          // of the player to move
 //     int margin = solver.solve(me, opp, guess);   // the same, a little sooner if the guess is close
+//     int winner = solver.winner(me, opp);         // 1, 0 or -1, in a third of the time
 //
 // A network says which moves to try first, if fetch.sh has got its weights: solver_network.h.
 //
@@ -194,7 +195,7 @@ namespace solver::plain {
 
 struct Processor {  // a kind of it, and the search compiled for that
     const char* name;
-    int (*search)(solver::Tables&, uint64_t me, uint64_t opp, int guess);
+    int (*search)(solver::Tables&, uint64_t me, uint64_t opp, int guess, int most);
 };
 
 class Solver {
@@ -206,7 +207,9 @@ class Solver {
     }
 
     // The margin for the player to move, whose discs are `me`. One close to `guess` is found sooner
-    int solve(uint64_t me, uint64_t opp, int guess = solver::UNKNOWN) { return search(*tables, me, opp, guess); }
+    int solve(uint64_t me, uint64_t opp, int guess = solver::UNKNOWN) { return search(*tables, me, opp, guess, 64); }
+    // Only its sign: 1 if the player to move wins, 0 for a draw, -1
+    int winner(uint64_t me, uint64_t opp) { return search(*tables, me, opp, solver::UNKNOWN, 1); }
     uint64_t nodes() const { return tables->nodes; }  // positions the last solve looked at
 
     // Those this machine can run, the fastest first

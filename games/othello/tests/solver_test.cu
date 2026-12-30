@@ -307,9 +307,15 @@ int main() {
         for (const solver::Network* network : {(const solver::Network*)nullptr, random_network.get(), fetched}) {
             Solver solver(processor.search, network), other(processor.search, network);
             Solver without(processor.search, nullptr);
+            const auto check_winner = [&](Solver& solver, const Known& k) {
+                const int winner = (k.margin > 0) - (k.margin < 0);
+                check(processor.name, "the winner", k.me, k.opp, solver.winner(k.me, k.opp), winner);
+            };
             const auto all = [&](const char* what, const auto& positions) {
-                for (const Known& k : positions)
+                for (const Known& k : positions) {
+                    check_winner(other, k);
                     check(processor.name, what, k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
+                }
             };
             all("against trying everything", tried);
             all("an end", ENDS);
@@ -317,12 +323,14 @@ int main() {
             const bool fastest = &processor == &processors[0] && network == fetched;
             for (const Known& k : KNOWN) {
                 if (__builtin_popcountll(~(k.me | k.opp)) > (fastest ? 64 : 14)) continue;
+                check_winner(other, k);  // before it knows the margin, and after
                 check(processor.name, "a known margin", k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
                 check(processor.name, "the same again", k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
                 const Othello::Input turned = Othello::turn({k.me, k.opp}, 1 + random.below(7));
                 const int guess = k.margin + int(random.below(41)) - 20;  // changes the time, never the margin
                 const int margin = other.solve(turned.me, turned.opp, guess);
                 check(processor.name, "a turned board", turned.me, turned.opp, margin, k.margin);
+                check_winner(solver, k);
                 if (__builtin_popcountll(~(k.me | k.opp)) > 14) continue;
                 // the positions after it, of which the solver knows some bounds by now
                 for (uint64_t moves = solver::plain::legal_moves(k.me, k.opp); moves; moves &= moves - 1) {

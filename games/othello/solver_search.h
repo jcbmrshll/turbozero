@@ -507,14 +507,14 @@ static int search(Tables& t, uint64_t me, uint64_t opp, int alpha, int n, uint64
     return store(t, me, opp, alpha, n, best, move);
 }
 
-inline int solve(Tables& t, uint64_t me, uint64_t opp, int guess) {
+inline int solve(Tables& t, uint64_t me, uint64_t opp, int guess, int most) {
     t.nodes = 0, t.solve++;
     const uint64_t empty = ~(me | opp), legal = legal_moves(me, opp);
     const int n = count(empty);
     // a guess that is right takes two searches: is the margin that much, and is it more?
     const auto settle = [&](int guess) {
-        int lower = -64, upper = 64;
-        for (int alpha = std::clamp(guess, -63, 64) - 1; lower < upper;) {
+        int lower = -most, upper = most;
+        for (int alpha = std::clamp(guess, 1 - most, most) - 1; lower < upper;) {
             int v;
             const uint32_t squares = n <= 4 ? in_order(empty, odd_quarters(empty)) : 0;
             if (n == 0) v = final_margin(me, opp);
@@ -527,7 +527,7 @@ inline int solve(Tables& t, uint64_t me, uint64_t opp, int guess) {
             if (v > alpha) lower = v, alpha = v;
             else upper = v, alpha = v - 1;
         }
-        return lower;
+        return std::min(lower, most);
     };
     if (guess == UNKNOWN)  // the network's values are half as far again from 0 as the margins
         guess = t.network && n >= 10 ? value(*t.network, me, opp, n) * 2 / 3 / VALUE_OF_DISC & ~1 : 0;

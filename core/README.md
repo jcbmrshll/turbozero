@@ -80,7 +80,7 @@ paid for `passes` times; the average moves, and its weights are published.
   folder says at which positions self-play is to find one, for the positions before it, whether the game
   ends there, and which leaves the search is to have solved. Its `Solver` answers with a game that is over,
   so results, labels and the search's values all follow from it: see `endgame.h`, `tests/toy/endgame.h` and
-  Othello's, `run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame>`. Solves run on
+  Othello's, `run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame<>>`. Solves run on
   the search's threads, when it doesn't need them. An epoch waits for those of its ended games
   (`solve_wait_seconds`), and the search for its leaves (`leaf_wait_seconds`), so give a run enough CPUs that
   both stay near 0. A run has as many threads as it may use CPUs, and no more: a container with a limit on their
@@ -200,8 +200,9 @@ def write(folder, number, samples, searched, epoch, seconds, evaluations):
 
 `me` and `opp` are the discs of the player to move and the other's, square a1 in the lowest bit, then along the
 row. `policy` is the shares of the visits, move 64 a pass. `legal` has a bit for each move. `result` and `margin`
-are the final ones for the player to move, and `search_value` is the margin the search expected, or NaN. The learner refuses a file with a wrong layout, illegal moves in a policy
-or labels the game can't have, and prints why.
+are the final ones for the player to move, and `search_value` is the margin the search expected, or NaN. The 4x64
+learns no margin, so any whose sign is right will do for it: its own self-play makes a solved win 2. The learner
+refuses a file with a wrong layout, illegal moves in a policy or labels the game can't have, and prints why.
 
 ## Tests
 
