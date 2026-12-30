@@ -84,10 +84,13 @@ struct AnyThenLast {
 
 // Nim's endgame, by a solver that takes any time and says where it began
 struct Slow : NimEndgame<Told> {
-    static inline std::atomic<bool> stuck = false;  // for up to 3 s, at a solve point and not at a leaf
+    // for up to 3 s, at a solve point and not at a leaf, and not on the thread that plays, which helps out
+    static inline std::atomic<bool> stuck = false;
+    static inline const std::thread::id player = std::this_thread::get_id();
     struct Solver : NimEndgame<Told>::Solver {
         Told::State end(const Told::State& at) {
-            for (int i = 0; i < 3000 && stuck && counters(at) > 5; i++) usleep(1000);
+            for (int i = 0; i < 3000 && stuck && counters(at) > 5 && std::this_thread::get_id() != player; i++)
+                usleep(1000);
             if (at.id % 128 == 0) usleep(uintptr_t(this) / 64 % 200);
             Told::State end = NimEndgame<Told>::Solver::end(at);
             end.solved = at.moves;
@@ -344,13 +347,14 @@ void check_endgame() {
 template <class P>
 void check_stop(P& one, P& stopped) {
     stopped.play(500);  // as `one` has had
+    constexpr int LONG = 1500;  // so that games it is stuck on end
     Slow::stuck = true;
     std::jthread person([] { usleep(40'000), stop_asked = 1; });
     const double from = seconds_now();
-    const bool none = stopped.play(500).empty();
+    const bool none = stopped.play(LONG).empty();
     check("a stop doesn't wait for the solver", none && stop_asked && seconds_now() - from < 1);
     Slow::stuck = false, stop_asked = 0;
-    check("and changes nothing either", same(one.play(500), stopped.play(500)));
+    check("and changes nothing either", same(one.play(LONG), stopped.play(LONG)));
 }
 template <class C, class E = NoEndgame>
 void check_repeats(const C& choice, const E& endgame = {}) {
