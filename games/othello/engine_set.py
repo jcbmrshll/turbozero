@@ -4,7 +4,9 @@
 
 The .npz has each position's planes (obs, bits), legal moves (mask, bits) and moves' scores. In the
 sets, games start in one orientation, so each position is turned by one of the board's 8 symmetries,
-which a hash of its discs picks: the same one as in the runs before, so that scores compare.
+which a hash of its discs picks: the same one as in the runs before, so that scores compare. For the
+same reason the positions whose moves engine_score.cuh plays, the first LOOKED_AHEAD with a choice of
+them, are those that the runs before drew.
 """
 
 import sys
@@ -14,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 ILLEGAL = -128
+LOOKED_AHEAD = 4096
 
 
 def main() -> None:
@@ -39,6 +42,12 @@ def main() -> None:
             "<u8"
         )[:, 0]
     out["scores"] = np.take_along_axis(scores, turn, axis=1)
+
+    ahead = np.flatnonzero(legal.sum(1) > 1)
+    if len(ahead) > LOOKED_AHEAD:
+        ahead = np.random.default_rng(42).choice(ahead, LOOKED_AHEAD, replace=False)
+    rest = np.setdiff1d(np.arange(len(out)), ahead)
+    out = out[np.concatenate([ahead, rest])]
     out.tofile(path.with_suffix(".bin"))
     print(f"{len(out)} positions in {path.with_suffix('.bin')}")
 
