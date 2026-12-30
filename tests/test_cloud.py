@@ -256,7 +256,10 @@ class World:
         built = self.toy if build else self.tmp / "nothing"
         work = self.tmp / me / "work"
         args = volume, volume.mount / name, token, me, work
-        kinds = [*(f"gpu-{cores}" for cores in cloud.CORES), "cpu-16"]
+        actors = cloud_container.read(self.run / "job.json").get("actors", {})
+        kinds = [
+            f"{kind}-{cores}" for kind in actors for cores in actors[kind]["rates"]
+        ]
         functions = {which: f"function-{which}" for which in kinds}
         return cloud_container.Learner(
             *args, built=built, cloud=self, functions=functions
@@ -1102,7 +1105,7 @@ def test_the_dollars_of_all(world):
     ended = learner.main()
     assert ended.startswith("stopped: $0.") and ended.endswith("of $0.80 are spent")
     world.ends()
-    assert world.cores == [8] * 3
+    assert world.cores == [8] * 3 and "fleet_cores_wanted" not in rows_of(world)[-1]
     job = cloud_container.read(world.run / "job.json")
     rate = job["rate"] + 3 * job["actors"]["gpu"]["rates"]["8"]
     assert 0.8 - rate * (cloud_container.SPARE + 30) < total(world) < 0.8
@@ -1136,7 +1139,7 @@ def test_no_machine_for_an_actor(world, capsys):
 
 def test_actors_that_crash(world, monkeypatch, capsys):
     """Another is started for each, but not for ever."""
-    world.begin("--actors", 1, "--cpu-actors", 1, "--", *LONG)
+    world.begin("--actors", 1, "--cpu-actors", 1, "--cpu-actor-cores", 4, "--", *LONG)
     has_program = cloud_container.Actor.has_program
 
     def broken(actor):
@@ -1218,7 +1221,8 @@ def test_what_an_actor_brings(world):
     world.write({"a/home/x/set": b"a set"})  # what --with sent
     volume = Volume(world.server, world.tmp / "x/volume")
     args = volume, volume.mount / "a", learner.token, "x", world.tmp / "x/work"
-    actor = cloud_container.Actor(*args, who="gpu-1", cores=16)
+    actor = cloud_container.Actor(*args, who="gpu-1", cores=24)
+    assert actor.rate == learner.job["actors"]["gpu"]["rates"]["24"]
     assert (Path.home() / "x/set").read_text() == "a set"
     learner.exchange()
     actor.exchange()
@@ -1385,6 +1389,21 @@ def an_epoch(**fields) -> dict[str, Any]:
         "positions_made": 1000,
         "positions_own": 200,
     } | fields
+
+
+def test_actors_of_another_kind(world):
+    """What a later start doesn't give stays as it was."""
+    world.begin("--actors", 1, "--actor-gpu", "L4", "--most-gpus", 5, "--", *LONG)
+
+    def after(*flags):
+        world("start", world.here, *flags)
+        on = cloud_container.read(world.run / "job.json")["actors"]["gpu"]
+        return on["gpu"], on["cores"], len(on["rates"]), on["most"]
+
+    assert after() == ("L4", 16, 5, 4)
+    assert after("--actor-cores", 12) == ("L4", 12, 1, 4)
+    assert after("--actor-gpu", "A10") == ("A10", 12, 1, 4)
+    assert after("--actor-cores", "auto") == ("A10", 16, 5, 4)
 
 
 def test_the_best_number_of_actors():

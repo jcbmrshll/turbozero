@@ -151,6 +151,10 @@ older than the replay buffer reaches back. The metrics say so:
 | `dropped_positions`, `dropped_share`, `dropped_shards` | not used, their share of all, and the files they were in, damaged ones included |
 | `weights_lag`, `weights_lag_max` | how many epochs old the weights were that searched the epoch's positions |
 | `fleet_actors`, `fleet_evals_per_s`, `fleet_samples_per_s` | the actors heard from in the last minute, and what they do together. `play/actors` lists each |
+| `fleet_cores_needed` | the cores that would keep an actor's GPU busy and solve every game's outcome in time, on average: its CPU time an evaluation at the GPU's full speed, and two more that wait for the searches |
+| `games_unsolved` | those that have ended and wait for their outcomes, an actor's on average. If they are more than it plays at once, it plays no further until some are solved |
+
+`cpu_seconds` is the CPU time of the learner's own self-play, all threads together, also on one machine.
 
 Positions wait in an actor's unfinished games, so many games at once make them old: 13 GPUs with 4,096 games of
 Othello each hold ten epochs. An actor therefore plays only two batches at once, or `--games`. Without a GPU a

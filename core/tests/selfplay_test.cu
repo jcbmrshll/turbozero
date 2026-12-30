@@ -461,10 +461,12 @@ void check_go_on() {
     s.games = 64, s.full.visits = 4;
     Player behind(s, FADING, 1, 1, Slow{{.solve = 8, .stop = 4}});
     Slow::stuck = true;
-    const double until = seconds_now() + 0.1;
+    const double until = seconds_now() + 0.1, before = process_seconds();
     behind.go_on([&] { return seconds_now() > until; });
     const double unsolved = behind.metrics["games_unsolved"];
+    const double took = process_seconds() - before, counted = behind.metrics["cpu_seconds"];
     Slow::stuck = false;
+    check("cpu_seconds", counted > took / 2 && counted <= took);
     check("with too few CPUs it plays less", unsolved > 64 && unsolved < 3 * 64);
     check("until they are solved", in_pieces(behind, 20, 5000).size() && behind.metrics["games_unsolved"] < 2 * 64);
 }
