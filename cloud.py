@@ -153,7 +153,12 @@ class Container:
         self.built = built  # the program and its data, if this start built them
         self.began = time.time()
         self.others = 0.0  # the other containers' dollars
-        self.record: dict[str, Any] = {"beat": 0, "files": {}, "saves": {}}
+        self.record: dict[str, Any] = {
+            "token": token,
+            "beat": 0,
+            "files": {},
+            "saves": {},
+        }
         self.stamps: dict[str, Any] = {}  # of the files as last copied
         self.saves = 0
         self.part = Path()  # its folder in parts/, once the run is its own
@@ -623,15 +628,12 @@ def sync(cloud: Modal, args: argparse.Namespace) -> None:
             pass
         aside.unlink(missing_ok=True)
         print(f"{file} is being written: the next sync has it")
-    status = here / "status"
-    text = record.get("ended") or (
-        status.read_text() if status.exists() else "starting"
-    )
-    gone = (
-        ""
-        if running or "ended" in record
-        else ". Its container is gone: start it again"
-    )
+    # the last part may be from before the newest start, or have no status yet
+    newest = record.get("token") == last["token"]
+    ended = record.get("ended") if newest else None
+    has_status = newest and "status" in record["files"] and (here / "status").exists()
+    text = ended or ((here / "status").read_text() if has_status else "starting")
+    gone = "" if running or ended else ". Its container is gone: start it again"
     print(f"{name}: {text}{gone}")
     metrics = here / "metrics.jsonl"
     if metrics.exists() and (rows := metrics.read_text().splitlines()):

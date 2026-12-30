@@ -260,6 +260,13 @@ def test_goes_on_after_any_end(world, capsys):
     world.running.clear()
     world("start", world.here)
     assert not world.calls[-1][2]  # with the program it had
+    world.running.add("call-2")
+    capsys.readouterr()
+    world("sync", world.here)
+    assert (
+        "a: starting\n" in capsys.readouterr().out
+    )  # not what the last start ended with
+    world.running.clear()
     assert (
         world.container("c4").main() == "finished"
     )  # last time's stop doesn't stop it
