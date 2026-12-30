@@ -48,7 +48,8 @@ GPUS = {
     "H100": (0.001192, "sm_90"),
 }
 CORE, GIB = 0.0000131, 0.00000222
-NVIDIA = ("cublas", "cuda-crt", "cuda-nvcc", "cuda-runtime", "nvvm")  # pip's nvidia-*
+# pip's nvidia-*, for nvcc and cuBLAS
+NVIDIA = ("cublas", "cuda-cccl", "cuda-crt", "cuda-nvcc", "cuda-runtime", "nvvm")
 
 # seconds
 CYCLE = 30  # between two copies to the Volume
