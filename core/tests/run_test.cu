@@ -261,7 +261,7 @@ int main() {
         if (plays == 2)
             replace_file(directory / "live", "learning_rate 0.003\nlength_weight 0\n\nepochs 8\nfull_visits 5\ntemperature_end 0.5\n");
         if (plays == 3) replace_file(directory / "live", "weight_decay 0.5\nlearning_rate 2\n");  // refused whole
-        if (plays == 4) replace_file(directory / "live", "weight_decay 0.02\n");  // for epoch 5, stopped or not
+        if (plays == 4) replace_file(directory / "live", "weight_decay 0.02\npasses 3\naverage_epochs 2\n");  // for epoch 5, stopped or not
     };
     on_play = person, plays = 0;
     report("a run fails", launch(whole), 0);
@@ -274,7 +274,7 @@ int main() {
     };
     plays = 0;
     int launches = 0;
-    for (const int steps : {16 + 5, 0, 0, 16 + 16, 0}) {
+    for (const int steps : {16 + 5, 0, 0, 12 + 12, 0}) {
         stop_in = steps, launches++;
         report("a stopped or resumed run fails", launch(halted), 0);
         printf("   it is %s\n", read_file(halted / "status").c_str());
@@ -344,14 +344,18 @@ int main() {
         const std::vector<std::string> changes = lines(run / "changes.jsonl");
         report("changes recorded, other than one at epoch 3 and one at 5", changes.size() != 2 ||
                field(changes[0], "step") != 3 || field(changes[0], "epochs") != 8 ||
-               !std::isnan(field(changes[0], "weight_decay")) || field(changes[1], "step") != 5, 0);
+               !std::isnan(field(changes[0], "weight_decay")) || field(changes[1], "step") != 5 ||
+               field(changes[1], "average_epochs") != 2, 0);
     }
-    double made = 0, trained = 0;
-    for (const std::string& row : rows) made += field(row, "positions_made"), trained += field(row, "positions_trained");
+    double owed = 0, most = 0;  // positions to train on, 4 times each and 3 from epoch 5 on: less than a batch stays
+    for (int e = 0; e < 8; e++) {
+        owed += field(rows[e], "positions_made") * (e < 5 ? 4 : 3) - field(rows[e], "positions_trained");
+        most = std::max(most, fabs(owed));
+    }
     double measuring = 0;
     for (const std::string& row : rows) measuring += field(row, "own_metrics_seconds") > field(row, "other_seconds");
     report("own metrics called other than once an epoch, or untimed", fabs(field(rows[7], "calls") - 8) + measuring, 0);
-    report("times each position was trained on, not 4, by", fabs(trained / made - 4), 0.04);
+    report("an epoch leaves positions to train on, or trains on too many, by", most, 127);
     for (const char* loss : {"policy_loss", "value_loss", "length_loss"})
         report((std::string(loss) + " at the end, of the first epoch's").c_str(), field(rows[7], loss) / field(rows[0], loss), 0.95);
 
