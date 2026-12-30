@@ -57,6 +57,7 @@ inline cudaStream_t stream() {
 // `batch`, which they read, is another array than before
 class Graph {
   public:
+    static constexpr bool REPLAYS = true;
     Graph() = default;
     Graph(const Graph&) = delete;
     ~Graph() { forget(); }

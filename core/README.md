@@ -43,7 +43,9 @@ only the network is taken: the run starts at epoch 0, with no positions and no A
 
 ### Sizes that depend on the GPU
 
-`--play-batch` is how many positions self-play has the network evaluate at a time. A network can list more
+`--play-batch` is how many positions self-play has the network evaluate at a time. On a GPU a batch that isn't
+full is filled up to that size, or to a half of it, a quarter and so on: other sizes can be far slower, and a
+position's answer then has the same bits whatever is beside it. A network can list more
 such sizes (`Size` in `network.h`): `--tile` in those of `games/`, the positions whose maps stay in the GPU's
 cache together, and `--back-boards` in Othello's. A new run times a few values of each that isn't on the
 command line, prints the speeds, and leaves the default only for one that is clearly faster (`sizes.cuh`).
