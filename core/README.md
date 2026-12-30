@@ -85,6 +85,8 @@ paid for `passes` times; the average moves, and its weights are published.
   search for its leaves (`leaf_wait_seconds`), so give a run enough CPUs that both stay near 0.
 - **A network that tends its own weights**: `between_epochs()`, called after each epoch's training
   steps and before the average moves. See `network.h`.
+- **Derived weights for play**: `prepare(weights)`, called whenever new weights are put in place for
+  `PLAY` (cast weights, pre-multiplied tables). See `network.h`.
 
 ## Without a GPU
 

@@ -254,12 +254,16 @@ class ResidualNetwork {
         to_device(ones, std::vector<real_t>(batch, 1).data(), batch);
     }
 
+    void prepare(const real_t* weights) {
+        LAUNCH(blocks_of(POLICY, 256), 256, connect_four::k_to_compute, weights, POLICY, w);
+    }
+
     void forward(Mode mode, const real_t* weights, Statistics statistics, const ConnectFour::Input* inputs, int count,
                  real_t* const* outputs) {
         using namespace connect_four;
         normal = statistics;
         const bool train = mode == Mode::TRAIN;
-        LAUNCH(blocks_of(POLICY, 256), 256, k_to_compute, weights, POLICY, w);
+        if (train) prepare(weights);
         auto normalize = [&](int i) {  // to x[i], after the ReLU
             if (train) take_statistics<C>(i, count);
             LAUNCH(count, C, (k_normalize<C>), y[i], norm(weights, i), i && i % 2 == 0 ? x[i - 2] : nullptr, x[i]);

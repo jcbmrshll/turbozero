@@ -77,8 +77,18 @@ concept NetworkLike =
     // another one for each seed and epoch
     //
     // And one that lists its sizes that depend on the GPU, if it has any: static std::vector<Size> sizes()
+    //
+    // And one to derive weights that PLAY reads, such as cast copies or a pre-multiplied table:
+    //     void prepare(const real_t* weights)
+    // Call prepare(net, weights) whenever new weights are put in place for PLAY; TRAIN prepares its own
+    // inside forward(), as they change every step. It only launches on stream() and writes in place
 };
 // clang-format on
+
+template <class N>
+void prepare(N& net, const real_t* weights) {
+    if constexpr (requires { net.prepare(weights); }) net.prepare(weights);
+}
 
 inline int size_of(const std::vector<Param>& params) {
     return params.empty() ? 0 : params.back().offset + params.back().size();
