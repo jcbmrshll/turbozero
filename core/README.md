@@ -119,6 +119,27 @@ at that game's defaults would take minutes. A small run, 12 epochs of 2,000 posi
 move, took under a minute and a half, and its first choice went from 34% to 50% right on the solved
 positions.
 
+## A GPU with too little to do
+
+Self-play needs the CPU too, for the searches and to solve what the game can solve. With too few cores the GPU
+waits, and is paid for all the same. So a run measures that, by the GPU's own clock, in every epoch:
+
+| Metric | |
+|---|---|
+| `gpu_idle_share` | the share of the epoch in which the GPU had nothing to do, for whatever reason: searches, solving, files |
+| `cores_needed` | what would keep it busy in self-play: the CPU time for each second that the GPU works, and two cores more, as two threads stay free for the searches |
+| `cpu_seconds` | self-play's CPU time, all threads together |
+
+Over 5% is a line with WARNING on stderr and in the run's file `warnings`: whose GPU it was, why, and what to
+do. Over `max_gpu_idle`, 10%, in three epochs in a row the run saves and ends, with exit status 3 and the reason in
+`status`. The same command goes on from there, on a machine with more cores or with another `max_gpu_idle` in
+`live`. The first epoch after a start doesn't count. Epochs of a few milliseconds leave any GPU idle: a tiny game
+needs `--max-gpu-idle 1`. Without a GPU none of this applies.
+
+It holds for each actor's GPU as for the learner's. An actor with a `--max-gpu-idle` of its own isn't a reason to end
+the run up to that, for whoever sees to it themselves, and none is while there is a file `play/awaited`, by
+which whoever starts actors says that some are on their way.
+
 ## Playing on other machines
 
 One machine trains, and any number of others play for it. They meet in the run's directory, here on a disk
@@ -134,9 +155,9 @@ taskset -c 0-5 build/connect_four-cpu --play runs/b         # or without a GPU, 
 `cloud.py` does the same on Modal, where the machines share no disk (README.md, "Training on Modal").
 
 Actors may come and go as they like, before the learner or while it is away. One that is killed loses its
-unfinished games and nothing else. Each takes a new name when it starts, so the same command can run many times.
+unfinished games and nothing else. Each takes a new name when it starts, so the same command can run many times. One given with `--name` must be new each time, too.
 An actor has all its settings from the run, those changed in `live` too, and takes them together with new weights,
-without a restart. Its own are `--games`, `--play-batch` and `--seed`. It ends when the run is over, or after an hour
+without a restart. Its own are `--games`, `--play-batch`, `--seed`, `--max-gpu-idle` and `--name`. It ends when the run is over, or after an hour
 without another network.
 
 The learner never waits idly: when fewer positions have arrived than its epoch needs, it plays itself until
@@ -153,10 +174,9 @@ older than the replay buffer reaches back. The metrics say so:
 | `dropped_positions`, `dropped_share`, `dropped_shards` | not used, their share of all, and the files they were in, damaged ones included |
 | `weights_lag`, `weights_lag_max` | how many epochs old the weights were that searched the epoch's positions |
 | `fleet_actors`, `fleet_evals_per_s`, `fleet_samples_per_s` | the actors heard from in the last minute, and what they do together. `play/actors` lists each |
-| `fleet_cores_needed` | the cores that would keep an actor's GPU busy and solve every game's outcome in time, on average: its CPU time an evaluation at the GPU's full speed, and two more that wait for the searches |
+| `fleet_gpu_idle_share`, `fleet_gpu_idle_share_max` | the share of the time in which an actor's GPU had nothing to do, on average and at worst |
+| `fleet_cores_needed` | the cores that would keep an actor's GPU busy, on average, as `cores_needed` below. If games wait for their outcomes, the time to solve them is in it |
 | `games_unsolved` | those that have ended and wait for their outcomes, an actor's on average. If they are more than it plays at once, it plays no further until some are solved |
-
-`cpu_seconds` is the CPU time of the learner's own self-play, all threads together, also on one machine.
 
 Positions wait in an actor's unfinished games, so many games at once make them old: 13 GPUs with 4,096 games of
 Othello each hold ten epochs. An actor therefore plays only two batches at once, or `--games`. Without a GPU a

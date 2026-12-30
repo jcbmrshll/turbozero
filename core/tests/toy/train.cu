@@ -43,6 +43,10 @@ struct Right {
 };
 
 int main(int argc, char** argv) {
+#ifndef __CUDACC__
+    // for tests: with TOY_IDLE=--dir a learner has a GPU that never works, with --play an actor
+    if (const char* who = getenv("TOY_IDLE"); who && argc > 1 && std::string(who) == argv[1]) GpuWork::pretended = 0;
+#endif
     RunSettings defaults;
     defaults.epochs = 40, defaults.positions = 2048, defaults.buffer = 20000, defaults.learning_rate = 0.01f;
     defaults.max_gpu_idle = 1;  // its epochs take milliseconds, too few to fill a GPU

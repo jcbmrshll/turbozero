@@ -28,8 +28,9 @@
 //
 // and any of self-play's metrics since then, by the names they have in metrics.jsonl: positions_evaluated,
 // moves_played and games_finished, and game_length and games_drawn, which are averages over those games.
-// For `fleet_cores_needed` it takes cpu_seconds, solve_cpu_seconds, games_unsolved, which is how many wait for
-// their outcomes now, and gpu_evals_per_s, the most that the actor's GPU can do. All may be left out.
+// An actor with a GPU can also say how it used its machine since its last file, for the watch in gpu_idle.h:
+// gpu_busy_seconds, cpu_seconds, leaf_wait_seconds, solve_wait_seconds, solve_cpu_seconds and outside_seconds.
+// And how things are now: cpus, games_unsolved, which wait for their outcomes, and max_gpu_idle, its own limit.
 // The data is the positions, each a Sample<G> (game.h), and then an int32 for each: the epoch of the
 // weights that searched it. A Sample has
 //

@@ -235,7 +235,7 @@ class World:
     def begin(self, *flags, dollars=None):
         # with actors a second here is 250 there: a busy machine would spend 5 in a test
         dollars = dollars or (100 if "--actors" in flags else 5)
-        game = ("othello", "--gpu", "L40S", "--dollars", dollars)
+        game = ("othello", "--gpu", "L40S", "--cores", 2, "--dollars", dollars)
         flags = flags or FLAGS
         self("start", self.here, *game, *(flags if "--" in flags else ("--", *flags)))
 
@@ -685,7 +685,7 @@ def test_what_start_refuses(world, tmp_path):
     for change in (
         ["othello"],
         ["--gpu", "L4"],
-        ["--cores", 4],
+        ["--memory", 4],
         ["--", "--epochs", "9"],
     ):
         refused("only --dollars", "start", world.here, *change)
@@ -1391,6 +1391,18 @@ def an_epoch(**fields) -> dict[str, Any]:
     } | fields
 
 
+def test_cores_that_are_not_given(world, tmp_path):
+    """A machine that plays alone has as many as an actor, and one that others play for has two."""
+
+    def cores(run, *flags):
+        game = ("othello", "--gpu", "L40S", "--dollars", 50, *flags)
+        world("start", tmp_path / run, *game)
+        return cloud_container.read(world.server / run / "job.json")["cores"]
+
+    assert cores("b") == 16 and cores("c", "--actors", 0) == 16
+    assert cores("d", "--actors", 1) == 2 and cores("e", "--cpu-actors", 1) == 2
+
+
 def test_actors_of_another_kind(world):
     """What a later start doesn't give stays as it was."""
     world.begin("--actors", 1, "--actor-gpu", "L4", "--most-gpus", 5, "--", *LONG)
@@ -1404,6 +1416,78 @@ def test_actors_of_another_kind(world):
     assert after("--actor-cores", 12) == ("L4", 12, 1, 4)
     assert after("--actor-gpu", "A10") == ("A10", 12, 1, 4)
     assert after("--actor-cores", "auto") == ("A10", 16, 5, 4)
+
+
+def test_actors_whose_gpus_have_too_little_to_do(world, monkeypatch, capsys):
+    """Each gets more cores, twice. With the most there are the run ends, and everything with it."""
+    monkeypatch.setenv("TOY_IDLE", "--play")
+    world.begin("--actors", 2, "--", *LONG, "--max-gpu-idle", "0.1")
+    learner = world.container("c1")
+    ended = learner.main()
+    assert ended.startswith(
+        "starved: for 3 epochs in a row over max_gpu_idle, 0.1. gpu-"
+    )
+    assert "s GPU had nothing to do for 100.0% of epoch" in ended
+    assert sorted(world.cores) == [16, 16, 24, 24, 32, 32]
+    world.ends()
+    assert not world.running
+    world("sync", world.here)
+    said = capsys.readouterr().out
+    assert "a: starved: for 3 epochs" in said and "\nWARNING: gpu-" in said
+    # it goes on, with another number of cores
+    monkeypatch.delenv("TOY_IDLE")
+    epochs = len(rows_of(world))
+    world("start", world.here, "--cores", 6, "--actors", 0)
+    assert cloud_container.read(world.run / "job.json")["cores"] == 6
+    second = world.container("c2")
+    world.clock.when(world.published(second, epochs + 1), world.stops)
+    assert second.main() == "stopped"
+    world.stopped()
+    assert [row["step"] for row in rows_of(world)][: epochs + 2] == [*range(epochs + 2)]
+
+
+def test_a_learner_whose_gpu_has_too_little_to_do(world, monkeypatch):
+    """What it waits for are more actors: it ends once those that were asked for are there."""
+    monkeypatch.setenv("TOY_IDLE", "--dir")
+    world.begin("--actors", 1, "--", *LONG, "--max-gpu-idle", "0.1")
+    learner = world.container("c1")
+    assert "training waits for games. Start more players" in learner.main()
+    assert any(row["fleet_actors"] for row in rows_of(world))
+    world.ends()
+    assert not world.running
+
+
+def test_actors_on_their_way(world):
+    learner = begun(world, 2)
+    awaited = learner.dir / "play/awaited"
+
+    def play(**epochs):
+        """For how many epochs in a row each actor's GPU had too little to do."""
+        rows = [
+            f"{who.replace('_', '-')} 1 2 3 4 5% {n}\n" for who, n in epochs.items()
+        ]
+        cloud_container.place([("header\n" + "".join(rows)).encode()], learner.dir / "play/actors")  # fmt: skip
+        learner.tend()
+        return awaited.exists()
+
+    assert play()
+    assert play(gpu_1_aa=1)  # the second is still to come
+    assert world.cores == [16, 16]
+    # one is replaced while another arrives, once, though its row stays for a while
+    assert play(gpu_1_aa=2)
+    assert (world.spawned[2:], world.cores[2:]) == (["gpu-1"], [24])
+    assert play(gpu_1_aa=2, gpu_2_bb=0)
+    assert len(world.cores) == 3
+    assert not play(gpu_1_aa=2, gpu_1_cc=0, gpu_2_bb=0)
+    assert b"gpu-1 had too few cores, 16: another with 24" in (learner.dir / "log").read_bytes()  # fmt: skip
+    # the next to be replaced has as many, though the metrics say that fewer would do
+    rows = [json.dumps(an_epoch(fleet_cores_needed=8)) + "\n"] * 3
+    (learner.dir / "metrics.jsonl").write_text("".join(rows))
+    assert "fleet_cores_wanted 24\n" in learner.choose()
+    # it isn't waited for for ever
+    assert play(gpu_1_cc=0)
+    world.clock.now += cloud_container.AWAITED
+    assert not play(gpu_1_cc=0)
 
 
 def test_the_best_number_of_actors():

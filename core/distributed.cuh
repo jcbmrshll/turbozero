@@ -195,11 +195,12 @@ class Actors {
             Metrics did = std::exchange(a.did, {{"games_unsolved", a.did["games_unsolved"]}});
             if (did["seconds"] > 0) {
                 a.evals_per_s = did["positions_evaluated"] / did["seconds"], a.samples_per_s = did["positions"] / did["seconds"];
-                if (did["gpu_busy_seconds"] > 0) {
+                if (did.count("gpu_busy_seconds")) {
                     // with the CPU time it would have taken not to fall behind
                     const double more = did["games_unsolved"] - a.unsolved_before, solving = did["solve_cpu_seconds"];
-                    did["cores_needed"] = a.cores =
-                        cores_needed(did["cpu_seconds"] + more * solving / std::max(1., did["games_finished"]), did["gpu_busy_seconds"]);
+                    const double cpu = did["cpu_seconds"] + more * solving / std::max(1., did["games_finished"]);
+                    if (did["gpu_busy_seconds"] > 0) a.cores = cores_needed(cpu, did["gpu_busy_seconds"]);
+                    did["cores_needed"] = a.cores;
                     a.idle = watch.look(name, did, max_gpu_idle, did["max_gpu_idle"]);
                 }
                 a.unsolved_before = did["games_unsolved"];

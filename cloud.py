@@ -254,7 +254,8 @@ def new_job(
             raise SystemExit(f"there is no {path}")
     lock = (REPO / "uv.lock").read_text()
     job = {
-        **machine(args.gpu, args.cores or 2, args.memory or 8),
+        "gpu": args.gpu,
+        "memory": args.memory or 8,
         "game": args.game,
         "flags": flags,
         "from": source,
@@ -331,16 +332,19 @@ def start(cloud: Modal, args: argparse.Namespace) -> None:
     files: dict[str, Path | bytes] = {}
     if is_new := not job:
         job, files = new_job(cloud, args)
-    elif args.game or args.gpu or args.cores or args.memory or args.files or args.flags:
+    elif args.game or args.gpu or args.memory or args.files or args.flags:
         raise SystemExit(
-            f"{name} is on Modal already, and goes on as it is: only --dollars and its actors can be"
-            " given. Its `live` changes what can change, and --from starts another run"
+            f"{name} is on Modal already, and goes on as it is: only --dollars, --cores and its actors can"
+            " be given. Its `live` changes what can change, and --from starts another run"
         )
     elif "call" in last and cloud.is_running(last["call"]):
         raise SystemExit(f"{name} is running: `change` is for meanwhile")
     if is_new or "actors" in job:
         set_actors(job, args, is_new)
     new = wanted(job, args, fetch(cloud, f"{name}/wanted.json"))
+    # one that plays alone needs as many cores as an actor
+    usual = job.get("cores") or (2 if new["gpu"] or new["cpu"] else FIRST_CORES)
+    job |= machine(job["gpu"], args.cores or usual, job["memory"])
     text = price(cloud, name, job, new)
     print(f"{name}: {text}", flush=True)
     beginning = {"token": secrets.token_hex(8)}
@@ -433,6 +437,8 @@ def bring_home(cloud: Modal, args: argparse.Namespace) -> str:
         text += ". Its container is gone: start it again"
     place([text.encode()], here / "status")
     print(f"{name}: {text}", flush=True)
+    if newest and "warnings" in record["files"] and (here / "warnings").exists():
+        print((here / "warnings").read_text(), end="")
     metrics = here / "metrics.jsonl"
     if metrics.exists() and (rows := metrics.read_text().splitlines()):
         row = json.loads(rows[-1])
@@ -497,7 +503,7 @@ def main(argv: list[str], cloud: Any = Modal) -> None:
             sub.epilog = "The program's own flags come after --"
             sub.add_argument("game", nargs="?", help="its folder in games/")
             sub.add_argument("--gpu", choices=GPUS)
-            sub.add_argument("--cores", type=int, help="2 if not given")
+            sub.add_argument("--cores", type=int, help="16 if not given, 2 with actors")
             sub.add_argument("--memory", type=int, help="GiB, 8 if not given")
             sub.add_argument("--actor-gpu", choices=GPUS, help="--gpu if not given")
             sub.add_argument("--actor-cores", type=count_of, help="auto if not given")
