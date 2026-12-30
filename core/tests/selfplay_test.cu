@@ -37,6 +37,16 @@ struct Told : Nim {
         s.first[0] = s.piles[0], s.first[1] = s.piles[1], s.id = random.below(1 << 24);
         return s;
     }
+    struct Starts {  // some of the games at two piles of 7
+        float sevens = 0;
+        std::vector<Setting> list() { return {{"sevens", &sevens, 0, 1, true}}; }
+        void load() {}
+        State start(Random& random) const {
+            State s = Told::start(random);
+            if (sevens && random.uniform() < sevens) s.first[0] = s.first[1] = s.piles[0] = s.piles[1] = 7;
+            return s;
+        }
+    };
     static void play(State& s, int a) { s.played[s.moves] = a, Nim::play(s, a); }
     static void labels(const State& at, const State& end, float* out) {
         out[MOVE] = at.moves, out[PLAYER] = at.player, out[LENGTH] = end.moves, out[ID] = at.id;
@@ -101,8 +111,9 @@ struct Slow : NimEndgame<Told> {
 
 template <class C, class E = NoEndgame>
 struct Player : SelfPlay<Told, NimNetwork, ToldHeads, C, E> {
-    Player(const SelfPlaySettings& settings, const C& choice, uint64_t seed = 1, int threads = 4, const E& endgame = {})
-        : Player::SelfPlay(settings, 1, seed, threads) {
+    Player(const SelfPlaySettings& settings, const C& choice, uint64_t seed = 1, int threads = 4, const E& endgame = {},
+           float sevens = 0)
+        : Player::SelfPlay(settings, {sevens}, 1, seed, threads) {
         this->choice = choice, this->endgame = endgame, this->set_network(::weights, ::statistics);
     }
 };
@@ -278,6 +289,26 @@ void check_own_choice() {
         else last++, other += !is_last;
     }
     check("a game's own choice of moves is played", !other && last > 100 && any > 100);
+}
+
+// the games that begin at two piles of 7 are as many as set, from the first ones on, and by a change of it from then on
+void check_starts() {
+    SelfPlaySettings s = settings();
+    s.full.visits = 3, s.full_share = 1;
+    Player player(s, FADING, 1, 4, NoEndgame{}, 1);
+    auto share = [](const Samples& samples) {
+        const Games games = games_of(samples);
+        return std::count_if(games.begin(), games.end(), [](const auto& game) {
+                   const float* first = game.second.begin()->second.labels + Told::FIRST;
+                   return first[0] == 7 && first[1] == 7;
+               }) / double(games.size());
+    };
+    check("the first games begin as the game's own starts say", share(player.play(500)) == 1);
+    player.starts.sevens = 0.3f;
+    player.play(12000);  // until those have ended
+    const Samples more = player.play(12000);
+    const double want = 0.3 + 0.7 / 56, games = games_of(more).size();
+    check("so do later ones, after a change", fabs(share(more) - want) < 4.5 * sqrt(want * (1 - want) / games));
 }
 
 bool same(const Samples& a, const Samples& b) {
@@ -480,6 +511,7 @@ int main() {
     check_most_visited();
     check_sample_then_best();
     check_own_choice();
+    check_starts();
     check_repeats(SampleThenBest{2}), check_repeats(AnyThenLast{});
     check_endgame();
     check_go_on();

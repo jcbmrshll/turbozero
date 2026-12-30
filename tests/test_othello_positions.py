@@ -3,6 +3,7 @@
 import json
 import random
 import sqlite3
+import struct
 import subprocess
 import sys
 import zlib
@@ -271,6 +272,16 @@ def test_labels_become_the_training_programs_file(tmp_path, engine_dir, monkeypa
         turned[key] = [m if m != label_positions.ILLEGAL else -128 for m in moves[s]]
     for me, opp, moves in written:
         assert turned[int(me), int(opp)] == moves.tolist()
+
+
+def test_start_file(tmp_path):
+    out, positions = tmp_path / "starts.npz", random_positions(1)[8:20]
+    me, opp = np.array(positions, np.uint64).T
+    np.savez(out, me=me, opp=opp, ply=np.zeros(12, np.uint8))
+    script = ENGINE_SET.parent / "start_file.py"
+    subprocess.run([sys.executable, script, out], check=True)
+    data = out.with_suffix(".bin").read_bytes()
+    assert list(struct.iter_unpack("<QQ", data)) == positions
 
 
 def test_every_position_needs_labels_once(tmp_path):

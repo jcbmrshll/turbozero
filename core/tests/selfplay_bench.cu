@@ -15,7 +15,7 @@ int main() {
     to_device(statistics.var, ones.data(), ones.size());
     SelfPlaySettings settings;
     settings.full = {.visits = 128, .noise = 0.25f}, settings.fast = {.visits = 32};
-    SelfPlay<Nim, NimNetwork, NimHeads> player(settings, 1, 1);
+    SelfPlay<Nim, NimNetwork, NimHeads> player(settings, {}, 1, 1);
     player.set_network(weights, statistics);
     player.play(10000);  // until the games are out of step
     // the GPU and the machine are shared: the best of several

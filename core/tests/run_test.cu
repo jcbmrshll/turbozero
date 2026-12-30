@@ -242,7 +242,7 @@ void check_scope() {
 template <class H = GameHeads>
 std::string refusal(const std::string& text, bool running) {  // the message, empty if there is none
     try {
-        Settings<H>(defaults()).changed(text, running);
+        Settings<Nim, H>(defaults()).changed(text, running);
         return "";
     } catch (const std::exception& e) {
         return e.what();
