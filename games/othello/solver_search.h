@@ -507,23 +507,27 @@ static int search(Tables& t, uint64_t me, uint64_t opp, int alpha, int n, uint64
     return store(t, me, opp, alpha, n, best, move);
 }
 
+// The answer for any position, by the search for its number of empty squares
+static int bound(Tables& t, uint64_t me, uint64_t opp, int alpha) {
+    const uint64_t empty = ~(me | opp);
+    const int n = count(empty);
+    if (n > SHALLOW) return search(t, me, opp, alpha, n, legal_moves(me, opp), VALUE_OF_DISC * alpha);  // no pass ends at its start
+    if (n == SHALLOW) return search5(t, me, opp, alpha, legal_moves(me, opp));
+    const uint32_t squares = in_order(empty, odd_quarters(empty));
+    if (n == 4) return last<4>(t, me, opp, alpha, squares);
+    if (n == 3) return last<3>(t, me, opp, alpha, squares);
+    if (n == 2) return last2(t, me, opp, alpha, squares & 255, squares >> 8 & 255);
+    return n ? last1(me, squares & 255) : final_margin(me, opp);
+}
+
 inline int solve(Tables& t, uint64_t me, uint64_t opp, int guess) {
     t.nodes = 0, t.solve++;
-    const uint64_t empty = ~(me | opp), legal = legal_moves(me, opp);
-    const int n = count(empty);
+    const int n = 64 - count(me | opp);
     // a guess that is right takes two searches: is the margin that much, and is it more?
     const auto settle = [&](int guess) {
         int lower = -64, upper = 64;
         for (int alpha = std::clamp(guess, -63, 64) - 1; lower < upper;) {
-            int v;
-            const uint32_t squares = n <= 4 ? in_order(empty, odd_quarters(empty)) : 0;
-            if (n == 0) v = final_margin(me, opp);
-            else if (n == 1) v = last1(me, squares & 255);
-            else if (n == 2) v = last2(t, me, opp, alpha, squares & 255, squares >> 8 & 255);
-            else if (n == 3) v = last<3>(t, me, opp, alpha, squares);
-            else if (n == 4) v = last<4>(t, me, opp, alpha, squares);
-            else if (n == 5) v = search5(t, me, opp, alpha, legal);
-            else v = search(t, me, opp, alpha, n, legal, VALUE_OF_DISC * alpha);  // no pass ends at its start
+            const int v = bound(t, me, opp, alpha);
             if (v > alpha) lower = v, alpha = v;
             else upper = v, alpha = v - 1;
         }
@@ -535,5 +539,37 @@ inline int solve(Tables& t, uint64_t me, uint64_t opp, int guess) {
         for (int margin : {6, 10, 14}) t.margin = margin, t.pass++, guess = settle(guess);
     t.pass = 0;
     return settle(guess);
+}
+
+// Perfect play from a position whose margin is `margin`, until nobody can move: its moves, NONE for a pass, and
+// how many. Of a position's best moves it takes the first in an order that follows from the position alone, not
+// from what the tables hold, so that the same position always gets the same line
+inline int line(Tables& t, uint64_t me, uint64_t opp, int margin, uint8_t* moves) {
+    int made = 0;
+    for (;; std::swap(me, opp), margin = -margin, made++) {
+        const uint64_t legal = legal_moves(me, opp);
+        if (!legal && !legal_moves(opp, me)) return made;
+        moves[made] = NONE;
+        if (!legal) continue;
+        const int n = 64 - count(me | opp);
+        std::pair<int, int> order[MAX_MOVES];  // the worst for the other player first
+        int found = 0;
+        for (uint64_t left = legal; left; left &= left - 1) {
+            const int s = __builtin_ctzll(left);
+            const uint64_t f = flips(s, me, opp), mine = me ^ f ^ 1ull << s, theirs = opp ^ f;
+            const int worth = t.network && n > MID ? value(*t.network, theirs, mine, n - 1)
+                                                   : 64 * moves_and_corners(legal_moves(theirs, mine)) - SQUARE_VALUE[s];
+            order[found++] = {worth, s};
+        }
+        std::sort(order, order + found);
+        for (int i = 0;; i++) {
+            const int s = order[i].second;
+            const uint64_t f = flips(s, me, opp), mine = me ^ f ^ 1ull << s, theirs = opp ^ f;
+            // the last one left has to be it, and nothing is worse than losing by every disc
+            if (i + 1 < found && margin > -64 && -bound(t, theirs, mine, -margin) < margin) continue;
+            moves[made] = s, me = mine, opp = theirs;
+            break;
+        }
+    }
 }
 #undef INLINE
