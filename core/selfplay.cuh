@@ -126,7 +126,8 @@ class SelfPlay {
             Game& game = games[g];
             size_t count = game.positions.size(), found = game.found.size();
             file("a game's random", &search.random(g), 1), file("its position", &game.state, 1);
-            file("its moves", &game.moves, 1), file("its own number", &game.same, 1), file("its samples", &count, 1);
+            file("its moves", &game.moves, 1), file("its own number", &game.same, 1);
+            file("its solve points", &game.points, 1), file("its samples", &count, 1);
             game.positions.resize(count);
             file("them", game.positions.data(), count);
             file("outcomes found", &found, 1);
@@ -154,6 +155,7 @@ class SelfPlay {
         Random same;  // what `endgame` draws by: always from here on
         int moves = 0;
         std::vector<Position> positions;
+        int points = 0;  // where `endgame` has had something found, whether or not a position was open
         std::vector<Found> found;
         bool full = false;  // whether the search under way is
         bool solved() const {
@@ -168,19 +170,30 @@ class SelfPlay {
     void moved(int g, const SearchResult<G>& found) {  // plays game g's move, once its search is done
         Game& game = games[g];
         Random& random = search.random(g);
-        if (game.full) game.positions.push_back(position(game.state, found));
-        const int action = choice.choose(found, game.moves++, game.state, random);
-        const typename G::State before = game.state;
-        G::play(game.state, action);
-        moves++;
-        const bool over = G::over(game.state);
-        const Find find = over ? Find::END : endgame.find(before, game.state, game.found.size(), game.same);
-        if (!over && find != Find::NOTHING)
-            game.found.push_back({game.positions.size(), solves.ask(game.state)}), solved++;
-        if (find != Find::END) return search.advance(g, action);
+        const typename G::State at = game.state;
+        const size_t before = game.positions.size();
+        if (game.full) game.positions.push_back(position(at, found));
+        const Find find = endgame.find(at, game.points, game.same);
+        game.points += find != Find::NOTHING;
+        if (find == Find::HERE) solve(game, before, at);
+        if (find == Find::END) {
+            solve(game, game.positions.size(), at);
+        } else {
+            const int action = choice.choose(found, game.moves++, at, random);
+            G::play(game.state, action);
+            moves++;
+            const bool over = G::over(game.state);
+            if (find == Find::NEXT) solve(game, before, over ? at : game.state);
+            if (!over) return search.advance(g, action);
+        }
         made += game.positions.size();
         ended.push_back(std::exchange(game, begin(random)));
         search.start(g, game.state);
+    }
+    // `at` is solved for the open ones of the first `before` positions, if there are any
+    void solve(Game& game, size_t before, const typename G::State& at) {
+        if (before == (game.found.empty() ? 0 : game.found.back().before)) return;
+        game.found.push_back({before, solves.ask(at)}), solved++;
     }
     const SearchOptions* next_search(int g) {
         games[g].full = search.random(g).uniform() < settings.full_share;
@@ -206,8 +219,10 @@ class SelfPlay {
                 for (; p < found.before; p++) samples.push_back(sample(game.positions[p], found.solve->end));
             for (; p < game.positions.size(); p++) samples.push_back(sample(game.positions[p], game.state));
             for (const Position& position : game.positions) epochs.push_back(position.epoch);
+            length += game.moves;
+            if (!G::over(game.state) && game.found.empty()) continue;  // it has no positions, so it was never solved
             const float result = G::result(G::over(game.state) ? game.state : game.found.back().solve->end, 0);
-            length += game.moves, drawn += result == 0;
+            drawn += result == 0;
             changed += !game.found.empty() && G::result(game.found[0].solve->end, 0) != result;
         }
         metrics = {{"games_finished", ended.size()}, {"game_length", length / ended.size()},

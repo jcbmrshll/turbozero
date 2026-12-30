@@ -18,7 +18,7 @@ int main() {
     const OthelloEndgame endgame{.solve_empties = 10, .stop_low = 4, .stop_high = 6, .leaf_empties = 3};
     Random random{11};
     bool points = true, stops = true, leaves = true, labels = true, over = true;
-    int later = 0, reached = 0, on_pass = 0, stop_on_pass = 0, stopped_at[7] = {}, stopped = 0;
+    int later = 0, reached = 0, on_pass = 0, stop_on_pass = 0, stopped_at[7] = {};
     OthelloEndgame::Solver solver;
     for (int game = 0; game < 2000; game++) {
         std::vector<Othello::State> all{Othello::start(random)};
@@ -31,25 +31,26 @@ int main() {
         }
         const int last = int(all.size()) - 1;  // where the game is over, which find() never sees
         const Random same{random.next()};
-        int point = 0, stop = 0;
-        for (int i = 1; i < last && !stop; i++) {
-            const Find find = endgame.find(all[i - 1], all[i], point > 0, same);
-            if (find == Find::OUTCOME) points &= !point, point = i;
+        int point = 0, stop = 0, first = 0;
+        while (first < last && empty(all[first]) > 10) first++;
+        for (int i = 0; i < last && !stop; i++) {
+            const Find find = endgame.find(all[i], point > 0, same);
+            if (find == Find::HERE || find == Find::NEXT)
+                points &= !point && i == first, point = find == Find::HERE ? i : i + 1;
             if (find == Find::END) stop = i;
         }
         for (int i = 0; i < last; i++) leaves &= endgame.leaf(all[i]) == (empty(all[i]) <= 3);
-        int first = 1;
-        while (first < last && empty(all[first]) > 10) first++;
         if (first + 1 >= last) continue;  // it ended by itself first
         reached++, later += point == first + 1;
-        points &= point == first || point == first + 1;
+        points &= point > 0;
         on_pass += all[point].passed || !all[point].moves;
         if (stop) {
-            stopped++, stopped_at[std::min(empty(all[stop]), 6)]++;
-            stops &= stop > point && empty(all[stop]) <= 6;
-            stop_on_pass += all[stop].passed || !all[stop].moves;
+            stopped_at[std::min(empty(all[stop]), 6)]++;
+            // where it has as few for the first time, so before a pass there
+            stops &= stop > first && empty(all[stop]) <= 6 && empty(all[stop - 1]) > empty(all[stop]);
+            stop_on_pass += !all[stop].moves;
         }
-        for (int i = point + 1; i < (stop ? stop : last); i++) stops &= empty(all[i]) > 4;
+        for (int i = first; i < (stop ? stop : last); i++) stops &= empty(all[i]) > 4;
 
         // each position up to a solve gets its margin, for its own player to move
         for (int at : {point, stop}) {
@@ -65,8 +66,8 @@ int main() {
             }
         }
     }
-    printf("%d games solved, %d a move later, %d beside a pass; %d stopped at 4 to 6 (%d %d %d), %d beside a pass\n",
-           reached, later, on_pass, stopped, stopped_at[4], stopped_at[5], stopped_at[6], stop_on_pass);
+    printf("%d games solved, %d a move later, %d beside a pass; stopped at 4 to 6: %d %d %d, %d before a pass\n", reached,
+           later, on_pass, stopped_at[4], stopped_at[5], stopped_at[6], stop_on_pass);
     check("each game is solved once, at the first position with few enough or the next", points);
     check("either as often", abs(later - reached / 2) < 100);
     check("it stops at the first position within the number drawn, after that", stops);
@@ -88,7 +89,16 @@ int main() {
     // off
     const OthelloEndgame off{.solve_empties = 0, .stop_low = 0, .stop_high = 0, .leaf_empties = 0};
     const Othello::State near = Othello::position(0x0001ffffffffffff, 0x007e000000000000, 0);
-    check("at 0 nothing is solved", off.find(near, near, 0, {1}) == Find::NOTHING && !off.leaf(near));
+    check("at 0 nothing is solved", off.find(near, 0, {1}) == Find::NOTHING && !off.leaf(near));
+
+    // a game may stop at its solve point, but for those solved a move later
+    const OthelloEndgame at_once{.solve_empties = 10, .stop_low = 10, .stop_high = 12};
+    int next = 0, end = 0;
+    for (uint64_t seed = 0; seed < 400; seed++) {
+        const Find find = at_once.find(near, 0, {seed});
+        next += find == Find::NEXT, end += find == Find::END && at_once.find(near, 1, {seed}) == Find::END;
+    }
+    check("one that stops where it is solved may still be solved a move later", next + end == 400 && abs(next - 200) < 45);
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;
 }
