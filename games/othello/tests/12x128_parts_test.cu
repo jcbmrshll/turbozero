@@ -1,9 +1,9 @@
 // precision: float64 bf16
-// The parts the large network can have and that of the runs so far doesn't: the gated layers, the
-// stem's pattern tables, and the margin's attention and phases.
+// The parts the large network can have and that of the runs so far doesn't: the stem's
+// pattern tables, and the margin's attention and phases.
 #include "12x128_known.cuh"
 
-using Small = RayNetwork<othello::Rays<1, 32, true, true, true>>;
+using Small = RayNetwork<othello::Rays<1, 32, true, true>>;
 
 namespace {
 __global__ void k_rows(Othello::Input x, int* rows) { rows[threadIdx.x] = othello::pattern_row(x, threadIdx.x); }
@@ -60,7 +60,7 @@ int main() {
     Small::tile = 15;  // fewer than any check has, so that all of them meet several tiles
 #if defined(PRECISION_FLOAT64)
     check_rows(report);
-    check_known_answer<Small>(report, -20.7446829042);
+    check_known_answer<Small>(report, -6.53252195984);
     check_sharpest(report);
     check_gradients<Othello, Small, GameHeads>(report);
 #endif

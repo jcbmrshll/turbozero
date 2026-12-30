@@ -15,7 +15,7 @@ sys.path.insert(0, str(SCRIPT.parent))
 from convert_checkpoint import MOMENTUM, convert, network_arrays, read_arrays
 
 BATCHES = 7
-SMALL = {"rays": False, "gated": False, "patterned": False, "attentive": False}
+SMALL = {"rays": False, "patterned": False, "attentive": False}
 PLAIN = SMALL | {"rays": True}
 ALL = dict.fromkeys(SMALL, True)
 
@@ -55,9 +55,9 @@ def test_small_network():
 def test_large_network_with_all_parts():
     arrays = checkpoint(2, 32, ALL)
     what, tensors = convert(list(arrays.values()))
-    assert "gated" in what and "pattern" in what and "attention" in what
+    assert "pattern" in what and "attention" in what
     sizes = shapes(tensors)
-    assert sizes["b1.gates.w"] == (8, 32) and sizes["b1.project.w"] == (32, 32)
+    assert sizes["b1.gates.w"] == (8, 32) and sizes["b1.project.w"] == (32, 64)
     assert sizes["b1.rays.b"] == (16,) and sizes["b1.rays.pooled.b"] == (16,)
     assert sizes["orbits"] == (10, 32) and sizes["hidden.w"] == (256, 192)
     assert sizes["patterns.corner3x3.table"] == (3**9, 16)
@@ -107,6 +107,13 @@ def test_refuses_what_the_networks_cant_hold():
         i = at(rows, "heads.score_linear.weight")
         rows[i:i] = [("w", np.zeros((3, 256), np.float32)), ("b", np.zeros(3))]
 
+    def gated_layers(rows):
+        for part in ("pool_linear", "pool_gamma"):
+            i = at(rows, f"blocks[1].{part}.weight")
+            rows[i] = (part, rows[i][1][:32])
+        i = at(rows, "blocks[1].project.weight")
+        rows[i] = ("project", rows[i][1][:, :32])
+
     def without_scales(rows):
         del rows[at(rows, "blocks[1].pool_gamma.weight")]
 
@@ -121,6 +128,7 @@ def test_refuses_what_the_networks_cant_hold():
 
     assert "before December 2026" in refusal(before_december)
     assert "value_head=wdl" in refusal(win_draw_loss)
+    assert "gated layers" in refusal(gated_layers)
     assert "blocks[1].pool_gamma.weight, (64, 32)" in refusal(without_scales)
     assert "grid_norm" in refusal(one_pattern_norm, PLAIN | {"patterned": True})
     assert "normalizations have 3 each" in refusal(cut_short)
