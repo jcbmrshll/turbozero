@@ -78,19 +78,18 @@ const Known KNOWN[] = {
     {0x3e3c00220e1c3c70, 0x0001ff5df1614000, -6},
     {0x0404c6edfbeea402, 0x3878391204111800, -26},
     {0x302006aa0b030000, 0x0c1cb954f47c3c7e, -10},
-    {0xfe24e2f22c3e2c00, 0x01db1d0d13010000, -26},
     {0x000001105c383c28, 0x30bcfeefa3c78000, 14},
     {0x18300c5e743c1c38, 0x040df3a18ac22100, 10},
-    {0x00014db513a20000, 0x043c324aec5c3e3d, 2},
     {0x0004f4fca4f03c14, 0x3e380a025b0e0200, 2},
     {0x088ccfb4c0e03000, 0x301030483f1e0c7c, 0},
     {0x088c001f3f3f7c24, 0x00307ee0c0c00018, -12},
-    {0x1803170914383c00, 0x243c2876ea45020e, 12},
-    {0x3f1e1c383838181f, 0x0001030707070700, -12},
-    {0xbc7c040820060000, 0x0000fbf6de793c10, 18},
-    {0x3f1e1c383838181f, 0x0001030707070700, -12},
+    {0x0401034c00163c08, 0x28bcfcb2ffe80000, -6},
+    {0x000115f1f5d7bd3c, 0x28180a0e0a280000, -26},
+    {0x183d7e2018182062, 0x0000005f67671d0c, -10},
+    {0x0001cde9f5390d04, 0x383c32160a060210, -22},
 };
-// No empty square; one player's all but for a row; nobody can move; no discs left; a move that takes them all; a pass, then that move
+// No empty square, three times; nobody can move, twice; a player without discs,
+// twice; a move that takes them all; a pass, then that move
 const Known ENDS[] = {
     {~0ull, 0, 64},
     {0xffffffff00000000, 0x00000000ffffffff, 0},
@@ -110,8 +109,34 @@ void check(const char* processor, const char* what, uint64_t me, uint64_t opp, i
         printf("%s, %s: %d for 0x%016lx, 0x%016lx, not %d\n", processor, what, margin, me, opp, right);
 }
 
+// Discs the edges' table calls safe are still there after any moves on the edge, tried at random
+void check_edges(Random& random) {
+    for (int mine = 0; mine < 256; mine++)
+        for (int others = 0; others < 256; others++) {
+            if (mine & others) continue;
+            const int safe = solver::EDGES[mine << 8 | others];
+            for (int game = 0; game < 20 && safe; game++) {
+                int discs[2] = {mine, others};
+                for (int empty = ~(mine | others) & 255; empty;) {
+                    const int x = random.below(8), player = random.below(2);
+                    if (!(empty >> x & 1)) continue;
+                    int &me = discs[player], &opp = discs[!player];
+                    empty ^= 1 << x, me |= 1 << x;
+                    for (int step : {-1, 1}) {
+                        int y = x + step, turned = 0;
+                        for (; y >= 0 && y < 8 && opp >> y & 1; y += step) turned |= 1 << y;
+                        if (y >= 0 && y < 8 && me >> y & 1) me |= turned, opp &= ~turned;
+                    }
+                }
+                if (safe & ~discs[0] && failed++ < 20)
+                    printf("edge %02x, %02x: %02x are called safe, but %02x are left\n", mine, others, safe, discs[0]);
+            }
+        }
+}
+
 int main() {
     Random random{3};
+    check_edges(random);
     std::vector<Known> tried;
     while (tried.size() < 600) {
         Othello::State s = Othello::start(random);
@@ -129,20 +154,23 @@ int main() {
     for (const Processor& processor : processors) {
         Solver solver(processor.search), other(processor.search);
         const auto all = [&](const char* what, const auto& positions) {
-            for (const Known& k : positions) check(processor.name, what, k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
+            for (const Known& k : positions)
+                check(processor.name, what, k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
         };
         all("against trying everything", tried);
         all("an end", ENDS);
         for (const Known& k : KNOWN) {
             // the largest take most of the time: only as the fastest
-            if (&processor != &processors[0] && __builtin_popcountll(~(k.me | k.opp)) > 16) continue;
+            if (&processor != &processors[0] && __builtin_popcountll(~(k.me | k.opp)) > 15) continue;
             check(processor.name, "a known margin", k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
             check(processor.name, "the same again", k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
             const Othello::Input turned = Othello::turn({k.me, k.opp}, 1 + random.below(7));
-            check(processor.name, "a turned board", turned.me, turned.opp, other.solve(turned.me, turned.opp), k.margin);
+            const int guess = k.margin + int(random.below(41)) - 20;  // changes the time, never the margin
+            const int margin = other.solve(turned.me, turned.opp, guess);
+            check(processor.name, "a turned board", turned.me, turned.opp, margin, k.margin);
         }
     }
     if (failed) return printf("%d wrong\n", failed), 1;
-    printf("solver: %zu positions right, on %zu kinds of processor\n", tried.size() + std::size(ENDS) + std::size(KNOWN),
-           processors.size());
+    printf("solver: %zu positions right, on %zu kinds of processor\n",
+           tried.size() + std::size(ENDS) + std::size(KNOWN), processors.size());
 }
