@@ -52,5 +52,6 @@ int main(int argc, char** argv) {
         net.backward(weights, inputs, batch, output_grads, grads);
     });
     time("forward to train", [&] { forward(Mode::TRAIN); });
+    prepare(net, weights);
     time("forward to play", [&] { forward(Mode::PLAY); });
 }
