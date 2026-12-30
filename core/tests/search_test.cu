@@ -1,4 +1,6 @@
 // The search on Nim, where every position's right answer is known, with an untrained network.
+#include <unistd.h>
+
 #include <cstring>
 #include <map>
 #include <memory>
@@ -305,6 +307,29 @@ void check_networks() {
     check("and by new weights in the same ones", same(by(search, there), first));
 }
 
+// jobs that take long never hold up a loop or an urgent job, however few threads there are
+void check_threads() {
+    for (int count : {1, 2, 3, 6}) {
+        Threads threads(count);
+        std::atomic<bool> free = count == 1;  // alone, a thread can only do one after the other
+        std::atomic<int> ended = 0, urgent = 0, looped = 0;
+        for (int i = 0; i < 8; i++) threads.later(false, [&] {
+            for (int ms = 0; ms < 200 && !free; ms++) usleep(1000);
+            ended += free;
+        });
+        for (int i = 0; i < 20; i++) threads.later(true, [&] { urgent++; });
+        while (urgent < 20) threads.help();
+        threads.each(1000, [&](int) { looped++; });
+        const bool ahead = count == 1 || !ended;
+        free = true;
+        while (ended < 8 && threads.help(true)) {}
+        for (int ms = 0; ms < 200 && ended < 8; ms++) usleep(1000);
+        char what[72];
+        snprintf(what, sizeof what, "%d threads: loops and urgent jobs pass by the long ones", count);
+        check(what, ahead && looped == 1000 && ended == 8);
+    }
+}
+
 void check_priors() {
     constexpr float SHARE = 0.25f, ALPHA = 0.3f, LOGITS[] = {1, 0, -1, 0.5f, 0.2f, 2};
     constexpr int DRAWS = 20000;
@@ -373,6 +398,7 @@ int main() {
     check_counts();
     check_repeats();
     check_networks();
+    check_threads();
     check_priors();
     check_cache();
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
