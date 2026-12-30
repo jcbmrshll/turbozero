@@ -64,10 +64,19 @@ paid for `passes` times; the average moves, and its weights are published.
   units, and set `--full-value-scale` and `--fast-value-scale`: a move about one scale better than the
   position scores near the top. A win, draw or loss stays what `Game::result` says, in the metrics
   and for the `Value` head. See `HasOutcome` in `heads.cuh`.
+- **A head's error in its own units**, such as how many points it is off by: `error(out, sample)`. Its
+  mean over the positions trained on is the metric `<name>_error`. See `HasError` in `heads.cuh`.
 - **How self-play picks its moves.** `run<Game, GameNetwork, GameHeads, SampleThenBest>` draws the
   first `--sampled-moves` moves by their visits, then plays the most visited one, ties drawn evenly.
   The default, `ByTemperature`, fades from one to the other. A game can bring its own, a struct with a
   list of settings and `choose()`: see `move_choice.h`. `run`'s last argument gives its defaults.
+- **Outcomes found before a game is over**, by a solver or a table of endgames. A struct from the game's
+  folder says at which positions self-play is to find one, for the positions before it, whether the game
+  ends there, and which leaves the search is to have solved. Its `Solver` answers with a game that is over,
+  so results, labels and the search's values all follow from it: see `endgame.h`, `tests/toy/endgame.h` and
+  Othello's, `run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame>`. Solves run on threads of
+  their own beside self-play. An epoch waits for those of its ended games (`solve_wait_seconds`), and the
+  search for its leaves (`leaf_wait_seconds`), so give a run enough CPUs that both stay near 0.
 - **A network that tends its own weights**: `between_epochs()`, called after each epoch's training
   steps and before the average moves. See `network.h`.
 
@@ -138,7 +147,7 @@ the game can say which inputs must differ in their outputs: see `check_sight` in
 ## Rules
 
 - Change an interface (`game.h`, `network.h`, `heads.cuh`, and the declarations in `trainer.cuh`,
-  `replay.cuh`, `search.cuh`, `selfplay.cuh`, `move_choice.h`) only with the lead's agreement: others
+  `replay.cuh`, `search.cuh`, `selfplay.cuh`, `move_choice.h`, `endgame.h`) only with the lead's agreement: others
   build on it.
 - Every gradient written by hand has a float64 check, and a new check is shown to fail on a
   mistake made on purpose.

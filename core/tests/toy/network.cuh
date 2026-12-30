@@ -12,6 +12,7 @@ struct Length {
         *grad = *out - s.labels[0];
         return *grad * *grad / 2;
     }
+    __device__ static real_t error(const real_t* out, const Sample<Nim>& s) { return fabs(*out - s.labels[0]); }
 };
 using NimHeads = Heads<Policy<Nim>, Value<Nim>, Length>;
 

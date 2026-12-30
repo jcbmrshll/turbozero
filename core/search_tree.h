@@ -41,13 +41,14 @@ class SearchTree {
     }
 
     void advance(int action) {
+        typename G::State position = nodes[root].state;
+        G::play(position, action);
         for (const Edge& e : edges_of(nodes[root]))
             if (e.action == action && e.child) {
+                if (G::over(nodes[e.child].state) != G::over(position)) break;  // a solved one
                 root = e.child, root_visits = e.visits, root_value = -e.value;
                 return;
             }
-        typename G::State position = nodes[root].state;
-        G::play(position, action);
         start(position);
     }
 
@@ -72,11 +73,15 @@ class SearchTree {
                 input = G::input(nodes[leaf].state);
                 return true;
             }
-            const typename G::State& end = nodes[leaf].state;
-            back_up(outcome(end, G::player(end)));
+            back_up_end();
         }
         return false;
     }
+
+    // the last leaf's position, or null if it is the root
+    const typename G::State* below_root() const { return path.empty() ? nullptr : &nodes[leaf].state; }
+    // The last leaf was solved: `end` is a game that is over, and takes the position's place in the tree
+    void solved(const typename G::State& end) { nodes[leaf].state = end, back_up_end(); }
 
     // the network's answer for the last leaf: its value for the player to move, the policy's logits
     void evaluated(float value, const float* logits) {
@@ -157,6 +162,9 @@ class SearchTree {
         }
         return true;
     }
+
+    // for the leaf's player to move, who may be another than the end's if the leaf was solved
+    void back_up_end() { back_up(outcome(nodes[leaf].state, G::player(nodes[0].state) ^ (path.size() & 1))); }
 
     // a visit to `leaf` found `value` for its player to move. The players take turns
     void back_up(float value) {

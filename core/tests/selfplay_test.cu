@@ -9,6 +9,7 @@
 #include <map>
 #include <numeric>
 
+#include "toy/endgame.h"
 #include "toy/toy.cuh"
 
 namespace {
@@ -21,11 +22,11 @@ void check(const char* what, bool ok) {
 // Nim whose states remember the game
 struct Told : Nim {
     struct State : Nim::State {
-        uint8_t first[2], played[MAX_MOVES];
+        uint8_t first[2], played[MAX_MOVES], solved;  // the move from which on a solver played, 0 for none
         uint32_t id;
     };
     // the state's fields as `labels` puts them in a sample; the moves are the whole game's
-    enum { MOVE, PLAYER, LENGTH, ID, FIRST, PLAYED = FIRST + 2, LABELS = PLAYED + MAX_MOVES };
+    enum { MOVE, PLAYER, LENGTH, ID, SOLVED, FIRST, PLAYED = FIRST + 2, LABELS = PLAYED + MAX_MOVES };
 
     static State start(Random& random) {
         State s{};
@@ -37,6 +38,7 @@ struct Told : Nim {
     static void play(State& s, int a) { s.played[s.moves] = a, Nim::play(s, a); }
     static void labels(const State& at, const State& end, float* out) {
         out[MOVE] = at.moves, out[PLAYER] = at.player, out[LENGTH] = end.moves, out[ID] = at.id;
+        out[SOLVED] = end.solved;
         for (int i = 0; i < 2; i++) out[FIRST + i] = end.first[i];
         for (int i = 0; i < MAX_MOVES; i++) out[PLAYED + i] = end.played[i];
     }
@@ -76,11 +78,25 @@ struct AnyThenLast {
     }
 };
 
-template <class C>
-struct Player : SelfPlay<Told, NimNetwork, ToldHeads, C> {
-    Player(const SelfPlaySettings& settings, const C& choice, uint64_t seed = 1, int threads = 4)
-        : Player::SelfPlay(settings, 1, seed, threads) {
-        this->choice = choice, this->set_network(::weights, ::statistics);
+// Nim's endgame, by a solver that takes any time and says where it began
+struct Slow : NimEndgame<Told> {
+    static inline std::atomic<bool> stuck = false;  // for up to 3 s, at a solve point and not at a leaf
+    struct Solver : NimEndgame<Told>::Solver {
+        Told::State end(const Told::State& at) {
+            for (int i = 0; i < 3000 && stuck && counters(at) > 5; i++) usleep(1000);
+            if (at.id % 128 == 0) usleep(uintptr_t(this) / 64 % 200);
+            Told::State end = NimEndgame<Told>::Solver::end(at);
+            end.solved = at.moves;
+            return end;
+        }
+    };
+};
+
+template <class C, class E = NoEndgame>
+struct Player : SelfPlay<Told, NimNetwork, ToldHeads, C, E> {
+    Player(const SelfPlaySettings& settings, const C& choice, uint64_t seed = 1, int threads = 4, const E& endgame = {})
+        : Player::SelfPlay(settings, 1, seed, threads, threads) {
+        this->choice = choice, this->endgame = endgame, this->set_network(::weights, ::statistics);
     }
 };
 constexpr ByTemperature FADING{.start = 2, .end = 0.3f, .halflife = 1.5f};
@@ -258,11 +274,84 @@ void check_own_choice() {
 bool same(const Samples& a, const Samples& b) {
     return a.size() == b.size() && !memcmp(a.data(), b.data(), a.size() * sizeof(a[0]));
 }
-template <class C>
-void check_repeats(const C& choice) {
+
+// whether each position has the outcome the rule in toy/endgame.h finds for it, with every move searched in full
+void check_endgame() {
+    const Slow endgame{{.solve = 8, .stop = 4}};
+    SelfPlaySettings s = settings();
+    s.full_share = 1;
+    Player player(s, FADING, 3, 4, endgame);
+    const Samples samples = player.play(4000);
+    bool whole = true, places = true, results = true, labels = true;
+    int later = 0, games = 0, unsolved = 0, solved = 0, changed = 0;
+    for (const auto& [id, game] : games_of(samples)) {
+        // the moves up to the solve point, then those up to the stop, are the start of what each half was told
+        const float *first = game.begin()->second.labels, *last = game.rbegin()->second.labels;
+        std::vector<Told::State> states(1);
+        for (int i = 0; i < 2; i++) states[0].piles[i] = last[Told::FIRST + i];
+        states[0].player = (int(last[Told::MOVE]) + int(last[Told::PLAYER])) % 2;
+        const int stop = last[Told::SOLVED] ? int(last[Told::SOLVED]) : int(last[Told::LENGTH]);
+        while (states.back().moves < stop) {
+            Told::State s = states.back();
+            Told::play(s, int(last[Told::PLAYED + s.moves]));
+            states.push_back(s);
+        }
+        int reached = 1;  // the first position it moved to that has few enough
+        while (reached < stop && Slow::counters(states[reached]) > endgame.solve) reached++;
+        int point = first[Told::SOLVED] == reached || reached == stop ? reached : reached + 1;
+        auto left = [&](int move) { return Slow::counters(states[move]); };
+        if (reached < stop && left(reached - 1) > endgame.solve && left(reached) > endgame.stop) games++, later += point > reached;
+        whole &= int(game.size()) == stop;
+        if (last[Told::SOLVED]) {
+            places &= Slow::counters(states[stop]) <= endgame.stop && !Told::over(states[stop]);
+            for (int m = point; m < stop; m++) places &= Slow::counters(states[m]) > endgame.stop;
+        } else places &= Told::over(states[stop]);
+        float results_of[2] = {};
+        for (const auto& [move, sample] : game) {
+            const float* told = sample.labels;
+            const int at = move < point ? point : stop;
+            const bool over = Told::over(states[at]);
+            places &= told[Told::SOLVED] == (over ? 0 : at);
+            const float worth = over || !Told::wins(states[at]) ? -1 : 1;  // to the player to move there
+            results &= sample.result == (states[at].player == states[move].player ? worth : -worth);
+            labels &= over ? told[Told::LENGTH] == at : told[Told::LENGTH] > at;
+            results_of[move >= point] = move % 2 ? -sample.result : sample.result;
+        }
+        unsolved += !last[Told::SOLVED], solved += (point < stop) + (last[Told::SOLVED] > 0);
+        changed += point < stop && results_of[0] != results_of[1];
+    }
+    check("with an endgame, every position of a game is there up to its stop", whole);
+    check("each has its outcome from the right place", places);
+    check("and with the right sign", results);
+    check("its labels are of the end played from there", labels);
+    check("half of the solve points are a move later",
+          games > 300 && fabs(later - games / 2.) < 4.5 * sqrt(games / 4.));
+    check("some games end by themselves, more don't", unsolved > 10 && unsolved < games / 2);
+    // solves of games still going count too
+    const double count = double(games_of(samples).size());
+    check("the metrics count solves and changed outcomes", player.metrics.at("outcomes_solved") >= solved &&
+          fabs(player.metrics.at("outcomes_changed") * player.metrics.at("games_finished") - changed) < 0.5 &&
+          changed > 10 && count == player.metrics.at("games_finished"));
+}
+
+// a stop while play() waits for a solver at its end, which it mustn't wait for
+template <class P>
+void check_stop(P& one, P& stopped) {
+    stopped.play(500);  // as `one` has had
+    Slow::stuck = true;
+    std::jthread person([] { usleep(60'000), stop_asked = 1; });
+    const double from = seconds_now();
+    const bool none = stopped.play(500).empty();
+    check("a stop doesn't wait for the solver", none && stop_asked && seconds_now() - from < 1);
+    Slow::stuck = false, stop_asked = 0;
+    check("and changes nothing either", same(one.play(500), stopped.play(500)));
+}
+template <class C, class E = NoEndgame>
+void check_repeats(const C& choice, const E& endgame = {}) {
     SelfPlaySettings s = settings();
     s.full.noise = 0.25f, s.full_share = 1;
-    Player one(s, choice, 5, 1), several(s, choice, 5, 7), other(s, choice, 6), copy(s, choice, 7);
+    Player one(s, choice, 5, 1, endgame), several(s, choice, 5, 7, endgame), other(s, choice, 6, 4, endgame),
+        copy(s, choice, 7, 4, endgame);
     const Samples first = one.play(500);
     check("7 threads give what 1 does", same(first, several.play(500)));
     check("another seed doesn't", !same(first, other.play(500)));
@@ -284,13 +373,14 @@ void check_repeats(const C& choice) {
             return C::choose(found, moves, at, random);
         }
     };
-    Player<Stopping> stopped(s, {choice}, 5, 4);
+    Player<Stopping, E> stopped(s, {choice}, 5, 4, endgame);
     stopped.play(500), stopped.play(500);
-    stopped.choice.in = 900;
+    stopped.choice.in = 400;
     const bool none = stopped.play(500).empty() && stop_asked;
     stop_asked = 0;
     check("one that is stopped returns nothing", none);
     check("made again, it has the bits of one that wasn't", same(one.play(500), stopped.play(500)));
+    if constexpr (std::is_same_v<E, Slow>) return check_stop(one, several);
 
     // of the games that went on from one call to the next, no position is lost
     Samples both = first;
@@ -318,6 +408,8 @@ int main() {
     check_sample_then_best();
     check_own_choice();
     check_repeats(FADING), check_repeats(SampleThenBest{2}), check_repeats(AnyThenLast{});
+    check_endgame();
+    check_repeats(FADING, Slow{{.solve = 8, .stop = 4, .leaves = 5}});
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;
 }

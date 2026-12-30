@@ -24,13 +24,13 @@ template <class G>
 using OwnMetrics = std::function<void(const EpochEnd<G>& end, Metrics& metrics)>;
 
 // `Source` makes the positions: SelfPlay, or a test's own class with its constructor, `settings`,
-// `choice`, `metrics`, set_network, play and keep. Its play may return none if a stop was asked for
-template <GameLike G, NetworkLike<G> N, class H, class C, class Source>
+// `choice`, `endgame`, `metrics`, set_network, play and keep. Its play may return none if a stop was asked for
+template <GameLike G, NetworkLike<G> N, class H, class C, class E, class Source>
 class Run {
     static_assert(value_head(H{}) < H::COUNT, "no head has a value for the search");
 
   public:
-    Run(const std::string& directory, const Settings<H, C>& settings, const OwnMetrics<G>& own)
+    Run(const std::string& directory, const Settings<H, C, E>& settings, const OwnMetrics<G>& own)
         : directory(directory), started(settings), settings(settings), own(own), random{uint64_t(settings.seed)},
           trainer(settings.trainer), replay(settings.buffer), source(settings.selfplay, value_head(H{}), random.next()) {
         average = initial_weights(N::params(), random);
@@ -79,11 +79,11 @@ class Run {
     }
     // starts from its networks, positions and epoch, with this run's settings and new games
     void branch(const std::string& path) {
-        const Settings<H, C> given = settings;
+        const Settings<H, C, E> given = settings;
         StateFile file(path, false);
         keep(file);
         settings = started = given, random = {uint64_t(settings.seed)}, owed = 0, begun = false;
-        now.clear(), made.clear();
+        now.clear(), made.clear(), reports.clear();
         if (epoch >= settings.epochs)
             throw std::runtime_error("epochs must be over " + std::to_string(epoch) + ", those " + path + " has had");
         printf("starting from %s, after its %d epochs\n", path.c_str(), epoch);
@@ -116,7 +116,7 @@ class Run {
         if (text == live) return;
         live = text;
         try {
-            Settings<H, C> next = settings.changed(text, true);
+            Settings<H, C, E> next = settings.changed(text, true);
             const auto changes = next.json(&settings);
             if (changes.empty()) return;
             append_row(directory + "/changes.jsonl", epoch, changes);
@@ -129,7 +129,7 @@ class Run {
 
     void play() {
         activity("self-play");
-        source.settings = settings.selfplay, source.choice = settings.choice;
+        source.settings = settings.selfplay, source.choice = settings.choice, source.endgame = settings.endgame;
         source.set_network(gpu_average, statistics);
         made = source.play(settings.positions);
         now["selfplay_seconds"] += lap();
@@ -144,19 +144,14 @@ class Run {
     void take_steps() {
         activity("training");
         trainer.settings = settings.trainer;
-        int steps = 0;
-        for (; training() && !stop_asked; steps++) {
+        while (training() && !stop_asked) {
             replay.draw(random, settings.trainer.batch, batch);
             trainer.step(batch, settings.learning_rate);
             owed -= settings.trainer.batch;
         }
-        if (steps) {
-            now["steps"] += steps;
-            const std::vector<float> means = trainer.read_losses();
-            for (int h = 0; h <= H::COUNT; h++) {
-                if (!std::isfinite(means[h])) throw std::runtime_error("a loss or the gradient isn't finite");
-                now[h < H::COUNT ? std::string(H::NAMES[h]) + "_loss" : "grad_norm"] += double(means[h]) * steps;
-            }
+        for (double number : trainer.read_reports()) {
+            if (!std::isfinite(number)) throw std::runtime_error("a loss, the gradient or a weight isn't finite");
+            reports.push_back(number);
         }
         now["train_seconds"] += lap();
     }
@@ -205,17 +200,10 @@ class Run {
             now["own_metrics_seconds"] = lap();  // a part of the others
             now["other_seconds"] += now["own_metrics_seconds"];
         }
-        const double steps = now["steps"];
-        now.erase("steps");
-        for (int h = 0; h < H::COUNT; h++) {
-            double& loss = now[std::string(H::NAMES[h]) + "_loss"];
-            loss /= steps;
-            now["loss"] += loss * settings.trainer.head_weights[h];
-        }
-        now["grad_norm"] /= steps;
+        add_step_metrics();
         now["learning_rate"] = settings.learning_rate;
+        now["weight_decay"] = settings.trainer.weight_decay;
         now["buffer_samples"] = replay.size();
-        now["positions_trained"] = steps * settings.trainer.batch;
         now["epoch_seconds"] = now["selfplay_seconds"] + now["train_seconds"] + now["other_seconds"];
         now["positions_per_second"] = now["positions_made"] / now["epoch_seconds"];
         now.insert(owned.begin(), owned.end());
@@ -226,7 +214,36 @@ class Run {
         for (const auto& [name, value] : now)  // a game's own, which can be many, are only in the file
             if (!owned.count(name)) printf(" %s %.4g", name.c_str(), value);
         printf("\n");
-        now.clear(), made.clear();
+        now.clear(), made.clear(), reports.clear();
+    }
+    // The means over the epoch's steps, and what a mean hides: the spikes that come before training blows up
+    void add_step_metrics() {
+        constexpr int NUMBERS = Trainer<G, N, H>::NUMBERS;
+        const int steps = reports.size() / NUMBERS;
+        std::vector<double> losses, grads;
+        for (int s = 0; s < steps; s++) {
+            const double *heads = &reports[s * NUMBERS], *errors = heads + H::COUNT, *norms = errors + H::COUNT + 1;
+            const double entropy = errors[H::COUNT];
+            double loss = 0;
+            for (int h = 0; h < H::COUNT; h++) {
+                loss += heads[h] * settings.trainer.head_weights[h];
+                now[std::string(H::NAMES[h]) + "_loss"] += heads[h] / steps;
+                if (has_error<G>(H{}, h)) now[std::string(H::NAMES[h]) + "_error"] += errors[h] / steps;
+            }
+            losses.push_back(loss), grads.push_back(norms[trainer::GRAD_NORM]);
+            now["loss"] += loss / steps;
+            now["grad_norm"] += grads.back() / steps;
+            now["policy_target_entropy"] += entropy / steps;
+            now["policy_kl"] += (heads[0] - entropy) / steps;  // of what it learns to the network's
+            now["weight_norm"] += norms[trainer::WEIGHT_NORM] / steps;
+            now["update_ratio"] += norms[trainer::UPDATE_NORM] / norms[trainer::WEIGHT_NORM] / steps;
+        }
+        std::sort(losses.begin(), losses.end()), std::sort(grads.begin(), grads.end());
+        auto median = [&](const std::vector<double>& v) { return (v[(steps - 1) / 2] + v[steps / 2]) / 2; };
+        now["grad_norm_max"] = grads.back(), now["grad_norm_median"] = median(grads);
+        now["grad_norm_spike"] = grads.back() / median(grads);
+        now["loss_spike"] = losses.back() / median(losses);
+        now["positions_trained"] = double(steps) * settings.trainer.batch;
     }
 
     void save() {
@@ -257,6 +274,10 @@ class Run {
         file("the epoch's new positions", &count, 1);
         made.resize(count);
         file("them", made.data(), count);
+        count = reports.size();
+        file("numbers its steps reported", &count, 1);
+        reports.resize(count);
+        file("those", reports.data(), count);
         file("trainer's steps", &trainer.state.steps, 1);
         file.on_gpu("weights", trainer.state.weights, size);
         file.on_gpu("mean gradients", trainer.state.mu, size);
@@ -286,7 +307,7 @@ class Run {
     static inline const int size = size_of(N::params());
     static inline const std::vector<Param> in_files = file_tensors(N::params(), N::STATISTICS);
     const std::string directory;
-    Settings<H, C> started, settings;
+    Settings<H, C, E> started, settings;
     std::string live, doing = "starting";  // the file as last read; the status
     const OwnMetrics<G> own;
     Random random;
@@ -301,22 +322,24 @@ class Run {
     bool begun = false;    // the epoch: its settings are taken, and a change to `live` is for the next
     size_t logged[2]{};    // bytes in metrics.jsonl and changes.jsonl, at the last save
     double owed = 0;  // positions to train on, for those made
-    Metrics now;      // the epoch's so far; the losses summed over its steps
+    Metrics now;      // the epoch's so far
+    std::vector<double> reports;  // of its steps so far (Trainer::read_reports)
     std::vector<Sample<G>> made;  // by the epoch's self-play
     double clock = seconds_now();
 };
 
 // The program: starts the run in --dir, or goes on with it if it has a saved state. `C` picks
-// self-play's moves (move_choice.h), by the settings in `choice` unless the command line has others.
+// self-play's moves (move_choice.h) and `E` finds outcomes before a game is over (endgame.h), by the
+// settings in `choice` and `endgame` unless the command line has others.
 // `Speed` times the sizes that depend on the GPU: a test's own makes the speeds up
-template <GameLike G, NetworkLike<G> N, class H, class C = ByTemperature, class Source = SelfPlay<G, N, H, C>,
-          class Speed = Speeds<G, N, H>>
+template <GameLike G, NetworkLike<G> N, class H, class C = ByTemperature, class E = NoEndgame,
+          class Source = SelfPlay<G, N, H, C, E>, class Speed = Speeds<G, N, H>>
 int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetrics<G>& own = nullptr,
-        const C& choice = {}) {
+        const C& choice = {}, const E& endgame = {}) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     stop_asked = 0;
     for (int s : {SIGTERM, SIGINT}) std::signal(s, [](int) { stop_asked = 1; });
-    Settings<H, C> settings(defaults, choice);
+    Settings<H, C, E> settings(defaults, choice, endgame);
     if constexpr (requires { N::sizes(); }) settings.sizes = N::sizes();
     std::string directory, flags;
     std::set<std::string> given;
@@ -340,7 +363,7 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
             std::string text;
             StateFile(state, false).text("the settings it started with", text);
             settings = settings.changed(text, false);
-            Settings<H, C> asked = settings.changed(flags, false);
+            Settings<H, C, E> asked = settings.changed(flags, false);
             for (const auto& [name, value] : asked.json(&settings))
                 throw std::runtime_error(name + " can't be " + value + ": the run in " + directory + " started with " +
                                          settings.json()[name] + ". " + directory +
@@ -355,7 +378,7 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
             replace_file(directory + "/config.json", config + "\n}\n");
         }
         settings.place_sizes();
-        Run<G, N, H, C, Source> run(directory, settings, own);
+        Run<G, N, H, C, E, Source> run(directory, settings, own);
         if (resumes) run.resume(state);
         else if (settings.from.ends_with(".weights")) run.start(settings.from);
         else if (!settings.from.empty()) run.branch(settings.from + "/state");

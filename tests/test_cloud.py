@@ -341,6 +341,45 @@ def test_a_program_that_does_not_stop(world, tmp_path):
     assert cloud.spent(world, "a") == pytest.approx(0.2, abs=0.002)
 
 
+def test_follow(world, monkeypatch, capsys):
+    """What a dashboard that reads the directory sees, to the end."""
+    world.begin()
+    world.running.add("call-1")
+    status, seen, names = world.here / "status", [], world.names
+
+    def ends():
+        seen.append(status.read_text())
+        container = world.container("c1")
+
+        def looks():  # while the run goes on
+            world("sync", world.here)
+            seen.append(status.read_text())
+            assert (world.here / "metrics.jsonl").exists()
+
+        world.clock.when(world.saved(container, 2), looks)
+        assert container.main() == "finished"
+        monkeypatch.setattr(world, "names", fails)
+        world.running.clear()
+
+    def fails(folder):
+        monkeypatch.setattr(world, "names", names)
+        raise ConnectionError
+
+    world.clock.when(status.exists, ends)
+    monkeypatch.setattr(world, "names", fails)  # the first time already
+    world("sync", world.here, "--all", "--follow")
+    assert capsys.readouterr().out.count("a sync failed") == 2
+    assert seen[0] == "starting" and seen[1].startswith("epoch ")
+    assert status.read_text() == "finished"
+    assert (world.here / "state").exists()
+    same_as_unbroken(world)
+    # an end that needs somebody is a failure
+    world("start", world.here)
+    with pytest.raises(SystemExit):
+        world("sync", world.here, "--follow")
+    assert "gone" in status.read_text()
+
+
 def test_a_crash_says_why(world, capsys):
     world.begin("--epochs", "nonsense")
     assert "epochs" in world.container("c1").main()
@@ -393,6 +432,23 @@ def test_from_weights_and_from_runs(world, tmp_path):
         log = (container.dir / "log").read_text()
         assert "starting anew" in log if name == "b" else "after its 24 epochs" in log
         assert (tmp_path / "home/x/set").read_text() == "a set"
+
+
+def test_stop_after_a_start_that_was_cut_off(world, monkeypatch):
+    """Its call was never written down, but its container runs."""
+    started = world.start
+
+    def cut_off(*args):
+        started(*args)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(world, "start", cut_off)
+    with pytest.raises(KeyboardInterrupt):
+        world.begin("--epochs", "1000000")
+    container = world.container("c1")
+    published = world.published(container, 2)
+    world.clock.when(published, lambda: world("stop", world.here))
+    assert container.main() == "stopped"
 
 
 def test_what_start_refuses(world, tmp_path):

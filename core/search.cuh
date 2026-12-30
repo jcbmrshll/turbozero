@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "clock.h"
+#include "endgame.h"
 #include "gpu.h"
 #include "heads.cuh"
 #include "network.h"
@@ -64,14 +65,16 @@ __global__ void k_answers(Heads<H...>, int value_head, const real_t* policy, con
 inline int group_count(int games, int batch) { return std::max(2, blocks_of(games, batch)); }
 inline int group_size(int games, int batch) { return blocks_of(games, group_count(games, batch)); }
 
-template <GameLike G, NetworkLike<G> N, class H>
+template <GameLike G, NetworkLike<G> N, class H, Endgame<G> E = NoEndgame>
 class Search {
   public:
+    E endgame;  // which leaves are solved. May change between searches
+
     // `batch` is the most positions evaluated together. The value comes from head `value_head`, which must have one (HasValue)
-    Search(int games, int batch, int value_head, uint64_t seed, int threads = cpus())
-        : value_head(value_head), trees(games), groups(group_count(games, batch)),
-          size(group_size(games, batch)), threads(threads), net(size, Mode::PLAY),
-          known(KNOWN) {
+    Search(int games, int batch, int value_head, uint64_t seed, int threads = cpus(),
+           int solvers = all_cpus())
+        : leaves(solvers, false), value_head(value_head), trees(games), groups(group_count(games, batch)),
+          size(group_size(games, batch)), threads(threads), net(size, Mode::PLAY), known(KNOWN) {
         if (!has_value(H{}, value_head)) fprintf(stderr, "head %d has no value to search by\n", value_head), exit(1);
         Random seeds{seed};
         for (auto& tree : trees) tree.random.state = seeds.next(), set_outcome(tree, H{}, value_head);
@@ -126,8 +129,11 @@ class Search {
     }
 
     int64_t evaluated = 0;  // positions, by the network
-    int64_t reused = 0;     // and those whose answer was known
+    int64_t reused = 0;     // those whose answer was known
+    int64_t solved = 0;     // and those solved
     double waited = 0;      // seconds in which run() had nothing to do until the GPU was done
+    double held = 0;        // or until leaves were solved, which the GPU may then wait for too
+    Solves<G, E> leaves;
 
   private:
     static constexpr int KNOWN = 1 << 20;  // answers kept at most
@@ -135,9 +141,11 @@ class Search {
     struct Searching {
         int game;
         const SearchOptions* begins;  // by these options at the next step; null if it is under way
+        typename Solves<G, E>::Ticket solve = nullptr;  // of its leaf, if it waits for that
     };
+    enum Wait : char { NOTHING, NETWORK, SOLVER };
     struct Group {
-        std::vector<Searching> searches;  // the first `waiting` of them wait for the network
+        std::vector<Searching> searches;  // the first `waiting` of them wait for the network, others for a solver
         int waiting;
         std::vector<size_t> places;  // of the answers in `known`
         typename G::Input* inputs;   // each search's leaf. These two in memory the GPU copies from and to by itself
@@ -145,19 +153,30 @@ class Search {
         cudaEvent_t answered;
     };
 
-    // Goes on with each of a group's searches until it waits for the network or is done. The next of
-    // a game whose search is done begins at the next step: a game with only known positions, which
-    // never waits, would otherwise run far ahead of the others
+    // Goes on with each of a group's searches until it waits for the network or a solver, or is done. The
+    // next of a game whose search is done begins at the next step: a game with only known positions, which
+    // never waits, would otherwise run far ahead of the others. Leaves are solved while the other groups have
+    // their turns, and a game with one is back at its group's next: when must not depend on the time it took
     template <class Next>
     void step(Group& g, const Next& next) {
         std::atomic<int64_t> found = 0;
+        const double before = seconds_now();
+        for (const Searching& s : g.searches)
+            while (s.solve && !s.solve->done) std::this_thread::yield();
+        held += seconds_now() - before;
         threads.each(int(g.searches.size()), [&](int i) {
             const Searching& s = g.searches[i];
             SearchTree<G>& tree = trees[s.game];
             if (s.begins) tree.begin(*s.begins);
+            else if (s.solve) tree.solved(s.solve->end);
             else tree.evaluated(g.answers[i].value, g.answers[i].logits);
             int hits = 0;
-            while ((waits[i] = tree.next_leaf(g.inputs[i]))) {
+            while ((waits[i] = tree.next_leaf(g.inputs[i]) ? NETWORK : NOTHING)) {
+                const typename G::State* leaf = tree.below_root();
+                if (leaf && endgame.leaf(*leaf)) {
+                    waits[i] = SOLVER;
+                    break;
+                }
                 g.places[i] = known.place(g.inputs[i]);
                 const Evaluation<G>* answer = known.find(g.places[i], g.inputs[i]);
                 if (!answer) break;
@@ -168,17 +187,19 @@ class Search {
         });
         reused += found;
         // each game has one leaf at a time, so its search doesn't depend on the others
-        std::vector<Searching> begin;
+        std::vector<Searching> others;
         g.waiting = 0;
         for (int i = 0; i < int(g.searches.size()); i++) {
             const int game = g.searches[i].game;
-            if (waits[i]) {
+            if (waits[i] == SOLVER) {
+                others.push_back({game, nullptr, leaves.ask(*trees[game].below_root())}), solved++;
+            } else if (waits[i]) {
                 g.inputs[g.waiting] = g.inputs[i], g.places[g.waiting] = g.places[i];
                 g.searches[g.waiting++] = {game, nullptr};
-            } else if (const SearchOptions* options = next(game, &results[i])) begin.push_back({game, options});
+            } else if (const SearchOptions* options = next(game, &results[i])) others.push_back({game, options});
         }
         g.searches.resize(g.waiting);
-        g.searches.insert(g.searches.end(), begin.begin(), begin.end());
+        g.searches.insert(g.searches.end(), others.begin(), others.end());
         if (g.waiting) evaluate(g);
     }
 
@@ -220,7 +241,7 @@ class Search {
     AnswerCache<typename G::Input, Evaluation<G>> known;
     const real_t* weights = nullptr;
     Statistics statistics{};
-    std::vector<char> waits;  // of the group being searched, as the results
+    std::vector<Wait> waits;  // of the group being searched, as the results
     std::vector<SearchResult<G>> results;
     typename G::Input* inputs;  // on the GPU, as the next two
     real_t* outputs[H::COUNT];

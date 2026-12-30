@@ -3,13 +3,14 @@
 #include "../gpu.h"
 #include "../real.h"
 
+#include <bit>
 #include <cmath>
 #include <functional>
 
 // The test looks on as each training step launches the optimizer: the launch with these arguments
 namespace {
 void launches_step(real_t*, real_t*, real_t*, const real_t* grads, const float*, int, float learning_rate, float, double,
-                   double, real_t*);
+                   double, void*);
 void launches_step(...) {}  // any other
 }  // namespace
 #undef LAUNCH
@@ -43,8 +44,12 @@ int plays;        // calls of play
 int stop_in = 0;  // training steps until a signal
 int unweighed;    // steps whose length head had another weight than `live` gave it: none from epoch 3
 int unhurried;    // steps by another learning rate than its
+std::map<int, std::vector<double>> norms;  // of the steps' gradients, by the calls of play before
 void launches_step(real_t*, real_t*, real_t*, const real_t* grads, const float*, int, float learning_rate, float, double,
-                   double, real_t*) {
+                   double, void*) {
+    double square = 0;
+    for (real_t g : to_host(grads, nim::SIZE)) square += double(g) * g;
+    norms[plays].push_back(sqrt(square));
     bool none = true;  // of the gradients of the length's own weights
     for (real_t g : to_host(grads + nim::W2 + 7 * nim::HIDDEN, nim::HIDDEN)) none &= g == 0;
     unweighed += none != (plays > 3);
@@ -103,7 +108,11 @@ struct Play : RandomPlay {
     std::vector<Sample<Nim>> play(int positions) {
         if (on_play) on_play(*this);
         plays++;
-        return RandomPlay::play(positions);
+        std::vector<Sample<Nim>> made = RandomPlay::play(positions);
+        for (Sample<Nim>& s : made)  // policies of more than one move, which have an entropy
+            for (int a = 0; a < Nim::ACTIONS; a++)
+                if (s.is_legal(a)) s.policy[a] = 0.9f * s.policy[a] + 0.1f / std::popcount(unsigned(s.legal[0]));
+        return made;
     }
 };
 
@@ -125,7 +134,7 @@ int launch(const fs::path& dir, std::vector<std::string> flags = {}, const std::
         for (const auto& s : end.made) metrics["moves_left"] += s.labels[0];
     };
     Network::tile = 64;  // as when a program starts
-    return run<Game, Network, GameHeads, ByTemperature, Play, MadeUp>(argv.size(), argv.data(), defaults(), own,
+    return run<Game, Network, GameHeads, ByTemperature, NoEndgame, Play, MadeUp>(argv.size(), argv.data(), defaults(), own,
                                                                       ByTemperature{.halflife = 3});
 }
 
@@ -247,6 +256,7 @@ int main() {
     };
     on_play = person, plays = 0;
     report("a run fails", launch(whole), 0);
+    const auto whole_norms = norms;
 
     // the same, stopped inside an epoch, during self-play twice, and at an epoch's last step
     on_play = [&](const RandomPlay& s) {
@@ -274,8 +284,8 @@ int main() {
     report("epochs in the metrics, not 8", abs(int(rows.size()) - 8) + abs(int(others.size()) - 8), 0);
     if (failed) return printf("%d checks FAILED\n", failed), 1;
 
-    int weights = 0, steps = 0, rates = 0, tended = 0;
-    double metrics = 0, sums = 0;  // sums, so that a NaN stays
+    int weights = 0, steps = 0, rates = 0, tended = 0, unsteady = 0;
+    double metrics = 0, sums = 0, spikes = 0, entropies = 0;  // sums, so that a NaN stays
     for (int e = 0; e < 8; e++) {
         const std::string name = "weights/00000" + std::to_string(e) + ".weights";
         weights += read_file(whole / name) != read_file(halted / name) || read_file(whole / name).empty();
@@ -288,12 +298,28 @@ int main() {
                 field(row, "policy_loss") + field(row, "value_loss") + field(row, "length_loss") * (e < 3);
             sums += fabs(sum / field(row, "loss") - 1);
         }
-        for (const char* m : {"loss", "policy_loss", "value_loss", "length_loss", "grad_norm", "positions_made",
+        std::vector<double> steps_norms = whole_norms.at(e + 1);
+        std::sort(steps_norms.begin(), steps_norms.end());
+        const size_t n = steps_norms.size();
+        const double middle = (steps_norms[(n - 1) / 2] + steps_norms[n / 2]) / 2, most = steps_norms.back();
+        spikes += fabs(field(rows[e], "grad_norm_max") / most - 1) + fabs(field(rows[e], "grad_norm_median") / middle - 1) +
+                  fabs(field(rows[e], "grad_norm_spike") / (most / middle) - 1);
+        // once the learning rate is low, a step moves little and the loss is steady
+        const double jump = field(rows[e], "loss_spike"), ratio = field(rows[e], "update_ratio");
+        unsteady += !(jump >= 1 && (e < 3 || jump < 1.3)) + !(ratio > 0 && ratio < 0.1);
+        entropies += fabs((field(rows[e], "policy_kl") + field(rows[e], "policy_target_entropy")) /
+                          field(rows[e], "policy_loss") - 1) + !(field(rows[e], "policy_kl") > 0);
+        for (const char* m : {"loss", "policy_loss", "value_loss", "length_loss", "grad_norm", "grad_norm_max",
+                              "grad_norm_median", "grad_norm_spike", "loss_spike", "policy_kl", "policy_target_entropy",
+                              "weight_norm", "update_ratio", "length_error", "positions_made",
                               "positions_trained", "buffer_samples", "moves_left", "games_finished", "fresh_weight"})
             metrics += fabs(field(rows[e], m) / field(others[e], m) - 1);
     }
     report("published weights that differ", weights, 0);
     report("the metrics differ by", metrics, 1e-5);
+    report("the gradients' largest and median norm, off by", spikes, 1e-4);
+    report("epochs with a strange loss_spike or update_ratio", unsteady, 0);
+    report("the policy's divergence and entropy aren't its loss, by", entropies, 1e-5);
     report("rows of another epoch", steps, 0);
     report("epochs the network didn't tend, or as the one before", tended, 0);
     report("epochs with another learning rate", rates, 0);
