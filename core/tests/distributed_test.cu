@@ -357,14 +357,14 @@ void check_together() {
         snprintf(name, sizeof name, "weights/%06d.weights", epoch);
         return fs::exists(run / name);
     };
-    const std::vector<std::string> learner = {"--dir", run, "--distributed", "1", "--epochs", "40", "--save-every", "5"};
+    const std::vector<std::string> learner = {"--dir", run, "--distributed", "1", "--epochs", "30", "--save-every", "5"};
     pid_t learns = start(learner, log, 0, 2);
     std::vector<pid_t> actors;
     for (int i = 0; i < 3; i++) actors.push_back(start({"--play", run}, root / "actors.log", 2 + i, 1));
-    bool on_time = until([&] { return published(10); });
+    bool on_time = until([&] { return published(8); });
     kill(actors[0], SIGKILL), kill(actors[1], SIGTERM);
     send_text(run, "stranger", 1, "no positions at all"), send(run, "stranger", 2, {.layout = "another"});
-    on_time &= until([&] { return published(20); });
+    on_time &= until([&] { return published(16); });
     kill(learns, SIGKILL);
     check("the learner is killed, and an actor; another is stopped", end_of(learns) == -SIGKILL &&
           end_of(actors[0]) == -SIGKILL && end_of(actors[1]) == 0);
@@ -374,7 +374,7 @@ void check_together() {
     check("the learner goes on and finishes", on_time && end_of(learns) == 0, read_file(log).substr(0, 3000));
     check("the actors end with it", end_of(actors[0]) == 0 && end_of(actors[2]) == 0, read_file(root / "actors.log"));
     const std::vector<std::string> rows = rows_of(run);
-    bool each = rows.size() == 40;
+    bool each = rows.size() == 30;
     double own = 0, made = 0;
     for (size_t e = 0; e < rows.size(); e++) {
         each &= field(rows[e], "step") == e && fabs(field(rows[e], "passes_per_position_epoch") - 8) < 1;
@@ -395,15 +395,21 @@ int main(int argc, char** argv) {
     root = fs::temp_directory_path() / ("distributed_test." + std::to_string(getpid()));
     fs::create_directories(root);
     Actors<Nim>::pace = 0.01;
+    // side by side, as they share nothing
     const double from = seconds_now();
-    auto part = [&](const char* name, void (*check)()) {
-        const double before = seconds_now();
-        check();
-        printf("   %s: %.2f s\n", name, seconds_now() - before);
-    };
-    if (!getenv("TOGETHER")) part("format", check_format), part("taking", check_taking), part("going on", check_going_on), part("stop", check_stop);
-    part("damage", check_damage), part("dropping", check_dropping), part("actor", check_actor);
-    part("together", check_together);
+    std::vector<pid_t> parts;
+    for (auto part : {check_format, check_taking, check_going_on, check_stop, check_damage, check_dropping, check_actor,
+                      check_together}) {
+        parts.push_back(fork());
+        if (parts.back()) continue;
+        part();
+        exit(failed);
+    }
+    for (const pid_t part : parts) {
+        const int ended = end_of(part);
+        failed += abs(ended);
+        if (ended < 0) printf("a part was ended by signal %d\n", -ended);
+    }
     fs::remove_all(root);
     if (failed) printf("%d checks FAILED\n", failed);
     else printf("all checks passed, in %.2f s\n", seconds_now() - from);

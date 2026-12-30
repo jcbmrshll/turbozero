@@ -29,17 +29,17 @@ class Actors {
     // others that `own` plays here. None if a stop was asked for: what was played is kept for the next call
     template <class Source>
     std::vector<Sample<G>> gather(Source& own, const RunSettings& s, int epoch) {
-        const double from = seconds_now();
         const size_t wanted = s.positions;
         own.epoch = epoch - 1;
         while (look(s, epoch - 1), mine.samples.size() + waiting < wanted && !stop_asked) {
-            const double until = seconds_now() + pace;
+            const double from = seconds_now();
             mine.add(own.go_on([&] {
-                return stop_asked || mine.samples.size() + waiting + own.made >= wanted || seconds_now() > until;
+                return stop_asked || mine.samples.size() + waiting + own.made >= wanted || seconds_now() > from + pace;
             }), own.epochs);
             add(metrics, own.metrics);
+            metrics["learner_wait_seconds"] += seconds_now() - from;
         }
-        metrics["learner_wait_seconds"] += seconds_now() - from;
+        metrics["learner_wait_seconds"] += 0;
         if (stop_asked) return {};
 
         metrics["positions_own"] = mine.samples.size();

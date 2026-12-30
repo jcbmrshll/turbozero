@@ -89,7 +89,6 @@ class SelfPlay {
         };
         count_from_here();
         if (!std::exchange(begun, true)) search.begin(next);
-        else search.forget();
         search.go_on(next, pause);
         const auto rest = std::stable_partition(ended.begin(), ended.end(), [](const Game& g) { return g.solved(); });
         const std::vector<Game> done(std::make_move_iterator(ended.begin()), std::make_move_iterator(rest));

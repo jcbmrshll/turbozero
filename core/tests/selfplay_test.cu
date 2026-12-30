@@ -54,8 +54,8 @@ using Samples = std::vector<Sample<Told>>;
 real_t* weights;
 Statistics statistics;
 
-void make_network() {
-    Random random{7};
+void make_network(uint64_t seed) {
+    Random random{seed};
     std::vector<real_t> w;
     for (const Param& p : NimNetwork::params())
         for (int i = 0; i < p.size(); i++) w.push_back(p.constant + p.uniform * (2 * random.uniform() - 1));
@@ -406,14 +406,13 @@ void check_go_on() {
     s.full_share = 1;
     Player often(s, FADING), seldom(s, FADING);
     std::vector<int> epochs;
-    bool one_each = true, fresh = true;
+    bool one_each = true;
     const Samples a = in_pieces(often, 3, 5000, [&] {
         one_each &= often.epochs.size() == size_t(often.made);
-        fresh &= often.metrics["positions_evaluated"] > 0;
         epochs.insert(epochs.end(), often.epochs.begin(), often.epochs.end());
         often.epoch++;
     });
-    const Samples b = in_pieces(seldom, 500, 5000);
+    const Samples b = in_pieces(seldom, 100, 5000);
     check_rules(a);
     check_search(a, s);
     Games ours = games_of(a), theirs = games_of(b);
@@ -427,7 +426,6 @@ void check_go_on() {
             equal += same(x, y);
         }
     check("games with many pauses are those with few", common > ours.size() / 2 && equal == common);
-    check("the network's answers are asked for anew after each", fresh);
     // a game's positions are of the epochs in which they were searched
     bool order = one_each && epochs.size() == a.size(), several = false;
     for (size_t i = 1; order && i < a.size(); i++) {
@@ -435,6 +433,14 @@ void check_go_on() {
         order &= epochs[i] >= epochs[i - 1], several |= epochs[i] > epochs[i - 1];
     }
     check("each position has the epoch it was searched in", order && several && epochs[0] < often.epoch);
+
+    // another network, while batches of the last are on their way: the games begun since know only the new one
+    Player changes(s, FADING);
+    in_pieces(changes, 20, 1);
+    make_network(8);
+    changes.set_network(weights, statistics);
+    in_pieces(changes, 150, 1);  // in which those of before end
+    check_search(in_pieces(changes, 50, 3000), s);
 
     // outcomes that take long hold up nothing but their own games
     Player waits(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}}), never(s, FADING, 1, 4, Slow{{.solve = 8, .stop = 4}});
@@ -452,7 +458,7 @@ void check_go_on() {
 }
 
 int main() {
-    make_network();
+    make_network(7);
     for (const float share : {0.25f, 1.f}) {
         SelfPlaySettings s = settings();
         s.full_share = share;

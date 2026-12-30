@@ -136,9 +136,10 @@ class Run {
             send_network(directory, epoch - 1, settings.text(), published(), false);
             made = actors->gather(source, settings, epoch);
         } else made = source.play(settings.positions);
-        now["selfplay_seconds"] += lap();
+        Metrics metrics = actors ? std::exchange(actors->metrics, {}) : source.metrics;
+        const double seconds = lap(), playing = actors ? metrics["learner_wait_seconds"] : seconds;
+        now["selfplay_seconds"] += playing, now["other_seconds"] += seconds - playing;
         if (made.empty()) return;
-        const Metrics metrics = actors ? std::exchange(actors->metrics, {}) : source.metrics;
         now.insert(metrics.begin(), metrics.end());
         replay.add(made.data(), made.size());
         owed += made.size() * double(settings.passes);
