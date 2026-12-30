@@ -34,6 +34,6 @@ struct Margin {
 };
 
 using Game = Othello;
-using GameNetwork = RayNetwork<othello::Rays<12, 128, false, false>>;
+using GameNetwork = RayNetwork<othello::Rays<12, 128, true, true>>;  // with pattern tables, and attention and phases
 using GameHeads = Heads<Policy<Othello>, Margin>;
 static_assert(NetworkLike<GameNetwork, Othello>);
