@@ -25,15 +25,12 @@ build-backend = "hatchling.build"
 packages = ["core"]
 
 [tool.pyright]
-include = ["cloud.py", "cloud_container.py", "core", "tests", "examples", "games"]
+include = ["cloud.py", "cloud_container.py", "core", "tests", "games"]
 venvPath = "."
 venv = ".venv"
-# the examples' scripts import their sibling modules
+# scripts import those beside them, and the tests import them the same way
 executionEnvironments = [
-    { root = "examples/othello", extraPaths = ["examples/othello"] },
-    { root = "examples/connect_four", extraPaths = ["examples/connect_four"] },
-    # tests of the Othello example's modules import them as its scripts do
-    { root = "tests", extraPaths = ["examples/othello", "games/othello"] },
+    { root = "tests", extraPaths = [".", "games/othello", "games/connect_four"] },
 ]
 
 [tool.ruff]
@@ -54,6 +51,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = [".", "games/othello", "games/connect_four"]
 # summarise xfails/xpasses/skips at the end of the run; run the tests in parallel, on up
 # to 8 processes (`-n0` runs them in this one, e.g. to debug with --pdb)
 addopts = "-ra -n auto --maxprocesses 8 --dist worksteal"
