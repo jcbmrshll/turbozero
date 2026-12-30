@@ -8,11 +8,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from convert_checkpoint import MOMENTUM, convert, network_arrays, read_arrays
 
 SCRIPT = Path(__file__).parent.parent / "games" / "othello" / "convert_checkpoint.py"
-sys.path.insert(0, str(SCRIPT.parent))
-
-from convert_checkpoint import MOMENTUM, convert, network_arrays, read_arrays
 
 BATCHES = 7
 SMALL = {"rays": False, "patterned": False, "attentive": False}

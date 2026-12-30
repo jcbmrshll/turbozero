@@ -1,9 +1,8 @@
 """Writes a set of engine-labelled positions as engine_score.cuh reads it, beside the .npz:
 
-    .venv/bin/python games/othello/engine_set.py ~/.cache/turbozero/othello/engine-sets/nr26-ggs-25k.npz
+    uv run games/othello/engine_set.py ~/.cache/turbozero/othello/engine-sets/nr26-ggs-25k.npz
 
-The .npz has each position's planes (obs, bits), legal moves (mask, bits) and moves' scores. In the
-sets, games start in one orientation, so each position is turned by one of the board's 8 symmetries,
+label_positions.py makes the .npz and says what is in it. In the sets, games start in one orientation, so each position is turned by one of the board's 8 symmetries,
 which a hash of its discs picks: the same one as in the runs before, so that scores compare. For the
 same reason the positions whose moves engine_score.cuh plays, the first LOOKED_AHEAD with a choice of
 them, are those that the runs before drew.
@@ -14,6 +13,7 @@ from hashlib import blake2b
 from pathlib import Path
 
 import numpy as np
+from board import SYMMETRIES
 
 ILLEGAL = -128
 LOOKED_AHEAD = 4096
@@ -29,9 +29,7 @@ def main() -> None:
     discs = np.unpackbits(obs, axis=1).reshape(-1, 64, 2)
     scores = np.where(legal, scores, ILLEGAL)[:, :64].astype(np.int8)
 
-    squares = np.arange(64).reshape(8, 8)
-    turns = [np.rot90(b, k).ravel() for b in (squares, squares.T) for k in range(4)]
-    turn = np.array(turns)[
+    turn = SYMMETRIES[
         [blake2b(x.tobytes(), digest_size=1).digest()[0] % 8 for x in obs]
     ]
     discs = np.take_along_axis(discs, turn[:, :, None], axis=1)
