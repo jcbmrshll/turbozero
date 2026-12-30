@@ -41,7 +41,7 @@ uv run cloud.py stop runs/a             # it saves and ends
 uv run cloud.py start runs/a            # it goes on from there; --dollars sets another limit
 uv run cloud.py sync runs/a --all       # every epoch's weights, and the save to go on from here
 ```
-`start` prints the price per hour and returns once the run has begun, which needs nothing from this machine after that. What follows `--` goes to the game's program, `--from` with a file of weights or another run included. A file that one of these flags names, such as Othello's `--start-file starts.bin`, is sent along, and `start` says so.
+`start` prints the price per hour and returns once the run has begun, which needs nothing from this machine after that. What follows `--` goes to the game's program, `--from` with a file of weights or another run included. From a run that is on Modal nothing is uploaded; of one that is only here the save goes along, which is 711 MB for Othello's 12x128 with a full replay buffer, about a minute at 100 Mbit/s. A file that one of these flags names, such as Othello's `--start-file starts.bin`, is sent along, and `start` says so.
 
 `--dollars` is for the whole run, all its starts together: it saves and ends before that is spent. The count is `cloud.py`'s own, from the prices at its top, for the GPU, 16 cores (2 if others play for it) and 8 GiB of memory (`--cores`, `--memory`). Building the program, on a CPU, and storage come on top. `change --dollars` sets another limit while the run goes on. It sends `live` too, whose settings hold from the next epoch, and so does `sync`.
 

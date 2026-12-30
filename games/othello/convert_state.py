@@ -5,7 +5,7 @@ optimizer and replay buffer:
     build/12x128 --dir runs/a --from runs/old --epochs 1200
 
 It writes runs/old/state, as core/run.cuh does (Run::keep). The second file is the averaged network after
-the state's last epoch, as the state has no statistics of its normalizations. It takes about 3 GB of memory.
+the state's last epoch, as the state has no statistics of its normalizations. It takes about 2 GB of memory.
 
 What comes along exactly: the weights, AdamW's averages and its count of steps, the running statistics, the
 averaged weights with theirs, how many epochs there were, and each position with its policy, legal moves,
@@ -17,7 +17,10 @@ What doesn't:
 - What the search thought a position was worth. It is tanh(margin / 6.5) there and the margin here, so it is
   turned back, which rounds it. Where it was rounded to 1 or -1 it is unknown now, NaN. Training doesn't
   use it.
-- The games that were being played, the random numbers, and a second average over more epochs.
+- The games that were being played, the random numbers, and the second average, over more epochs, if there
+  was one.
+- The limit on a gradient's length, and dead channels started afresh. Neither did anything in the 1,106
+  epochs this was written for: the longest gradient was 2.4, with a limit of 5, and no channel died.
 """
 
 import io
@@ -300,9 +303,10 @@ def convert_state(
         int(n) for n in arrays(".step") + arrays(".opt_state.inner_state[0].count")
     }
     counts |= {int(n) for n in statistics[::3]}
-    if len(counts) != 1:
+    steps = counts.pop()
+    if counts:
         raise ValueError(
-            f"the optimizer and the normalizations count other steps: {counts}"
+            f"the optimizer and the normalizations count other steps: {steps}, {counts}"
         )
     for i, name in enumerate(leaves["average"]):
         if not np.array_equal(get(f"average.{i}"), averaged[i]):
@@ -313,7 +317,7 @@ def convert_state(
         file,
         settings,
         meta["epoch"],
-        *counts,
+        steps,
         trained,
         (mean, square),
         convert(averaged)[1],
@@ -321,7 +325,7 @@ def convert_state(
     )
     unknown = int(np.isnan(samples["search_value"]).sum())
     yield (
-        f"{meta['epoch']} epochs, {counts.pop()} steps and {len(samples)} positions, the search's value"
+        f"{meta['epoch']} epochs, {steps} steps and {len(samples)} positions, the search's value"
         f" of {unknown} of them unknown"
     )
     yield "its last settings: " + ", ".join(f"{k} {v:g}" for k, v in settings.items())
@@ -330,7 +334,8 @@ def convert_state(
 
 def reader(path: str) -> Callable[[str], np.ndarray]:
     """Gives the state's arrays, each an .npy that is compressed on its own."""
-    import zstandard  # only here, so that nothing else needs it
+    # not a dependency of the project, as only this needs it
+    import zstandard  # pyright: ignore[reportMissingImports]
 
     archive = zipfile.ZipFile(path)
 

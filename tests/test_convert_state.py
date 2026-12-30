@@ -10,7 +10,9 @@ from convert_state import SAMPLE, convert_state
 from test_convert_checkpoint import ALL, BATCHES, checkpoint
 from test_othello_positions import random_positions
 
-CAPACITY, NEXT, EMPTY = 12, 5, 2  # rows; where the next position goes; rows never filled
+CAPACITY = 12  # rows
+NEXT = 5  # where the next position goes
+EMPTY = 2  # rows never filled
 
 
 def made_up() -> tuple[dict[str, np.ndarray], list[np.ndarray]]:
@@ -52,11 +54,28 @@ def made_up() -> tuple[dict[str, np.ndarray], list[np.ndarray]]:
         str(i): a for i, a in enumerate([np.array([NEXT]), np.array([NEXT]), *rows])
     }
 
-    search = {"sims": 1024, "pcr_prob": 0.25, "pcr_fast_sims": 256, "dirichlet_alpha": 0.3}
-    search |= {"dirichlet_epsilon": 0.25, "sampling_moves": 0, "policy_target": "visits"}
+    search = {
+        "sims": 1024,
+        "pcr_prob": 0.25,
+        "pcr_fast_sims": 256,
+        "dirichlet_alpha": 0.3,
+    }
+    search |= {
+        "dirichlet_epsilon": 0.25,
+        "sampling_moves": 0,
+        "policy_target": "visits",
+    }
     search |= {"move_temperature": "0.5:0.05:8:8", "prior_temperature": 1.5}
-    search |= {"s8r12_starts": 0.85, "openings_file": "inputs/x.npz", "solve_empties": 18}
-    search |= {"solve_stop_high": 14, "solve_stop_low": 12, "solve_balance_parity": True}
+    search |= {
+        "s8r12_starts": 0.85,
+        "openings_file": "inputs/x.npz",
+        "solve_empties": 18,
+    }
+    search |= {
+        "solve_stop_high": 14,
+        "solve_stop_low": 12,
+        "solve_balance_parity": True,
+    }
     search |= {"micro_solve_empties": 12, "search_value": "margin", "margin_tau": 6.0}
     meta = {
         "epoch": 31, "num_epochs": 40, "passes_per_position": 8.0, "average_epochs": 16.0,

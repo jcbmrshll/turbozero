@@ -41,6 +41,22 @@ and the published weights, where a normalization's statistics are named beside i
 `stem.mean` and `stem.var`. `--epochs` counts the epochs before `--from` too. From a `.weights` file
 only the network is taken: the run starts at epoch 0, with no positions and no Adam moments.
 
+A state is large when the replay buffer is full: 711 MB for Othello's 12x128 with 2.2 million positions.
+
+### From a run of the JAX code
+
+`games/othello/convert_state.py` turns the state that such a run of the 12x128 saved into one for `--from`: network,
+optimizer, averaged weights and replay buffer. Its first lines have the command, and what can't come along.
+
+```
+uv run --with zstandard==0.26.0 games/othello/convert_state.py state-1106.npz avg16/1105.eqx runs/old
+build/12x128 --dir runs/a --from runs/old --epochs 1200 --learning-rate 0.00001
+```
+
+It prints the old run's last settings, and those that have no counterpart here. Some of these change how training
+goes on: the JAX code could give the weights that no normalization follows a decay of their own, for one, where
+here they take 0.3 of `--weight-decay`.
+
 ### Sizes that depend on the GPU
 
 `--play-batch` is how many positions self-play has the network evaluate at a time. On a GPU a batch that isn't
