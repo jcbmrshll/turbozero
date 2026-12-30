@@ -3,6 +3,7 @@
 #pragma once
 #include <concepts>
 #include <cstdint>
+#include <iterator>
 #include <type_traits>
 
 #include "random.h"
@@ -40,6 +41,15 @@ concept GameLike = requires(const typename G::State& state, typename G::State& m
     { G::turn_action(i, i) } -> std::same_as<int>;            // (action, symmetry)
     { G::turn_labels(labels, i, out) } -> std::same_as<void>;
 };
+// A game may name groups of its positions, such as its phases, which can overlap:
+//     static constexpr const char* GROUPS[] = {"opening", "endgame"};
+//     static bool in_group(const Input& input, int group);
+// The metrics of an epoch's new positions (data_metrics.cuh) then come for each of them too
+template <class G>
+concept HasGroups = requires(const typename G::Input& input, int group) {
+    std::size(G::GROUPS);
+    { G::in_group(input, group) } -> std::same_as<bool>;
+};
 // clang-format on
 
 // A training position: what self-play makes, the replay buffer holds and the losses read.
@@ -49,6 +59,10 @@ struct Sample {
     float policy[G::ACTIONS];  // the search's share of visits to each move, 0 for illegal ones
     uint8_t legal[(G::ACTIONS + 7) / 8];
     float result;                                // of the game, for the player to move
+    // What the search thought the position was worth to the player to move, in the search's units: from -1
+    // to 1, or a head's own if it has outcome() (heads.cuh). NaN if whoever made it doesn't know. For the
+    // metrics alone: no loss may read it
+    float search_value;
     float labels[G::LABELS ? G::LABELS : 1];  // the game's own
 
     HD bool is_legal(int action) const { return legal[action / 8] >> (action % 8) & 1; }

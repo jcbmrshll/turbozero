@@ -165,8 +165,8 @@ inline void add_engine_metrics(const std::vector<EngineRow>& rows, Metrics& metr
     }
 }
 
-// A network's score. Metrics of another head's go beside those above, from its `outputs`. If its value
-// is the margin it expects, margin_scale says how many discs count as a clear win; else it is 0
+// A network's score. If its value is the margin it expects, margin_scale says how many discs count as a
+// clear win; else it is 0
 template <NetworkLike<Othello> N, class H>
 class EngineScore {
   public:
@@ -182,20 +182,10 @@ class EngineScore {
                 if (Othello::legal(from, a)) Othello::play(to, a), all.push_back(Othello::input(to));
             }
         }
-        inputs = device<Othello::Input>(all.size()), answers = device<Evaluation<Othello>>(all.size());
-        to_device(inputs, all.data(), all.size());
-        for (int h = 0; h < H::COUNT; h++) outputs[h] = device<real_t>(size_t(BATCH) * H::OUTPUTS[h]);
     }
 
     void operator()(const real_t* weights, Statistics statistics, Metrics& metrics) {
-        const int size = all.size(), v = value_head(H{});
-        for (int from = 0; from < size; from += BATCH) {
-            const int count = std::min(BATCH, size - from);
-            net.forward(Mode::PLAY, weights, statistics, inputs + from, count, outputs);
-            LAUNCH(blocks_of(count, 128), 128, k_answers<Othello>, H{}, v, outputs[0], outputs[v], count,
-                   answers + from);
-        }
-        const std::vector<Evaluation<Othello>> host = to_host(answers, size);
+        const std::vector<Evaluation<Othello>> host = answers(weights, statistics, all);
         std::vector<EngineRow> rows;
         for (size_t i = 0; i < positions.size(); i++)
             rows.push_back(engine_row(positions[i], host[i], margin_scale, after[i] ? &host[after[i]] : nullptr));
@@ -203,15 +193,11 @@ class EngineScore {
     }
 
   private:
-    static constexpr int BATCH = 512;
     const std::vector<ScoredPosition> positions;
     const float margin_scale;
     std::vector<Othello::Input> all;  // the positions, then those their moves lead to
     std::vector<int> after;           // where in `all` a position's are, or 0
-    N net{BATCH, Mode::PLAY};
-    Othello::Input* inputs;
-    Evaluation<Othello>* answers;
-    real_t* outputs[H::COUNT];
+    Answers<Othello, N, H> answers;
 };
 
 // for run()

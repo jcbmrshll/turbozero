@@ -63,6 +63,16 @@ struct Othello {
     }
     HD static void turn_labels(const float* in, int, float* out) { *out = *in; }
 
+    // The JAX runs' groups of self-play's positions, by the empty squares. Not those of the engine_ metrics,
+    // whose phases are others there too. The last two are who is to move, unless an odd number of passes
+    // came before, which the input doesn't tell
+    static constexpr const char* GROUPS[] = {"opening", "midgame", "late", "endgame", "black", "white"};
+    static bool in_group(const Input& x, int group) {
+        constexpr int FEWEST[] = {40, 30, 21, 0}, MOST[] = {60, 39, 29, 20};
+        const int empty = 64 - __builtin_popcountll(x.me | x.opp);
+        return group < 4 ? empty >= FEWEST[group] && empty <= MOST[group] : empty % 2 == group - 4;
+    }
+
     // player's discs less the other's, the empty squares going to the one ahead
     static int margin(const State& s, int player) {
         const int me = __builtin_popcountll(s.me), opp = __builtin_popcountll(s.opp), lead = me - opp;
@@ -146,4 +156,4 @@ struct Othello {
         return b;
     }
 };
-static_assert(GameLike<Othello>);
+static_assert(GameLike<Othello> && HasGroups<Othello>);
