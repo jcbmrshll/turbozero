@@ -49,7 +49,7 @@ uv run cloud.py sync runs/a --all       # every epoch's weights, and the save to
 
 With `--keep-every 100` the saves after 100, 200, ... epochs stay on Modal, 711 MB each at that size. `--from runs/a/states/000400` begins at one of them. `sync` lists them and brings none, but for the one that `--state 400` asks for.
 
-`--dollars` is for the whole run, all its starts together: it saves and ends before that is spent. The count is `cloud.py`'s own, from the prices at its top, for the GPU, 16 cores (2 if others play for it) and 8 GiB of memory (`--cores`, `--memory`). Building the program, on a CPU, and storage come on top. `change --dollars` sets another limit while the run goes on. It sends `live` too, whose settings hold from the next epoch, and so does `sync`.
+`--dollars` is for the whole run, all its starts together: it saves and ends before that is spent. The count is `cloud.py`'s own, from the prices at its top, for the GPU, 16 cores (8 if others play for it) and 8 GiB of memory (`--cores`, `--memory`). Building the program, on a CPU, and storage come on top. `change --dollars` sets another limit while the run goes on. It sends `live` too, whose settings hold from the next epoch, and so does `sync`.
 
 `stop` waits until nothing of the run is left on Modal, and fails if something still is.
 
@@ -70,7 +70,7 @@ uv run cloud.py sync runs/b             # how many run, and what all cost an hou
 
 How many cores an actor on a GPU needs depends on the network: they search, and solve what the game can solve, while the GPU evaluates. The first ones start with 16. Each measures its CPU time for every second that its GPU works, which gives the metric `fleet_cores_needed`. Once three epochs in a row agree, every new actor gets the next number up of 8, 12, 16, 24 and 32 (`fleet_cores_wanted`), and those that run keep theirs. But one whose GPU has too little to do for two epochs in a row is replaced by one with more. If it has the most there are, or `--actor-cores 12` set the number by hand, the run ends after the third such epoch.
 
-It ends too if the machine that trains has too little to do because games arrive too slowly: start more players. No epoch counts for any of this while a player that was asked for is on its way, for 15 minutes at most.
+It ends too if the machine that trains has too little to do. While games arrive too slowly it plays too, which takes cores of its own: 8, if `--cores` doesn't say otherwise. `sync` says whether it needs more of them, or more players. No epoch counts for any of this while a player that was asked for is on its way, for 15 minutes at most.
 
 The numbers can change while the run goes on, and the kinds of machines when it is started again. Actors take the settings in `live` with the next network, without a restart.
 

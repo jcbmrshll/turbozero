@@ -41,8 +41,9 @@ class IdleWatch {
 
     // What a machine did in the epoch: `seconds`, `gpu_busy_seconds`, and of the rest `leaf_wait_seconds`,
     // `solve_wait_seconds` and `outside_seconds`, spent on other things than self-play; its `cpus`, and
-    // `cores_needed`; and `has_players`, if others play for it. Returns the share of the time in which its GPU had nothing to do. The first epoch counts
-    // for nothing, as a machine starts in it. A machine whose own limit `own` is higher doesn't end the run:
+    // `cores_needed`; and `has_players`, if others play for it, which it does too while it waits for games.
+    // Returns the share of the time in which its GPU had nothing to do. The first epoch counts for nothing, as
+    // a machine starts in it. A machine whose own limit `own` is higher doesn't end the run:
     // whoever started it sees to it
     double look(const std::string& machine, Metrics did, double limit, double own = 0) {
         const double idle = did["seconds"] - did["gpu_busy_seconds"], share = std::max(0., idle / did["seconds"]);
@@ -55,15 +56,16 @@ class IdleWatch {
         const double leaves = did["leaf_wait_seconds"], labels = did["solve_wait_seconds"], outside = did["outside_seconds"];
         const double searches = idle - leaves - labels - outside, most = std::max({leaves, labels, outside, searches});
         const int cores = std::max(int(ceil(did["cores_needed"])), int(did["cpus"]) + 1);
-        const std::string more = "give it " + std::to_string(cores) + " cores, it has " + std::to_string(int(did["cpus"]));
+        const std::string too = did["has_players"] ? "it played too, as games came too slowly, and " : "";
+        const std::string more = "Too few cores: give it " + std::to_string(cores) + " cores, it has " + std::to_string(int(did["cpus"]));
         char text[96];
         snprintf(text, sizeof text, "'s GPU had nothing to do for %.1f%% of epoch %d: ", 100 * share, epoch);
         const std::string line = machine + text +
             (most == outside  ? "it waited for files, metrics and saves. Give it longer epochs (positions) or fewer saves (save_every)"
-             : did["has_players"] ? "training waits for games. Start more players"
-             : most == labels ? "it waited for the outcomes of games that had ended. Too few cores: " + more
-             : most == leaves ? "it waited for leaves to be solved. Too few cores: " + more
-                              : "the searches couldn't keep up. Too few cores: " + more);
+             : did["has_players"] && did["cores_needed"] <= did["cpus"] ? "training waits for games. Start more players"
+             : most == labels ? too + "it waited for the outcomes of games that had ended. " + more
+             : most == leaves ? too + "it waited for leaves to be solved. " + more
+                              : too + "the searches couldn't keep up. " + more);
         warnings += "WARNING: " + line + "\n";
         if (epochs >= EPOCHS && share > own && verdict.empty())
             verdict = "for " + std::to_string(epochs) + " epochs in a row over max_gpu_idle, " + shortest(float(limit)) + ". " + line;
