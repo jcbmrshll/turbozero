@@ -17,7 +17,7 @@ case "${1-}" in
 esac
 
 # --locked: fail if uv.lock is out of date, as CI does. --inexact: a plain `uv sync` would
-# remove the GPU build of jax that ./install.sh adds.
+# remove the nvcc and cuBLAS that ./install.sh adds.
 if ! uv sync --locked --inexact --quiet; then
     echo "FAILED: uv sync --locked. Nothing was checked."
     exit 1
