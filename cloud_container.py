@@ -1,5 +1,6 @@
 """What runs in a container on Modal: a run's own, a `Learner`, and those that play for it, each an
-`Actor`. cloud.py starts the first, and says what is where on the Volume.
+`Actor`. cloud.py starts the first, and says what is where on the Volume. A `Maker` is something else: one of
+the machines that make a dataset, which cloud_dataset.py starts.
 
 A container writes only files of its own, so one that is late, or that should have ended, spoils
 nothing. The last part is the run's, and a new one goes on from the newest save that is whole.
@@ -755,6 +756,64 @@ class Learner(Container):
             self.vouch()
 
 
+class Maker(Container):
+    """Makes files of a dataset (cloud_dataset.py). Each is copied to the Volume once it is whole, with its
+    size and SHA-256 beside it, by which it counts as made."""
+
+    # without another file for so long, the program hangs. One takes minutes
+    SLOW: float = 1800
+
+    def __init__(self, *args: Any, who: str, files: list[int], built: Path):
+        super().__init__(*args)
+        self.who, self.files, self.built = who, files, built
+        self.newest = self.began  # when it made its last file
+
+    def main(self) -> str:
+        """Returns why it ended."""
+        self.dir.mkdir(parents=True)
+        shutil.copytree(self.built, self.work / "program")
+        weights = self.work / "teacher.weights"
+        if copy(self.run / "teacher.weights", weights) != self.job["weights"]:
+            raise Ended("the weights are damaged")
+        self.surely_exchange()
+        # those that are there already are from this call too, if Modal has moved it to another machine
+        there = made(self.run)
+        left = " ".join(str(n) for n in self.files if n not in there)
+        command = [str(self.work / "program/program"), "--weights", str(weights)]
+        command += ["--dir", str(self.dir), "--files", left, *self.job["flags"]]
+        self.ended = self.reason() or (self.watch(command) if left else "finished")
+        self.surely_exchange()
+        return self.ended
+
+    def exchange(self) -> None:
+        self.volume.reload()
+        if read(self.run / "stop.json").get("token") == self.token:
+            self.told = "stopped"
+        elif read(self.run / "start.json").get("token", self.token) != self.token:
+            self.told = "the dataset was started again"
+        elif time.time() - self.newest > self.SLOW:
+            self.told = f"it hangs: no file in {self.SLOW / 60:.0f} minutes"
+        self.count()
+        whole = sorted(self.dir.glob("*.games"))
+        for path in whole:
+            signature = copy(path, self.run / "made" / path.name)
+            place(
+                [dump({"file": signature})],
+                self.run / "made" / f"{path.name}.json",
+            )
+            self.newest = time.time()
+        if (self.dir / "log").exists():
+            copy(self.dir / "log", self.run / "logs" / f"{self.who}-{self.me}")
+        self.volume.commit()
+        for path in whole:
+            path.unlink()
+
+
+def made(dataset: Path) -> set[int]:
+    """The numbers of the files that are whole on the Volume."""
+    return {int(p.name.split(".")[0]) for p in dataset.glob("made/*.json")}
+
+
 class Calls:
     """Modal's calls of functions: each is a container, or waits for one."""
 
@@ -809,3 +868,14 @@ def play(name: str, token: str, who: str, cores: int) -> str:
     actor = Actor(*container(name, token, cores), who=who, cores=cores)
     threading.Thread(target=actor.guard, daemon=True).start()
     return actor.main()
+
+
+def make(name: str, token: str, who: str, cores: int, files: list[int]) -> str:
+    """What cloud_dataset.py calls, once for each machine."""
+    args = container(name, token, cores)
+    maker = Maker(*args, who=who, files=files, built=Path("/built"))
+    threading.Thread(target=maker.guard, daemon=True).start()
+    try:
+        return maker.main()
+    except Ended as e:
+        return str(e)

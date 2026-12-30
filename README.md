@@ -78,6 +78,21 @@ Modal limits how many GPUs an account has at once. A run takes at most 10, the o
 
 A run has actors only if it began with `--actors` (0 will do) or `--cpu-actors`. The metrics' `dollars_spent`, `dollars_per_hour`, `fleet_actors` and `learner_wait_seconds` say what they cost and whether they are enough.
 
+### Making a dataset
+`cloud_dataset.py` has a network play itself on several GPUs at once and keeps all that its searches found, to train other networks from. `games/othello/12x128/generate.cu` plays as run #1780 did at its end. `COLUMNS` in `games/othello/dataset.py` says what a file has.
+
+```bash
+uv run cloud_dataset.py start data/a othello/12x128/generate.cu --weights r1780.weights --files 297 --machines 10 --dollars 28 -- --seed 1
+uv run cloud_dataset.py sync data/a --follow       # brings the files as they are made
+uv run cloud_dataset.py start data/a --files 495 --dollars 46      # makes what is missing, here 198 more
+uv run cloud_dataset.py stop data/a
+uv run games/othello/dataset.py data/a             # replays and checks every game, then says what is in them
+```
+
+`start` only says what it would do and cost, until it gets `--yes`. All machines together stop before `--dollars` is spent, and the files that are whole stay. The random numbers of a game follow from its number, and a batch always has the same size, so a file has the same bytes whichever machine makes it and whatever is played beside it. That holds for one kind of GPU, one `--play-batch` and one version of the program, so `start` refuses another GPU or version for a dataset that has begun.
+
+A file has 4,096 games, each played to its end: none is left out for being long. With the settings of `generate.cu` about 40,000 of its positions are searched in full, for about 710 bytes each, which includes the three others between them. Without Modal, `./build.sh othello/12x128/generate.cu` builds the program, and `build/generate --weights <file> --dir data/a --files "0 1 2"` makes files here.
+
 ### Where runs are kept
 Runs are kept in a Modal Volume named `turbozero`, a folder each, named like the directory here. `uv run modal volume rm -r turbozero a` deletes one.
 
