@@ -3,9 +3,9 @@
     python3 games/othello/convert_checkpoint.py runs/a/avg4/199.eqx a.weights
 
 It holds the network of games/othello or of games/othello/12x128, of any size, with or without the
-latter's gated layers, pattern tables and margin head with attention. Which one it is follows from the
-arrays' shapes, and a network that isn't one of these is refused. A run's avg<n>/ has the averaged
-weights, which play, and its raw/ the trained ones.
+latter's pattern tables and margin head with attention. Which one it is follows from the arrays'
+shapes, and a network that isn't one of these is refused. A run's avg<n>/ has the averaged weights,
+which play, and its raw/ the trained ones.
 
 A checkpoint is numpy arrays one after another, without names: the network's, in the order of
 `network_arrays`, then for each normalization the batches it has seen and its running mean and
@@ -45,7 +45,7 @@ def norm(jax: str, channels: int, ours: str) -> list[Row]:
 
 
 def network_arrays(
-    blocks: int, c: int, rays: bool, gated: bool, patterned: bool, attentive: bool
+    blocks: int, c: int, rays: bool, patterned: bool, attentive: bool
 ) -> Iterator[Row]:
     """A checkpoint's arrays in order: JAX's name, the shape, and the name here. Several names
     share an array's rows evenly. `rays` is the network of 12x128/, the others are its parts."""
@@ -64,7 +64,6 @@ def network_arrays(
     if rays:
         yield "parity_bias", (c,), "parity"
         yield "orbit_bias", (ORBITS * c,), "orbits"
-    hidden = c if gated else 2 * c  # what a block's second layer takes
     for i in range(blocks):
         jax, ours = f"blocks[{i}]", f"b{i}"
         yield (
@@ -79,10 +78,10 @@ def network_arrays(
         yield f"{jax}.expand.weight", (2 * c, c, 1, 1), f"{ours}.expand.w"
         yield from norm(f"{jax}.expand_norm", 2 * c, f"{ours}.expand")
         if rays:
-            shape = (hidden, 2 * MIXED)
+            shape = (2 * c, 2 * MIXED)
             yield f"{jax}.pool_linear.weight", shape, f"{ours}.pool_add.w"
             yield f"{jax}.pool_gamma.weight", shape, f"{ours}.pool_scale.w"
-        yield f"{jax}.project.weight", (c, hidden, 1, 1), f"{ours}.project.w"
+        yield f"{jax}.project.weight", (c, 2 * c, 1, 1), f"{ours}.project.w"
         yield from norm(f"{jax}.project_norm", c, f"{ours}.project")
     yield from norm("final_norm", c, "final")
     yield "heads.policy_conv.weight", (HEAD, c, 1, 1), "policy.w"
@@ -145,15 +144,19 @@ def convert(arrays: list[np.ndarray]) -> tuple[str, dict[str, np.ndarray]]:
         raise ValueError(
             "the network has a head for win, draw and loss, value_head=wdl, which those here don't"
         )
+    if (c, 2 * MIXED) in found:  # the pooled channels move c hidden ones, not 2 c
+        raise ValueError(
+            "the network has gated layers, mlp=relu_glu, which those here don't"
+        )
     rays, patterned = (GATES, c, 1, 1) in found, found[3] == (3**7, WIDE)
     if patterned and found[9:10] != [(WIDE,)]:  # after 3 tables and 3 matrices
         raise ValueError(
             "the network has pattern tables without a normalization before their last matrix, "
             "grid_norm. Those here have it, as without it the tables' signal can fade in a long run"
         )
-    gated, attentive = (c, 2 * MIXED) in found, (QUERIES, HEAD) in found
+    attentive = (QUERIES, HEAD) in found
     blocks = found.count((c, TAPS))
-    rows = list(network_arrays(blocks, c, rays, gated, patterned, attentive))
+    rows = list(network_arrays(blocks, c, rays, patterned, attentive))
     for i in range(max(len(rows), end)):
         name, wanted, _ = rows[i] if i < len(rows) else ("nothing", None, "")
         if i >= end or found[i] != wanted:
@@ -204,8 +207,7 @@ def convert(arrays: list[np.ndarray]) -> tuple[str, dict[str, np.ndarray]]:
     for name, values in tensors.items():
         if not np.isfinite(values).all():
             raise ValueError(f"{name} has numbers that aren't finite")
-    parts = ["gated layers"] * gated + ["pattern tables"] * patterned
-    parts += ["attention and phases"] * attentive
+    parts = ["pattern tables"] * patterned + ["attention and phases"] * attentive
     what = f"{blocks}x{c} of games/othello{'/12x128' if rays else ''}"
     if parts:
         what += f", with {', '.join(parts)}"
