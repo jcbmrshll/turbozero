@@ -121,9 +121,9 @@ def settings_of(meta: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         "start_file_share": round(1 - search["s8r12_starts"], 6),
         "solve_empties": search["solve_empties"],
         "solve_later": 0.5 if search["solve_balance_parity"] else 0,
-        "stop_low": search["solve_stop_low"],
-        # there the last position was searched before the stop, here it isn't
-        "stop_high": search["solve_stop_high"] - 1,
+        # it drew the number from above the low one
+        "stop_low": min(search["solve_stop_low"] + 1, search["solve_stop_high"]),
+        "stop_high": search["solve_stop_high"],
         "leaf_empties": search["micro_solve_empties"],
         "full_visits": search["sims"],
         "full_noise": search["dirichlet_epsilon"],

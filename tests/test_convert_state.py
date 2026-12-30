@@ -167,8 +167,8 @@ def test_state():
     np.testing.assert_allclose(values, [0, *range(2, len(got))], atol=1e-4)
 
     settings = dict(map(str.split, fields["the settings"].decode().splitlines()))
-    wanted = {"full_visits": "1024", "learning_rate": "0.00001", "stop_high": "13"}
-    wanted |= {"temperature_end": "0.05", "start_file_share": "0.15"}
+    wanted = {"full_visits": "1024", "learning_rate": "0.00001", "stop_low": "13"}
+    wanted |= {"stop_high": "14", "temperature_end": "0.05", "start_file_share": "0.15"}
     wanted |= {"weight_decay": "0.005", "head_weight_decay": "0.15"}
     assert settings.items() >= wanted.items()
     assert "x.npz" in said

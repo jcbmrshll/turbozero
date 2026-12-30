@@ -12,21 +12,23 @@
 #include "search_threads.h"
 #include "setting.h"
 
+// Of the positions before one and that itself, those without an outcome are open. What is found for them:
 enum class Find {
-    NOTHING,  // play on
-    OUTCOME,  // this position's outcome is that of the positions before it, but for those that have one
-    END       // the same, and the game ends here
+    NOTHING,  // they stay open
+    HERE,     // this position's outcome is that of the open ones before it. It stays open itself
+    NEXT,     // the same, but the outcome is that of the position its move leads to, unless the game is over there
+    END       // its outcome is that of all, its own too, and the game ends here, without a move
 };
 
 // clang-format off
 template <class E, class G>
-concept Endgame = std::copyable<E> && requires(E& endgame, const E& fixed, const typename G::State& before,
-                                               const typename G::State& position, int found, Random random,
-                                               typename E::Solver& solver) {
+concept Endgame = std::copyable<E> && requires(E& endgame, const E& fixed, const typename G::State& position, int found,
+                                               Random random, typename E::Solver& solver) {
     { endgame.list() } -> std::same_as<std::vector<Setting>>;  // its own settings, may be none
-    // What to find at `position`, which a move of self-play led to from `before` and where the game isn't
-    // over, after `found` outcomes in this game. `random` is the same at each of a game's positions
-    { fixed.find(before, position, found, random) } -> std::same_as<Find>;
+    // What to find at `position`, once self-play has searched it and before its move. It is asked at each position
+    // of a game, but where that is over, and has answered other than NOTHING `found` times in this one so far.
+    // `random` is the same at each of a game's positions
+    { fixed.find(position, found, random) } -> std::same_as<Find>;
     // Whether the search is to have `position` solved when it comes to it, and end there. Not that of its
     // root. A game goes on only once its leaf is solved, so these must take far less time than the others
     { fixed.leaf(position) } -> std::same_as<bool>;
@@ -39,7 +41,7 @@ concept Endgame = std::copyable<E> && requires(E& endgame, const E& fixed, const
 struct NoEndgame {
     std::vector<Setting> list() { return {}; }
     template <class State>
-    Find find(const State&, const State&, int, Random) const { return Find::NOTHING; }
+    Find find(const State&, int, Random) const { return Find::NOTHING; }
     template <class State>
     bool leaf(const State&) const { return false; }
     struct Solver {

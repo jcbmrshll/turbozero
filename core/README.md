@@ -87,7 +87,7 @@ The run then needs no flags for the old one's last settings, which are in that s
 | an epoch | `positions` 65,536, `passes` 8, `buffer` 2,211,840 |
 | search | `full_visits` 1024, `fast_visits` 256, `full_share` 0.25, `full_noise` 0.25, `full_noise_alpha` 0.3, `fast_noise` 0, both prior temperatures 1.5, both value scales 6 |
 | moves | `temperature_start` 0.5, `temperature_end` 0.05, `temperature_halflife` 8 |
-| solving | `solve_empties` 18, `solve_later` 0.5, `stop_low` 12, `stop_high` 13, `leaf_empties` 12 |
+| solving | `solve_empties` 18, `solve_later` 0.5, `stop_low` 13, `stop_high` 14, `leaf_empties` 12 |
 | start file | `start_file_share` 0.15 |
 
 Two have to be given: `--epochs`, over the 1106 it has had, and `--start-file`, as the save has no path to one. Without
@@ -134,8 +134,9 @@ paid for `passes` times; the average moves, and its weights are published.
   The default, `ByTemperature`, fades from one to the other. A game can bring its own, a struct with a
   list of settings and `choose()`: see `move_choice.h`. `run`'s last argument gives its defaults.
 - **Outcomes found before a game is over**, by a solver or a table of endgames. A struct from the game's
-  folder says at which positions self-play is to find one, for the positions before it, whether the game
-  ends there, and which leaves the search is to have solved. Its `Solver` answers with a game that is over,
+  folder is asked at each position, once it is searched and before its move: whether to find one there or after
+  the move, for the positions before it, or whether the game ends there. It also says which leaves the search
+  is to have solved. Its `Solver` answers with a game that is over,
   so results, labels and the search's values all follow from it: see `endgame.h`, `tests/toy/endgame.h` and
   Othello's, `run<Game, GameNetwork, GameHeads, ByTemperature, OthelloEndgame>`. Solves run on
   the search's threads, when it doesn't need them. An epoch waits for those of its ended games
