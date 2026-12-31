@@ -5,9 +5,11 @@
 //   - General-width ray scan backward supporting non-power-of-2 gate groups (e.g., C = 16, 96, 160, 192)
 //   - Optional gated MLP (ReLU-GLU matching donnager: relu(u * (1 + tanh(gamma)) + pool_add) * v)
 //   - Configurable phase-conditioned pattern LUTs (PAT_PHASES = 0, 1, 2, 3, 4, ...)
-//   - Optional extended pattern set (EXT_PATTERNS: adds diag6, edge2x, corner2x5)
+//   - Configurable pattern family sets (PAT_MODE: BASE=8, EXT=11, FEW=4, SUPER=14; bool false/true -> BASE/EXT)
 //   - Optional explicit bitboard input planes (EXTRA_PLANES: legal moves, frontier discs, stable edges)
 //   - Configurable margin-head attention queries (QUERIES) and phase basis count (HEAD_PHASES)
+//   - Optional hybrid ray-scan + full 64x64 Multi-Head Self-Attention in upper ATTN_BLOCKS layers
+//     (Pre-Norm, QKV + output projections, scaled dot-product attention with D4-equivariant pairwise bias)
 //
 // Baseline parity: ArchSpec<12, 128, 2, 1, 1, false, false, false, 4, 6> matches
 // RayNetwork<othello::Rays<12, 128, true, true>> in parameter layout, tensor names, and math.
@@ -298,6 +300,255 @@ __global__ void k_phases_var(const Othello::Input* inputs, real_t* phases) {
 }
 
 // ---------------------------------------------------------------------------
+// Full 64x64 spatial Multi-Head Self-Attention with D4-equivariant pairwise bias
+// ---------------------------------------------------------------------------
+// Every ordered pair of squares (q, k) on the 8x8 board falls into one of 528 D4
+// equivalence classes (orbits) under the 8 dihedral symmetries. Using a learned
+// per-head bias over these 528 orbits captures both relative offsets and absolute
+// board geometry (corners, X/C-squares, edges, center) while preserving exact D4
+// equivariance.
+struct PairOrbits {
+    static constexpr int COUNT = 528;
+    uint16_t id[64][64];
+    uint8_t members_q[COUNT][8];
+    uint8_t members_k[COUNT][8];
+    uint8_t count[COUNT];
+    int total;
+    int total_pairs;
+
+    constexpr PairOrbits() : id{}, members_q{}, members_k{}, count{}, total(0), total_pairs(0) {
+        for (int i = 0; i < 64; i++)
+            for (int j = 0; j < 64; j++) id[i][j] = 0xFFFF;
+        for (int i = 0; i < 64; i++) {
+            for (int j = 0; j < 64; j++) {
+                if (id[i][j] != 0xFFFF) continue;
+                const uint16_t oid = uint16_t(total++);
+                for (int k = 0; k < 8; k++) {
+                    const int ti = Othello::turn_action(i, k);
+                    const int tj = Othello::turn_action(j, k);
+                    if (id[ti][tj] == 0xFFFF) {
+                        id[ti][tj] = oid;
+                        const uint8_t m = count[oid]++;
+                        members_q[oid][m] = uint8_t(ti);
+                        members_k[oid][m] = uint8_t(tj);
+                        total_pairs++;
+                    }
+                }
+            }
+        }
+    }
+};
+constexpr PairOrbits HOST_PAIR_ORBITS;
+static_assert(HOST_PAIR_ORBITS.total == PairOrbits::COUNT && HOST_PAIR_ORBITS.total_pairs == 64 * 64);
+__device__ constexpr PairOrbits DEV_PAIR_ORBITS;
+
+// Forward 64x64 MHSA: grid = (boards, H_ATTN), block = 64 threads (1 thread per query square).
+// qkv: (boards, 64, 3 * C) [Q, K, V concatenated per square]; bias: (H_ATTN, 528); ctx: (boards, 64, C).
+template <int C, int H_ATTN>
+__global__ void k_mhsa_fwd(const compute_t* __restrict__ qkv, const real_t* __restrict__ bias,
+                           compute_t* __restrict__ ctx) {
+    static_assert(C % H_ATTN == 0 && H_ATTN >= 1);
+    constexpr int D = C / H_ATTN;
+    constexpr int TD = D < 16 ? D : 16;
+    __shared__ real_t s_buf[64][TD + 1];
+    const int board = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
+    const real_t alpha = real_t(1) / sqrt(real_t(D));
+    const compute_t* qkv_b = qkv + size_t(board) * 64 * 3 * C;
+    const real_t* bias_h = bias + size_t(h) * PairOrbits::COUNT;
+    real_t s[64];
+#pragma unroll
+    for (int k = 0; k < 64; k++) s[k] = bias_h[DEV_PAIR_ORBITS.id[t][k]];
+    for (int d0 = 0; d0 < D; d0 += TD) {
+        const int dn = (d0 + TD <= D) ? TD : (D - d0);
+        real_t rq[TD];
+        const size_t q_off = (size_t(t) * 3 + 0) * C + h * D + d0;
+        const size_t k_off = (size_t(t) * 3 + 1) * C + h * D + d0;
+        for (int d = 0; d < dn; d++) {
+            rq[d] = real(qkv_b[q_off + d]);
+            s_buf[t][d] = real(qkv_b[k_off + d]);
+        }
+        __syncthreads();
+        for (int k = 0; k < 64; k++) {
+            real_t dot = 0;
+            for (int d = 0; d < dn; d++) dot += rq[d] * s_buf[k][d];
+            s[k] += alpha * dot;
+        }
+        __syncthreads();
+    }
+    real_t max_s = s[0];
+#pragma unroll
+    for (int k = 1; k < 64; k++) max_s = s[k] > max_s ? s[k] : max_s;
+    real_t sum = 0;
+#pragma unroll
+    for (int k = 0; k < 64; k++) {
+        s[k] = exp(s[k] - max_s);
+        sum += s[k];
+    }
+    const real_t inv_sum = real_t(1) / sum;
+#pragma unroll
+    for (int k = 0; k < 64; k++) s[k] *= inv_sum;
+
+    compute_t* ctx_t = ctx + (size_t(board) * 64 + t) * C + h * D;
+    for (int d0 = 0; d0 < D; d0 += TD) {
+        const int dn = (d0 + TD <= D) ? TD : (D - d0);
+        const size_t v_off = (size_t(t) * 3 + 2) * C + h * D + d0;
+        for (int d = 0; d < dn; d++) s_buf[t][d] = real(qkv_b[v_off + d]);
+        __syncthreads();
+        for (int d = 0; d < dn; d++) {
+            real_t acc = 0;
+            for (int k = 0; k < 64; k++) acc += s[k] * s_buf[k][d];
+            ctx_t[d0 + d] = compute(acc);
+        }
+        __syncthreads();
+    }
+}
+
+// Backward 64x64 MHSA (Flash-style softmax recomputation, zero atomics, deterministic):
+// grid = (backs, H_ATTN), block = 64 threads. Each block processes `boards` boards for one head,
+// writes gqkv (boards, 64, 3*C), and writes per-block bias partial sums to gbias_part (backs, H_ATTN, 528).
+template <int C, int H_ATTN>
+__global__ void k_mhsa_bwd(int count, int boards, const compute_t* __restrict__ qkv, const compute_t* __restrict__ gctx,
+                           const real_t* __restrict__ bias, compute_t* __restrict__ gqkv,
+                           real_t* __restrict__ gbias_part) {
+    static_assert(C % H_ATTN == 0 && H_ATTN >= 1);
+    constexpr int D = C / H_ATTN;
+    constexpr int TD = D < 16 ? D : 16;
+    __shared__ real_t s_mat[64][65];
+    __shared__ real_t s_buf[64][TD + 1];
+    __shared__ real_t s_gbias[PairOrbits::COUNT];
+    const int blk = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
+    const real_t alpha = real_t(1) / sqrt(real_t(D));
+    const real_t* bias_h = bias + size_t(h) * PairOrbits::COUNT;
+    for (int o = t; o < PairOrbits::COUNT; o += 64) s_gbias[o] = 0;
+
+    const int from = blk * boards;
+    const int to = min(count, from + boards);
+    for (int board = from; board < to; board++) {
+        const compute_t* qkv_b = qkv + size_t(board) * 64 * 3 * C;
+        const compute_t* gctx_b = gctx + size_t(board) * 64 * C;
+        compute_t* gqkv_b = gqkv + size_t(board) * 64 * 3 * C;
+
+        // 1. Recompute attention weights P[t, k] into s_mat[t][k]
+        real_t s[64];
+#pragma unroll
+        for (int k = 0; k < 64; k++) s[k] = bias_h[DEV_PAIR_ORBITS.id[t][k]];
+        for (int d0 = 0; d0 < D; d0 += TD) {
+            const int dn = (d0 + TD <= D) ? TD : (D - d0);
+            real_t rq[TD];
+            const size_t q_off = (size_t(t) * 3 + 0) * C + h * D + d0;
+            const size_t k_off = (size_t(t) * 3 + 1) * C + h * D + d0;
+            for (int d = 0; d < dn; d++) {
+                rq[d] = real(qkv_b[q_off + d]);
+                s_buf[t][d] = real(qkv_b[k_off + d]);
+            }
+            __syncthreads();
+            for (int k = 0; k < 64; k++) {
+                real_t dot = 0;
+                for (int d = 0; d < dn; d++) dot += rq[d] * s_buf[k][d];
+                s[k] += alpha * dot;
+            }
+            __syncthreads();
+        }
+        real_t max_s = s[0];
+#pragma unroll
+        for (int k = 1; k < 64; k++) max_s = s[k] > max_s ? s[k] : max_s;
+        real_t sum = 0;
+#pragma unroll
+        for (int k = 0; k < 64; k++) {
+            s[k] = exp(s[k] - max_s);
+            sum += s[k];
+        }
+        const real_t inv_sum = real_t(1) / sum;
+#pragma unroll
+        for (int k = 0; k < 64; k++) s_mat[t][k] = s[k] * inv_sum;
+        __syncthreads();
+
+        // 2. Compute dV[t, d] = sum_q P[q, t] * dO[q, d] and dP[t, k] = sum_d dO[t, d] * V[k, d]
+        real_t dp[64] = {};
+        for (int d0 = 0; d0 < D; d0 += TD) {
+            const int dn = (d0 + TD <= D) ? TD : (D - d0);
+            real_t rdo[TD];
+            const size_t o_off = size_t(t) * C + h * D + d0;
+            for (int d = 0; d < dn; d++) {
+                const real_t v = real(gctx_b[o_off + d]);
+                rdo[d] = v;
+                s_buf[t][d] = v;
+            }
+            __syncthreads();
+            const size_t v_off = (size_t(t) * 3 + 2) * C + h * D + d0;
+            for (int d = 0; d < dn; d++) {
+                real_t acc = 0;
+                for (int q = 0; q < 64; q++) acc += s_mat[q][t] * s_buf[q][d];
+                gqkv_b[v_off + d] = compute(acc);
+            }
+            __syncthreads();
+            for (int d = 0; d < dn; d++) s_buf[t][d] = real(qkv_b[v_off + d]);
+            __syncthreads();
+            for (int k = 0; k < 64; k++) {
+                real_t dot = 0;
+                for (int d = 0; d < dn; d++) dot += rdo[d] * s_buf[k][d];
+                dp[k] += dot;
+            }
+            __syncthreads();
+        }
+
+        // 3. Softmax backward: overwrite s_mat[t][k] with dS[t, k] = P[t, k] * (dP[t, k] - dot_t)
+        real_t dot_t = 0;
+#pragma unroll
+        for (int k = 0; k < 64; k++) dot_t += s_mat[t][k] * dp[k];
+#pragma unroll
+        for (int k = 0; k < 64; k++) s_mat[t][k] = s_mat[t][k] * (dp[k] - dot_t);
+        __syncthreads();
+
+        // 4. Accumulate deterministic D4 pairwise bias gradients (disjoint orbits per thread)
+        for (int o = t; o < PairOrbits::COUNT; o += 64) {
+            real_t bsum = 0;
+            const int n = DEV_PAIR_ORBITS.count[o];
+            for (int m = 0; m < n; m++) bsum += s_mat[DEV_PAIR_ORBITS.members_q[o][m]][DEV_PAIR_ORBITS.members_k[o][m]];
+            s_gbias[o] += bsum;
+        }
+
+        // 5. Compute dQ[t, d] = alpha * sum_k dS[t, k] * K[k, d] and dK[t, d] = alpha * sum_q dS[q, t] * Q[q, d]
+        for (int d0 = 0; d0 < D; d0 += TD) {
+            const int dn = (d0 + TD <= D) ? TD : (D - d0);
+            const size_t q_off = (size_t(t) * 3 + 0) * C + h * D + d0;
+            const size_t k_off = (size_t(t) * 3 + 1) * C + h * D + d0;
+            for (int d = 0; d < dn; d++) s_buf[t][d] = real(qkv_b[k_off + d]);
+            __syncthreads();
+            for (int d = 0; d < dn; d++) {
+                real_t acc = 0;
+                for (int k = 0; k < 64; k++) acc += s_mat[t][k] * s_buf[k][d];
+                gqkv_b[q_off + d] = compute(alpha * acc);
+            }
+            __syncthreads();
+            for (int d = 0; d < dn; d++) s_buf[t][d] = real(qkv_b[q_off + d]);
+            __syncthreads();
+            for (int d = 0; d < dn; d++) {
+                real_t acc = 0;
+                for (int q = 0; q < 64; q++) acc += s_mat[q][t] * s_buf[q][d];
+                gqkv_b[k_off + d] = compute(alpha * acc);
+            }
+            __syncthreads();
+        }
+    }
+
+    real_t* out_h = gbias_part + (size_t(blk) * H_ATTN + h) * PairOrbits::COUNT;
+    for (int o = t; o < PairOrbits::COUNT; o += 64) out_h[o] = s_gbias[o];
+}
+
+// Second half of normalization backward accumulated (+=) into `out` (used for Pre-Norm residual skip).
+template <int K>
+__global__ void k_back_apply_add(const compute_t* __restrict__ g, const real_t* __restrict__ y, Norm norm,
+                                 real_t* __restrict__ out) {
+    const int c = threadIdx.x;
+    const size_t at = size_t(blockIdx.x) * 64 * K + c;
+    g += at, y += at, out += at;
+    const Channel n(norm, c);
+#pragma unroll
+    for (int sq = 0; sq < 64; sq++) out[sq * K] += n.back(real(g[sq * K]), y[sq * K]);
+}
+
+// ---------------------------------------------------------------------------
 // Architecture Specification (ArchSpec)
 // ---------------------------------------------------------------------------
 template <int BLOCKS_ = 12,
@@ -305,11 +556,13 @@ template <int BLOCKS_ = 12,
           int EXPAND_NUM_ = 2,
           int EXPAND_DEN_ = 1,
           int PAT_PHASES_ = 1,
-          bool EXT_PATTERNS_ = false,
+          int PAT_MODE_ = PatMode::BASE,
           bool EXTRA_PLANES_ = false,
           bool GATED_MLP_ = false,
           int QUERIES_ = 4,
-          int HEAD_PHASES_ = 6>
+          int HEAD_PHASES_ = 6,
+          int ATTN_BLOCKS_ = 0,
+          int ATTN_HEADS_ = 4>
 struct ArchSpec {
     static constexpr int BLOCKS = BLOCKS_;
     static constexpr int C = CHANNELS_;
@@ -318,18 +571,26 @@ struct ArchSpec {
     static constexpr int EXPAND_DEN = EXPAND_DEN_;
     static constexpr int PAT_PHASES = PAT_PHASES_;
     static constexpr bool PATTERNED = PAT_PHASES_ > 0;
-    static constexpr bool EXT_PATTERNS = EXT_PATTERNS_;
+    static constexpr int PAT_MODE = PAT_MODE_;
+    static constexpr bool EXT_PATTERNS = (PAT_MODE_ == PatMode::EXT);
     static constexpr bool EXTRA_PLANES = EXTRA_PLANES_;
     static constexpr bool GATED_MLP = GATED_MLP_;
     static constexpr int QUERIES = QUERIES_;
     static constexpr int HEAD_PHASES = HEAD_PHASES_;
     static constexpr bool ATTENTIVE = QUERIES_ > 0;
+    static constexpr int ATTN_BLOCKS = ATTN_BLOCKS_;
+    static constexpr int RAY_BLOCKS = BLOCKS_ - ATTN_BLOCKS_;
+    static constexpr int ATTN_HEADS = ATTN_HEADS_;
 
     static_assert(BLOCKS >= 1, "BLOCKS must be >= 1");
+    static_assert(ATTN_BLOCKS >= 0 && ATTN_BLOCKS <= BLOCKS, "ATTN_BLOCKS must be in [0, BLOCKS]");
+    static_assert(ATTN_BLOCKS == 0 || (ATTN_HEADS >= 1 && C % ATTN_HEADS == 0),
+                  "CHANNELS must be divisible by ATTN_HEADS when ATTN_BLOCKS > 0");
     static_assert(C >= MIXED && C % GATES == 0 && C <= 1024, "CHANNELS must be >= 16, divisible by 8, and <= 1024");
     static_assert(EXPAND_NUM >= 1 && EXPAND_DEN >= 1);
     static_assert((C * EXPAND_NUM) % EXPAND_DEN == 0, "CHANNELS * EXPAND_NUM must be divisible by EXPAND_DEN");
     static_assert(PAT_PHASES >= 0);
+    static_assert(PAT_MODE >= PatMode::BASE && PAT_MODE <= PatMode::SUPER, "invalid PAT_MODE");
     static_assert(QUERIES >= 0 && (!ATTENTIVE || HEAD_PHASES >= 1));
 
     static constexpr int H = (C * EXPAND_NUM) / EXPAND_DEN;  // hidden channels projected back to C
@@ -344,12 +605,19 @@ struct ArchSpec {
     static_assert(E <= 1024, "expand channels (2*H for GLU, H otherwise) must fit in one CUDA thread block (<= 1024)");
     static_assert(FEATURES <= 1024, "margin features must fit in one CUDA thread block (<= 1024)");
 
-    using PatternsT = PhasePatterns<(PAT_PHASES > 0 ? PAT_PHASES : 1), EXT_PATTERNS>;
+    using PatternsT = PhasePatterns<(PAT_PHASES > 0 ? PAT_PHASES : 1), PAT_MODE>;
 
     struct Norms {
-        static constexpr int added(int i) { return i * (C + GATES + C + E); }
+        static constexpr int RAY_STRIDE = C + GATES + C + E;
+        static constexpr int ATTN_STRIDE = C + C + C + E;
+        static constexpr int added(int i) {
+            return i <= RAY_BLOCKS ? i * RAY_STRIDE : RAY_BLOCKS * RAY_STRIDE + (i - RAY_BLOCKS) * ATTN_STRIDE;
+        }
         static constexpr int gates(int i) { return added(i) + C; }
-        static constexpr int filter(int i) { return gates(i) + GATES; }
+        static constexpr int attn_pre(int a) { return added(RAY_BLOCKS + a) + C; }
+        static constexpr int filter(int i) {
+            return i < RAY_BLOCKS ? added(i) + C + GATES : added(i) + C + C;
+        }
         static constexpr int expand(int i) { return filter(i) + C; }
         static constexpr int last = added(BLOCKS) + C;
         static constexpr int heads = last + C;
@@ -361,17 +629,36 @@ struct ArchSpec {
 
     struct Weights {
         // Multiplied as compute_t
-        static constexpr int block_size = GATES * C + E * C + C * H;
-        static constexpr int gates(int i) { return i * block_size; }
-        static constexpr int expand(int i) { return gates(i) + GATES * C; }
+        static constexpr int ray_block_size = GATES * C + E * C + C * H;
+        static constexpr int attn_block_size = 3 * C * C + C * C + E * C + C * H;
+        static constexpr int block_cast_base(int i) {
+            return i <= RAY_BLOCKS ? i * ray_block_size
+                                   : RAY_BLOCKS * ray_block_size + (i - RAY_BLOCKS) * attn_block_size;
+        }
+        static constexpr int gates(int i) { return block_cast_base(i); }
+        static constexpr int attn_qkv(int a) { return block_cast_base(RAY_BLOCKS + a); }
+        static constexpr int attn_out(int a) { return attn_qkv(a) + 3 * C * C; }
+        static constexpr int expand(int i) {
+            return i < RAY_BLOCKS ? block_cast_base(i) + GATES * C : block_cast_base(i) + 4 * C * C;
+        }
         static constexpr int project(int i) { return expand(i) + E * C; }
-        static constexpr int heads = BLOCKS * block_size;
+        static constexpr int heads = block_cast_base(BLOCKS);
         static constexpr int patterns = heads + HEADS * C;
         static constexpr int cast = patterns + (PATTERNED ? C * WIDE : 0);
         // Kept in real_t
-        static constexpr int filter(int i) { return cast + i * (C * TAPS + 2 * H * 2 * MIXED); }
-        static constexpr int film(int i) { return filter(i) + C * TAPS; }
-        static constexpr int stem = filter(BLOCKS);
+        static constexpr int ray_real_size = C * TAPS + 2 * H * 2 * MIXED;
+        static constexpr int attn_real_size = ATTN_HEADS * PairOrbits::COUNT + 2 * H * 2 * MIXED;
+        static constexpr int block_real_base(int i) {
+            return cast + (i <= RAY_BLOCKS ? i * ray_real_size
+                                           : RAY_BLOCKS * ray_real_size + (i - RAY_BLOCKS) * attn_real_size);
+        }
+        static constexpr int filter(int i) { return block_real_base(i); }
+        static constexpr int attn_bias(int a) { return block_real_base(RAY_BLOCKS + a); }
+        static constexpr int film(int i) {
+            return i < RAY_BLOCKS ? block_real_base(i) + C * TAPS
+                                  : block_real_base(i) + ATTN_HEADS * PairOrbits::COUNT;
+        }
+        static constexpr int stem = block_real_base(BLOCKS);
         static constexpr int parity = stem + C * STEM_WEIGHTS;
         static constexpr int orbits = parity + C;
         static constexpr int pool_linear = orbits + ORBITS * C;
@@ -405,7 +692,13 @@ struct ArchSpec {
         };
         auto block = [](int i) { return "b" + std::to_string(i); };
         for (int i = 0; i < BLOCKS; i++) {
-            linear(block(i) + ".gates.w", W::gates(i), {GATES, C}, C);
+            if (i < RAY_BLOCKS) {
+                linear(block(i) + ".gates.w", W::gates(i), {GATES, C}, C);
+            } else {
+                const int a = i - RAY_BLOCKS;
+                linear(block(i) + ".attn.qkv.w", W::attn_qkv(a), {3 * C, C}, C);
+                linear(block(i) + ".attn.out.w", W::attn_out(a), {C, C}, C);
+            }
             linear(block(i) + ".expand.w", W::expand(i), {E, C}, C);
             linear(block(i) + ".project.w", W::project(i), {C, H}, H);
         }
@@ -413,7 +706,12 @@ struct ArchSpec {
         for (int h = 0; h < 3; h++) linear(heads[h] + std::string(".w"), W::heads + h * HEAD * C, {HEAD, C}, C);
         if constexpr (PATTERNED) linear("patterns.w", W::patterns, {C, WIDE}, WIDE);
         for (int i = 0; i < BLOCKS; i++) {
-            linear(block(i) + ".rays.w", W::filter(i), {C, TAPS}, TAPS);
+            if (i < RAY_BLOCKS) {
+                linear(block(i) + ".rays.w", W::filter(i), {C, TAPS}, TAPS);
+            } else {
+                const int a = i - RAY_BLOCKS;
+                constant(block(i) + ".attn.bias", W::attn_bias(a), {ATTN_HEADS, PairOrbits::COUNT}, 0, Decay::NONE);
+            }
             linear(block(i) + ".pool_add.w", W::film(i), {H, 2 * MIXED}, 2 * MIXED, Decay::HEAD);
             constant(block(i) + ".pool_scale.w", W::film(i) + H * 2 * MIXED, {H, 2 * MIXED}, 0, Decay::HEAD);
         }
@@ -435,7 +733,7 @@ struct ArchSpec {
             constant("phase_scale.w", W::phase + HIDDEN * HEAD_PHASES, {HIDDEN, HEAD_PHASES}, 0, Decay::HEAD);
         }
         if constexpr (PATTERNED) {
-            const auto& p = host_patterns<EXT_PATTERNS>();
+            const auto& p = host_patterns<PAT_MODE>();
             for (int f = 0; f < PatternsT::FAMILIES; f++)
                 linear(std::string("patterns.") + PatternsT::Set::NAMES[f] + ".w",
                        W::matrices + p.slots[f] * WIDE * WIDE, {PatternsT::Set::SIZES[f] * WIDE, WIDE}, WIDE);
@@ -456,9 +754,16 @@ struct ArchSpec {
             const float one = offsets ? 0 : 1;
             norm("stem", N::added(0), C, one);
             for (int i = 0; i < BLOCKS; i++) {
-                norm(block(i) + ".gates", N::gates(i), GATES, offsets ? 2 : 1);
-                if constexpr (C > MIXED) norm(block(i) + ".rays", N::filter(i), C - MIXED, one, true);
-                norm(block(i) + ".rays.pooled", N::filter(i) + C - MIXED, MIXED, one);
+                if (i < RAY_BLOCKS) {
+                    norm(block(i) + ".gates", N::gates(i), GATES, offsets ? 2 : 1);
+                    if constexpr (C > MIXED) norm(block(i) + ".rays", N::filter(i), C - MIXED, one, true);
+                    norm(block(i) + ".rays.pooled", N::filter(i) + C - MIXED, MIXED, one);
+                } else {
+                    const int a = i - RAY_BLOCKS;
+                    norm(block(i) + ".attn.pre", N::attn_pre(a), C, one);
+                    if constexpr (C > MIXED) norm(block(i) + ".attn", N::filter(i), C - MIXED, one, true);
+                    norm(block(i) + ".attn.pooled", N::filter(i) + C - MIXED, MIXED, one);
+                }
                 norm(block(i) + ".expand", N::expand(i), E, one);
                 norm(block(i) + ".project", N::added(i + 1), C, 0, i == BLOCKS - 1);
             }
@@ -475,8 +780,9 @@ struct ArchSpec {
 // Architecture summary: parameter breakdown and approximate MACs / board
 // ---------------------------------------------------------------------------
 struct VariantSummary {
-    int blocks, channels, hidden_h, expand_out;
-    int pat_phases, queries, head_phases;
+    int blocks, ray_blocks, attn_blocks, attn_heads;
+    int channels, hidden_h, expand_out;
+    int pat_phases, pat_families, queries, head_phases;
     bool ext_patterns, extra_planes, gated_mlp;
     int64_t trunk_params, pattern_params, head_params, norm_params, total_params;
     int statistics;
@@ -487,7 +793,8 @@ template <class S>
 constexpr VariantSummary variant_summary() {
     using W = typename S::Weights;
     using N = typename S::Norms;
-    const int64_t trunk_p = int64_t(S::BLOCKS) * (W::block_size + S::C * TAPS + 2 * S::H * 2 * MIXED) +
+    const int64_t trunk_p = int64_t(S::RAY_BLOCKS) * (W::ray_block_size + W::ray_real_size) +
+                            int64_t(S::ATTN_BLOCKS) * (W::attn_block_size + W::attn_real_size) +
                             S::C * S::STEM_WEIGHTS + S::C + ORBITS * S::C;
     const int64_t pat_p = S::PATTERNED ? (int64_t(S::C) * WIDE + S::PatternsT::MATRICES_SIZE + S::PatternsT::TABLES_SIZE)
                                        : 0;
@@ -501,27 +808,35 @@ constexpr VariantSummary variant_summary() {
     // ~2 MACs per non-center tap (k*in + g*h) -> 64 + 2*(1632 - 64) = 3200 MACs per channel per block.
     constexpr int64_t RAY_MACS_PER_CHANNEL = 3200;
     const int64_t stem_m = 64LL * S::C * S::STEM_WEIGHTS + (S::PATTERNED ? 64LL * S::C * WIDE : 0);
-    const int64_t one_block_m = 64LL * GATES * S::C + RAY_MACS_PER_CHANNEL * S::C + 64LL * S::E * S::C +
-                                2LL * S::H * 2 * MIXED + 64LL * S::C * S::H;
-    const int64_t blocks_m = int64_t(S::BLOCKS) * one_block_m;
+    const int64_t ffn_m = 64LL * S::E * S::C + 2LL * S::H * 2 * MIXED + 64LL * S::C * S::H;
+    const int64_t one_ray_m = 64LL * GATES * S::C + RAY_MACS_PER_CHANNEL * S::C + ffn_m;
+    // Full 64x64 MHSA: QKV (64*3C*C) + QK^T (64*64*C) + AV (64*64*C) + Out (64*C*C)
+    const int64_t one_attn_m = 64LL * 4 * S::C * S::C + 2LL * 64 * 64 * S::C + ffn_m;
+    const int64_t blocks_m = int64_t(S::RAY_BLOCKS) * one_ray_m + int64_t(S::ATTN_BLOCKS) * one_attn_m;
     const int64_t head_m = 64LL * HEADS * S::C + HEAD * POOLED + 64LL * HEAD + POOLED + int64_t(HIDDEN) * S::FEATURES +
                            (S::ATTENTIVE ? (64LL * S::QUERIES * HEAD + 2LL * HIDDEN * S::HEAD_PHASES) : 0) +
                            int64_t(MARGINS) * HIDDEN;
+    const int pat_f = S::PATTERNED ? S::PatternsT::FAMILIES : 0;
     return VariantSummary{
-        S::BLOCKS, S::C, S::H, S::E, S::PAT_PHASES, S::QUERIES, S::HEAD_PHASES, S::EXT_PATTERNS, S::EXTRA_PLANES,
-        S::GATED_MLP, trunk_p, pat_p, head_p, norm_p, total_p, N::size, stem_m, blocks_m, head_m,
-        stem_m + blocks_m + head_m,
+        S::BLOCKS, S::RAY_BLOCKS, S::ATTN_BLOCKS, S::ATTN_HEADS, S::C, S::H, S::E, S::PAT_PHASES, pat_f, S::QUERIES,
+        S::HEAD_PHASES, S::EXT_PATTERNS, S::EXTRA_PLANES, S::GATED_MLP, trunk_p, pat_p, head_p, norm_p, total_p,
+        N::size, stem_m, blocks_m, head_m, stem_m + blocks_m + head_m,
     };
 }
 
 template <class S>
 void print_variant_summary(const char* label = nullptr) {
     const VariantSummary s = variant_summary<S>();
-    printf("%s%s%dx%d expand=%d/%d (H=%d%s) pat=%dp%s planes=%d head=Q%d/P%d | params=%.2fM (trunk=%.2fM pat=%.2fM "
+    char mix_tag[32] = "";
+    if (s.attn_blocks > 0) snprintf(mix_tag, sizeof mix_tag, " (%dr+%da h=%d)", s.ray_blocks, s.attn_blocks, s.attn_heads);
+    char pat_tag[32];
+    if (s.pat_phases == 0) snprintf(pat_tag, sizeof pat_tag, "0p");
+    else snprintf(pat_tag, sizeof pat_tag, "%dp/%df", s.pat_phases, s.pat_families);
+    printf("%s%s%dx%d%s expand=%d/%d (H=%d%s) pat=%s planes=%d head=Q%d/P%d | params=%.2fM (trunk=%.2fM pat=%.2fM "
            "head=%.2fM) | MACs=%.2fM/board (stem=%.2fM trunk=%.2fM head=%.2fM)\n",
-           label ? label : "", label ? ": " : "", s.blocks, s.channels, S::EXPAND_NUM, S::EXPAND_DEN, s.hidden_h,
-           s.gated_mlp ? " ReLU-GLU" : "", s.pat_phases, s.ext_patterns ? "+ext" : "", S::IN_PLANES, s.queries,
-           s.head_phases, s.total_params / 1e6, s.trunk_params / 1e6, s.pattern_params / 1e6, s.head_params / 1e6,
+           label ? label : "", label ? ": " : "", s.blocks, s.channels, mix_tag, S::EXPAND_NUM, S::EXPAND_DEN,
+           s.hidden_h, s.gated_mlp ? " ReLU-GLU" : "", pat_tag, S::IN_PLANES, s.queries, s.head_phases,
+           s.total_params / 1e6, s.trunk_params / 1e6, s.pattern_params / 1e6, s.head_params / 1e6,
            s.total_macs / 1e6, s.stem_macs / 1e6, s.block_macs / 1e6, s.head_macs / 1e6);
 }
 
@@ -535,7 +850,11 @@ class VariantRayNetwork : othello::Layers {
     using W = typename S::Weights;
     using N = typename S::Norms;
     using Pat = typename S::PatternsT;
-    static constexpr int BLOCKS = S::BLOCKS, C = S::C, H = S::H, E = S::E;
+    static constexpr int BLOCKS = S::BLOCKS, RAY_BLOCKS = S::RAY_BLOCKS, ATTN_BLOCKS = S::ATTN_BLOCKS;
+    static constexpr int ATTN_HEADS = S::ATTN_HEADS;
+    static constexpr int RAY_SLOTS = RAY_BLOCKS > 0 ? RAY_BLOCKS : 1;
+    static constexpr int ATTN_SLOTS = ATTN_BLOCKS > 0 ? ATTN_BLOCKS : 1;
+    static constexpr int C = S::C, H = S::H, E = S::E;
     static constexpr int GATES = othello::GATES, MIXED = othello::MIXED, HIDDEN = othello::HIDDEN;
     static constexpr int HEAD = othello::HEAD, HEADS = othello::HEADS, POOLED = othello::POOLED;
     static constexpr int MARGINS = othello::MARGINS, ACTIONS = Othello::ACTIONS, PASS = Othello::PASS;
@@ -549,6 +868,7 @@ class VariantRayNetwork : othello::Layers {
         return std::max<size_t>({
             size_t(batch / 64 + 2) * 2 * WIDEST,
             size_t(backs / 64 + 2) * C * std::max(othello::TAPS, S::STEM_TOTAL),
+            ATTN_BLOCKS > 0 ? size_t(backs / 64 + 2) * ATTN_HEADS * othello::PairOrbits::COUNT : size_t(0),
             S::PATTERNED ? size_t(pat_blocks / 64 + 2) * Pat::SLOTS * othello::WIDE * othello::WIDE : size_t(0),
             size_t(batch / 64 + 2) * std::max(HEAD + 1, ATTENDED),
         });
@@ -584,8 +904,14 @@ class VariantRayNetwork : othello::Layers {
             keep(trunk[i], i ? trunk[i - 1] : nullptr, squares * C);
             keep(added[i], i ? added[i - 1] : nullptr, squares * C);
         }
-        for (int i = 0; i < BLOCKS; i++) {
+        for (int i = 0; i < RAY_BLOCKS; i++) {
             keep(gates[i], i ? gates[i - 1] : nullptr, squares * GATES);
+        }
+        for (int a = 0; a < ATTN_BLOCKS; a++) {
+            keep(attn_qkv[a], a ? attn_qkv[a - 1] : nullptr, squares * 3 * C);
+            keep(attn_ctx[a], a ? attn_ctx[a - 1] : nullptr, squares * C);
+        }
+        for (int i = 0; i < BLOCKS; i++) {
             keep(filtered[i], i ? filtered[i - 1] : nullptr, squares * C);
             keep(expanded[i], i ? expanded[i - 1] : nullptr, squares * E);
             keep(mixed[i], i ? mixed[i - 1] : nullptr, boards * 2 * MIXED);
@@ -613,6 +939,7 @@ class VariantRayNetwork : othello::Layers {
         size_t tap_size = std::max<size_t>({
             boards * (HEAD + 1),
             backs * C * std::max(othello::TAPS, S::STEM_TOTAL),
+            ATTN_BLOCKS > 0 ? backs * ATTN_HEADS * othello::PairOrbits::COUNT : size_t(0),
         });
         if constexpr (S::PATTERNED) {
             using namespace othello;
@@ -621,7 +948,8 @@ class VariantRayNetwork : othello::Layers {
             tap_size = std::max(tap_size, size_t(blocks_of(batch, PATTERN_BOARDS)) * Pat::SLOTS * WIDE * WIDE);
         }
         gtrunk = device<real_t>(squares * C), gheads = device<real_t>(squares * HEADS);
-        ggates = device<real_t>(squares * GATES);
+        if constexpr (RAY_BLOCKS > 0) ggates = device<real_t>(squares * GATES);
+        if constexpr (ATTN_BLOCKS > 0) gqkv = device<compute_t>(squares * 3 * C);
         gc = device<compute_t>(squares * C), gh = device<compute_t>(squares * E);
         gpooled = device<real_t>(boards * 2 * POOLED), gfeatures = device<real_t>(boards * FEATURES);
         gfilm = device<real_t>(boards * 2 * H), gmixed = device<real_t>(boards * 2 * MIXED);
@@ -636,7 +964,7 @@ class VariantRayNetwork : othello::Layers {
         LAUNCH(blocks_of(W::cast, 256), 256, k_cast, weights, cast, W::cast);
         if constexpr (S::PATTERNED) {
             if (!fused) fused = device<real_t>(Pat::FUSED_SIZE);
-            const auto& P = host_patterns<S::EXT_PATTERNS>();
+            const auto& P = host_patterns<S::PAT_MODE>();
             for (int f = 0; f < Pat::FAMILIES; f++) {
                 const int s0 = P.slots[f], sz = Pat::Set::SIZES[f];
                 const int ways = P.rows[f + 1] - P.rows[f];
@@ -684,10 +1012,10 @@ class VariantRayNetwork : othello::Layers {
 
         if constexpr (S::PATTERNED) {
             if (train)
-                LAUNCH(count, 256, (k_patterns_ext_train<Pat::PHASES, S::EXT_PATTERNS>), inputs, weights + W::tables,
+                LAUNCH(count, 256, (k_patterns_ext_train<Pat::PHASES, S::PAT_MODE>), inputs, weights + W::tables,
                        weights + W::matrices, grid);
             else
-                LAUNCH(count, 256, (k_patterns_ext<Pat::PHASES, S::EXT_PATTERNS>), inputs, fused, grid);
+                LAUNCH(count, 256, (k_patterns_ext<Pat::PHASES, S::PAT_MODE>), inputs, fused, grid);
             if (train) LAUNCH(count, WIDE, k_sums<WIDE>, grid, mean(N::grid), part);
             ready(N::grid, WIDE);
             tiles(count, [&](const Tile& t) {
@@ -699,25 +1027,8 @@ class VariantRayNetwork : othello::Layers {
             ready(N::patterns, C);
         }
 
-        for (int i = 0; i < BLOCKS; i++) {
-            const real_t* before = i ? trunk_before(i) : nullptr;
-            const int n0 = N::added(i), ng = N::gates(i), n1 = N::filter(i), n2 = N::expand(i), n3 = N::added(i + 1);
-            tiles(count, [&](const Tile& t) {
-                const compute_t* y = added[i] + t.at * C;
-                real_t* x = trunk[i] + t.at * C;
-                if (i == 0) LAUNCH(t.boards, C, k_start<C>, inputs + t.board, y, norm.at(n0), weights + W::parity,
-                                   weights + W::orbits, S::PATTERNED ? placed + t.at * C : nullptr,
-                                   norm.at(N::patterns), x, tile_a);
-                else LAUNCH(t.boards, C, k_trunk<C>, before ? before + t.at * C : nullptr, y, norm.at(n0), x, tile_a,
-                            nullptr, nullptr);
-                product(TR, NO, GATES, t.rows, C, cast + W::gates(i), C, tile_a, C, gates[i] + t.at * GATES, GATES);
-                if (train) LAUNCH(t.boards, GATES, k_sums<GATES>, gates[i] + t.at * GATES, mean(ng),
-                                  part + t.board * 2 * GATES);
-            });
-            ready(ng, GATES);
-            LAUNCH(count, C, k_scan<C>, trunk[i], gates[i], norm.at(ng), weights + W::filter(i), mean(n1), filtered[i],
-                   part);
-            ready(n1, C);
+        auto run_ffn_fwd = [&](int i) {
+            const int n1 = N::filter(i), n2 = N::expand(i), n3 = N::added(i + 1);
             tiles(count, [&](const Tile& t) {
                 compute_t *y = expanded[i] + t.at * E, *x = filtered[i] + t.at * C, *mixed_x = train ? tile_a : x;
                 LAUNCH(t.boards, C, k_mix<C>, x, norm.at(n1), mixed_x,
@@ -741,6 +1052,63 @@ class VariantRayNetwork : othello::Layers {
                 if (train) LAUNCH(t.boards, C, k_sums<C>, y, mean(n3), part + t.board * 2 * C);
             });
             ready(n3, C);
+        };
+
+        if constexpr (RAY_BLOCKS > 0) {
+            for (int i = 0; i < RAY_BLOCKS; i++) {
+                const real_t* before = i ? trunk_before(i) : nullptr;
+                const int n0 = N::added(i), ng = N::gates(i), n1 = N::filter(i);
+                tiles(count, [&](const Tile& t) {
+                    const compute_t* y = added[i] + t.at * C;
+                    real_t* x = trunk[i] + t.at * C;
+                    if (i == 0) LAUNCH(t.boards, C, k_start<C>, inputs + t.board, y, norm.at(n0), weights + W::parity,
+                                       weights + W::orbits, S::PATTERNED ? placed + t.at * C : nullptr,
+                                       norm.at(N::patterns), x, tile_a);
+                    else LAUNCH(t.boards, C, k_trunk<C>, before ? before + t.at * C : nullptr, y, norm.at(n0), x,
+                                tile_a, nullptr, nullptr);
+                    product(TR, NO, GATES, t.rows, C, cast + W::gates(i), C, tile_a, C, gates[i] + t.at * GATES, GATES);
+                    if (train) LAUNCH(t.boards, GATES, k_sums<GATES>, gates[i] + t.at * GATES, mean(ng),
+                                      part + t.board * 2 * GATES);
+                });
+                ready(ng, GATES);
+                LAUNCH(count, C, k_scan<C>, trunk[i], gates[i], norm.at(ng), weights + W::filter(i), mean(n1),
+                       filtered[i], part);
+                ready(n1, C);
+                run_ffn_fwd(i);
+            }
+        }
+
+        if constexpr (ATTN_BLOCKS > 0) {
+            for (int a = 0; a < ATTN_BLOCKS; a++) {
+                const int i = RAY_BLOCKS + a;
+                const int n0 = N::added(i), np = N::attn_pre(a), n1 = N::filter(i);
+                if (i == 0) {
+                    tiles(count, [&](const Tile& t) {
+                        LAUNCH(t.boards, C, k_start<C>, inputs + t.board, added[0] + t.at * C, norm.at(n0),
+                               weights + W::parity, weights + W::orbits, S::PATTERNED ? placed + t.at * C : nullptr,
+                               norm.at(N::patterns), trunk[0] + t.at * C, tile_a);
+                    });
+                    if (train) LAUNCH(count, C, (k_sums<C, real_t>), trunk[0], mean(np), part);
+                } else {
+                    LAUNCH(count, C, k_trunk<C>, trunk_before(i), added[i], norm.at(n0), trunk[i], nullptr,
+                           train ? mean(np) : nullptr, train ? part : nullptr);
+                }
+                ready(np, C);
+                tiles(count, [&](const Tile& t) {
+                    LAUNCH(t.boards, C, (k_apply<C, false, real_t>), trunk[i] + t.at * C, norm.at(np), tile_a);
+                    product(TR, NO, 3 * C, t.rows, C, cast + W::attn_qkv(a), C, tile_a, C,
+                            attn_qkv[a] + t.at * 3 * C, 3 * C);
+                });
+                const dim3 mhsa_grid(count, ATTN_HEADS);
+                LAUNCH(mhsa_grid, 64, (k_mhsa_fwd<C, ATTN_HEADS>), attn_qkv[a], weights + W::attn_bias(a), attn_ctx[a]);
+                tiles(count, [&](const Tile& t) {
+                    compute_t* y = filtered[i] + t.at * C;
+                    product(TR, NO, C, t.rows, C, cast + W::attn_out(a), C, attn_ctx[a] + t.at * C, C, y, C);
+                    if (train) LAUNCH(t.boards, C, k_sums<C>, y, mean(n1), part + t.board * 2 * C);
+                });
+                ready(n1, C);
+                run_ffn_fwd(i);
+            }
         }
 
         LAUNCH(count, C, k_trunk<C>, trunk_before(BLOCKS), added[BLOCKS], norm.at(N::added(BLOCKS)), trunk[BLOCKS],
@@ -871,11 +1239,8 @@ class VariantRayNetwork : othello::Layers {
         LAUNCH(count, C, (k_back_sums<C, false, real_t>), gtrunk, added[BLOCKS], norm.at(N::added(BLOCKS)), part);
         ready(N::added(BLOCKS), C, squares);
         const int backs = blocks_of(count, backs_a_block);
-        constexpr int GROUP = C / GATES;
-        constexpr bool FAST_SCAN_BACK = (C % 32 == 0) && (GROUP <= 32) && ((GROUP & (GROUP - 1)) == 0) && (C <= 128);
-        for (int i = BLOCKS - 1; i >= 0; i--) {
-            const Norm ng = norm.at(N::gates(i)), n1 = norm.at(N::filter(i)), n2 = norm.at(N::expand(i));
-            const Norm n3 = norm.at(N::added(i + 1)), n0 = norm.at(N::added(i));
+        auto run_ffn_bwd = [&](int i) {
+            const Norm n1 = norm.at(N::filter(i)), n2 = norm.at(N::expand(i)), n3 = norm.at(N::added(i + 1));
             tiles(count, [&](const Tile& t) {
                 const compute_t* y = expanded[i] + t.at * E;
                 const real_t* f = film[i] + t.board * 2 * H;
@@ -908,26 +1273,64 @@ class VariantRayNetwork : othello::Layers {
             });
             LAUNCH(E, C, k_scale<C>, grads + W::expand(i), n1);
             ready(N::filter(i), C, squares);
-            if constexpr (FAST_SCAN_BACK) {
-                LAUNCH(backs, C, k_scan_back<C>, count, backs_a_block, trunk[i], gates[i], ng, filtered[i], gc,
-                       weights + W::filter(i), n1, gtrunk, ggates, tap_part);
-            } else {
-                LAUNCH(backs, C, k_scan_back_var<C>, count, backs_a_block, trunk[i], gates[i], ng, filtered[i], gc,
-                       weights + W::filter(i), n1, gtrunk, ggates, tap_part);
+        };
+
+        if constexpr (ATTN_BLOCKS > 0) {
+            for (int a = ATTN_BLOCKS - 1; a >= 0; a--) {
+                const int i = RAY_BLOCKS + a;
+                const Norm n1 = norm.at(N::filter(i)), np = norm.at(N::attn_pre(a)), n0 = norm.at(N::added(i));
+                run_ffn_bwd(i);
+                tiles(count, [&](const Tile& t) {
+                    LAUNCH(t.boards, C, (k_back_apply<C, false>), gc + t.at * C, filtered[i] + t.at * C, n1, tile_b);
+                    weights_grad(C, C, t, attn_ctx[a] + t.at * C, tile_b, grads + W::attn_out(a));
+                    product(NO, NO, C, t.rows, C, cast + W::attn_out(a), C, tile_b, C, gc + t.at * C, C);
+                });
+                const dim3 mhsa_bwd_grid(backs, ATTN_HEADS);
+                LAUNCH(mhsa_bwd_grid, 64, (k_mhsa_bwd<C, ATTN_HEADS>), count, backs_a_block, attn_qkv[a], gc,
+                       weights + W::attn_bias(a), gqkv, tap_part);
+                reduce(tap_part, backs, ATTN_HEADS * PairOrbits::COUNT, grads + W::attn_bias(a));
+                tiles(count, [&](const Tile& t) {
+                    LAUNCH(t.boards, C, (k_apply<C, false, real_t>), trunk[i] + t.at * C, np, tile_a);
+                    weights_grad(C, 3 * C, t, tile_a, gqkv + t.at * 3 * C, grads + W::attn_qkv(a));
+                    product(NO, NO, C, t.rows, 3 * C, cast + W::attn_qkv(a), C, gqkv + t.at * 3 * C, 3 * C,
+                            gc + t.at * C, C);
+                    LAUNCH(t.boards, C, (k_back_sums<C, false, compute_t, real_t>), gc + t.at * C, trunk[i] + t.at * C,
+                           np, part + t.board * 2 * C);
+                });
+                ready(N::attn_pre(a), C, squares);
+                LAUNCH(count, C, k_back_apply_add<C>, gc, trunk[i], np, gtrunk);
+                LAUNCH(count, C, (k_back_sums<C, false, real_t>), gtrunk, added[i], n0, part);
+                ready(N::added(i), C, squares);
             }
-            reduce(tap_part, backs, C * TAPS, grads + W::filter(i));
-            LAUNCH(count, GATES, (k_back_sums<GATES, false, real_t>), ggates, gates[i], ng, part);
-            ready(N::gates(i), GATES, squares);
-            tiles(count, [&](const Tile& t) {
-                LAUNCH(t.boards, GATES, (k_back_apply<GATES, false, real_t>), ggates + t.at * GATES,
-                       gates[i] + t.at * GATES, ng, tile_b);
-                LAUNCH(blocks_of(size_t(t.rows) * C, 256), 256, k_cast, trunk[i] + t.at * C, tile_a, t.rows * C);
-                weights_grad(C, GATES, t, tile_a, tile_b, grads + W::gates(i));
-                product(NO, NO, C, t.rows, GATES, cast + W::gates(i), C, tile_b, GATES, gtrunk + t.at * C, C, 1);
-                LAUNCH(t.boards, C, (k_back_sums<C, false, real_t>), gtrunk + t.at * C, added[i] + t.at * C, n0,
-                       part + t.board * 2 * C);
-            });
-            ready(N::added(i), C, squares);
+        }
+
+        if constexpr (RAY_BLOCKS > 0) {
+            constexpr int GROUP = C / GATES;
+            constexpr bool FAST_SCAN_BACK = (C % 32 == 0) && (GROUP <= 32) && ((GROUP & (GROUP - 1)) == 0) && (C <= 128);
+            for (int i = RAY_BLOCKS - 1; i >= 0; i--) {
+                const Norm ng = norm.at(N::gates(i)), n1 = norm.at(N::filter(i)), n0 = norm.at(N::added(i));
+                run_ffn_bwd(i);
+                if constexpr (FAST_SCAN_BACK) {
+                    LAUNCH(backs, C, k_scan_back<C>, count, backs_a_block, trunk[i], gates[i], ng, filtered[i], gc,
+                           weights + W::filter(i), n1, gtrunk, ggates, tap_part);
+                } else {
+                    LAUNCH(backs, C, k_scan_back_var<C>, count, backs_a_block, trunk[i], gates[i], ng, filtered[i], gc,
+                           weights + W::filter(i), n1, gtrunk, ggates, tap_part);
+                }
+                reduce(tap_part, backs, C * TAPS, grads + W::filter(i));
+                LAUNCH(count, GATES, (k_back_sums<GATES, false, real_t>), ggates, gates[i], ng, part);
+                ready(N::gates(i), GATES, squares);
+                tiles(count, [&](const Tile& t) {
+                    LAUNCH(t.boards, GATES, (k_back_apply<GATES, false, real_t>), ggates + t.at * GATES,
+                           gates[i] + t.at * GATES, ng, tile_b);
+                    LAUNCH(blocks_of(size_t(t.rows) * C, 256), 256, k_cast, trunk[i] + t.at * C, tile_a, t.rows * C);
+                    weights_grad(C, GATES, t, tile_a, tile_b, grads + W::gates(i));
+                    product(NO, NO, C, t.rows, GATES, cast + W::gates(i), C, tile_b, GATES, gtrunk + t.at * C, C, 1);
+                    LAUNCH(t.boards, C, (k_back_sums<C, false, real_t>), gtrunk + t.at * C, added[i] + t.at * C, n0,
+                           part + t.board * 2 * C);
+                });
+                ready(N::added(i), C, squares);
+            }
         }
 
         // Stem + parity + orbits backward
@@ -955,7 +1358,7 @@ class VariantRayNetwork : othello::Layers {
             ready(N::grid, WIDE, squares);
             CHECK_CUDA(cudaMemsetAsync(gtable, 0, Pat::TABLES_SIZE * sizeof *gtable, stream()));
             const int blocks = blocks_of(count, PATTERN_BOARDS);
-            LAUNCH(blocks, 256, (k_patterns_ext_back<Pat::PHASES, S::EXT_PATTERNS>), inputs, count,
+            LAUNCH(blocks, 256, (k_patterns_ext_back<Pat::PHASES, S::PAT_MODE>), inputs, count,
                    weights + W::tables, weights + W::matrices, ggrid, grid, ng, gtable, tap_part);
             reduce(tap_part, blocks, Pat::SLOTS * WIDE * WIDE, grads + W::matrices);
             LAUNCH(blocks_of(Pat::TABLES_SIZE, 256), 256, k_table_grads, gtable, Pat::TABLES_SIZE, grads + W::tables);
@@ -976,7 +1379,8 @@ class VariantRayNetwork : othello::Layers {
     const int boards_a_tile = tile, backs_a_block = back_boards;
     compute_t* cast;
     real_t* trunk[BLOCKS + 1];
-    compute_t *added[BLOCKS + 1], *gates[BLOCKS], *filtered[BLOCKS], *expanded[BLOCKS], *heads;
+    compute_t *added[BLOCKS + 1], *gates[RAY_SLOTS] = {}, *attn_qkv[ATTN_SLOTS] = {}, *attn_ctx[ATTN_SLOTS] = {};
+    compute_t *filtered[BLOCKS], *expanded[BLOCKS], *heads;
     real_t *mixed[BLOCKS], *film[BLOCKS];
     uint8_t *mixed_ties[BLOCKS], *ties;
     compute_t *grid = nullptr, *placed = nullptr;
@@ -985,8 +1389,8 @@ class VariantRayNetwork : othello::Layers {
     real_t *unphased = nullptr, *phases = nullptr, *phased = nullptr, *gphased = nullptr, *attended_part = nullptr;
     othello::Norm norm;
     real_t *pooled, *features, *inputs_of_hidden, *bias, *hidden;
-    real_t *gtrunk, *gheads, *ggates, *gpooled, *gfeatures, *gfilm, *gmixed, *gbias, *ghidden;
-    compute_t *gc, *gh;
+    real_t *gtrunk, *gheads, *ggates = nullptr, *gpooled, *gfeatures, *gfilm, *gmixed, *gbias, *ghidden;
+    compute_t *gc, *gh, *gqkv = nullptr;
     real_t* stem_grads = device<real_t>(C * S::STEM_TOTAL);
     compute_t *tile_a, *tile_b;
     real_t *part, *tap_part, *sums;
@@ -1010,12 +1414,20 @@ using Net12x128Gated15 = VariantRayNetwork<ArchSpec<12, 128, 3, 2, 1, false, fal
 using Net12x128Gated20 = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, false, false, true, 4, 6>>;
 // Richer margin head
 using Net12x128RichHead = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, false, false, false, 8, 10>>;
-// Stem capacity: phase-conditioned LUT, extended patterns, explicit bitboard planes
+// Stem capacity: phase-conditioned LUT, pattern family count (0/4/8/11/14), explicit bitboard planes
+using Net12x128NoPat = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 0, PatMode::BASE, false, false, 4, 6>>;
+using Net12x128Pat4 = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, PatMode::FEW, false, false, 4, 6>>;
 using Net12x128Phase2 = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 2, false, false, false, 4, 6>>;
 using Net12x128Phase4 = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 4, false, false, false, 4, 6>>;
 using Net12x128ExtPat = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, true, false, false, 4, 6>>;
+using Net12x128Pat14 = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, PatMode::SUPER, false, false, 4, 6>>;
 using Net12x128ExtraPlanes = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, false, true, false, 4, 6>>;
 using Net12x128FullStem = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 4, true, true, false, 4, 6>>;
+// Hybrid ray-scan + full 64x64 MHSA in upper layers (4 heads, d_head=32, D4 pairwise bias)
+using Net12x128_10r2a = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, PatMode::BASE, false, false, 4, 6, 2, 4>>;
+using Net12x128_8r4a = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, PatMode::BASE, false, false, 4, 6, 4, 4>>;
+using Net12x128_6r6a = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, PatMode::BASE, false, false, 4, 6, 6, 4>>;
+using Net12x128_12a = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, PatMode::BASE, false, false, 4, 6, 12, 4>>;
 
 static_assert(NetworkLike<Baseline12x128, Othello>);
 static_assert(NetworkLike<Net16x96, Othello>);
@@ -1026,9 +1438,16 @@ static_assert(NetworkLike<Net12x128Exp15, Othello>);
 static_assert(NetworkLike<Net12x128Gated15, Othello>);
 static_assert(NetworkLike<Net12x128Gated20, Othello>);
 static_assert(NetworkLike<Net12x128RichHead, Othello>);
+static_assert(NetworkLike<Net12x128NoPat, Othello>);
+static_assert(NetworkLike<Net12x128Pat4, Othello>);
 static_assert(NetworkLike<Net12x128Phase2, Othello>);
 static_assert(NetworkLike<Net12x128Phase4, Othello>);
 static_assert(NetworkLike<Net12x128ExtPat, Othello>);
+static_assert(NetworkLike<Net12x128Pat14, Othello>);
 static_assert(NetworkLike<Net12x128ExtraPlanes, Othello>);
 static_assert(NetworkLike<Net12x128FullStem, Othello>);
+static_assert(NetworkLike<Net12x128_10r2a, Othello>);
+static_assert(NetworkLike<Net12x128_8r4a, Othello>);
+static_assert(NetworkLike<Net12x128_6r6a, Othello>);
+static_assert(NetworkLike<Net12x128_12a, Othello>);
 }  // namespace othello::variants
