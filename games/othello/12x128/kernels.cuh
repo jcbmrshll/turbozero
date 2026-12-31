@@ -418,4 +418,8 @@ __global__ void k_relu_back(const real_t* out, size_t numbers, real_t* g) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < numbers && !(out[i] > 0)) g[i] = 0;
 }
+__global__ void k_add_inplace(real_t* __restrict__ dst, const real_t* __restrict__ src, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
 }  // namespace othello

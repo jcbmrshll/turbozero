@@ -557,6 +557,14 @@ class VariantRayNetwork : othello::Layers {
   public:
     using Spec = S;
     static constexpr int STATISTICS = N::size;
+    static constexpr int AUX_CHANNELS = C;
+    static constexpr int AUX_POOLED = 2 * POOLED;
+    const real_t* aux_spatial_features() const { return trunk[BLOCKS]; }
+    const real_t* aux_pooled_features() const { return pooled; }
+    void set_aux_grads(const real_t* g_spatial, const real_t* g_pooled) {
+        aux_gspatial_ = g_spatial;
+        aux_gpooled_ = g_pooled;
+    }
     static inline int tile = 512;
     static inline int back_boards = 4;
     static std::vector<Size> sizes() {
@@ -823,6 +831,10 @@ class VariantRayNetwork : othello::Layers {
             product(NO, NO, POOLED, t.boards, HEAD, weights + W::pool_linear, POOLED, gb, HEAD, gpool, 2 * POOLED);
             product(NO, NO, POOLED, t.boards, 1, weights + W::pass_w, POOLED, glogits + row * ACTIONS + PASS, ACTIONS,
                     gpool, 2 * POOLED, 1);
+            if (aux_gpooled_) {
+                const size_t n_pool = size_t(t.boards) * 2 * POOLED;
+                LAUNCH(blocks_of(n_pool, 256), 256, k_add_inplace, gpool, aux_gpooled_ + row * 2 * POOLED, n_pool);
+            }
             LAUNCH(t.boards, 2 * HEAD, k_pool_back, y, n, pooled + row * 2 * POOLED, ties + row * 2 * HEAD, gpool, g);
             if constexpr (S::ATTENTIVE)
                 LAUNCH(t.boards, AttentionVar<QUERIES>::THREADS, k_attend_back_var<QUERIES>, y, n,
@@ -850,6 +862,10 @@ class VariantRayNetwork : othello::Layers {
         });
         ready(N::last, C, squares);
         LAUNCH(count, C, (k_back_apply<C, true, compute_t, real_t, real_t>), gc, trunk[BLOCKS], last, gtrunk);
+        if (aux_gspatial_) {
+            const size_t n_sp = size_t(count) * 64 * C;
+            LAUNCH(blocks_of(n_sp, 256), 256, k_add_inplace, gtrunk, aux_gspatial_, n_sp);
+        }
 
         // Trunk blocks backward
         LAUNCH(count, C, (k_back_sums<C, false, real_t>), gtrunk, added[BLOCKS], norm.at(N::added(BLOCKS)), part);
@@ -974,6 +990,7 @@ class VariantRayNetwork : othello::Layers {
     real_t* stem_grads = device<real_t>(C * S::STEM_TOTAL);
     compute_t *tile_a, *tile_b;
     real_t *part, *tap_part, *sums;
+    const real_t *aux_gspatial_ = nullptr, *aux_gpooled_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
