@@ -20,16 +20,11 @@
 #include <vector>
 
 #include "../dataset.h"
+#include "../distill_targets.cuh"
 #include "../game.h"
 
 namespace othello::distill {
 
-constexpr uint8_t FLAG_FULL = 1;
-constexpr uint8_t FLAG_NOISY = 2;
-constexpr uint8_t FLAG_PROVEN = 4;
-constexpr uint8_t FLAG_AFTER_SOLVE = 8;
-constexpr uint8_t FLAG_PERFECT = 16;
-constexpr uint8_t FLAG_NEXT_PERFECT = 32;
 constexpr uint8_t PASS_ACTION = 64;
 constexpr uint8_t NO_MOVE = 255;
 
@@ -82,11 +77,6 @@ constexpr bool matches_dtype(const std::string& type) {
 
 inline int legal_move_count(uint64_t legal_mask) {
     return legal_mask ? __builtin_popcountll(legal_mask) : 1;
-}
-
-inline void legal_mask_to_bytes(uint64_t legal_mask, uint8_t legal_bytes[9]) {
-    std::memcpy(legal_bytes, &legal_mask, 8);
-    legal_bytes[8] = legal_mask == 0 ? 1 : 0;
 }
 
 // Reconstruct a dense [65] float array from a sparse u2 move column (visits, early_visits).

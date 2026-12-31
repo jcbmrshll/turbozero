@@ -165,3 +165,111 @@ def test_summary_table_ranking_and_visits_curve_command(tmp_path: Path) -> None:
     assert f"run_slow={specs[0].out_dir / 'weights' / 'final.weights'}" in curve_cmd
     assert "--visits" in curve_cmd and "4096" in curve_cmd
     assert "--prior-temperature" in curve_cmd and "1.75" in curve_cmd
+
+
+@pytest.mark.parametrize(
+    ("preset", "expected_flag", "min_runs"),
+    [
+        ("mix", "--data", 4),
+        ("dedup", "--dedup-cap", 4),
+        ("aux", "--aux-ownership-weight", 8),
+        ("targets", "--policy-target", 8),
+        ("arch", "--arch", 9),
+        ("arch-widths", "--arch", 6),
+    ],
+)
+def test_track_presets_dry_run(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    preset: str,
+    expected_flag: str,
+    min_runs: int,
+) -> None:
+    out_dir = tmp_path / f"dry_{preset}"
+    rc = sweep.main(
+        [
+            "--program",
+            "build/distill",
+            "--out",
+            str(out_dir),
+            "--preset",
+            preset,
+            "--data",
+            "tests/data/000000.games",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    assert not out_dir.exists()
+    out = capsys.readouterr().out
+    assert "Dry run:" in out
+    assert expected_flag in out
+    runs = sweep.expand_runs(
+        out_root=out_dir,
+        base_params={"data": "tests/data/000000.games"},
+        preset=preset,
+    )
+    assert len(runs) >= min_runs
+
+
+def test_flipsight_eval_meta_integration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fs_meta = tmp_path / "fs_val.meta.npz"
+    resolved_bin = sweep.resolve_flipsight_bin_path(fs_meta)
+    assert resolved_bin == tmp_path / "fs_val.bin"
+
+    specs = [
+        sweep.RunSpec("arch_12x128", {"arch": "12x128"}, tmp_path / "arch_12x128"),
+        sweep.RunSpec("arch_16x96", {"arch": "16x96"}, tmp_path / "arch_16x96"),
+    ]
+    for s in specs:
+        (s.out_dir / "weights").mkdir(parents=True)
+        (s.out_dir / "weights" / "best.weights").write_bytes(b"")
+
+    fs_dir = tmp_path / "flipsight_eval"
+    curves = sweep.build_flipsight_curve_commands(
+        top_runs=specs,
+        bin_path=resolved_bin,
+        out_dir=fs_dir,
+        curve_program="build/distill",
+        visits=4096,
+        prior_temperature=1.5,
+    )
+    assert len(curves) == 2
+    assert curves[1][2][:4] == ["build/distill", "curve", "--arch", "16x96"]
+
+    eval_cmd = sweep.build_flipsight_eval_command(
+        [(s, m) for s, m, _ in curves],
+        bin_path=resolved_bin,
+        meta_path=fs_meta,
+        out_dir=fs_dir,
+    )
+    assert str(sweep.FLIPSIGHT_EVAL_SCRIPT) in eval_cmd
+    assert "--meta" in eval_cmd and str(fs_meta) in eval_cmd
+    assert "--bin" in eval_cmd and str(resolved_bin) in eval_cmd
+    moves_arg = eval_cmd[eval_cmd.index("--moves") + 1]
+    assert "arch_12x128=" in moves_arg and "arch_16x96=" in moves_arg
+
+    # Dry-run CLI prints FlipSight eval plan when --flipsight-eval-meta and --visits-curve-top are given.
+    rc = sweep.main(
+        [
+            "--program",
+            "build/distill",
+            "--out",
+            str(tmp_path / "dry_fs"),
+            "--preset",
+            "targets",
+            "--data",
+            "tests/data/000000.games",
+            "--visits-curve-top",
+            "2",
+            "--flipsight-eval-meta",
+            str(fs_meta),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr().out
+    assert "FlipSight eval (post-curve):" in captured
+    assert "eval_slices.py" in captured

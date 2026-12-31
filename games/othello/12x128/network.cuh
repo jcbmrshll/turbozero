@@ -20,6 +20,14 @@ class RayNetwork : othello::Layers {
 
   public:
     static constexpr int STATISTICS = N::size;
+    static constexpr int AUX_CHANNELS = C;
+    static constexpr int AUX_POOLED = 2 * POOLED;
+    const real_t* aux_spatial_features() const { return trunk[BLOCKS]; }
+    const real_t* aux_pooled_features() const { return pooled; }
+    void set_aux_grads(const real_t* g_spatial, const real_t* g_pooled) {
+        aux_gspatial_ = g_spatial;
+        aux_gpooled_ = g_pooled;
+    }
     // Sizes that fit the GPU, read when a network is made. The gradients' last bits depend on both
     static inline int tile = 512;       // boards whose maps stay in the cache together: for one of 64 MB, where
                                         // 384 is as fast, 256 and 768 take 6% longer. PLAY goes by it too
@@ -264,6 +272,10 @@ class RayNetwork : othello::Layers {
             product(NO, NO, POOLED, t.boards, HEAD, weights + W::pool_linear, POOLED, gb, HEAD, gpool, 2 * POOLED);
             product(NO, NO, POOLED, t.boards, 1, weights + W::pass_w, POOLED, glogits + row * ACTIONS + PASS, ACTIONS,
                     gpool, 2 * POOLED, 1);
+            if (aux_gpooled_) {
+                const size_t n_pool = size_t(t.boards) * 2 * POOLED;
+                LAUNCH(blocks_of(n_pool, 256), 256, k_add_inplace, gpool, aux_gpooled_ + row * 2 * POOLED, n_pool);
+            }
             LAUNCH(t.boards, 2 * HEAD, k_pool_back, y, n, pooled + row * 2 * POOLED, ties + row * 2 * HEAD, gpool, g);
             if (S::ATTENTIVE)
                 LAUNCH(t.boards, ATTENTION, k_attend_back, y, n, weights + W::queries, features + row * FEATURES,
@@ -290,6 +302,10 @@ class RayNetwork : othello::Layers {
         });
         ready(N::last, C, squares);
         LAUNCH(count, C, (k_back_apply<C, true, compute_t, real_t, real_t>), gc, trunk[BLOCKS], last, gtrunk);
+        if (aux_gspatial_) {
+            const size_t n_sp = size_t(count) * 64 * C;
+            LAUNCH(blocks_of(n_sp, 256), 256, k_add_inplace, gtrunk, aux_gspatial_, n_sp);
+        }
 
         // gtrunk is that of the trunk after a block, and so of what the block added, normalized
         LAUNCH(count, C, (k_back_sums<C, false, real_t>), gtrunk, added[BLOCKS], norm.at(N::added(BLOCKS)), part);
@@ -396,4 +412,5 @@ class RayNetwork : othello::Layers {
     real_t* stem_grads = device<real_t>(C * othello::STEM);
     compute_t *tile_a, *tile_b;             // one tile's
     real_t *part, *tap_part, *sums;         // partial sums, a row a thread block, and sums of those
+    const real_t *aux_gspatial_ = nullptr, *aux_gpooled_ = nullptr;
 };

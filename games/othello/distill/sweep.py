@@ -27,22 +27,164 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VISITS_CURVE_SCRIPT = REPO_ROOT / "games/othello/visits_curve.py"
+FLIPSIGHT_EVAL_SCRIPT = REPO_ROOT / "games/othello/flipsight_eval/eval_slices.py"
 
 DEFAULT_FLIPSIGHT = "~/.cache/turbozero/othello/datasets/r1792-flipsight-1024v"
 DEFAULT_GGS = "~/.cache/turbozero/othello/datasets/r1780-1024v"
 
+_MIX_PRESET: list[tuple[str, dict[str, str]]] = [
+    ("flipsight_100", {"data": DEFAULT_FLIPSIGHT}),
+    ("ggs_100", {"data": DEFAULT_GGS}),
+    ("mix_50_50", {"data": f"{DEFAULT_FLIPSIGHT}:0.5,{DEFAULT_GGS}:0.5"}),
+    ("mix_75_25", {"data": f"{DEFAULT_FLIPSIGHT}:0.75,{DEFAULT_GGS}:0.25"}),
+]
+
 PRESETS: dict[str, list[tuple[str, dict[str, str]]]] = {
-    "data-mix": [
-        ("flipsight_100", {"data": DEFAULT_FLIPSIGHT}),
-        ("ggs_100", {"data": DEFAULT_GGS}),
-        ("mix_50_50", {"data": f"{DEFAULT_FLIPSIGHT}:0.5,{DEFAULT_GGS}:0.5"}),
-        ("mix_75_25", {"data": f"{DEFAULT_FLIPSIGHT}:0.75,{DEFAULT_GGS}:0.25"}),
-    ],
+    "mix": _MIX_PRESET,
+    "data-mix": _MIX_PRESET,
     "dedup": [
         ("dedup_0", {"dedup-cap": "0"}),
         ("dedup_1", {"dedup-cap": "1"}),
         ("dedup_2", {"dedup-cap": "2"}),
         ("dedup_4", {"dedup-cap": "4"}),
+    ],
+    "aux": [
+        ("baseline_no_aux", {}),
+        ("aux_soft", {"aux-soft-weight": "0.5", "aux-soft-temp": "4.0"}),
+        ("aux_reply", {"aux-reply-weight": "0.25"}),
+        (
+            "aux_optimistic",
+            {"aux-optimistic-weight": "0.25", "aux-optimistic-scale": "8.0"},
+        ),
+        ("aux_ownership", {"aux-ownership-weight": "0.5"}),
+        ("aux_short_value", {"aux-short-value-weight": "0.5"}),
+        ("aux_wdl", {"aux-wdl-weight": "0.5"}),
+        (
+            "aux_teacher_kl",
+            {
+                "aux-teacher-policy-weight": "0.5",
+                "aux-teacher-policy-temp": "2.0",
+                "aux-teacher-margin-weight": "0.5",
+                "aux-teacher-margin-temp": "2.0",
+            },
+        ),
+        (
+            "aux_combo",
+            {
+                "aux-soft-weight": "0.5",
+                "aux-soft-temp": "4.0",
+                "aux-reply-weight": "0.25",
+                "aux-ownership-weight": "0.5",
+                "aux-short-value-weight": "0.5",
+                "aux-wdl-weight": "0.25",
+            },
+        ),
+    ],
+    "targets": [
+        (
+            "baseline_visits_outcome",
+            {
+                "policy-target": "visits",
+                "value-target": "outcome",
+                "margin-loss": "two_hot_ce",
+            },
+        ),
+        (
+            "katago_pruned",
+            {
+                "policy-target": "katago_pruned",
+                "value-target": "outcome",
+                "margin-loss": "two_hot_ce",
+            },
+        ),
+        (
+            "completed_q",
+            {
+                "policy-target": "completed_q",
+                "value-target": "outcome",
+                "margin-loss": "two_hot_ce",
+            },
+        ),
+        (
+            "early_256v_visits",
+            {
+                "policy-target": "visits",
+                "use-early-visits": "1",
+                "value-target": "outcome",
+                "margin-loss": "two_hot_ce",
+            },
+        ),
+        (
+            "value_phase_decay",
+            {
+                "policy-target": "visits",
+                "value-target": "phase_decay",
+                "q-mix-alpha": "0.5",
+                "q-mix-decay": "linear",
+                "q-mix-horizon": "30",
+            },
+        ),
+        (
+            "margin_hl_gauss",
+            {
+                "policy-target": "visits",
+                "value-target": "outcome",
+                "margin-loss": "hl_gauss",
+                "hl-sigma": "2.0",
+            },
+        ),
+        (
+            "margin_hybrid_huber",
+            {
+                "policy-target": "visits",
+                "value-target": "outcome",
+                "margin-loss": "hybrid_ce_huber",
+                "huber-delta": "4.0",
+                "huber-weight": "0.1",
+            },
+        ),
+        (
+            "close_gaussian",
+            {
+                "policy-target": "visits",
+                "value-target": "outcome",
+                "close-loss-mode": "gaussian",
+                "close-loss-sigma": "10.0",
+                "close-loss-min-weight": "0.25",
+            },
+        ),
+        (
+            "targets_combo",
+            {
+                "policy-target": "katago_pruned",
+                "value-target": "phase_decay",
+                "q-mix-alpha": "0.5",
+                "margin-loss": "hl_gauss",
+                "hl-sigma": "2.0",
+                "close-loss-mode": "gaussian",
+                "close-loss-sigma": "10.0",
+                "close-loss-min-weight": "0.25",
+            },
+        ),
+    ],
+    "arch": [
+        ("arch_12x128", {"arch": "12x128"}),
+        ("arch_16x128", {"arch": "16x128"}),
+        ("arch_12x128_exp15", {"arch": "12x128_exp15"}),
+        ("arch_12x128_gated15", {"arch": "12x128_gated15"}),
+        ("arch_12x128_rich_head", {"arch": "12x128_rich_head"}),
+        ("arch_12x128_phase4", {"arch": "12x128_phase4"}),
+        ("arch_12x128_ext_pat", {"arch": "12x128_ext_pat"}),
+        ("arch_12x128_extra_planes", {"arch": "12x128_extra_planes"}),
+        ("arch_12x128_full_stem", {"arch": "12x128_full_stem"}),
+    ],
+    "arch-widths": [
+        ("arch_12x128", {"arch": "12x128"}),
+        ("arch_16x96", {"arch": "16x96"}),
+        ("arch_8x160", {"arch": "8x160"}),
+        ("arch_12x192", {"arch": "12x192"}),
+        ("arch_12x128_gated20", {"arch": "12x128_gated20"}),
+        ("arch_12x128_phase2", {"arch": "12x128_phase2"}),
     ],
     "positions": [
         ("deep_only", {"all-positions": "0", "include-solve-lines": "0"}),
@@ -376,6 +518,79 @@ def build_visits_curve_command(
     return cmd
 
 
+def resolve_flipsight_bin_path(
+    meta_path: Path,
+    explicit_bin: Path | None = None,
+    curve_engine_set: str | None = None,
+) -> Path:
+    if explicit_bin is not None:
+        return explicit_bin.expanduser()
+    expanded_meta = meta_path.expanduser()
+    if expanded_meta.name.endswith(".meta.npz"):
+        return expanded_meta.with_name(
+            expanded_meta.name.removesuffix(".meta.npz") + ".bin"
+        )
+    if curve_engine_set:
+        return Path(curve_engine_set).expanduser()
+    return expanded_meta.with_suffix(".bin")
+
+
+def build_flipsight_curve_commands(
+    top_runs: list[RunSpec],
+    bin_path: Path,
+    out_dir: Path,
+    curve_program: str,
+    visits: int,
+    prior_temperature: float,
+    checkpoint: str = "best.weights",
+) -> list[tuple[RunSpec, Path, list[str]]]:
+    planned: list[tuple[RunSpec, Path, list[str]]] = []
+    for spec in top_runs:
+        ckpt = spec.out_dir / "weights" / checkpoint
+        if not ckpt.is_file():
+            ckpt = spec.out_dir / "weights" / "final.weights"
+        moves_path = out_dir / f"{spec.name}.moves"
+        cmd = [curve_program, "curve"]
+        if "arch" in spec.params:
+            cmd.extend(["--arch", spec.params["arch"]])
+        cmd.extend(
+            [
+                str(bin_path),
+                str(moves_path),
+                str(ckpt),
+                str(visits),
+                str(prior_temperature),
+            ]
+        )
+        planned.append((spec, moves_path, cmd))
+    return planned
+
+
+def build_flipsight_eval_command(
+    moves_by_run: list[tuple[RunSpec, Path]],
+    bin_path: Path,
+    meta_path: Path,
+    out_dir: Path,
+) -> list[str]:
+    moves_arg = ",".join(
+        f"{spec.name}={moves_path}" for spec, moves_path in moves_by_run
+    )
+    return [
+        sys.executable,
+        str(FLIPSIGHT_EVAL_SCRIPT),
+        "--bin",
+        str(bin_path),
+        "--meta",
+        str(meta_path),
+        "--moves",
+        moves_arg,
+        "--out-json",
+        str(out_dir / "slices.json"),
+        "--out-md",
+        str(out_dir / "slices.md"),
+    ]
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -390,7 +605,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--preset",
         choices=sorted(PRESETS),
         default=None,
-        help="named Track 4 grid preset",
+        help="named sweep preset (Tracks 1-4: arch, aux, targets, mix/data-mix, dedup, positions, sampling, optim)",
     )
     parser.add_argument(
         "--grid",
@@ -408,6 +623,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="shared distill flag (repeatable)",
     )
     # Convenience shared flags (forwarded directly to build/distill)
+    parser.add_argument("--arch", default=None)
     parser.add_argument("--data", default=None)
     parser.add_argument("--from", dest="from_weights", default=None)
     parser.add_argument("--eval-bins", default=None)
@@ -444,12 +660,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--curve-temp", type=float, default=1.5)
     parser.add_argument("--curve-program", default=None, help="defaults to --program")
     parser.add_argument("--curve-engine-set", default=None)
+    parser.add_argument(
+        "--flipsight-eval-meta",
+        type=Path,
+        default=None,
+        help="FlipSight .meta.npz path; invokes flipsight_eval/eval_slices.py on top checkpoints after visits_curve",
+    )
+    parser.add_argument(
+        "--flipsight-eval-bin",
+        type=Path,
+        default=None,
+        help="optional FlipSight .bin path (defaults to <meta_stem>.bin)",
+    )
     return parser.parse_args(argv)
 
 
 def collect_base_params(args: argparse.Namespace) -> dict[str, str]:
     base = parse_kv_list(args.base_arg)
     convenience: dict[str, Any] = {
+        "arch": args.arch,
         "data": args.data,
         "from": args.from_weights,
         "eval-bins": args.eval_bins,
@@ -484,6 +713,28 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[{idx}/{len(runs)}] {spec.name}: {' '.join(build_command(args.program, spec))}"
             )
+        if args.visits_curve_top > 0 and args.flipsight_eval_meta is not None:
+            fs_meta = args.flipsight_eval_meta.expanduser()
+            fs_bin = resolve_flipsight_bin_path(
+                fs_meta, args.flipsight_eval_bin, args.curve_engine_set
+            )
+            fs_dir = args.out / "flipsight_eval"
+            preview = runs[: args.visits_curve_top]
+            fs_curves = build_flipsight_curve_commands(
+                top_runs=preview,
+                bin_path=fs_bin,
+                out_dir=fs_dir,
+                curve_program=args.curve_program or args.program,
+                visits=args.curve_visits,
+                prior_temperature=args.curve_temp,
+            )
+            fs_eval_cmd = build_flipsight_eval_command(
+                [(spec, moves_path) for spec, moves_path, _ in fs_curves],
+                bin_path=fs_bin,
+                meta_path=fs_meta,
+                out_dir=fs_dir,
+            )
+            print("FlipSight eval (post-curve):", " ".join(fs_eval_cmd))
         return 0
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -552,6 +803,41 @@ def main(argv: list[str] | None = None) -> int:
             )
             print("\nRunning visits_curve:", " ".join(curve_cmd), flush=True)
             subprocess.run(curve_cmd, check=True)
+
+            if args.flipsight_eval_meta is not None:
+                fs_meta = args.flipsight_eval_meta.expanduser()
+                fs_bin = resolve_flipsight_bin_path(
+                    fs_meta, args.flipsight_eval_bin, args.curve_engine_set
+                )
+                fs_dir = args.out / "flipsight_eval"
+                fs_dir.mkdir(parents=True, exist_ok=True)
+                fs_curves = build_flipsight_curve_commands(
+                    top_runs=top_runs,
+                    bin_path=fs_bin,
+                    out_dir=fs_dir,
+                    curve_program=args.curve_program or args.program,
+                    visits=args.curve_visits,
+                    prior_temperature=args.curve_temp,
+                )
+                for spec, _, c_cmd in fs_curves:
+                    print(
+                        f"\nRunning FlipSight curve for {spec.name}:",
+                        " ".join(c_cmd),
+                        flush=True,
+                    )
+                    subprocess.run(c_cmd, check=True)
+                fs_eval_cmd = build_flipsight_eval_command(
+                    [(spec, moves_path) for spec, moves_path, _ in fs_curves],
+                    bin_path=fs_bin,
+                    meta_path=fs_meta,
+                    out_dir=fs_dir,
+                )
+                print(
+                    "\nRunning FlipSight eval_slices:",
+                    " ".join(fs_eval_cmd),
+                    flush=True,
+                )
+                subprocess.run(fs_eval_cmd, check=True)
 
     return 0
 

@@ -177,6 +177,7 @@ struct RowView {
     uint64_t game_uid = 0;
 
     bool is_solve_line() const { return solve != nullptr; }
+    bool has_column(const char* name) const { return !solve && shard && shard->has_column(name); }
 
     uint64_t me() const { return solve ? solve->me : shard->col<uint64_t>("me")[pos_idx]; }
     uint64_t opp() const { return solve ? solve->opp : shard->col<uint64_t>("opp")[pos_idx]; }
@@ -223,6 +224,37 @@ struct RowView {
     uint32_t game_start() const { return solve ? 0 : shard->game_start(shard->pos_game(pos_idx)); }
     uint32_t game_end() const { return solve ? 0 : shard->game_end(shard->pos_game(pos_idx)); }
     uint32_t ply() const { return solve ? 0 : pos_idx - game_start(); }
+    uint64_t next_legal(bool& available) const {
+        if (!solve && shard && pos_idx + 1 < game_end()) {
+            available = true;
+            return shard->col<uint64_t>("legal")[pos_idx + 1];
+        }
+        available = false;
+        return 0ULL;
+    }
+
+    // Zero-copy sparse move column pointers for non-solve rows (length == legal_move_count(legal())).
+    const uint16_t* sparse_visits() const {
+        return solve ? nullptr : shard->col<uint16_t>("visits") + shard->move_offset(pos_idx);
+    }
+    const uint16_t* sparse_early_visits() const {
+        const int32_t d = deep_idx();
+        return d >= 0 ? shard->col<uint16_t>("early_visits") + shard->deep_move_offset(size_t(d)) : nullptr;
+    }
+    const uint16_t* sparse_q_f2() const {
+        return solve ? nullptr : shard->col<uint16_t>("q") + shard->move_offset(pos_idx);
+    }
+    const uint16_t* sparse_early_q_f2() const {
+        const int32_t d = deep_idx();
+        return d >= 0 ? shard->col<uint16_t>("early_q") + shard->deep_move_offset(size_t(d)) : nullptr;
+    }
+    const uint16_t* sparse_logit_f2() const {
+        return solve ? nullptr : shard->col<uint16_t>("logit") + shard->move_offset(pos_idx);
+    }
+    const uint16_t* sparse_noisy_prior_f2() const {
+        const int32_t d = deep_idx();
+        return d >= 0 ? shard->col<uint16_t>("noisy_prior") + shard->deep_move_offset(size_t(d)) : nullptr;
+    }
 
     // Dense legal-move arrays of length 65 (index 64 = pass).
     uint32_t dense_visit_policy(float out[Othello::ACTIONS]) const {
@@ -304,6 +336,7 @@ struct LoaderConfig {
     int close_margin = 8;                   // disc threshold for "close" positions
     std::string sample_weight_mode = "sample";  // sample (CDF draw) | loss (per-sample loss multiplier)
     bool augment_symmetry = true;           // random 8-fold dihedral augmentation on the fly
+    std::vector<std::string> extra_columns; // additional .games columns to validate when opening shards
 };
 
 struct SourceStats {
@@ -573,7 +606,13 @@ class DatasetLoader {
 
         // Required core columns validated on every shard.
         std::vector<std::string> req_cols = {"me", "opp", "legal", "flags", "action", "margin", "game_moves", "visits"};
-        if (!eff_metric.empty() && eff_scale > 0.0f) req_cols.push_back(eff_metric);
+        auto add_req = [&](const std::string& col) {
+            if (!col.empty() && std::find(req_cols.begin(), req_cols.end(), col) == req_cols.end()) {
+                req_cols.push_back(col);
+            }
+        };
+        if (!eff_metric.empty() && eff_scale > 0.0f) add_req(eff_metric);
+        for (const std::string& col : cfg_.extra_columns) add_req(col);
 
         const auto specs = parse_data_specs(cfg_.data);
         sources_.reserve(specs.size());
