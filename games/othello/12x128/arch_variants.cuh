@@ -3,7 +3,7 @@
 // Builds on the existing 12x128 kernels without modifying any baseline files, adding:
 //   - Arbitrary depth/width and rational MLP expansion ratio (EXPAND_NUM / EXPAND_DEN)
 //   - General-width ray scan backward supporting non-power-of-2 gate groups (e.g., C = 16, 96, 160, 192)
-//   - Optional gated MLP (ReLU-GLU: (value * film_scale + film_add) * relu(gate))
+//   - Optional gated MLP (ReLU-GLU matching donnager: relu(u * (1 + tanh(gamma)) + pool_add) * v)
 //   - Configurable phase-conditioned pattern LUTs (PAT_PHASES = 0, 1, 2, 3, 4, ...)
 //   - Optional extended pattern set (EXT_PATTERNS: adds diag6, edge2x, corner2x5)
 //   - Optional explicit bitboard input planes (EXTRA_PLANES: legal moves, frontier discs, stable edges)
@@ -137,9 +137,9 @@ __global__ void k_hidden_glu(const compute_t* __restrict__ y, Norm norm, const r
     const real_t add = film[0], scale = 1 + tanh(film[H]);
 #pragma unroll
     for (int sq = 0; sq < 64; sq++) {
-        const real_t a = na.y(real(y[sq * (2 * H)]));
-        const real_t b = nb.y(real(y[sq * (2 * H) + H]));
-        out[sq * H] = compute((a * scale + add) * relu(b));
+        const real_t u = na.y(real(y[sq * (2 * H)]));
+        const real_t v = nb.y(real(y[sq * (2 * H) + H]));
+        out[sq * H] = compute(relu(u * scale + add) * v);
     }
 }
 
@@ -158,20 +158,20 @@ __global__ void k_hidden_glu_back(const compute_t* __restrict__ g, const compute
     Sums sums_a, sums_b;
 #pragma unroll
     for (int sq = 0; sq < 64; sq++) {
-        const real_t va = real(y[sq * (2 * H)]), vb = real(y[sq * (2 * H) + H]);
-        const real_t a = na.y(va), b = nb.y(vb);
+        const real_t vu = real(y[sq * (2 * H)]), vv = real(y[sq * (2 * H) + H]);
+        const real_t u = na.y(vu), v = nb.y(vv);
         const real_t gout = real(g[sq * H]);
-        const real_t val = a * scale + add;
-        const real_t g_act = b > 0 ? b : real_t(0);
-        const real_t gval = gout * g_act;
-        gadd += gval;
-        gscale += gval * a;
-        const compute_t ga = compute(gval * scale);
-        const compute_t gb = compute(b > 0 ? gout * val : real_t(0));
-        gy[sq * (2 * H)] = ga;
-        gy[sq * (2 * H) + H] = gb;
-        sums_a.add(real(ga), real(ga) * na.z(va));
-        sums_b.add(real(gb), real(gb) * nb.z(vb));
+        const real_t pre = u * scale + add;
+        const bool on = pre > 0;
+        const real_t gpre = on ? gout * v : real_t(0);
+        gadd += gpre;
+        gscale += gpre * u;
+        const compute_t gu = compute(gpre * scale);
+        const compute_t gv = compute(on ? gout * pre : real_t(0));
+        gy[sq * (2 * H)] = gu;
+        gy[sq * (2 * H) + H] = gv;
+        sums_a.add(real(gu), real(gu) * na.z(vu));
+        sums_b.add(real(gv), real(gv) * nb.z(vv));
     }
     gfilm[0] = gadd;
     gfilm[H] = gscale * (1 - turn * turn);
