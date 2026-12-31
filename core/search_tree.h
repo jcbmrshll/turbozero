@@ -22,12 +22,18 @@ struct SearchOptions {
     // For values of any size: a move is scored by tanh((its value - the position's) / value_scale),
     // in the place of its value. 0: by its value, which is from -1 to 1
     float value_scale = 0;
+    bool keep_root_priors = false;  // when continuing a search without redrawing root noise
 };
 
 template <GameLike G>
 struct SearchResult {
     int visits[G::ACTIONS];
-    float value;  // the root's, for the player to move
+    float value;        // the root's, for the player to move
+    float raw_value;    // the network's own value at the root
+    float loss, shift;  // Q(best) - Q(raw_top) and |value - raw_value|; 0 when proven
+    float policy_kl;    // KL(visits || prior) with 1e-3 uniform spread on prior
+    uint8_t raw_top_action, best_action;
+    bool proven;
 };
 
 // A search is begin(), then evaluated() or solved() after each next_leaf() that is true.
@@ -84,7 +90,7 @@ class SearchTree {
     void begin(const SearchOptions& search) {
         options = search, left = search.visits;
         if (moved) forget_the_past();
-        if (nodes[root].count) set_root_priors();
+        if (nodes[root].count && !search.keep_root_priors) set_root_priors();
     }
 
     // Searches on until the network is needed, for the position `input`; false once the search is
@@ -119,7 +125,7 @@ class SearchTree {
     // the network's answer for the last leaf: its value for the player to move, the policy's logits
     void evaluated(float value, const float* logits) {
         Node& node = nodes[leaf];
-        node.first = int(edges.size());
+        node.first = int(edges.size()), node.first_value = value;
         float highest = -INFINITY, total = 0;
         for (int a = 0; a < G::ACTIONS; a++)
             if (G::legal(node.state, a)) {
@@ -135,8 +141,35 @@ class SearchTree {
 
     SearchResult<G> result() {
         const Node& node = nodes[root];
-        SearchResult<G> r{{}, node.visits ? float(std::clamp(node.total / (unit * node.visits), double(node.lower), double(node.upper))) : 0};
-        for (const Edge& e : edges_of(node)) r.visits[e.action] = e.visits;
+        SearchResult<G> r{};
+        r.value = node.visits ? float(std::clamp(node.total / (unit * node.visits), double(node.lower), double(node.upper))) : 0;
+        r.raw_value = node.first_value;
+        r.proven = node.proven();
+        const Edge *likeliest = nullptr, *best = nullptr;
+        int total_visits = 0;
+        for (const Edge& e : edges_of(node)) {
+            r.visits[e.action] = e.visits;
+            total_visits += e.visits;
+            if (!likeliest || e.prior > likeliest->prior) likeliest = &e;
+            if (!best || e.visits > best->visits) best = &e;
+        }
+        if (likeliest) r.raw_top_action = likeliest->action;
+        if (best) r.best_action = best->action;
+        if (total_visits > 0 && node.count > 0) {
+            constexpr double SPREAD = 1e-3;
+            double kl = 0;
+            for (const Edge& e : edges_of(node)) {
+                if (!e.visits) continue;
+                const double p = double(e.visits) / total_visits;
+                const double q = (1 - SPREAD) * e.prior + SPREAD / node.count;
+                kl += p * std::log(p / q);
+            }
+            r.policy_kl = float(std::max(0.0, kl));
+        }
+        if (!best || node.proven()) return r;
+        r.shift = std::fabs(r.value - node.first_value);
+        if (likeliest->visits)
+            r.loss = std::max(0.f, mean(best->total, best->visits) - mean(likeliest->total, likeliest->visits));
         return r;
     }
 
@@ -185,6 +218,7 @@ class SearchTree {
         int others;          // the last of the other ones, in `links`
         int queued;          // the last round of updates it was in
         float lower, upper;  // what its value is proven to be within
+        float first_value;   // the network's own value, once evaluated
         bool proven() const { return lower == upper; }
     };
     struct Link {
@@ -210,7 +244,7 @@ class SearchTree {
         }
         const int made = int(nodes.size());
         const float least = over ? outcome(state, G::player(state)) : -most;
-        nodes.push_back({state, 0, 0, 0, 0, level, NONE, 0, NONE, 0, least, over ? least : most});
+        nodes.push_back({state, 0, 0, 0, 0, level, NONE, 0, NONE, 0, least, over ? least : most, over ? least : 0.f});
         if constexpr (HasPositions<G>)
             if (!over) {
                 table[place] = made;
