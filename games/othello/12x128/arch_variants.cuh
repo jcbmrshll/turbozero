@@ -1,0 +1,1017 @@
+// Parameterized Othello ray-network variants for Track 1 architecture & stem screening.
+//
+// Builds on the existing 12x128 kernels without modifying any baseline files, adding:
+//   - Arbitrary depth/width and rational MLP expansion ratio (EXPAND_NUM / EXPAND_DEN)
+//   - General-width ray scan backward supporting non-power-of-2 gate groups (e.g., C = 16, 96, 160, 192)
+//   - Optional gated MLP (ReLU-GLU: (value * film_scale + film_add) * relu(gate))
+//   - Configurable phase-conditioned pattern LUTs (PAT_PHASES = 0, 1, 2, 3, 4, ...)
+//   - Optional extended pattern set (EXT_PATTERNS: adds diag6, edge2x, corner2x5)
+//   - Optional explicit bitboard input planes (EXTRA_PLANES: legal moves, frontier discs, stable edges)
+//   - Configurable margin-head attention queries (QUERIES) and phase basis count (HEAD_PHASES)
+//
+// Baseline parity: ArchSpec<12, 128, 2, 1, 1, false, false, false, 4, 6> matches
+// RayNetwork<othello::Rays<12, 128, true, true>> in parameter layout, tensor names, and math.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "margin_head.cuh"
+#include "patterns_ext.cuh"
+
+namespace othello {
+
+// ---------------------------------------------------------------------------
+// General-width ray scan backward (supports any C divisible by GATES, up to 1024)
+// ---------------------------------------------------------------------------
+// Avoids warp-shuffle assumptions on GROUP = C / GATES and keeps per-tap gradients
+// directly in tap_part so static shared memory stays small even for C = 160, 192, 256.
+template <int C>
+__global__ void k_scan_back_var(int count, int boards, const real_t* __restrict__ x, const compute_t* __restrict__ gates,
+                                Norm gate_norm, const compute_t* __restrict__ y, const compute_t* __restrict__ g,
+                                const real_t* w, Norm norm, real_t* __restrict__ gx, real_t* __restrict__ ggates,
+                                real_t* __restrict__ tap_part) {
+    constexpr int GROUP = C / GATES;
+    static_assert(C % GATES == 0 && C >= GATES);
+    __shared__ real_t opened[4][GATES * 64], gopened[GATES * 64], slope[GATES * 64], gopen_buf[7 * C];
+    const int c = threadIdx.x, gate = c / GROUP;
+    const Channel n(norm, c);
+    w += c * TAPS;
+    real_t* my_gw = tap_part + (size_t(blockIdx.x) * C + c) * TAPS;
+    for (int t = 0; t < TAPS; t++) my_gw[t] = 0;
+    for (int board = blockIdx.x * boards; board < min(count, int(blockIdx.x + 1) * boards); board++) {
+        __syncthreads();
+        for (int i = c; i < GATES * 64; i += C) {
+            const real_t v = Channel(gate_norm, i / 64).y(real(gates[(size_t(board) * 64 + i % 64) * GATES + i / 64]));
+            const real_t open = sigmoid(v);
+            slope[i] = open * sigmoid(-v), gopened[i] = 0;
+            for (int quarter = 0; quarter < 4; quarter++)
+                opened[quarter][i / 64 * 64 + turned(i % 64, 4 - quarter)] = open;
+        }
+        __syncthreads();
+        const size_t at = size_t(board) * 64 * C + c;
+        real_t in[64], gy[64], gin[64], centre = 0;
+#pragma unroll
+        for (int sq = 0; sq < 64; sq++) {
+            in[sq] = x[at + sq * C], gy[sq] = n.back(real(g[at + sq * C]), real(y[at + sq * C]));
+            gin[sq] = w[0] * gy[sq], centre += gy[sq] * in[sq];
+        }
+        my_gw[0] += centre;
+#pragma unroll 1
+        for (int quarter = 0; quarter < 4; quarter++) {
+            const real_t* open = opened[quarter] + gate * 64;
+#pragma unroll
+            for (int ray = 0; ray < 2; ray++) {
+                const int step = ray ? 9 : 1, tap = TURNED_TAPS[quarter][ray] - 1;
+                real_t k[8], gk[8] = {};
+#pragma unroll
+                for (int i = 1; i < 8; i++) k[i] = w[tap + i];
+#pragma unroll
+                for (int start = 0; start < 64; start++) {
+                    if (start % 8 && !(ray && start < 8)) continue;
+                    const int last = ray ? 7 - start / 8 - start % 8 : 7;
+                    if (!last) continue;
+                    real_t gopen[8] = {};
+#pragma unroll
+                    for (int s = 0; s < last; s++) {
+                        const int sq = start + s * step, reach = last - s;
+                        real_t h[9], e = gy[sq];
+#pragma unroll
+                        for (int i = 7; i > 1; i--) {
+                            const int from = sq + i * step;
+                            if (i == reach) h[i] = k[i] * in[from];
+                            else if (i < reach) h[i] = k[i] * in[from] + open[from] * h[i + 1];
+                        }
+#pragma unroll
+                        for (int i = 1; i < 8; i++) {
+                            const int from = sq + i * step;
+                            if (i > reach) continue;
+                            gk[i] += e * in[from], gin[from] += e * k[i];
+                            if (i < reach) gopen[s + i] += e * h[i + 1], e *= open[from];
+                        }
+                    }
+#pragma unroll
+                    for (int s = 1; s < last; s++) gopen_buf[(s - 1) * C + c] = gopen[s];
+                    __syncthreads();
+                    if (c % GROUP == 0) {
+#pragma unroll
+                        for (int s = 1; s < last; s++) {
+                            real_t total = 0;
+                            for (int m = 0; m < GROUP; m++) total += gopen_buf[(s - 1) * C + gate * GROUP + m];
+                            gopened[gate * 64 + start + s * step] += total;
+                        }
+                    }
+                    __syncthreads();
+                }
+#pragma unroll
+                for (int i = 1; i < 8; i++) my_gw[tap + i] += gk[i];
+            }
+            turn(in), turn(gy), turn(gin);
+            if (c % GROUP == 0) turn(gopened + gate * 64);
+        }
+#pragma unroll
+        for (int sq = 0; sq < 64; sq++) gx[at + sq * C] += gin[sq];
+        if (c % GROUP == 0) {
+            for (int sq = 0; sq < 64; sq++)
+                ggates[(size_t(board) * 64 + sq) * GATES + gate] = gopened[gate * 64 + sq] * slope[gate * 64 + sq];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gated MLP (ReLU-GLU) hidden layer kernels
+// ---------------------------------------------------------------------------
+// Input y has shape (boards, 64, 2*H): channels [0, H) are the linear value branch,
+// channels [H, 2*H) are the ReLU gate branch, both normalized by `norm` (2*H channels).
+// FiLM modulates the value branch: out = (a * (1 + tanh(film_scale)) + film_add) * relu(b).
+template <int H>
+__global__ void k_hidden_glu(const compute_t* __restrict__ y, Norm norm, const real_t* __restrict__ film,
+                             compute_t* __restrict__ out) {
+    const int c = threadIdx.x;
+    const size_t y_at = size_t(blockIdx.x) * 64 * (2 * H) + c;
+    const size_t o_at = size_t(blockIdx.x) * 64 * H + c;
+    y += y_at, out += o_at, film += size_t(blockIdx.x) * 2 * H + c;
+    const Channel na(norm, c), nb(norm, H + c);
+    const real_t add = film[0], scale = 1 + tanh(film[H]);
+#pragma unroll
+    for (int sq = 0; sq < 64; sq++) {
+        const real_t a = na.y(real(y[sq * (2 * H)]));
+        const real_t b = nb.y(real(y[sq * (2 * H) + H]));
+        out[sq * H] = compute((a * scale + add) * relu(b));
+    }
+}
+
+template <int H>
+__global__ void k_hidden_glu_back(const compute_t* __restrict__ g, const compute_t* __restrict__ y, Norm norm,
+                                  const real_t* __restrict__ film, compute_t* __restrict__ gy, real_t* __restrict__ gfilm,
+                                  real_t* __restrict__ part) {
+    const int c = threadIdx.x;
+    const size_t y_at = size_t(blockIdx.x) * 64 * (2 * H) + c;
+    const size_t g_at = size_t(blockIdx.x) * 64 * H + c;
+    const size_t row = size_t(blockIdx.x) * 2 * H + c;
+    g += g_at, y += y_at, gy += y_at, film += row, gfilm += row;
+    const Channel na(norm, c), nb(norm, H + c);
+    const real_t add = film[0], turn = tanh(film[H]), scale = 1 + turn;
+    real_t gadd = 0, gscale = 0;
+    Sums sums_a, sums_b;
+#pragma unroll
+    for (int sq = 0; sq < 64; sq++) {
+        const real_t va = real(y[sq * (2 * H)]), vb = real(y[sq * (2 * H) + H]);
+        const real_t a = na.y(va), b = nb.y(vb);
+        const real_t gout = real(g[sq * H]);
+        const real_t val = a * scale + add;
+        const real_t g_act = b > 0 ? b : real_t(0);
+        const real_t gval = gout * g_act;
+        gadd += gval;
+        gscale += gval * a;
+        const compute_t ga = compute(gval * scale);
+        const compute_t gb = compute(b > 0 ? gout * val : real_t(0));
+        gy[sq * (2 * H)] = ga;
+        gy[sq * (2 * H) + H] = gb;
+        sums_a.add(real(ga), real(ga) * na.z(va));
+        sums_b.add(real(gb), real(gb) * nb.z(vb));
+    }
+    gfilm[0] = gadd;
+    gfilm[H] = gscale * (1 - turn * turn);
+    constexpr int E = 2 * H;
+    part[(blockIdx.x * 2) * E + c] = sums_a.first;
+    part[(blockIdx.x * 2 + 1) * E + c] = sums_a.second;
+    part[(blockIdx.x * 2) * E + H + c] = sums_b.first;
+    part[(blockIdx.x * 2 + 1) * E + H + c] = sums_b.second;
+}
+
+// ---------------------------------------------------------------------------
+// Parameterized margin-head attention (Q queries) and phase basis (P phases)
+// ---------------------------------------------------------------------------
+template <int Q>
+struct AttentionVar {
+    static constexpr int ATTN = Q * HEAD;
+    static constexpr int THREADS = ((ATTN + 63) / 64) * 64;
+    real_t v[64][HEAD], share[Q][64], total[Q];
+    real_t logit[Q][64], unit[64];
+
+    static __device__ __forceinline__ real_t inverse_length(real_t square) { return 1 / sqrt(square + LENGTH_EPSILON); }
+
+    __device__ __forceinline__ void attend(const compute_t* __restrict__ y, Norm norm, const real_t* queries) {
+        const int t = threadIdx.x, sq = t % 64;
+        const int channel = 2 * HEAD + t % HEAD;
+        for (int i = t; i < 64 * HEAD; i += THREADS)
+            v[i / HEAD][t % HEAD] = relu(Channel(norm, channel).y(real(y[i / HEAD * HEADS + channel])));
+        __syncthreads();
+        for (int q = t / 64; q < Q; q += THREADS / 64) {
+            real_t dot = 0, vv = 0, qq = 0;
+#pragma unroll
+            for (int c = 0; c < HEAD; c++) {
+                const real_t a = v[sq][c], b = queries[q * HEAD + c];
+                dot += a * b, vv += a * a, qq += b * b;
+            }
+            const real_t one = inverse_length(vv);
+            if (q == 0) unit[sq] = one;
+            logit[q][sq] = fmin(exp(queries[ATTN + q]), MOST_SCALE) * dot * one * inverse_length(qq);
+            share[q][sq] = exp(logit[q][sq]);
+        }
+        __syncthreads();
+        if (t < Q) {
+            real_t sum = 0;
+            for (int s = 0; s < 64; s++) sum += share[t][s];
+            total[t] = sum;
+        }
+        __syncthreads();
+    }
+};
+
+template <int Q>
+__global__ void k_attend_var(const compute_t* __restrict__ y, Norm norm, const real_t* queries, real_t* features) {
+    using A = AttentionVar<Q>;
+    __shared__ A a;
+    a.attend(y + size_t(blockIdx.x) * 64 * HEADS, norm, queries);
+    if (threadIdx.x >= A::ATTN) return;
+    const int q = threadIdx.x / HEAD, c = threadIdx.x % HEAD;
+    real_t sum = 0;
+#pragma unroll
+    for (int sq = 0; sq < 64; sq++) sum += a.share[q][sq] * a.v[sq][c];
+    features[size_t(blockIdx.x) * (POOLED + A::ATTN) + POOLED + threadIdx.x] = sum / a.total[q];
+}
+
+template <int Q>
+__global__ void k_attend_back_var(const compute_t* __restrict__ y, Norm norm, const real_t* queries,
+                                  const real_t* __restrict__ features, const real_t* __restrict__ g, Norm features_norm,
+                                  real_t* __restrict__ gy, real_t* part) {
+    using A = AttentionVar<Q>;
+    __shared__ A a;
+    __shared__ real_t gfeatures[A::ATTN], gdot[Q][64], glogit[Q][64];
+    const int t = threadIdx.x, board = blockIdx.x;
+    a.attend(y + size_t(board) * 64 * HEADS, norm, queries);
+    features += size_t(board) * (POOLED + A::ATTN) + POOLED;
+    g += size_t(board) * (POOLED + A::ATTN) + POOLED;
+    if (t < A::ATTN) gfeatures[t] = Channel(features_norm, POOLED + t).back(g[t], features[t]);
+    __syncthreads();
+    for (int q = t / 64, sq = t % 64; q < Q; q += A::THREADS / 64) {
+        real_t sum = 0, qq = 0;
+#pragma unroll
+        for (int c = 0; c < HEAD; c++) {
+            sum += gfeatures[q * HEAD + c] * (a.v[sq][c] - features[q * HEAD + c]);
+            qq += queries[q * HEAD + c] * queries[q * HEAD + c];
+        }
+        const real_t gl = a.share[q][sq] / a.total[q] * sum;
+        glogit[q][sq] = gl * a.logit[q][sq];
+        gdot[q][sq] = gl * fmin(exp(queries[A::ATTN + q]), MOST_SCALE) * a.unit[sq] * A::inverse_length(qq);
+    }
+    __syncthreads();
+    gy += size_t(board) * 64 * HEADS;
+    for (int i = t; i < 64 * HEAD; i += A::THREADS) {
+        const int sq = i / HEAD, c = i % HEAD;
+        const real_t v = a.v[sq][c];
+        if (!(v > 0)) continue;
+        real_t sum = 0, along = 0;
+#pragma unroll
+        for (int q = 0; q < Q; q++) {
+            sum += a.share[q][sq] / a.total[q] * gfeatures[q * HEAD + c] + gdot[q][sq] * queries[q * HEAD + c];
+            along += glogit[q][sq];
+        }
+        gy[sq * HEADS + 2 * HEAD + c] += sum - along * a.unit[sq] * a.unit[sq] * v;
+    }
+    if (t >= A::ATTN) return;
+    const int q = t / HEAD, c = t % HEAD;
+    real_t sum = 0, along = 0, qq = 0;
+#pragma unroll
+    for (int sq = 0; sq < 64; sq++) sum += gdot[q][sq] * a.v[sq][c], along += glogit[q][sq];
+#pragma unroll
+    for (int i = 0; i < HEAD; i++) qq += queries[q * HEAD + i] * queries[q * HEAD + i];
+    const real_t unit = A::inverse_length(qq);
+    part += size_t(board) * Q * (HEAD + 1);
+    part[t] = sum - along * unit * unit * queries[t];
+    if (c == 0) part[A::ATTN + q] = exp(queries[A::ATTN + q]) < MOST_SCALE ? along : real_t(0);
+}
+
+template <int P>
+__global__ void k_phases_var(const Othello::Input* inputs, real_t* phases) {
+    const Othello::Input x = inputs[blockIdx.x];
+    if constexpr (P == 1) {
+        phases[blockIdx.x] = 1;
+    } else {
+        const real_t at = fmin(fmax(real_t(__popcll(x.me | x.opp) - 4) / 50, real_t(0)), real_t(1)) * (P - 1);
+        phases[size_t(blockIdx.x) * P + threadIdx.x] = fmax(1 - fabs(at - int(threadIdx.x)), real_t(0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Architecture Specification (ArchSpec)
+// ---------------------------------------------------------------------------
+template <int BLOCKS_ = 12,
+          int CHANNELS_ = 128,
+          int EXPAND_NUM_ = 2,
+          int EXPAND_DEN_ = 1,
+          int PAT_PHASES_ = 1,
+          bool EXT_PATTERNS_ = false,
+          bool EXTRA_PLANES_ = false,
+          bool GATED_MLP_ = false,
+          int QUERIES_ = 4,
+          int HEAD_PHASES_ = 6>
+struct ArchSpec {
+    static constexpr int BLOCKS = BLOCKS_;
+    static constexpr int C = CHANNELS_;
+    static constexpr int CHANNELS = CHANNELS_;
+    static constexpr int EXPAND_NUM = EXPAND_NUM_;
+    static constexpr int EXPAND_DEN = EXPAND_DEN_;
+    static constexpr int PAT_PHASES = PAT_PHASES_;
+    static constexpr bool PATTERNED = PAT_PHASES_ > 0;
+    static constexpr bool EXT_PATTERNS = EXT_PATTERNS_;
+    static constexpr bool EXTRA_PLANES = EXTRA_PLANES_;
+    static constexpr bool GATED_MLP = GATED_MLP_;
+    static constexpr int QUERIES = QUERIES_;
+    static constexpr int HEAD_PHASES = HEAD_PHASES_;
+    static constexpr bool ATTENTIVE = QUERIES_ > 0;
+
+    static_assert(BLOCKS >= 1, "BLOCKS must be >= 1");
+    static_assert(C >= MIXED && C % GATES == 0 && C <= 1024, "CHANNELS must be >= 16, divisible by 8, and <= 1024");
+    static_assert(EXPAND_NUM >= 1 && EXPAND_DEN >= 1);
+    static_assert((C * EXPAND_NUM) % EXPAND_DEN == 0, "CHANNELS * EXPAND_NUM must be divisible by EXPAND_DEN");
+    static_assert(PAT_PHASES >= 0);
+    static_assert(QUERIES >= 0 && (!ATTENTIVE || HEAD_PHASES >= 1));
+
+    static constexpr int H = (C * EXPAND_NUM) / EXPAND_DEN;  // hidden channels projected back to C
+    static constexpr int E = GATED_MLP ? 2 * H : H;          // expand output channels (value+gate if GLU)
+    static constexpr int IN_PLANES = STEM_PLANES<EXTRA_PLANES>;
+    static constexpr int STEM_WEIGHTS = IN_PLANES * 9;
+    static constexpr int STEM_TOTAL = STEM_EXT_COUNT<EXTRA_PLANES>;
+    static constexpr int ATTN_FEATURES = ATTENTIVE ? QUERIES * HEAD : 0;
+    static constexpr int FEATURES = POOLED + ATTN_FEATURES;
+    static constexpr int ATTENDED_PARAMS = ATTENTIVE ? QUERIES * (HEAD + 1) : 0;
+
+    static_assert(E <= 1024, "expand channels (2*H for GLU, H otherwise) must fit in one CUDA thread block (<= 1024)");
+    static_assert(FEATURES <= 1024, "margin features must fit in one CUDA thread block (<= 1024)");
+
+    using PatternsT = PhasePatterns<(PAT_PHASES > 0 ? PAT_PHASES : 1), EXT_PATTERNS>;
+
+    struct Norms {
+        static constexpr int added(int i) { return i * (C + GATES + C + E); }
+        static constexpr int gates(int i) { return added(i) + C; }
+        static constexpr int filter(int i) { return gates(i) + GATES; }
+        static constexpr int expand(int i) { return filter(i) + C; }
+        static constexpr int last = added(BLOCKS) + C;
+        static constexpr int heads = last + C;
+        static constexpr int features = heads + HEADS;
+        static constexpr int patterns = features + FEATURES;
+        static constexpr int grid = patterns + C;
+        static constexpr int size = patterns + (PATTERNED ? C + WIDE : 0);
+    };
+
+    struct Weights {
+        // Multiplied as compute_t
+        static constexpr int block_size = GATES * C + E * C + C * H;
+        static constexpr int gates(int i) { return i * block_size; }
+        static constexpr int expand(int i) { return gates(i) + GATES * C; }
+        static constexpr int project(int i) { return expand(i) + E * C; }
+        static constexpr int heads = BLOCKS * block_size;
+        static constexpr int patterns = heads + HEADS * C;
+        static constexpr int cast = patterns + (PATTERNED ? C * WIDE : 0);
+        // Kept in real_t
+        static constexpr int filter(int i) { return cast + i * (C * TAPS + 2 * H * 2 * MIXED); }
+        static constexpr int film(int i) { return filter(i) + C * TAPS; }
+        static constexpr int stem = filter(BLOCKS);
+        static constexpr int parity = stem + C * STEM_WEIGHTS;
+        static constexpr int orbits = parity + C;
+        static constexpr int pool_linear = orbits + ORBITS * C;
+        static constexpr int square = pool_linear + HEAD * POOLED;
+        static constexpr int pass_b = square + HEAD;
+        static constexpr int pass_w = pass_b + 1;
+        static constexpr int hidden_w = pass_w + POOLED;
+        static constexpr int hidden_b = hidden_w + HIDDEN * FEATURES;
+        static constexpr int margin_w = hidden_b + HIDDEN;
+        static constexpr int margin_b = margin_w + MARGINS * HIDDEN;
+        static constexpr int queries = margin_b + MARGINS;
+        static constexpr int phase = queries + ATTENDED_PARAMS;
+        static constexpr int matrices = phase + (ATTENTIVE ? 2 * HIDDEN * HEAD_PHASES : 0);
+        static constexpr int tables = matrices + (PATTERNED ? PatternsT::MATRICES_SIZE : 0);
+        static constexpr int scales = tables + (PATTERNED ? PatternsT::TABLES_SIZE : 0);
+        static constexpr int offsets = scales + Norms::size;
+        static constexpr int size = offsets + Norms::size;
+    };
+
+    static std::vector<Param> params() {
+        using W = Weights;
+        using N = Norms;
+        std::vector<Param> all;
+        auto linear = [&](const std::string& name, int offset, std::vector<int> shape, int inputs,
+                          Decay decay = Decay::WEIGHT) {
+            all.push_back({name, offset, shape, 1 / sqrtf(inputs), 0, decay});
+        };
+        auto constant = [&](const std::string& name, int offset, std::vector<int> shape, float value = 0,
+                            Decay decay = Decay::NONE, bool frozen = false) {
+            all.push_back({name, offset, shape, 0, value, decay, frozen});
+        };
+        auto block = [](int i) { return "b" + std::to_string(i); };
+        for (int i = 0; i < BLOCKS; i++) {
+            linear(block(i) + ".gates.w", W::gates(i), {GATES, C}, C);
+            linear(block(i) + ".expand.w", W::expand(i), {E, C}, C);
+            linear(block(i) + ".project.w", W::project(i), {C, H}, H);
+        }
+        const char* heads[] = {"policy", "pool", "value"};
+        for (int h = 0; h < 3; h++) linear(heads[h] + std::string(".w"), W::heads + h * HEAD * C, {HEAD, C}, C);
+        if constexpr (PATTERNED) linear("patterns.w", W::patterns, {C, WIDE}, WIDE);
+        for (int i = 0; i < BLOCKS; i++) {
+            linear(block(i) + ".rays.w", W::filter(i), {C, TAPS}, TAPS);
+            linear(block(i) + ".pool_add.w", W::film(i), {H, 2 * MIXED}, 2 * MIXED, Decay::HEAD);
+            constant(block(i) + ".pool_scale.w", W::film(i) + H * 2 * MIXED, {H, 2 * MIXED}, 0, Decay::HEAD);
+        }
+        linear("stem.w", W::stem, {C, IN_PLANES, 3, 3}, STEM_WEIGHTS);
+        constant("parity", W::parity, {C});
+        constant("orbits", W::orbits, {ORBITS, C});
+        linear("pool_linear.w", W::pool_linear, {HEAD, POOLED}, POOLED, Decay::HEAD);
+        linear("square.w", W::square, {1, HEAD}, HEAD, Decay::HEAD);
+        linear("pass.b", W::pass_b, {1}, POOLED, Decay::NONE);
+        linear("pass.w", W::pass_w, {1, POOLED}, POOLED, Decay::HEAD);
+        linear("hidden.w", W::hidden_w, {HIDDEN, FEATURES}, FEATURES, Decay::HEAD);
+        linear("hidden.b", W::hidden_b, {HIDDEN}, FEATURES, Decay::NONE);
+        linear("margin.w", W::margin_w, {MARGINS, HIDDEN}, HIDDEN, Decay::HEAD);
+        linear("margin.b", W::margin_b, {MARGINS}, HIDDEN, Decay::NONE);
+        if constexpr (ATTENTIVE) {
+            all.push_back({"queries", W::queries, {QUERIES, HEAD}, sqrtf(3), 0, Decay::NONE});
+            constant("query_scales", W::queries + QUERIES * HEAD, {QUERIES}, logf(4));
+            constant("phase_add.w", W::phase, {HIDDEN, HEAD_PHASES}, 0, Decay::HEAD);
+            constant("phase_scale.w", W::phase + HIDDEN * HEAD_PHASES, {HIDDEN, HEAD_PHASES}, 0, Decay::HEAD);
+        }
+        if constexpr (PATTERNED) {
+            const auto& p = host_patterns<EXT_PATTERNS>();
+            for (int f = 0; f < PatternsT::FAMILIES; f++)
+                linear(std::string("patterns.") + PatternsT::Set::NAMES[f] + ".w",
+                       W::matrices + p.slots[f] * WIDE * WIDE, {PatternsT::Set::SIZES[f] * WIDE, WIDE}, WIDE);
+            for (int f = 0; f < PatternsT::FAMILIES; f++) {
+                const int ways = p.rows[f + 1] - p.rows[f];
+                std::vector<int> shape = PAT_PHASES == 1 ? std::vector<int>{ways, WIDE}
+                                                         : std::vector<int>{PAT_PHASES, ways, WIDE};
+                all.push_back({std::string("patterns.") + PatternsT::Set::NAMES[f] + ".table",
+                               W::tables + p.rows[f] * PAT_PHASES * WIDE, shape, 0.087f, 0, Decay::HEAD});
+            }
+        }
+        for (const bool offsets : {false, true}) {
+            auto norm = [&](const std::string& name, int at, int channels, float start, bool frozen = false) {
+                constant(name + (offsets ? ".b" : ".a"), (offsets ? W::offsets : W::scales) + at, {channels}, start,
+                         Decay::NONE, offsets && frozen);
+                if (!offsets) all.back().statistics = at;
+            };
+            const float one = offsets ? 0 : 1;
+            norm("stem", N::added(0), C, one);
+            for (int i = 0; i < BLOCKS; i++) {
+                norm(block(i) + ".gates", N::gates(i), GATES, offsets ? 2 : 1);
+                if constexpr (C > MIXED) norm(block(i) + ".rays", N::filter(i), C - MIXED, one, true);
+                norm(block(i) + ".rays.pooled", N::filter(i) + C - MIXED, MIXED, one);
+                norm(block(i) + ".expand", N::expand(i), E, one);
+                norm(block(i) + ".project", N::added(i + 1), C, 0, i == BLOCKS - 1);
+            }
+            norm("final", N::last, C, one);
+            for (int h = 0; h < 3; h++) norm(heads[h], N::heads + h * HEAD, HEAD, one);
+            norm("features", N::features, FEATURES, one);
+            if constexpr (PATTERNED) norm("patterns", N::patterns, C, 0), norm("patterns.grid", N::grid, WIDE, one, true);
+        }
+        return all;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Architecture summary: parameter breakdown and approximate MACs / board
+// ---------------------------------------------------------------------------
+struct VariantSummary {
+    int blocks, channels, hidden_h, expand_out;
+    int pat_phases, queries, head_phases;
+    bool ext_patterns, extra_planes, gated_mlp;
+    int64_t trunk_params, pattern_params, head_params, norm_params, total_params;
+    int statistics;
+    int64_t stem_macs, block_macs, head_macs, total_macs;
+};
+
+template <class S>
+constexpr VariantSummary variant_summary() {
+    using W = typename S::Weights;
+    using N = typename S::Norms;
+    const int64_t trunk_p = int64_t(S::BLOCKS) * (W::block_size + S::C * TAPS + 2 * S::H * 2 * MIXED) +
+                            S::C * S::STEM_WEIGHTS + S::C + ORBITS * S::C;
+    const int64_t pat_p = S::PATTERNED ? (int64_t(S::C) * WIDE + S::PatternsT::MATRICES_SIZE + S::PatternsT::TABLES_SIZE)
+                                       : 0;
+    const int64_t head_p = int64_t(HEADS) * S::C + HEAD * POOLED + HEAD + 1 + POOLED + HIDDEN * S::FEATURES + HIDDEN +
+                           MARGINS * HIDDEN + MARGINS +
+                           (S::ATTENTIVE ? (S::ATTENDED_PARAMS + 2 * HIDDEN * S::HEAD_PHASES) : 0);
+    const int64_t norm_p = 2 * int64_t(N::size);
+    const int64_t total_p = W::size;
+
+    // Exact ray-scan taps summed across all 64 squares: 64 center + 4*224 ortho + 4*168 diag = 1632 taps/board,
+    // ~2 MACs per non-center tap (k*in + g*h) -> 64 + 2*(1632 - 64) = 3200 MACs per channel per block.
+    constexpr int64_t RAY_MACS_PER_CHANNEL = 3200;
+    const int64_t stem_m = 64LL * S::C * S::STEM_WEIGHTS + (S::PATTERNED ? 64LL * S::C * WIDE : 0);
+    const int64_t one_block_m = 64LL * GATES * S::C + RAY_MACS_PER_CHANNEL * S::C + 64LL * S::E * S::C +
+                                2LL * S::H * 2 * MIXED + 64LL * S::C * S::H;
+    const int64_t blocks_m = int64_t(S::BLOCKS) * one_block_m;
+    const int64_t head_m = 64LL * HEADS * S::C + HEAD * POOLED + 64LL * HEAD + POOLED + int64_t(HIDDEN) * S::FEATURES +
+                           (S::ATTENTIVE ? (64LL * S::QUERIES * HEAD + 2LL * HIDDEN * S::HEAD_PHASES) : 0) +
+                           int64_t(MARGINS) * HIDDEN;
+    return VariantSummary{
+        S::BLOCKS, S::C, S::H, S::E, S::PAT_PHASES, S::QUERIES, S::HEAD_PHASES, S::EXT_PATTERNS, S::EXTRA_PLANES,
+        S::GATED_MLP, trunk_p, pat_p, head_p, norm_p, total_p, N::size, stem_m, blocks_m, head_m,
+        stem_m + blocks_m + head_m,
+    };
+}
+
+template <class S>
+void print_variant_summary(const char* label = nullptr) {
+    const VariantSummary s = variant_summary<S>();
+    printf("%s%s%dx%d expand=%d/%d (H=%d%s) pat=%dp%s planes=%d head=Q%d/P%d | params=%.2fM (trunk=%.2fM pat=%.2fM "
+           "head=%.2fM) | MACs=%.2fM/board (stem=%.2fM trunk=%.2fM head=%.2fM)\n",
+           label ? label : "", label ? ": " : "", s.blocks, s.channels, S::EXPAND_NUM, S::EXPAND_DEN, s.hidden_h,
+           s.gated_mlp ? " ReLU-GLU" : "", s.pat_phases, s.ext_patterns ? "+ext" : "", S::IN_PLANES, s.queries,
+           s.head_phases, s.total_params / 1e6, s.trunk_params / 1e6, s.pattern_params / 1e6, s.head_params / 1e6,
+           s.total_macs / 1e6, s.stem_macs / 1e6, s.block_macs / 1e6, s.head_macs / 1e6);
+}
+
+}  // namespace othello
+
+// ---------------------------------------------------------------------------
+// VariantRayNetwork<S>: NetworkLike<VariantRayNetwork<S>, Othello>
+// ---------------------------------------------------------------------------
+template <class S>  // othello::ArchSpec<...>
+class VariantRayNetwork : othello::Layers {
+    using W = typename S::Weights;
+    using N = typename S::Norms;
+    using Pat = typename S::PatternsT;
+    static constexpr int BLOCKS = S::BLOCKS, C = S::C, H = S::H, E = S::E;
+    static constexpr int GATES = othello::GATES, MIXED = othello::MIXED, HIDDEN = othello::HIDDEN;
+    static constexpr int HEAD = othello::HEAD, HEADS = othello::HEADS, POOLED = othello::POOLED;
+    static constexpr int MARGINS = othello::MARGINS, ACTIONS = Othello::ACTIONS, PASS = Othello::PASS;
+    static constexpr int FEATURES = S::FEATURES, HEAD_PHASES = S::HEAD_PHASES;
+    static constexpr int QUERIES = S::QUERIES, ATTENDED = S::ATTENDED_PARAMS;
+    static constexpr int WIDEST = std::max({E, HEADS, FEATURES, C});
+
+    static size_t reduce_scratch_size(int batch) {
+        const size_t backs = blocks_of(batch, back_boards);
+        const size_t pat_blocks = blocks_of(batch, othello::PATTERN_BOARDS);
+        return std::max<size_t>({
+            size_t(batch / 64 + 2) * 2 * WIDEST,
+            size_t(backs / 64 + 2) * C * std::max(othello::TAPS, S::STEM_TOTAL),
+            S::PATTERNED ? size_t(pat_blocks / 64 + 2) * Pat::SLOTS * othello::WIDE * othello::WIDE : size_t(0),
+            size_t(batch / 64 + 2) * std::max(HEAD + 1, ATTENDED),
+        });
+    }
+
+  public:
+    using Spec = S;
+    static constexpr int STATISTICS = N::size;
+    static inline int tile = 512;
+    static inline int back_boards = 4;
+    static std::vector<Size> sizes() {
+        return {{"tile", &tile, {128, 256, 384, 512, 768, 1024, 2048}}, {"back_boards", &back_boards, {2, 4, 8, 16}}};
+    }
+    static std::vector<Param> params() { return S::params(); }
+    static othello::VariantSummary summary() { return othello::variant_summary<S>(); }
+    static void print_variant_summary(const char* label = nullptr) { othello::print_variant_summary<S>(label); }
+
+    VariantRayNetwork(int batch, Mode mode) : Layers(reduce_scratch_size(batch)) {
+        const bool train = mode == Mode::TRAIN;
+        if (!train) batch = std::min(batch, tile);
+        const size_t boards = batch, squares = boards * 64, tiled = std::min(batch, tile) * size_t(64);
+        const size_t backs = blocks_of(batch, back_boards);
+        auto keep = [&]<class T>(T*& map, T* last, size_t size) { map = train || !last ? device<T>(size) : last; };
+        for (int i = 0; i <= BLOCKS; i++) {
+            keep(trunk[i], i ? trunk[i - 1] : nullptr, squares * C);
+            keep(added[i], i ? added[i - 1] : nullptr, squares * C);
+        }
+        for (int i = 0; i < BLOCKS; i++) {
+            keep(gates[i], i ? gates[i - 1] : nullptr, squares * GATES);
+            keep(filtered[i], i ? filtered[i - 1] : nullptr, squares * C);
+            keep(expanded[i], i ? expanded[i - 1] : nullptr, squares * E);
+            keep(mixed[i], i ? mixed[i - 1] : nullptr, boards * 2 * MIXED);
+            keep(mixed_ties[i], i ? mixed_ties[i - 1] : nullptr, boards * MIXED);
+            keep(film[i], i ? film[i - 1] : nullptr, boards * 2 * H);
+        }
+        cast = device<compute_t>(W::cast);
+        heads = device<compute_t>(squares * HEADS);
+        tile_a = device<compute_t>(tiled * WIDEST), tile_b = device<compute_t>(tiled * WIDEST);
+        for (auto* a : {&norm.mean, &norm.rsq, &norm.scale, &norm.offset, &norm.gmean, &norm.gzmean})
+            *a = device<real_t>(N::size);
+        pooled = device<real_t>(boards * 2 * POOLED), ties = device<uint8_t>(boards * 2 * HEAD);
+        features = device<real_t>(boards * FEATURES), inputs_of_hidden = device<real_t>(boards * FEATURES);
+        bias = device<real_t>(boards * HEAD), hidden = device<real_t>(boards * HIDDEN);
+        part = device<real_t>(boards * 2 * WIDEST), sums = device<real_t>(2 * WIDEST);
+        if constexpr (S::PATTERNED) {
+            grid = device<compute_t>(squares * othello::WIDE), placed = device<compute_t>(squares * C);
+            if (!train) fused = device<real_t>(Pat::FUSED_SIZE);
+        }
+        if constexpr (S::ATTENTIVE) {
+            unphased = device<real_t>(boards * HIDDEN);
+            phases = device<real_t>(boards * HEAD_PHASES), phased = device<real_t>(boards * 2 * HIDDEN);
+        }
+        if (!train) return;
+        size_t tap_size = std::max<size_t>({
+            boards * (HEAD + 1),
+            backs * C * std::max(othello::TAPS, S::STEM_TOTAL),
+        });
+        if constexpr (S::PATTERNED) {
+            using namespace othello;
+            ggrid = device<real_t>(squares * WIDE);
+            gtable = device<unsigned long long>(Pat::TABLES_SIZE);
+            tap_size = std::max(tap_size, size_t(blocks_of(batch, PATTERN_BOARDS)) * Pat::SLOTS * WIDE * WIDE);
+        }
+        gtrunk = device<real_t>(squares * C), gheads = device<real_t>(squares * HEADS);
+        ggates = device<real_t>(squares * GATES);
+        gc = device<compute_t>(squares * C), gh = device<compute_t>(squares * E);
+        gpooled = device<real_t>(boards * 2 * POOLED), gfeatures = device<real_t>(boards * FEATURES);
+        gfilm = device<real_t>(boards * 2 * H), gmixed = device<real_t>(boards * 2 * MIXED);
+        gbias = device<real_t>(boards * HEAD), ghidden = device<real_t>(boards * HIDDEN);
+        tap_part = device<real_t>(tap_size);
+        if constexpr (S::ATTENTIVE)
+            gphased = device<real_t>(boards * 2 * HIDDEN), attended_part = device<real_t>(boards * ATTENDED);
+    }
+
+    void prepare(const real_t* weights) {
+        using namespace othello;
+        LAUNCH(blocks_of(W::cast, 256), 256, k_cast, weights, cast, W::cast);
+        if constexpr (S::PATTERNED) {
+            if (!fused) fused = device<real_t>(Pat::FUSED_SIZE);
+            const auto& P = host_patterns<S::EXT_PATTERNS>();
+            for (int f = 0; f < Pat::FAMILIES; f++) {
+                const int s0 = P.slots[f], sz = Pat::Set::SIZES[f];
+                const int ways = P.rows[f + 1] - P.rows[f];
+                product(TR, NO, sz * WIDE, S::PAT_PHASES * ways, WIDE, weights + W::matrices + s0 * WIDE * WIDE, WIDE,
+                        weights + W::tables + P.rows[f] * S::PAT_PHASES * WIDE, WIDE,
+                        fused + size_t(P.fused[f]) * S::PAT_PHASES * WIDE, sz * WIDE);
+            }
+        }
+    }
+
+    void forward(Mode mode, const real_t* weights, Statistics s, const Othello::Input* inputs, int count,
+                 real_t* const* outputs) {
+        using namespace othello;
+        const bool train = mode == Mode::TRAIN;
+        if (!train && count > boards_a_tile) {
+            const int part = blocks_of(count, blocks_of(count, boards_a_tile));
+            return othello::tiles(count, [&](const Tile& t) {
+                real_t* const to[] = {outputs[0] + size_t(t.board) * ACTIONS, outputs[1] + size_t(t.board) * MARGINS};
+                forward(mode, weights, s, inputs + t.board, t.boards, to);
+            }, part);
+        }
+        auto normalize = [&](const real_t* sums, int at, int channels, int rows, real_t epsilon = 1e-5) {
+            LAUNCH(blocks_of(channels, 256), 256, k_norm, sums, channels, rows, Statistics{s.mean + at, s.var + at},
+                   weights + W::scales + at, weights + W::offsets + at, epsilon, norm.at(at));
+        };
+        auto ready = [&](int at, int channels) {
+            if (!train) return;
+            reduce(part, count, 2 * channels, sums);
+            normalize(sums, at, channels, count * 64);
+        };
+        auto mean = [&](int at) { return s.mean + at; };
+        if (train) {
+            LAUNCH(blocks_of(W::cast, 256), 256, k_cast, weights, cast, W::cast);
+        } else {
+            normalize(nullptr, 0, N::size, 0);
+            normalize(nullptr, N::features, FEATURES, 0, 1e-3);
+        }
+
+        if constexpr (S::EXTRA_PLANES) {
+            LAUNCH(count, C, (k_stem_ext<C, true>), inputs, weights + W::stem, mean(N::added(0)), added[0], part);
+        } else {
+            LAUNCH(count, C, k_stem<C>, inputs, weights + W::stem, mean(N::added(0)), added[0], part);
+        }
+        ready(N::added(0), C);
+
+        if constexpr (S::PATTERNED) {
+            if (train)
+                LAUNCH(count, 256, (k_patterns_ext_train<Pat::PHASES, S::EXT_PATTERNS>), inputs, weights + W::tables,
+                       weights + W::matrices, grid);
+            else
+                LAUNCH(count, 256, (k_patterns_ext<Pat::PHASES, S::EXT_PATTERNS>), inputs, fused, grid);
+            if (train) LAUNCH(count, WIDE, k_sums<WIDE>, grid, mean(N::grid), part);
+            ready(N::grid, WIDE);
+            tiles(count, [&](const Tile& t) {
+                compute_t* y = placed + t.at * C;
+                LAUNCH(t.boards, WIDE, (k_apply<WIDE, false>), grid + t.at * WIDE, norm.at(N::grid), tile_a);
+                product(TR, NO, C, t.rows, WIDE, cast + W::patterns, WIDE, tile_a, WIDE, y, C);
+                if (train) LAUNCH(t.boards, C, k_sums<C>, y, mean(N::patterns), part + t.board * 2 * C);
+            });
+            ready(N::patterns, C);
+        }
+
+        for (int i = 0; i < BLOCKS; i++) {
+            const real_t* before = i ? trunk_before(i) : nullptr;
+            const int n0 = N::added(i), ng = N::gates(i), n1 = N::filter(i), n2 = N::expand(i), n3 = N::added(i + 1);
+            tiles(count, [&](const Tile& t) {
+                const compute_t* y = added[i] + t.at * C;
+                real_t* x = trunk[i] + t.at * C;
+                if (i == 0) LAUNCH(t.boards, C, k_start<C>, inputs + t.board, y, norm.at(n0), weights + W::parity,
+                                   weights + W::orbits, S::PATTERNED ? placed + t.at * C : nullptr,
+                                   norm.at(N::patterns), x, tile_a);
+                else LAUNCH(t.boards, C, k_trunk<C>, before ? before + t.at * C : nullptr, y, norm.at(n0), x, tile_a,
+                            nullptr, nullptr);
+                product(TR, NO, GATES, t.rows, C, cast + W::gates(i), C, tile_a, C, gates[i] + t.at * GATES, GATES);
+                if (train) LAUNCH(t.boards, GATES, k_sums<GATES>, gates[i] + t.at * GATES, mean(ng),
+                                  part + t.board * 2 * GATES);
+            });
+            ready(ng, GATES);
+            LAUNCH(count, C, k_scan<C>, trunk[i], gates[i], norm.at(ng), weights + W::filter(i), mean(n1), filtered[i],
+                   part);
+            ready(n1, C);
+            tiles(count, [&](const Tile& t) {
+                compute_t *y = expanded[i] + t.at * E, *x = filtered[i] + t.at * C, *mixed_x = train ? tile_a : x;
+                LAUNCH(t.boards, C, k_mix<C>, x, norm.at(n1), mixed_x,
+                       mixed[i] + t.board * 2 * MIXED, mixed_ties[i] + t.board * MIXED);
+                product(TR, NO, E, t.rows, C, cast + W::expand(i), C, mixed_x, C, y, E);
+                if (train) LAUNCH(t.boards, E, k_sums<E>, y, mean(n2), part + t.board * 2 * E);
+            });
+            product(TR, NO, 2 * H, count, 2 * MIXED, weights + W::film(i), 2 * MIXED, mixed[i], 2 * MIXED, film[i],
+                    2 * H);
+            ready(n2, E);
+            tiles(count, [&](const Tile& t) {
+                compute_t *y = added[i + 1] + t.at * C, *x = expanded[i] + t.at * E;
+                if constexpr (S::GATED_MLP) {
+                    LAUNCH(t.boards, H, k_hidden_glu<H>, x, norm.at(n2), film[i] + t.board * 2 * H, tile_b);
+                    product(TR, NO, C, t.rows, H, cast + W::project(i), H, tile_b, H, y, C);
+                } else {
+                    compute_t* hidden_x = train ? tile_b : x;
+                    LAUNCH(t.boards, H, k_hidden<H>, x, norm.at(n2), film[i] + t.board * 2 * H, hidden_x);
+                    product(TR, NO, C, t.rows, H, cast + W::project(i), H, hidden_x, H, y, C);
+                }
+                if (train) LAUNCH(t.boards, C, k_sums<C>, y, mean(n3), part + t.board * 2 * C);
+            });
+            ready(n3, C);
+        }
+
+        LAUNCH(count, C, k_trunk<C>, trunk_before(BLOCKS), added[BLOCKS], norm.at(N::added(BLOCKS)), trunk[BLOCKS],
+               nullptr, mean(N::last), part);
+        ready(N::last, C);
+        tiles(count, [&](const Tile& t) {
+            LAUNCH(t.boards, C, (k_apply<C, true, real_t>), trunk[BLOCKS] + t.at * C, norm.at(N::last), tile_a);
+            product(TR, NO, HEADS, t.rows, C, cast + W::heads, C, tile_a, C, heads + t.at * HEADS, HEADS);
+            if (train) LAUNCH(t.boards, HEADS, k_sums<HEADS>, heads + t.at * HEADS, mean(N::heads),
+                              part + t.board * 2 * HEADS);
+        });
+        ready(N::heads, HEADS);
+
+        const Norm n = norm.at(N::heads);
+        LAUNCH(count, 2 * HEAD, k_pool, heads, n, pooled, ties);
+        LAUNCH(count, POOLED, k_features<FEATURES>, pooled, features);
+        if constexpr (S::ATTENTIVE)
+            LAUNCH(count, AttentionVar<QUERIES>::THREADS, k_attend_var<QUERIES>, heads, n, weights + W::queries,
+                   features);
+        if (train) {
+            LAUNCH(count, FEATURES, (k_sums<FEATURES, real_t, 1>), features, mean(N::features), part);
+            reduce(part, count, 2 * FEATURES, sums);
+            normalize(sums, N::features, FEATURES, count, 1e-3);
+        }
+        if (!outputs) return;
+        product(TR, NO, HEAD, count, POOLED, weights + W::pool_linear, POOLED, pooled, 2 * POOLED, bias, HEAD);
+        LAUNCH(count, ACTIONS, k_logits, heads, n, bias, pooled, weights + W::square, outputs[0]);
+
+        LAUNCH(count, FEATURES, (k_apply<FEATURES, false, real_t, real_t, 1>), features, norm.at(N::features),
+               inputs_of_hidden);
+        real_t* h = S::ATTENTIVE ? unphased : hidden;
+        product(TR, NO, HIDDEN, count, FEATURES, weights + W::hidden_w, FEATURES, inputs_of_hidden, FEATURES, h,
+                HIDDEN);
+        if constexpr (S::ATTENTIVE) {
+            LAUNCH(count, HEAD_PHASES, k_phases_var<HEAD_PHASES>, inputs, phases);
+            product(TR, NO, 2 * HIDDEN, count, HEAD_PHASES, weights + W::phase, HEAD_PHASES, phases, HEAD_PHASES,
+                    phased, 2 * HIDDEN);
+            LAUNCH(count, HIDDEN, k_phase, h, weights + W::hidden_b, phased, hidden);
+        } else {
+            offset<true>(hidden, count, HIDDEN, weights + W::hidden_b);
+        }
+        product(TR, NO, MARGINS, count, HIDDEN, weights + W::margin_w, HIDDEN, hidden, HIDDEN, outputs[1], MARGINS);
+        offset<false>(outputs[1], count, MARGINS, weights + W::margin_b);
+    }
+
+    void backward(const real_t* weights, const Othello::Input* inputs, int count, const real_t* const* output_grads,
+                  real_t* grads) {
+        using namespace othello;
+        const real_t *glogits = output_grads[0], *gmargins = output_grads[1];
+        auto ready = [&](int at, int channels, int rows) {
+            reduce(part, count, 2 * channels, sums);
+            LAUNCH(1, channels, k_norm_back, sums, channels, rows, norm.at(at), grads + W::scales + at,
+                   grads + W::offsets + at);
+        };
+        auto weights_grad = [&](int in, int out, const Tile& t, const compute_t* x, const compute_t* g, real_t* to) {
+            product(NO, TR, in, out, t.rows, x, in, g, out, to, in, t.board ? 1 : 0);
+        };
+        const int squares = count * 64;
+
+        // Margin head backward
+        reduce(gmargins, count, MARGINS, grads + W::margin_b);
+        product(NO, TR, HIDDEN, MARGINS, count, hidden, HIDDEN, gmargins, MARGINS, grads + W::margin_w, HIDDEN);
+        product(NO, NO, HIDDEN, count, MARGINS, weights + W::margin_w, HIDDEN, gmargins, MARGINS, ghidden, HIDDEN);
+        if constexpr (S::ATTENTIVE) {
+            LAUNCH(count, HIDDEN, k_phase_back, unphased, weights + W::hidden_b, phased, hidden, ghidden, gphased);
+            product(NO, TR, HEAD_PHASES, 2 * HIDDEN, count, phases, HEAD_PHASES, gphased, 2 * HIDDEN,
+                    grads + W::phase, HEAD_PHASES);
+        } else {
+            LAUNCH(blocks_of(size_t(count) * HIDDEN, 256), 256, k_relu_back, hidden, size_t(count) * HIDDEN, ghidden);
+        }
+        reduce(ghidden, count, HIDDEN, grads + W::hidden_b);
+        product(NO, TR, FEATURES, HIDDEN, count, inputs_of_hidden, FEATURES, ghidden, HIDDEN, grads + W::hidden_w,
+                FEATURES);
+        product(NO, NO, FEATURES, count, HIDDEN, weights + W::hidden_w, FEATURES, ghidden, HIDDEN, gfeatures, FEATURES);
+        LAUNCH(count, FEATURES, (k_back_sums<FEATURES, false, real_t, real_t, 1>), gfeatures, features,
+               norm.at(N::features), part);
+        ready(N::features, FEATURES, count);
+        LAUNCH(count, POOLED, k_features_back<FEATURES>, gfeatures, features, norm.at(N::features), gpooled);
+
+        // Policy + attention pooling backward
+        const Norm n = norm.at(N::heads);
+        tiles(count, [&](const Tile& t) {
+            const size_t row = t.board;
+            const compute_t* y = heads + t.at * HEADS;
+            real_t *g = gheads + t.at * HEADS, *gpool = gpooled + row * 2 * POOLED, *gb = gbias + row * HEAD;
+            LAUNCH(t.boards, HEAD, k_logits_back, y, n, bias + row * HEAD, weights + W::square,
+                   glogits + row * ACTIONS, g, gb, tap_part + row * (HEAD + 1));
+            product(NO, NO, POOLED, t.boards, HEAD, weights + W::pool_linear, POOLED, gb, HEAD, gpool, 2 * POOLED);
+            product(NO, NO, POOLED, t.boards, 1, weights + W::pass_w, POOLED, glogits + row * ACTIONS + PASS, ACTIONS,
+                    gpool, 2 * POOLED, 1);
+            LAUNCH(t.boards, 2 * HEAD, k_pool_back, y, n, pooled + row * 2 * POOLED, ties + row * 2 * HEAD, gpool, g);
+            if constexpr (S::ATTENTIVE)
+                LAUNCH(t.boards, AttentionVar<QUERIES>::THREADS, k_attend_back_var<QUERIES>, y, n,
+                       weights + W::queries, features + row * FEATURES, gfeatures + row * FEATURES,
+                       norm.at(N::features), g, attended_part + row * ATTENDED);
+            LAUNCH(t.boards, HEADS, (k_back_sums<HEADS, false, real_t>), g, y, n, part + row * 2 * HEADS);
+        });
+        reduce(tap_part, count, HEAD + 1, grads + W::square);
+        if constexpr (S::ATTENTIVE) reduce(attended_part, count, ATTENDED, grads + W::queries);
+        product(NO, TR, POOLED, HEAD, count, pooled, 2 * POOLED, gbias, HEAD, grads + W::pool_linear, POOLED);
+        product(NO, TR, POOLED, 1, count, pooled, 2 * POOLED, glogits + PASS, ACTIONS, grads + W::pass_w, POOLED);
+        ready(N::heads, HEADS, squares);
+
+        // Head convs + final norm
+        const Norm last = norm.at(N::last);
+        tiles(count, [&](const Tile& t) {
+            const real_t* x = trunk[BLOCKS] + t.at * C;
+            LAUNCH(t.boards, HEADS, (k_back_apply<HEADS, false, real_t>), gheads + t.at * HEADS, heads + t.at * HEADS,
+                   n, tile_b);
+            LAUNCH(t.boards, C, (k_apply<C, true, real_t>), x, last, tile_a);
+            weights_grad(C, HEADS, t, tile_a, tile_b, grads + W::heads);
+            product(NO, NO, C, t.rows, HEADS, cast + W::heads, C, tile_b, HEADS, gc + t.at * C, C);
+            LAUNCH(t.boards, C, (k_back_sums<C, true, compute_t, real_t>), gc + t.at * C, x, last,
+                   part + t.board * 2 * C);
+        });
+        ready(N::last, C, squares);
+        LAUNCH(count, C, (k_back_apply<C, true, compute_t, real_t, real_t>), gc, trunk[BLOCKS], last, gtrunk);
+
+        // Trunk blocks backward
+        LAUNCH(count, C, (k_back_sums<C, false, real_t>), gtrunk, added[BLOCKS], norm.at(N::added(BLOCKS)), part);
+        ready(N::added(BLOCKS), C, squares);
+        const int backs = blocks_of(count, backs_a_block);
+        constexpr int GROUP = C / GATES;
+        constexpr bool FAST_SCAN_BACK = (C % 32 == 0) && (GROUP <= 32) && ((GROUP & (GROUP - 1)) == 0) && (C <= 128);
+        for (int i = BLOCKS - 1; i >= 0; i--) {
+            const Norm ng = norm.at(N::gates(i)), n1 = norm.at(N::filter(i)), n2 = norm.at(N::expand(i));
+            const Norm n3 = norm.at(N::added(i + 1)), n0 = norm.at(N::added(i));
+            tiles(count, [&](const Tile& t) {
+                const compute_t* y = expanded[i] + t.at * E;
+                const real_t* f = film[i] + t.board * 2 * H;
+                LAUNCH(t.boards, C, (k_back_apply<C, false, real_t>), gtrunk + t.at * C, added[i + 1] + t.at * C, n3,
+                       tile_a);
+                if constexpr (S::GATED_MLP) {
+                    LAUNCH(t.boards, H, k_hidden_glu<H>, y, n2, f, tile_b);
+                    weights_grad(H, C, t, tile_b, tile_a, grads + W::project(i));
+                    product(NO, NO, H, t.rows, C, cast + W::project(i), H, tile_a, C, tile_b, H);
+                    LAUNCH(t.boards, H, k_hidden_glu_back<H>, tile_b, y, n2, f, gh + t.at * E,
+                           gfilm + t.board * 2 * H, part + t.board * 2 * E);
+                } else {
+                    LAUNCH(t.boards, H, k_hidden<H>, y, n2, f, tile_b);
+                    weights_grad(H, C, t, tile_b, tile_a, grads + W::project(i));
+                    product(NO, NO, H, t.rows, C, cast + W::project(i), H, tile_a, C, tile_b, H);
+                    LAUNCH(t.boards, H, k_hidden_back<H>, tile_b, y, n2, f, gh + t.at * H, gfilm + t.board * 2 * H,
+                           part + t.board * 2 * H);
+                }
+            });
+            ready(N::expand(i), E, squares);
+            product(NO, TR, 2 * MIXED, 2 * H, count, mixed[i], 2 * MIXED, gfilm, 2 * H, grads + W::film(i), 2 * MIXED);
+            product(NO, NO, 2 * MIXED, count, 2 * H, weights + W::film(i), 2 * MIXED, gfilm, 2 * H, gmixed, 2 * MIXED);
+            tiles(count, [&](const Tile& t) {
+                const compute_t* y = filtered[i] + t.at * C;
+                LAUNCH(t.boards, E, (k_back_apply<E, false>), gh + t.at * E, expanded[i] + t.at * E, n2, tile_b);
+                weights_grad(C, E, t, y, tile_b, grads + W::expand(i));
+                product(NO, NO, C, t.rows, E, cast + W::expand(i), C, tile_b, E, gc + t.at * C, C);
+                LAUNCH(t.boards, C, k_mix_back<C>, gc + t.at * C, y, n1, mixed[i] + t.board * 2 * MIXED,
+                       mixed_ties[i] + t.board * MIXED, gmixed + t.board * 2 * MIXED, part + t.board * 2 * C);
+            });
+            LAUNCH(E, C, k_scale<C>, grads + W::expand(i), n1);
+            ready(N::filter(i), C, squares);
+            if constexpr (FAST_SCAN_BACK) {
+                LAUNCH(backs, C, k_scan_back<C>, count, backs_a_block, trunk[i], gates[i], ng, filtered[i], gc,
+                       weights + W::filter(i), n1, gtrunk, ggates, tap_part);
+            } else {
+                LAUNCH(backs, C, k_scan_back_var<C>, count, backs_a_block, trunk[i], gates[i], ng, filtered[i], gc,
+                       weights + W::filter(i), n1, gtrunk, ggates, tap_part);
+            }
+            reduce(tap_part, backs, C * TAPS, grads + W::filter(i));
+            LAUNCH(count, GATES, (k_back_sums<GATES, false, real_t>), ggates, gates[i], ng, part);
+            ready(N::gates(i), GATES, squares);
+            tiles(count, [&](const Tile& t) {
+                LAUNCH(t.boards, GATES, (k_back_apply<GATES, false, real_t>), ggates + t.at * GATES,
+                       gates[i] + t.at * GATES, ng, tile_b);
+                LAUNCH(blocks_of(size_t(t.rows) * C, 256), 256, k_cast, trunk[i] + t.at * C, tile_a, t.rows * C);
+                weights_grad(C, GATES, t, tile_a, tile_b, grads + W::gates(i));
+                product(NO, NO, C, t.rows, GATES, cast + W::gates(i), C, tile_b, GATES, gtrunk + t.at * C, C, 1);
+                LAUNCH(t.boards, C, (k_back_sums<C, false, real_t>), gtrunk + t.at * C, added[i] + t.at * C, n0,
+                       part + t.board * 2 * C);
+            });
+            ready(N::added(i), C, squares);
+        }
+
+        // Stem + parity + orbits backward
+        if constexpr (S::EXTRA_PLANES) {
+            LAUNCH(backs, C, (k_start_back_ext<C, true>), inputs, count, backs_a_block, gtrunk, added[0],
+                   norm.at(N::added(0)), tap_part);
+            reduce(tap_part, backs, C * S::STEM_TOTAL, stem_grads);
+            LAUNCH(1, C, (k_stem_grads_ext<C, true>), stem_grads, grads + W::stem);
+        } else {
+            LAUNCH(backs, C, k_start_back<C>, inputs, count, backs_a_block, gtrunk, added[0], norm.at(N::added(0)),
+                   tap_part);
+            reduce(tap_part, backs, C * STEM, stem_grads);
+            LAUNCH(1, C, k_stem_grads<C>, stem_grads, grads + W::stem);
+        }
+        if constexpr (S::PATTERNED) {
+            // Pattern LUT stem backward
+            const Norm np = norm.at(N::patterns), ng = norm.at(N::grid);
+            LAUNCH(count, C, (k_back_sums<C, false, real_t>), gtrunk, placed, np, part);
+            ready(N::patterns, C, squares);
+            LAUNCH(count, C, (k_back_apply<C, false, real_t>), gtrunk, placed, np, gc);
+            product(NO, TR, WIDE, C, squares, grid, WIDE, gc, C, grads + W::patterns, WIDE);
+            LAUNCH(C, WIDE, k_scale<WIDE>, grads + W::patterns, ng);
+            product(NO, NO, WIDE, squares, C, cast + W::patterns, WIDE, gc, C, ggrid, WIDE);
+            LAUNCH(count, WIDE, (k_back_sums<WIDE, false, real_t>), ggrid, grid, ng, part);
+            ready(N::grid, WIDE, squares);
+            CHECK_CUDA(cudaMemsetAsync(gtable, 0, Pat::TABLES_SIZE * sizeof *gtable, stream()));
+            const int blocks = blocks_of(count, PATTERN_BOARDS);
+            LAUNCH(blocks, 256, (k_patterns_ext_back<Pat::PHASES, S::EXT_PATTERNS>), inputs, count,
+                   weights + W::tables, weights + W::matrices, ggrid, grid, ng, gtable, tap_part);
+            reduce(tap_part, blocks, Pat::SLOTS * WIDE * WIDE, grads + W::matrices);
+            LAUNCH(blocks_of(Pat::TABLES_SIZE, 256), 256, k_table_grads, gtable, Pat::TABLES_SIZE, grads + W::tables);
+        }
+    }
+
+  private:
+    template <class F>
+    void tiles(int count, F each) const { othello::tiles(count, each, boards_a_tile); }
+    const real_t* trunk_before(int i) const { return trunk[i - 1] == trunk[i] ? nullptr : trunk[i - 1]; }
+
+    template <bool RELU>
+    static void offset(real_t* map, int rows, int width, const real_t* offsets) {
+        const size_t numbers = size_t(rows) * width;
+        LAUNCH(blocks_of(numbers, 256), 256, othello::k_offset<RELU>, map, numbers, width, offsets);
+    }
+
+    const int boards_a_tile = tile, backs_a_block = back_boards;
+    compute_t* cast;
+    real_t* trunk[BLOCKS + 1];
+    compute_t *added[BLOCKS + 1], *gates[BLOCKS], *filtered[BLOCKS], *expanded[BLOCKS], *heads;
+    real_t *mixed[BLOCKS], *film[BLOCKS];
+    uint8_t *mixed_ties[BLOCKS], *ties;
+    compute_t *grid = nullptr, *placed = nullptr;
+    real_t *fused = nullptr, *ggrid = nullptr;
+    unsigned long long* gtable = nullptr;
+    real_t *unphased = nullptr, *phases = nullptr, *phased = nullptr, *gphased = nullptr, *attended_part = nullptr;
+    othello::Norm norm;
+    real_t *pooled, *features, *inputs_of_hidden, *bias, *hidden;
+    real_t *gtrunk, *gheads, *ggates, *gpooled, *gfeatures, *gfilm, *gmixed, *gbias, *ghidden;
+    compute_t *gc, *gh;
+    real_t* stem_grads = device<real_t>(C * S::STEM_TOTAL);
+    compute_t *tile_a, *tile_b;
+    real_t *part, *tap_part, *sums;
+};
+
+// ---------------------------------------------------------------------------
+// Planned Track 1 screening configs + NetworkLike static_asserts
+// ---------------------------------------------------------------------------
+namespace othello::variants {
+// Baseline parity: 12x128, expand=2, 1-phase base patterns, 2 planes, standard MLP, Q=4, P=6
+using Baseline12x128 = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, false, false, false, 4, 6>>;
+// Depth / width / expansion trade-offs
+using Net16x96 = VariantRayNetwork<ArchSpec<16, 96, 2, 1, 1, false, false, false, 4, 6>>;
+using Net8x160 = VariantRayNetwork<ArchSpec<8, 160, 2, 1, 1, false, false, false, 4, 6>>;
+using Net16x128 = VariantRayNetwork<ArchSpec<16, 128, 2, 1, 1, false, false, false, 4, 6>>;
+using Net12x192 = VariantRayNetwork<ArchSpec<12, 192, 2, 1, 1, false, false, false, 4, 6>>;
+using Net12x128Exp15 = VariantRayNetwork<ArchSpec<12, 128, 3, 2, 1, false, false, false, 4, 6>>;
+// Gated MLP (ReLU-GLU)
+using Net12x128Gated15 = VariantRayNetwork<ArchSpec<12, 128, 3, 2, 1, false, false, true, 4, 6>>;
+using Net12x128Gated20 = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, false, false, true, 4, 6>>;
+// Richer margin head
+using Net12x128RichHead = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, false, false, false, 8, 10>>;
+// Stem capacity: phase-conditioned LUT, extended patterns, explicit bitboard planes
+using Net12x128Phase2 = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 2, false, false, false, 4, 6>>;
+using Net12x128Phase4 = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 4, false, false, false, 4, 6>>;
+using Net12x128ExtPat = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, true, false, false, 4, 6>>;
+using Net12x128ExtraPlanes = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, false, true, false, 4, 6>>;
+using Net12x128FullStem = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 4, true, true, false, 4, 6>>;
+
+static_assert(NetworkLike<Baseline12x128, Othello>);
+static_assert(NetworkLike<Net16x96, Othello>);
+static_assert(NetworkLike<Net8x160, Othello>);
+static_assert(NetworkLike<Net16x128, Othello>);
+static_assert(NetworkLike<Net12x192, Othello>);
+static_assert(NetworkLike<Net12x128Exp15, Othello>);
+static_assert(NetworkLike<Net12x128Gated15, Othello>);
+static_assert(NetworkLike<Net12x128Gated20, Othello>);
+static_assert(NetworkLike<Net12x128RichHead, Othello>);
+static_assert(NetworkLike<Net12x128Phase2, Othello>);
+static_assert(NetworkLike<Net12x128Phase4, Othello>);
+static_assert(NetworkLike<Net12x128ExtPat, Othello>);
+static_assert(NetworkLike<Net12x128ExtraPlanes, Othello>);
+static_assert(NetworkLike<Net12x128FullStem, Othello>);
+}  // namespace othello::variants
