@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <map>
 #include <vector>
 
 #include "../game.h"
@@ -209,6 +210,18 @@ int by_the_book(const solver::Network& network, const Othello::State& s, int emp
     }
     return network.add[empties] + (all >> 10);
 }
+// Perfect play from there, move by move under self-play's rules: legal, over at its end and not before, with that margin
+void check_line(const char* processor, const Known& k, const std::vector<uint8_t>& moves) {
+    Othello::State s = Othello::position(k.me, k.opp, 0);
+    bool right = true;
+    for (int a : moves) {
+        right &= !Othello::over(s) && Othello::legal(s, a);
+        if (right) Othello::play(s, a);
+    }
+    const auto stuck = [](Othello::State s) { return !s.moves && (Othello::play(s, Othello::PASS), !s.moves); };
+    check(processor, "a line's end", k.me, k.opp, right && stuck(s) ? Othello::margin(s, 0) : -99, k.margin);
+}
+
 // The search's own value, of a position and of those after each of its moves; and its stable discs
 #define CHECK_PARTS(kind)                                                                                        \
     void check_##kind(const solver::Network& network, const Othello::State& s, int n) {                          \
@@ -303,16 +316,27 @@ int main() {
             check("donnager's network", "a value", k.me, k.opp, value, k.margin);
         }
 
+    std::map<std::pair<const solver::Network*, uint64_t>, std::vector<uint8_t>> lines;  // by a position's discs
     for (const Processor& processor : processors)
         for (const solver::Network* network : {(const solver::Network*)nullptr, random_network.get(), fetched}) {
-            Solver solver(processor.search, network), other(processor.search, network);
-            Solver without(processor.search, nullptr);
+            Solver solver(processor, network), other(processor, network);
+            Solver without(processor, nullptr);
             const auto all = [&](const char* what, const auto& positions) {
                 for (const Known& k : positions)
                     check(processor.name, what, k.me, k.opp, solver.solve(k.me, k.opp), k.margin);
             };
             all("against trying everything", tried);
             all("an end", ENDS);
+            const auto line = [&](const Known& k) {
+                const std::vector<uint8_t> moves = solver.line(k.me, k.opp, k.margin);
+                check_line(processor.name, k, moves);
+                // the same by one that has solved other positions, and by every kind of processor
+                check(processor.name, "a line again", k.me, k.opp, other.line(k.me, k.opp, k.margin) == moves, true);
+                const auto& first = lines.try_emplace({network, k.me ^ k.opp * 3}, moves).first->second;
+                check(processor.name, "a line elsewhere", k.me, k.opp, first == moves, true);
+            };
+            for (const Known& k : tried) line(k);
+            for (const Known& k : ENDS) line(k);
             // the largest take most of the time: only the fastest way
             const bool fastest = &processor == &processors[0] && network == fetched;
             for (const Known& k : KNOWN) {
@@ -323,6 +347,7 @@ int main() {
                 const int guess = k.margin + int(random.below(41)) - 20;  // changes the time, never the margin
                 const int margin = other.solve(turned.me, turned.opp, guess);
                 check(processor.name, "a turned board", turned.me, turned.opp, margin, k.margin);
+                line(k);
                 if (__builtin_popcountll(~(k.me | k.opp)) > 14) continue;
                 // the positions after it, of which the solver knows some bounds by now
                 for (uint64_t moves = solver::plain::legal_moves(k.me, k.opp); moves; moves &= moves - 1) {

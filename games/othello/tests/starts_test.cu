@@ -1,5 +1,5 @@
 // precision: cpu
-// Self-play's games that begin at positions from a file.
+// Self-play's games that begin at positions from a file, or after moves from the usual one.
 #include "../../../core/starts.h"
 #include "../game.h"
 
@@ -42,11 +42,13 @@ int main() {
     write(positions);
 
     Starts<Othello> starts;
+    check("half of the games have an opening, if nothing else is set", starts.openings == 0.5f);
+    starts.openings = 0;
     starts.load();
     Random a{5}, b{5};
     bool plain = true;
     for (int i = 0; i < 1000; i++) plain &= same(starts.start(a), Othello::start(b));
-    check("without a file games begin as before, with as many draws", plain && a.state == b.state);
+    check("with neither a file nor openings all begin by start()", plain && a.state == b.state);
 
     starts.file = path, starts.share = 0.3f;
     starts.load();
@@ -79,6 +81,28 @@ int main() {
     check("all of them, if so set", all);
     starts.file.clear(), starts.load();
     check("none again, once the setting is empty", __builtin_popcountll(starts.start(random).me) < 10 && same(starts.start(a = {7}), Othello::start(b = {7})));
+
+    // openings, against the shares that games/othello/board.py's rules give with each move as likely
+    constexpr uint64_t CORNERS = 0xc3c300000000c3c3, BOX = 0x00003c3c3c3c0000;
+    int corner = 0, box = 0, few = 0, wrong = 0, open = 0, passes = 0;
+    starts.openings = 1;
+    for (int i = 0; i < 4 * GAMES; i++) {
+        const Othello::State s = starts.start(random);
+        const uint64_t all = s.me | s.opp;
+        wrong += __builtin_popcountll(all) != 12 || !s.moves || s.over || s.player != !Othello::position(s.opp, s.me, 0).moves * s.player;
+        passes += s.player;
+        corner += !!(all & CORNERS), box += !(all & ~BOX), few += std::min(__builtin_popcountll(s.me), __builtin_popcountll(s.opp)) <= 3;
+        open += __builtin_popcountll(s.moves);
+    }
+    const auto near = [&](double found, double share) { return fabs(found / (4 * GAMES) - share) < 4.5 * sqrt(share / (4 * GAMES)); };
+    check("openings are 8 moves in, and a pass where one has to come", !wrong && near(passes, 0.00078));
+    check("each move of them is as likely", near(corner, 0.2563) && near(box, 0.0198) && near(few, 0.0503) && fabs(double(open) / (4 * GAMES) - 7.5656) < 0.05);
+    starts.openings = 0.5f, corner = 0;
+    for (int i = 0; i < 4 * GAMES; i++) {
+        const Othello::State s = starts.start(random);
+        corner += !!((s.me | s.opp) & CORNERS);
+    }
+    check("half of the games have one, if so set, and the others begin as before", near(corner, 0.2563 / 2));
 
     const Othello::Input good = positions[0];
     write({good}, 5);

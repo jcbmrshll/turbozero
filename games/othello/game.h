@@ -36,7 +36,14 @@ struct Othello {
             if (s.moves) return s;
         }
     }
-    struct Starts;  // of self-play's games: some of them from a file
+    // 8 random moves from the usual first position, each legal one as likely, as games on FlipSight begin. That is 12
+    // discs too, but only 67,245 positions up to symmetry, against 865,238 that start() can give. Half are among those
+    static State opening(Random& random) {
+        State s = position(1ull << 28 | 1ull << 35, 1ull << 27 | 1ull << 36, 0);
+        for (int i = 0; i < 8; i++) play(s, __builtin_ctzll(draw(s.moves, random)));  // nobody has to pass so early
+        return s.moves ? s : position(s.opp, s.me, 1);  // once in 1,300 the next one has to, and that is done here
+    }
+    struct Starts;  // of self-play's games: some of them from a file, or by opening()
     static bool over(const State& s) { return s.over; }
     static int player(const State& s) { return s.player; }
     static bool legal(const State& s, int a) { return a == PASS ? !s.moves : s.moves >> a & 1; }
@@ -180,14 +187,15 @@ struct Othello {
     }
 };
 
-// Of self-play's games, `start_file_share` begin at a position from `start_file`, each as likely, and the others as
-// start() says. The file is an array of Input, whose `me` is to move: start_file.py writes it
+// Of self-play's games, `start_file_share` begin at a position from `start_file`, each as likely. Of the others
+// `opening_share` begin as opening() says, and the rest as start() says. The file is an array of Input, whose `me` is to move: start_file.py writes it
 struct Othello::Starts {
     std::string file;  // none if empty
     float share = 0.15f;
+    float openings = 0.5f;  // FlipSight's kind of game is what networks are judged by
 
     std::vector<Setting> list() {
-        return {{"start_file", &file}, {"start_file_share", &share, 0, 1, true}};
+        return {{"start_file", &file}, {"start_file_share", &share, 0, 1, true}, {"opening_share", &openings, 0, 1, true}};
     }
     void load() {
         if (file == loaded) return;
@@ -208,7 +216,8 @@ struct Othello::Starts {
         positions = std::make_shared<const std::vector<Input>>(std::move(all)), loaded = file;
     }
     State start(Random& random) const {
-        if (!positions || random.uniform() >= share) return Othello::start(random);
+        if (!positions || random.uniform() >= share)
+            return openings && random.uniform() < openings ? opening(random) : Othello::start(random);
         const Input& at = (*positions)[random.below(positions->size())];
         return position(at.me, at.opp, 0);
     }

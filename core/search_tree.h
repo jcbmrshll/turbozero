@@ -22,6 +22,9 @@ struct SearchOptions {
     // For values of any size: a move is scored by tanh((its value - the position's) / value_scale),
     // in the place of its value. 0: by its value, which is from -1 to 1
     float value_scale = 0;
+    // Goes on with the last search, whose root it is still: no new noise is drawn. A search cut in two like this
+    // is the same as an unbroken one, visit for visit, and what it had found by then can be looked at
+    bool goes_on = false;
 };
 
 template <GameLike G>
@@ -84,7 +87,7 @@ class SearchTree {
     void begin(const SearchOptions& search) {
         options = search, left = search.visits;
         if (moved) forget_the_past();
-        if (nodes[root].count) set_root_priors();
+        if (nodes[root].count && !search.goes_on) set_root_priors();
     }
 
     // Searches on until the network is needed, for the position `input`; false once the search is
@@ -139,6 +142,18 @@ class SearchTree {
         for (const Edge& e : edges_of(node)) r.visits[e.action] = e.visits;
         return r;
     }
+
+    // What the last search found of each move of its root's, by each(action, visits, value, prior): the value for the
+    // player who makes it, NaN without visits, and the prior it was searched by, noise and all
+    template <class F>
+    void each_move(const F& each) const {
+        const Node& node = nodes[root];
+        for (int i = 0; i < node.count; i++) {
+            const Edge& e = edges[node.first + i];
+            each(e.action, e.visits, e.visits ? mean(e.total, e.visits) : NAN, root_priors[i]);
+        }
+    }
+    bool proven() const { return nodes[root].proven(); }  // whether the root's value is certain
 
     // Saves or loads the tree as it is between two searches. `random` is the caller's to keep
     template <class File>
