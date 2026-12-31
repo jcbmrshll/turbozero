@@ -76,7 +76,7 @@ DatasetHeader generate_dataset(const GenerateConfig& cfg) {
         o.noise_alpha = 0.3f;
         o.prior_temperature = cfg.prior_temperature;
         o.value_scale = cfg.value_scale;
-        o.keep_root_priors = keep_priors;
+        o.goes_on = keep_priors;
         return o;
     };
     const bool do_snap = cfg.snapshot_visits > 0 && cfg.snapshot_visits < cfg.full_visits;

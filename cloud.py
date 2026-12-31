@@ -127,19 +127,7 @@ class Modal(Calls):
         app, image = self.modal.App(f"turbozero-{name}"), self.image(job, build)
 
         def function(called: Any, on: dict[str, Any], **options: Any) -> Any:
-            mib = on["memory"] * 1024
-            return app.function(
-                image=image,
-                gpu=on["gpu"],
-                # no more than is asked for, as Modal would charge for it
-                cpu=(on["cores"], on["cores"]),
-                memory=(mib, mib),
-                volumes={"/volume": self.volume},
-                startup_timeout=600,
-                single_use_containers=True,
-                scaledown_window=2,
-                **options,
-            )(called)
+            return self.function(app, image, called, on, **options)
 
         learner = function(
             train,
@@ -163,6 +151,24 @@ class Modal(Calls):
             ids = {which: function.object_id for which, function in actors.items()}
             return learner.spawn(name, token, job["cores"], ids).object_id
 
+    def function(
+        self, app: Any, image: Any, called: Any, on: dict[str, Any], **options: Any
+    ) -> Any:
+        """A function of the app, which runs `called` on such a machine."""
+        mib = on["memory"] * 1024
+        return app.function(
+            image=image,
+            gpu=on["gpu"],
+            # no more than is asked for, as Modal would charge for it
+            cpu=(on["cores"], on["cores"]),
+            memory=(mib, mib),
+            volumes={"/volume": self.volume},
+            startup_timeout=600,
+            single_use_containers=True,
+            scaledown_window=2,
+            **options,
+        )(called)
+
     def image(self, job: dict[str, Any], build: bool) -> Any:
         """Has the cuBLAS of the run's program and, for a new run, builds that by build.sh."""
         image = (
@@ -182,7 +188,7 @@ class Modal(Calls):
             )
         for name in ("build.sh", "toolchain.sh"):
             image = image.add_local_file(REPO / name, f"/src/{name}", copy=True)
-        game, built = job["game"], f"/src/build/{Path(job['game']).name}"
+        game, built = job["game"], f"/src/build/{Path(job['game']).stem}"
         # for every GPU, as actors may have others, and later starts too
         archs = " ".join(sorted({arch for _, arch in GPUS.values()}))
         commands = [
@@ -267,7 +273,6 @@ def new_job(
     for path in files.values():
         if isinstance(path, Path) and not path.is_file():
             raise SystemExit(f"there is no {path}")
-    lock = (REPO / "uv.lock").read_text()
     is_alone = args.actors is None and not args.cpu_actors
     job = {
         "gpu": args.gpu,
@@ -275,12 +280,18 @@ def new_job(
         "game": args.game,
         "flags": flags,
         "from": source,
-        "nvidia": {
-            name: re.findall(rf'name = "nvidia-{name}"\nversion = "(.+)"', lock)[0]
-            for name in NVIDIA
-        },
+        "nvidia": nvidia(),
     }
     return job, files
+
+
+def nvidia() -> dict[str, str]:
+    """The versions of nvcc and cuBLAS that are used here."""
+    lock = (REPO / "uv.lock").read_text()
+    return {
+        name: re.findall(rf'name = "nvidia-{name}"\nversion = "(.+)"', lock)[0]
+        for name in NVIDIA
+    }
 
 
 def files_of(flags: list[str]) -> tuple[list[str], dict[str, Path | bytes]]:
@@ -566,9 +577,10 @@ def stop(cloud: Modal, args: argparse.Namespace) -> None:
     asked = time.time()
     while apps and time.time() - asked < 2 * PATIENCE:
         time.sleep(5)
-        # all that is left of it once its own container has ended, or doesn't answer
+        # all that is left of it once its own container has ended, or doesn't answer. A dataset has several
+        calls = last.get("calls") or ([last["call"]] if "call" in last else [])
         if time.time() - asked > PATIENCE or (
-            "call" in last and not cloud.is_running(last["call"])
+            calls and not any(map(cloud.is_running, calls))
         ):
             for app in apps:
                 cloud.end(app)

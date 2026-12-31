@@ -79,8 +79,8 @@ bool check_split_search_bitexact() {
         };
 
         const SearchOptions opt128{.visits = 128, .noise = 0.25f, .noise_alpha = 0.3f, .prior_temperature = 1.5f, .value_scale = 6};
-        const SearchOptions opt32{.visits = 32, .noise = 0.25f, .noise_alpha = 0.3f, .prior_temperature = 1.5f, .value_scale = 6, .keep_root_priors = false};
-        const SearchOptions opt96{.visits = 96, .noise = 0.25f, .noise_alpha = 0.3f, .prior_temperature = 1.5f, .value_scale = 6, .keep_root_priors = true};
+        const SearchOptions opt32{.visits = 32, .noise = 0.25f, .noise_alpha = 0.3f, .prior_temperature = 1.5f, .value_scale = 6, .goes_on = false};
+        const SearchOptions opt96{.visits = 96, .noise = 0.25f, .noise_alpha = 0.3f, .prior_temperature = 1.5f, .value_scale = 6, .goes_on = true};
 
         const auto r1 = run_tree(single, opt128);
         (void)run_tree(split, opt32);

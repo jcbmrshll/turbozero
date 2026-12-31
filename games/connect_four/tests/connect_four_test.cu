@@ -1,4 +1,4 @@
-// precision: float64 bf16 cpu
+// precision: float64 bf16 cpu64 cpu
 // The checks every game gets, and what they can't know: Connect Four's rules by known counts and by
 // a plain board, more positions than a tile, and the score on solved positions.
 #include <utility>

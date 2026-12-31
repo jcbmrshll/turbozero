@@ -25,7 +25,7 @@ cuda = [
 package = false
 
 [tool.pyright]
-include = ["cloud.py", "cloud_container.py", "tests", "games"]
+include = ["cloud.py", "cloud_container.py", "cloud_dataset.py", "tests", "games"]
 venvPath = "."
 venv = ".venv"
 # scripts import those beside them, and the tests import them the same way

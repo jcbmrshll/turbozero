@@ -4,6 +4,7 @@
 //     Solver solver;                               // a thread's own
 //     int margin = solver.solve(me, opp);          // of the player to move
 //     int margin = solver.solve(me, opp, guess);   // the same, a little sooner if the guess is close
+//     std::vector<uint8_t> moves = solver.line(me, opp, margin);   // and how both sides play to get there
 //
 // A network says which moves to try first, if fetch.sh has got its weights: solver_network.h.
 //
@@ -195,18 +196,26 @@ namespace solver::plain {
 struct Processor {  // a kind of it, and the search compiled for that
     const char* name;
     int (*search)(solver::Tables&, uint64_t me, uint64_t opp, int guess);
+    int (*line)(solver::Tables&, uint64_t me, uint64_t opp, int margin, uint8_t* moves);
 };
 
 class Solver {
   public:
-    explicit Solver(decltype(Processor::search) search = processors()[0].search,
+    explicit Solver(const Processor& processor = processors()[0],
                     const solver::Network* network = solver::Network::fetched())
-        : search(search), tables(new solver::Tables{}) {
+        : processor(processor), tables(new solver::Tables{}) {
         tables->network = network;
     }
 
     // The margin for the player to move, whose discs are `me`. One close to `guess` is found sooner
-    int solve(uint64_t me, uint64_t opp, int guess = solver::UNKNOWN) { return search(*tables, me, opp, guess); }
+    int solve(uint64_t me, uint64_t opp, int guess = solver::UNKNOWN) { return processor.search(*tables, me, opp, guess); }
+    // The moves of perfect play until nobody can move, a pass as the game's 64, by a position's margin. Which of
+    // several best moves it takes depends on the position alone, and on whether there is a network
+    std::vector<uint8_t> line(uint64_t me, uint64_t opp, int margin) {
+        std::vector<uint8_t> moves(2 * solver::MAX_MOVES);
+        moves.resize(processor.line(*tables, me, opp, margin, moves.data()));
+        return moves;
+    }
     uint64_t nodes() const { return tables->nodes; }  // positions the last solve looked at
 
     // Those this machine can run, the fastest first
@@ -218,17 +227,17 @@ class Solver {
                 if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
                     __builtin_cpu_supports("avx512cd") && __builtin_cpu_supports("avx512dq") &&
                     __builtin_cpu_supports("avx512vl"))
-                    all.push_back({"AVX-512", solver::avx512::solve});
-                all.push_back({"AVX2", solver::avx2::solve});
+                    all.push_back({"AVX-512", solver::avx512::solve, solver::avx512::line});
+                all.push_back({"AVX2", solver::avx2::solve, solver::avx2::line});
             }
 #endif
-            all.push_back({"any", solver::plain::solve});
+            all.push_back({"any", solver::plain::solve, solver::plain::line});
             return all;
         }();
         return all;
     }
 
   private:
-    decltype(Processor::search) search;
+    Processor processor;
     std::unique_ptr<solver::Tables> tables;
 };

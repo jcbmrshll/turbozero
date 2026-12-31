@@ -58,7 +58,8 @@ Othello::State start(Random& dice) {
     return at;
 }
 
-uint32_t play(const Known& known, int& searches) {
+// `cut`: a full search is made in two parts, the first of `fast` visits
+uint32_t play(const Known& known, int& searches, float noise = 0, bool cut = false) {
     static OthelloEndgame::Solver solver;
     Random dice{known.game * 1000003ull};
     SearchTree<Othello> tree;
@@ -70,14 +71,22 @@ uint32_t play(const Known& known, int& searches) {
     for (searches = 0; !Othello::over(at); searches++) {
         const int visits = dice.below(4) ? known.fast : known.full;
         tree.random.state = dice.next();
-        tree.begin({.visits = visits, .prior_temperature = 1.5f, .value_scale = 6});
-        Othello::Input input;
-        while (tree.next_leaf(input)) {
-            const Othello::State* leaf = tree.below_root();
-            float logits[Othello::ACTIONS];
-            if (leaf && OthelloEndgame::empties(*leaf) <= known.leaves) tree.solved(solver.end(*leaf));
-            else tree.evaluated(answer(input, logits), logits);
+        SearchOptions options{.visits = visits, .noise = noise, .prior_temperature = 1.5f, .value_scale = 6};
+        const auto search = [&] {
+            tree.begin(options);
+            Othello::Input input;
+            while (tree.next_leaf(input)) {
+                const Othello::State* leaf = tree.below_root();
+                float logits[Othello::ACTIONS];
+                if (leaf && OthelloEndgame::empties(*leaf) <= known.leaves) tree.solved(solver.end(*leaf));
+                else tree.evaluated(answer(input, logits), logits);
+            }
+        };
+        if (cut && visits == known.full) {
+            options.visits = known.fast, search();
+            options.visits = known.full - known.fast, options.goes_on = true;
         }
+        search();
         const auto found = tree.result();
         hash = hash * 31 + tree.visits();
         int total = 0;
@@ -102,6 +111,13 @@ int main() {
         if (visits != known.visits || searches != known.searches)
             wrong++, printf("game %d, solved from %d: %d searches of %u, but donnager's %d of %u\n", known.game, known.leaves,
                             searches, visits, known.searches, known.visits);
+    }
+    for (const Known& known : DONNAGER) {
+        int searches;
+        if (play(known, searches, 0, true) != known.visits) wrong++, printf("game %d: a search cut in two is another\n", known.game);
+        const uint32_t noisy = play(known, searches, 0.25f);
+        if (noisy == known.visits || play(known, searches, 0.25f, true) != noisy)
+            wrong++, printf("game %d: with noise, a search cut in two is another\n", known.game);
     }
     if (!wrong) printf("search: %d searches as donnager's\n", all);
     return wrong != 0;
