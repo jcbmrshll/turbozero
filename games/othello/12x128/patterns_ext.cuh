@@ -1,7 +1,8 @@
 // Extended Othello stem components:
-//   1. Parameterized pattern families (base 8 families matching patterns.cuh, or extended 11 families
-//      adding diag6, edge+2X, and corner2x5).
-//   2. Phase-conditioned pattern LUTs (PhasePatterns<N_PHASES, EXT_PATTERNS>) with smooth linear
+//   1. Parameterized pattern families (PatMode::BASE = 8 families matching patterns.cuh,
+//      PatMode::EXT = 11 families adding diag6/edge2x/corner2x5, PatMode::FEW = 4 core families,
+//      and PatMode::SUPER = 14 families adding diag5/row2/row3 on top of EXT).
+//   2. Phase-conditioned pattern LUTs (PhasePatterns<N_PHASES, PAT_MODE>) with smooth linear
 //      interpolation between adjacent game phases and deterministic TABLE_UNITS atomic backward.
 //   3. Cheap explicit bitboard input planes (legal moves, frontier discs, corner/edge stability)
 //      computed in a few GPU bitboard instructions and fed directly into the 3x3 stem convolution.
@@ -11,14 +12,21 @@
 namespace othello {
 
 // ---------------------------------------------------------------------------
-// 1. Parameterized pattern family tables (base 8 or extended 11 families)
+// 1. Parameterized pattern family tables (BASE=8, EXT=11, FEW=4, SUPER=14)
 // ---------------------------------------------------------------------------
+// Integer constants so legacy bool arguments (false -> BASE, true -> EXT) stay backward-compatible.
+struct PatMode {
+    static constexpr int BASE = 0;   // 8 families (standard 12x128, 74,358 rows/phase)
+    static constexpr int EXT = 1;    // 11 families (+ diag6, edge2x, corner2x5, 193,185 rows/phase)
+    static constexpr int FEW = 2;    // 4 core families (edge8, corner3x3, diagonal8, edge2x4, 39,366 rows/phase)
+    static constexpr int SUPER = 3;  // 14 families (EXT + diag5, row2, row3, 206,550 rows/phase)
+};
 
-template <bool EXT>
+template <int MODE>
 struct PatternSet;
 
 template <>
-struct PatternSet<false> {
+struct PatternSet<PatMode::BASE> {
     static constexpr int FAMILIES = othello::FAMILIES;  // 8
     static constexpr int SLOTS = othello::SLOTS;        // 65
     static constexpr int ROWS = othello::PATTERN_ROWS;  // 74,358
@@ -44,7 +52,7 @@ struct PatternSet<false> {
 //   - corner2x5 (10 squares): a1..e1 + a2..e2 (59,049 rows)
 // Total: 193,185 rows per phase (~12.3 MB/phase in float32).
 template <>
-struct PatternSet<true> {
+struct PatternSet<PatMode::EXT> {
     static constexpr int FAMILIES = 11;
     static constexpr int SLOTS = 91;
     static constexpr int ROWS = 193185;
@@ -69,9 +77,64 @@ struct PatternSet<true> {
     };
 };
 
-template <bool EXT>
+// 4 core families (half the lookups and ~half the rows of BASE):
+//   edge8 (6,561), corner3x3 (19,683), diagonal8 (6,561), edge2x4 (6,561).
+// Note: the 8 squares in orbit (2,3) (d3, e3, c4, f4, c5, f5, d6, e6) have over[sq] == 0
+// and cleanly receive 0 from the pattern stem (guarded against 0/0 in forward and backward).
+template <>
+struct PatternSet<PatMode::FEW> {
+    static constexpr int FAMILIES = 4;
+    static constexpr int SLOTS = 33;
+    static constexpr int ROWS = 39366;
+    static constexpr int MAX_OVER = 16;
+    static constexpr int SIZES[FAMILIES] = {8, 9, 8, 8};
+    static constexpr const char* NAMES[FAMILIES] = {"edge8", "corner3x3", "diagonal8", "edge2x4"};
+    static constexpr uint8_t CANONICAL[SLOTS] = {
+        0,  1,  2,  3,  4,  5,  6,  7,           // a1 to h1 (edge8)
+        0,  1,  2,  8,  9,  10, 16, 17, 18,      // a1 to c3 (corner3x3)
+        0,  9,  18, 27, 36, 45, 54, 63,          // a1 to h8 (diagonal8)
+        1,  2,  3,  4,  9,  10, 11, 12,          // b1 to e1, b2 to e2 (edge2x4)
+    };
+};
+
+// 14 super-extended families (EXT's 11 + 3 compact <=8-square families):
+//   - diag5 (5 squares): d1..h5 (243 rows)
+//   - row2 (8 squares): a2..h2 (6,561 rows)
+//   - row3 (8 squares): a3..h3 (6,561 rows)
+// Total: 206,550 rows per phase (+13,365 rows over EXT).
+template <>
+struct PatternSet<PatMode::SUPER> {
+    static constexpr int FAMILIES = 14;
+    static constexpr int SLOTS = 112;
+    static constexpr int ROWS = 206550;
+    static constexpr int MAX_OVER = 32;
+    static constexpr int SIZES[FAMILIES] = {7, 8, 8, 8, 8, 8, 9, 9, 6, 10, 10, 5, 8, 8};
+    static constexpr const char* NAMES[FAMILIES] = {
+        "diagonal7", "inner2x4",  "diagonal8", "centre2x4", "edge8",   "edge2x4",
+        "corner3x3", "inner3x3",  "diag6",     "edge2x",    "corner2x5",
+        "diag5",     "row2",      "row3",
+    };
+    static constexpr uint8_t CANONICAL[SLOTS] = {
+        1,  10, 19, 28, 37, 46, 55,              // b1 to h7
+        10, 11, 12, 13, 18, 19, 20, 21,          // c2 to f2, c3 to f3
+        0,  9,  18, 27, 36, 45, 54, 63,          // a1 to h8
+        26, 27, 28, 29, 34, 35, 36, 37,          // c4 to f4, c5 to f5
+        0,  1,  2,  3,  4,  5,  6,  7,           // a1 to h1
+        1,  2,  3,  4,  9,  10, 11, 12,          // b1 to e1, b2 to e2
+        0,  1,  2,  8,  9,  10, 16, 17, 18,      // a1 to c3
+        9,  10, 11, 17, 18, 19, 25, 26, 27,      // b2 to d4
+        2,  11, 20, 29, 38, 47,                  // c1 to h6 (diag6)
+        0,  1,  2,  3,  4,  5,  6,  7,  9,  14,  // a1..h1 + b2 + g2 (edge2x)
+        0,  1,  2,  3,  4,  8,  9,  10, 11, 12,  // a1..e1 + a2..e2 (corner2x5)
+        3,  12, 21, 30, 39,                      // d1 to h5 (diag5)
+        8,  9,  10, 11, 12, 13, 14, 15,          // a2 to h2 (row2)
+        16, 17, 18, 19, 20, 21, 22, 23,          // a3 to h3 (row3)
+    };
+};
+
+template <int MODE>
 struct PatternsLayout {
-    using Set = PatternSet<EXT>;
+    using Set = PatternSet<MODE>;
     static constexpr int FAMILIES = Set::FAMILIES;
     static constexpr int SLOTS = Set::SLOTS;
     static constexpr int ROWS = Set::ROWS;
@@ -104,31 +167,45 @@ struct PatternsLayout {
     }
 };
 
-constexpr PatternsLayout<false> HOST_PATTERNS_BASE;
-constexpr PatternsLayout<true> HOST_PATTERNS_EXT;
-static_assert(HOST_PATTERNS_BASE.slots[PatternSet<false>::FAMILIES] == PatternSet<false>::SLOTS &&
-              HOST_PATTERNS_BASE.rows[PatternSet<false>::FAMILIES] == PatternSet<false>::ROWS &&
-              HOST_PATTERNS_BASE.max_over_seen <= PatternSet<false>::MAX_OVER);
-static_assert(HOST_PATTERNS_EXT.slots[PatternSet<true>::FAMILIES] == PatternSet<true>::SLOTS &&
-              HOST_PATTERNS_EXT.rows[PatternSet<true>::FAMILIES] == PatternSet<true>::ROWS &&
-              HOST_PATTERNS_EXT.max_over_seen <= PatternSet<true>::MAX_OVER);
+constexpr PatternsLayout<PatMode::BASE> HOST_PATTERNS_BASE;
+constexpr PatternsLayout<PatMode::EXT> HOST_PATTERNS_EXT;
+constexpr PatternsLayout<PatMode::FEW> HOST_PATTERNS_FEW;
+constexpr PatternsLayout<PatMode::SUPER> HOST_PATTERNS_SUPER;
+static_assert(HOST_PATTERNS_BASE.slots[PatternSet<PatMode::BASE>::FAMILIES] == PatternSet<PatMode::BASE>::SLOTS &&
+              HOST_PATTERNS_BASE.rows[PatternSet<PatMode::BASE>::FAMILIES] == PatternSet<PatMode::BASE>::ROWS &&
+              HOST_PATTERNS_BASE.max_over_seen <= PatternSet<PatMode::BASE>::MAX_OVER);
+static_assert(HOST_PATTERNS_EXT.slots[PatternSet<PatMode::EXT>::FAMILIES] == PatternSet<PatMode::EXT>::SLOTS &&
+              HOST_PATTERNS_EXT.rows[PatternSet<PatMode::EXT>::FAMILIES] == PatternSet<PatMode::EXT>::ROWS &&
+              HOST_PATTERNS_EXT.max_over_seen <= PatternSet<PatMode::EXT>::MAX_OVER);
+static_assert(HOST_PATTERNS_FEW.slots[PatternSet<PatMode::FEW>::FAMILIES] == PatternSet<PatMode::FEW>::SLOTS &&
+              HOST_PATTERNS_FEW.rows[PatternSet<PatMode::FEW>::FAMILIES] == PatternSet<PatMode::FEW>::ROWS &&
+              HOST_PATTERNS_FEW.max_over_seen <= PatternSet<PatMode::FEW>::MAX_OVER);
+static_assert(HOST_PATTERNS_SUPER.slots[PatternSet<PatMode::SUPER>::FAMILIES] == PatternSet<PatMode::SUPER>::SLOTS &&
+              HOST_PATTERNS_SUPER.rows[PatternSet<PatMode::SUPER>::FAMILIES] == PatternSet<PatMode::SUPER>::ROWS &&
+              HOST_PATTERNS_SUPER.max_over_seen <= PatternSet<PatMode::SUPER>::MAX_OVER);
 
-__device__ constexpr PatternsLayout<false> DEV_PATTERNS_BASE;
-__device__ constexpr PatternsLayout<true> DEV_PATTERNS_EXT;
+__device__ constexpr PatternsLayout<PatMode::BASE> DEV_PATTERNS_BASE;
+__device__ constexpr PatternsLayout<PatMode::EXT> DEV_PATTERNS_EXT;
+__device__ constexpr PatternsLayout<PatMode::FEW> DEV_PATTERNS_FEW;
+__device__ constexpr PatternsLayout<PatMode::SUPER> DEV_PATTERNS_SUPER;
 
-template <bool EXT>
-constexpr const PatternsLayout<EXT>& host_patterns() {
-    if constexpr (EXT) return HOST_PATTERNS_EXT;
-    else return HOST_PATTERNS_BASE;
+template <int MODE>
+constexpr const PatternsLayout<MODE>& host_patterns() {
+    if constexpr (MODE == PatMode::BASE) return HOST_PATTERNS_BASE;
+    else if constexpr (MODE == PatMode::EXT) return HOST_PATTERNS_EXT;
+    else if constexpr (MODE == PatMode::FEW) return HOST_PATTERNS_FEW;
+    else return HOST_PATTERNS_SUPER;
 }
-template <bool EXT>
-__device__ __forceinline__ const PatternsLayout<EXT>& dev_patterns() {
-    if constexpr (EXT) return DEV_PATTERNS_EXT;
-    else return DEV_PATTERNS_BASE;
+template <int MODE>
+__device__ __forceinline__ const PatternsLayout<MODE>& dev_patterns() {
+    if constexpr (MODE == PatMode::BASE) return DEV_PATTERNS_BASE;
+    else if constexpr (MODE == PatMode::EXT) return DEV_PATTERNS_EXT;
+    else if constexpr (MODE == PatMode::FEW) return DEV_PATTERNS_FEW;
+    else return DEV_PATTERNS_SUPER;
 }
 
 // ---------------------------------------------------------------------------
-// 2. Phase-conditioned pattern LUT (PhasePatterns<N_PHASES, EXT>)
+// 2. Phase-conditioned pattern LUT (PhasePatterns<N_PHASES, MODE>)
 // ---------------------------------------------------------------------------
 // For N_PHASES == 1, reproduces standard Patterns bit-for-bit.
 // For N_PHASES >= 2, maps empty-square count (60..10 empty, i.e., 4..54 discs)
@@ -156,9 +233,9 @@ HD __forceinline__ void pattern_phase(const Othello::Input& x, int& p0, int& p1,
     }
 }
 
-template <bool EXT>
+template <int MODE>
 __device__ __forceinline__ int pattern_local_row(const Othello::Input& x, int i) {
-    const auto& P = dev_patterns<EXT>();
+    const auto& P = dev_patterns<MODE>();
     const int f = i / 8, sym = i % 8;
     int row = 0;
     for (int s = P.slots[f + 1] - 1; s >= P.slots[f]; s--) {
@@ -168,20 +245,22 @@ __device__ __forceinline__ int pattern_local_row(const Othello::Input& x, int i)
     return row;
 }
 
-template <int N_PHASES, bool EXT = false>
+template <int N_PHASES, int MODE = PatMode::BASE>
 struct PhasePatterns {
     static_assert(N_PHASES >= 1);
-    using Layout = PatternsLayout<EXT>;
-    using Set = PatternSet<EXT>;
+    using Layout = PatternsLayout<MODE>;
+    using Set = PatternSet<MODE>;
     static constexpr int PHASES = N_PHASES;
-    static constexpr bool EXTENDED = EXT;
+    static constexpr int PAT_MODE = MODE;
+    static constexpr bool EXTENDED = (MODE == PatMode::EXT);
     static constexpr int FAMILIES = Set::FAMILIES;
     static constexpr int SLOTS = Set::SLOTS;
     static constexpr int ROWS_PER_PHASE = Set::ROWS;
     static constexpr int TOTAL_ROWS = Set::ROWS * N_PHASES;
-    static constexpr size_t FUSED_SIZE = size_t(host_patterns<EXT>().fused[FAMILIES]) * N_PHASES * WIDE;
+    static constexpr size_t FUSED_SIZE = size_t(host_patterns<MODE>().fused[FAMILIES]) * N_PHASES * WIDE;
     static constexpr int MATRICES_SIZE = SLOTS * WIDE * WIDE;
     static constexpr int TABLES_SIZE = TOTAL_ROWS * WIDE;
+    static_assert(FAMILIES * 8 <= 256, "FAMILIES * 8 must fit within 256 threads per block");
 
     struct Found {
         int local_row[FAMILIES * 8];
@@ -189,9 +268,9 @@ struct PhasePatterns {
 
         __device__ __forceinline__ void find(const Othello::Input& x, const real_t* table, int p0, int p1, real_t w0,
                                              real_t w1) {
-            const auto& P = dev_patterns<EXT>();
+            const auto& P = dev_patterns<MODE>();
             const int t = threadIdx.x;
-            if (t < FAMILIES * 8) local_row[t] = pattern_local_row<EXT>(x, t);
+            if (t < FAMILIES * 8) local_row[t] = pattern_local_row<MODE>(x, t);
             __syncthreads();
             for (int i = t; i < FAMILIES * 8 * WIDE; i += blockDim.x) {
                 const int k = i / WIDE, e = i % WIDE, f = k / 8;
@@ -213,15 +292,15 @@ struct PhasePatterns {
 };
 
 // Forward lookup from pre-multiplied `fused` table (used in PLAY after prepare()). 256 threads/block.
-template <int N_PHASES, bool EXT>
+template <int N_PHASES, int MODE>
 __global__ void k_patterns_ext(const Othello::Input* inputs, const real_t* __restrict__ fused,
                                compute_t* __restrict__ out) {
-    using PP = PhasePatterns<N_PHASES, EXT>;
-    const auto& P = dev_patterns<EXT>();
+    using PP = PhasePatterns<N_PHASES, MODE>;
+    const auto& P = dev_patterns<MODE>();
     __shared__ int local_row[PP::FAMILIES * 8];
     const Othello::Input x = inputs[blockIdx.x];
     const int t = threadIdx.x;
-    if (t < PP::FAMILIES * 8) local_row[t] = pattern_local_row<EXT>(x, t);
+    if (t < PP::FAMILIES * 8) local_row[t] = pattern_local_row<MODE>(x, t);
     __syncthreads();
     int p0, p1;
     real_t w0, w1;
@@ -229,7 +308,8 @@ __global__ void k_patterns_ext(const Othello::Input* inputs, const real_t* __res
     const int d = t % WIDE;
     for (int sq = t / WIDE; sq < 64; sq += blockDim.x / WIDE) {
         real_t sum = 0;
-        for (int i = 0; i < P.over[sq]; i++) {
+        const int ov = P.over[sq];
+        for (int i = 0; i < ov; i++) {
             const int s = P.slot[sq][i], f = P.family[s];
             const int sz = P.slots[f + 1] - P.slots[f];
             const int lr = local_row[f * 8 + P.symmetry[sq][i]];
@@ -243,17 +323,17 @@ __global__ void k_patterns_ext(const Othello::Input* inputs, const real_t* __res
                 if (w1 > 0) sum += w1 * fused[(base + (size_t(p1) * ways + lr) * sz) * WIDE + d];
             }
         }
-        out[(size_t(blockIdx.x) * 64 + sq) * WIDE + d] = compute(sum * GRID_GAIN / P.over[sq]);
+        out[(size_t(blockIdx.x) * 64 + sq) * WIDE + d] = compute(ov ? sum * GRID_GAIN / ov : real_t(0));
     }
 }
 
 // Direct forward lookup + matrix multiply from `table` and `matrices` (used in TRAIN so multi-phase
 // or extended pattern tables don't have to materialize the full fused table every step). 256 threads/block.
-template <int N_PHASES, bool EXT>
+template <int N_PHASES, int MODE>
 __global__ void k_patterns_ext_train(const Othello::Input* inputs, const real_t* __restrict__ table,
                                      const real_t* __restrict__ matrices, compute_t* __restrict__ out) {
-    using PP = PhasePatterns<N_PHASES, EXT>;
-    const auto& P = dev_patterns<EXT>();
+    using PP = PhasePatterns<N_PHASES, MODE>;
+    const auto& P = dev_patterns<MODE>();
     __shared__ typename PP::Found found;
     const Othello::Input x = inputs[blockIdx.x];
     int p0, p1;
@@ -263,26 +343,27 @@ __global__ void k_patterns_ext_train(const Othello::Input* inputs, const real_t*
     const int t = threadIdx.x, d = t % WIDE;
     for (int sq = t / WIDE; sq < 64; sq += blockDim.x / WIDE) {
         real_t sum = 0;
-        for (int i = 0; i < P.over[sq]; i++) {
+        const int ov = P.over[sq];
+        for (int i = 0; i < ov; i++) {
             const int s = P.slot[sq][i], f = P.family[s], sym = P.symmetry[sq][i];
             const real_t* row = found.numbers[f * 8 + sym];
             const real_t* mat = matrices + (s * WIDE + d) * WIDE;
 #pragma unroll
             for (int e = 0; e < WIDE; e++) sum += mat[e] * row[e];
         }
-        out[(size_t(blockIdx.x) * 64 + sq) * WIDE + d] = compute(sum * GRID_GAIN / P.over[sq]);
+        out[(size_t(blockIdx.x) * 64 + sq) * WIDE + d] = compute(ov ? sum * GRID_GAIN / ov : real_t(0));
     }
 }
 
 // Deterministic backward using TABLE_UNITS fixed-point atomic accumulation into `gtable`,
 // and per-block partial sums into `part` of shape (blocks, SLOTS, WIDE, WIDE). 256 threads.
-template <int N_PHASES, bool EXT>
+template <int N_PHASES, int MODE>
 __global__ void k_patterns_ext_back(const Othello::Input* inputs, int count, const real_t* table,
                                     const real_t* __restrict__ matrices, const real_t* __restrict__ g,
                                     const compute_t* __restrict__ y, Norm norm, unsigned long long* gtable,
                                     real_t* part) {
-    using PP = PhasePatterns<N_PHASES, EXT>;
-    const auto& P = dev_patterns<EXT>();
+    using PP = PhasePatterns<N_PHASES, MODE>;
+    const auto& P = dev_patterns<MODE>();
     __shared__ typename PP::Found found;
     __shared__ real_t shared[64][WIDE];
     const int t = threadIdx.x, d = t / WIDE, e = t % WIDE;
@@ -298,7 +379,8 @@ __global__ void k_patterns_ext_back(const Othello::Input* inputs, int count, con
         found.find(x, table, p0, p1, w0, w1);
         for (int i = t; i < 64 * WIDE; i += blockDim.x) {
             const size_t at = size_t(board) * 64 * WIDE + i;
-            shared[i / WIDE][e] = n.back(g[at], real(y[at])) * GRID_GAIN / P.over[i / WIDE];
+            const int sq = i / WIDE, ov = P.over[sq];
+            shared[sq][e] = ov ? n.back(g[at], real(y[at])) * GRID_GAIN / ov : real_t(0);
         }
         __syncthreads();
         for (int s = 0; s < PP::SLOTS; s++) {
