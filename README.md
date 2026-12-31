@@ -91,7 +91,9 @@ uv run games/othello/dataset.py data/a             # replays and checks every ga
 
 `start` only says what it would do and cost, until it gets `--yes`. All machines together stop before `--dollars` is spent, and the files that are whole stay. The random numbers of a game follow from its number, and a batch always has the same size, so a file has the same bytes whichever machine makes it and whatever is played beside it. That holds for one kind of GPU, one `--play-batch` and one version of the program, so `start` refuses another GPU or version for a dataset that has begun.
 
-A file has 4,096 games, each played to its end: none is left out for being long. With the settings of `generate.cu` about 40,000 of its positions are searched in full, for about 710 bytes each, which includes the three others between them. **Holding out positions.** Random starts come again, turned or mirrored too, and strong play from them stays together for long: of 1.2 million games 85% share their start with another, up to symmetry. Of the positions of 5% of the games, 41% are in the other games too, and still 29% if all games of a start are held out together. So leave out of a test set what is also in the training set, compared up to symmetry.
+A file has 4,096 games, each played to its end: none is left out for being long. With the settings of `generate.cu` about 40,000 of its positions are searched in full, for about 710 bytes each, which includes the three others between them.
+
+**Holding out positions.** Random starts come again, turned or mirrored too, and strong play from them stays together for long: of 1.2 million games 85% share their start with another, up to symmetry. Of the positions of 5% of the games, 41% are in the other games too, and still 29% if all games of a start are held out together. So leave out of a test set what is also in the training set, compared up to symmetry.
 
 Without Modal, `./build.sh othello/12x128/generate.cu` builds the program, and `build/generate --weights <file> --dir data/a --files "0 1 2"` makes files here.
 
