@@ -33,6 +33,7 @@ struct GenerateSettings {
     float max_gpu_idle = 0.1f;
     ByTemperature choice;
     OthelloEndgame endgame;
+    Othello::Starts starts;  // without a file
 
     // Those that the data depends on are in the files
     std::vector<Setting> of_the_data() {
@@ -47,6 +48,7 @@ struct GenerateSettings {
             all.push_back({k + "prior_temperature", &search->prior_temperature, 0.001, 1000});
             all.push_back({k + "value_scale", &search->value_scale, 0.001, 1e6});
         }
+        all.push_back({"opening_share", &starts.openings, 0, 1});
         for (const Setting& s : choice.list()) all.push_back(s);
         for (const Setting& s : endgame.list()) all.push_back(s);
         return all;
@@ -180,7 +182,7 @@ class Generator {
         mixed.state = mixed.next() ^ (uint64_t(file) * s.file_games + number);
         Random& random = search.random(g) = {mixed.next()};
         game.same = {~random.state};
-        game.start = game.at = Othello::start(random);
+        game.start = game.at = s.starts.start(random);
         search.start(g, game.at);
     }
     const SearchOptions* next_search(int g) {

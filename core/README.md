@@ -136,7 +136,9 @@ paid for `passes` times; the average moves, and its weights are published.
 - **How self-play's games begin**, if not all by `Game::start`: a struct `Starts` in the game, with settings of its own.
   See `starts.h`. Othello's has `--start-file`, positions of yours, and `--start-file-share`, the share of the games
   that begin at one of them, 0.15 at first, which can change while the run goes on. `games/othello/start_file.py` writes
-  the file. An actor on another machine looks for it at the same path; `cloud.py` sees to that itself.
+  the file. An actor on another machine looks for it at the same path; `cloud.py` sees to that itself. `--opening-share`,
+  0.5 at first, is the share of the other games that begin after 8 random moves from the usual position, as games on
+  FlipSight do.
 - **How self-play picks its moves.** `run<Game, GameNetwork, GameHeads, SampleThenBest>` draws the
   first `--sampled-moves` moves by their visits, then plays the most visited one, ties drawn evenly.
   The default, `ByTemperature`, fades from one to the other. A game can bring its own, a struct with a

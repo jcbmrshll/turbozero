@@ -1,6 +1,6 @@
 """games/othello/dataset.py, on a small file that the generator made: six games of run #1780's network.
 
-build/generate --weights r1780-e1105.weights --dir tests/data --files 0 --file-games 6 --play-batch 64 --games 128
+build/generate --weights r1780-e1105.weights --dir tests/data --files 0 --file-games 6 --play-batch 64 --games 128 --opening-share 0
 """
 
 import re
