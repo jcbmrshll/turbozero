@@ -130,6 +130,12 @@ paid for `passes` times; the average moves, and its weights are published.
   way to it is searched by itself. See `HasPositions` in `game.h`; Othello and Connect Four have them.
 - **A head's error in its own units**, such as how many points it is off by: `error(out, sample)`. Its
   mean over the positions trained on is the metric `<name>_error`. See `HasError` in `heads.cuh`.
+- **Settings of a head's loss**, which can change while the run goes on: a struct `Options` in the head, with a `list()`
+  of them, that `loss()` then takes last. They show up among the run's settings. A loss that depends on where the
+  solver takes over has `know(endgame)` too. See `HasOptions` in `heads.cuh` and Othello's `12x128/margin.cuh`.
+- **Heads for training alone**, whose gradients join the network's but which no `.weights` file has and no search
+  runs: a class like `NoAuxiliary` in `trainer.cuh`, `run`'s last type. A save of the run keeps them. See Othello's
+  `12x128/auxiliary.cuh`.
 - **Groups of positions**, such as the phases of a game: `GROUPS` and `in_group(input, group)`. What an
   epoch's new positions are like, the `data_*` metrics that `data_metrics.cuh` lists, then comes for each
   group too, as `data_target_entropy_opening`. See `HasGroups` in `game.h`.

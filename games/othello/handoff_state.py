@@ -10,6 +10,8 @@ It writes `state` in --out, as core/run.cuh does (Run::keep). In it are:
   will do, as the order of its tensors is that of the file. The program that starts from it must be of the same.
 - No gradients' averages, and no steps of the optimizer. With steps counted AdamW would take the zeros for real
   averages, and its first updates would be three times too long.
+- The auxiliary heads that distill trained beside the network, if --weights has such a file, final.aux, beside it, or
+  from --aux. They go on by their own gradients' averages, where a run of the 12x128 has their weights over 0 (--aux-...).
 - The epoch, 100 by default. The averaged weights look back over no more than 1 + epoch / 10 epochs, so a run from
   epoch 0 begins without an average. --epochs counts these too.
 - Deep positions of the datasets, each at most once, in random order: the oldest leave the replay buffer first, so
@@ -56,8 +58,7 @@ SETTINGS: dict[str, int | float] = {
 }
 
 
-def read_weights(path: Path) -> tuple[Tensors, Order]:
-    """A .weights file's tensors, and their order, which must be the one that programs write."""
+def read_tensors(path: Path) -> Tensors:
     head, found, data = path.read_bytes().partition(b"\n\n")
     if not found:
         raise ValueError(f"{path} isn't a file of weights")
@@ -75,6 +76,12 @@ def read_weights(path: Path) -> tuple[Tensors, Order]:
     for name, values in tensors.items():
         if not np.isfinite(values).all():
             raise ValueError(f"{path}: {name} has a number that isn't finite")
+    return tensors
+
+
+def read_weights(path: Path) -> tuple[Tensors, Order]:
+    """A .weights file's tensors, and their order, which must be the one that programs write."""
+    tensors = read_tensors(path)
 
     # Where a tensor is among the weights follows from this order, the network's own (file_tensors)
     names = [name for name in tensors if not name.endswith((".mean", ".var"))]
@@ -88,6 +95,18 @@ def read_weights(path: Path) -> tuple[Tensors, Order]:
         if tensors[name].shape != tensors[f"{name.rpartition('.')[0]}.a"].shape:
             raise ValueError(f"{path}: {name} isn't of the size of its scale")
     return tensors, (names, norms)
+
+
+def read_aux(path: Path) -> Tensors:
+    """A .aux file's tensors: the heads' steps, their weights, and both averages of the gradients of those."""
+    tensors = read_tensors(path)
+    steps, *others = tensors or [""]
+    third = len(others) // 3
+    names = others[:third]
+    kinds = ("", ".mean_gradient", ".mean_square")
+    if steps != "aux.steps" or others != [name + kind for kind in kinds for name in names]:  # fmt: skip
+        raise ValueError(f"{path} isn't a file of auxiliary heads")
+    return tensors
 
 
 @dataclass
@@ -215,6 +234,7 @@ def main(argv: list[str] | None = None) -> None:
         description="Makes a state that self-play can start from, for --from"
     )
     parser.add_argument("--weights", type=Path, required=True)
+    parser.add_argument("--aux", type=Path, help="else the .aux beside --weights, if any")  # fmt: skip
     parser.add_argument("--data", help="dirA:0.45:ood,dirB:0.55")
     parser.add_argument("--out", type=Path, required=True, help="a folder")
     parser.add_argument("--buffer", type=int, default=BUFFER, help="positions, or 0")
@@ -232,6 +252,9 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         tensors, order = read_weights(args.weights)
+        beside = args.weights.with_suffix(".aux")
+        aux = args.aux or (beside if beside.exists() else None)
+        auxiliary = read_aux(aux) if aux else None
         samples = np.zeros(0, SAMPLE)
         if args.buffer:
             rng = np.random.default_rng(args.seed)
@@ -251,11 +274,12 @@ def main(argv: list[str] | None = None) -> None:
         with open(aside, "wb") as file:
             write_state(
                 file, settings, args.epoch, 0, tensors, (zeros, zeros), tensors,
-                samples, order,
+                samples, order, auxiliary,
             )  # fmt: skip
         aside.replace(state)
     finally:
         aside.unlink(missing_ok=True)
+    print(f"auxiliary heads: {aux or 'none'}")
     print(f"{state}: {state.stat().st_size / 1e6:.0f} MB, {len(samples)} positions")
     print(f"a run from it is at epoch {args.epoch}: --epochs counts those too")
 

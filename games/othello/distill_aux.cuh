@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include "../../core/files.h"
 #include "../../core/gemm.h"
 #include "../../core/gpu.h"
 #include "../../core/network.h"
@@ -84,6 +85,10 @@ struct AuxConfig {
     float beta1 = 0.9f;
     float beta2 = 0.999f;
     float eps = 1e-8f;
+
+    // Heads (detail::HeadBit) that are still warming up: they learn, by warmup_lr, but give no gradients upstream
+    uint8_t warming = 0;
+    float warmup_lr = 1e-3f;
 };
 
 // Per-sample auxiliary targets populated from `.games` rows.
@@ -834,12 +839,16 @@ static __global__ void k_total_loss(double* __restrict__ out, LossWeights lw) {
     out[NUM_LOSS_SLOTS] = total;
 }
 
+constexpr int HEADS = 6;  // with parameters, a HeadBit each
+struct HeadRates {  // the learning rate, and 1 - beta^steps by each head's own steps, as one may join the others later
+    real_t lr[HEADS], debias1[HEADS], debias2[HEADS];
+};
+
 // AdamW update over auxiliary parameters; skips parameters belonging to disabled heads.
 static __global__ void k_aux_adamw(real_t* __restrict__ w, real_t* __restrict__ mu, real_t* __restrict__ nu,
                                    const real_t* __restrict__ grads, const uint8_t* __restrict__ head_bits,
-                                   const uint8_t* __restrict__ has_decay, uint8_t active_mask, int size, real_t lr,
-                                   real_t weight_decay, real_t beta1, real_t beta2, real_t eps, real_t debias1,
-                                   real_t debias2) {
+                                   const uint8_t* __restrict__ has_decay, uint8_t active_mask, int size,
+                                   real_t weight_decay, real_t beta1, real_t beta2, real_t eps, HeadRates rates) {
     const int i = blockIdx.x * THREADS + threadIdx.x;
     if (i >= size) return;
     if ((head_bits[i] & active_mask) == 0) return;
@@ -847,7 +856,8 @@ static __global__ void k_aux_adamw(real_t* __restrict__ w, real_t* __restrict__ 
     const real_t m = mu[i] = beta1 * mu[i] + (real_t(1) - beta1) * g;
     const real_t v = nu[i] = beta2 * nu[i] + (real_t(1) - beta2) * g * g;
     const real_t wd = has_decay[i] ? weight_decay : real_t(0);
-    w[i] -= lr * (m / debias1 / (sqrt(v / debias2) + eps) + wd * w[i]);
+    const int head = __ffs(head_bits[i]) - 1;
+    w[i] -= rates.lr[head] * (m / rates.debias1[head] / (sqrt(v / rates.debias2[head]) + eps) + wd * w[i]);
 }
 
 }  // namespace detail
@@ -988,7 +998,30 @@ class AuxHeadBank {
     void set_config(const AuxConfig& config) { cfg_ = config; }
 
     int max_batch() const { return max_batch_; }
-    int64_t steps() const { return steps_; }
+
+    // What a run goes on from: the parameters and all that AdamW keeps. `name` is the first array's
+    void keep(StateFile& file, const char* name) {
+        file(name, steps_, detail::HEADS);
+        file.on_gpu("auxiliary weights", d_params_, Offsets::TOTAL);
+        file.on_gpu("auxiliary mean gradients", d_mu_, Offsets::TOTAL);
+        file.on_gpu("auxiliary mean squares", d_nu_, Offsets::TOTAL);
+    }
+    // The same as the tensors of a file, each parameter's with its averages: what ../handoff_state.py makes the above of
+    std::vector<Tensor> tensors() const {
+        std::vector<Tensor> all{{"aux.steps", {detail::HEADS}, std::vector<float>(steps_, steps_ + detail::HEADS)}};
+        for (const auto& [kind, values] : {std::pair{"", d_params_}, {".mean_gradient", d_mu_}, {".mean_square", d_nu_}}) {
+            const std::vector<real_t> host = to_host(values, Offsets::TOTAL);
+            for (const Param& p : params())
+                all.push_back({p.name + kind, p.shape, {host.begin() + p.offset, host.begin() + p.offset + p.size()}});
+        }
+        return all;
+    }
+    // Of the heads with a weight in the loss (HeadBits), those that have had fewer steps than that
+    uint8_t younger_than(int64_t steps) const {
+        uint8_t young = 0;
+        for (int h = 0; h < detail::HEADS; h++) young |= (steps_[h] < steps) << h;
+        return young & active_param_mask();
+    }
 
     // Direct access to train-only parameter & gradient buffers (useful for testing/inspection)
     real_t* param_data() { return d_params_; }
@@ -1018,13 +1051,18 @@ class AuxHeadBank {
     void step(float learning_rate) {
         const uint8_t mask = active_param_mask();
         if (mask == 0) return;
-        steps_++;
         const real_t b1 = real_t(cfg_.beta1), b2 = real_t(cfg_.beta2);
-        const real_t d1 = real_t(1.0 - std::pow(double(cfg_.beta1), double(steps_)));
-        const real_t d2 = real_t(1.0 - std::pow(double(cfg_.beta2), double(steps_)));
+        detail::HeadRates rates{};
+        for (int h = 0; h < detail::HEADS; h++) {
+            if (!(mask >> h & 1)) continue;
+            steps_[h]++;
+            rates.lr[h] = real_t(cfg_.warming >> h & 1 ? cfg_.warmup_lr : learning_rate);
+            rates.debias1[h] = real_t(1.0 - std::pow(double(cfg_.beta1), double(steps_[h])));
+            rates.debias2[h] = real_t(1.0 - std::pow(double(cfg_.beta2), double(steps_[h])));
+        }
         LAUNCH(blocks_of(Offsets::TOTAL, detail::THREADS), detail::THREADS, detail::k_aux_adamw, d_params_, d_mu_,
-               d_nu_, d_grads_, d_head_bits_, d_has_decay_, mask, Offsets::TOTAL, real_t(learning_rate),
-               real_t(cfg_.weight_decay), b1, b2, real_t(cfg_.eps), d1, d2);
+               d_nu_, d_grads_, d_head_bits_, d_has_decay_, mask, Offsets::TOTAL, real_t(cfg_.weight_decay),
+               b1, b2, real_t(cfg_.eps), rates);
     }
 
     // Copy per-head loss scalars from GPU to host (synchronizes stream).
@@ -1103,6 +1141,7 @@ class AuxHeadBank {
 
         uint16_t slot_mask = 0;
         detail::LossWeights lw{};
+        auto up = [&](uint8_t head, real_t* grad) { return cfg_.warming & head ? nullptr : grad; };
 
         // Head 1: Soft policy head (separate train-only head or shared main policy logits)
         if (cfg_.w_soft_policy > 0.0f) {
@@ -1116,7 +1155,8 @@ class AuxHeadBank {
             } else {
                 run_spatial_policy_head(0, Offsets::soft_w_sq, Offsets::soft_w_pass, Offsets::soft_b_pass,
                                         detail::SLOT_SOFT_POLICY, cfg_.w_soft_policy, batch, spatial_trunk,
-                                        pooled_feats, d_targets, do_backward, grad_spatial, grad_pooled);
+                                        pooled_feats, d_targets, do_backward, up(detail::BIT_SOFT_POLICY, grad_spatial),
+                                        up(detail::BIT_SOFT_POLICY, grad_pooled));
             }
         }
 
@@ -1126,7 +1166,8 @@ class AuxHeadBank {
             lw.w[detail::SLOT_OPP_REPLY] = double(cfg_.w_opp_reply);
             run_spatial_policy_head(1, Offsets::opp_w_sq, Offsets::opp_w_pass, Offsets::opp_b_pass,
                                     detail::SLOT_OPP_REPLY, cfg_.w_opp_reply, batch, spatial_trunk, pooled_feats,
-                                    d_targets, do_backward, grad_spatial, grad_pooled);
+                                    d_targets, do_backward, up(detail::BIT_OPP_REPLY, grad_spatial),
+                                        up(detail::BIT_OPP_REPLY, grad_pooled));
         }
 
         // Head 3: Optimistic policy head
@@ -1135,7 +1176,8 @@ class AuxHeadBank {
             lw.w[detail::SLOT_OPTIMISTIC] = double(cfg_.w_optimistic_policy);
             run_spatial_policy_head(2, Offsets::opt_w_sq, Offsets::opt_w_pass, Offsets::opt_b_pass,
                                     detail::SLOT_OPTIMISTIC, cfg_.w_optimistic_policy, batch, spatial_trunk,
-                                    pooled_feats, d_targets, do_backward, grad_spatial, grad_pooled);
+                                    pooled_feats, d_targets, do_backward, up(detail::BIT_OPTIMISTIC, grad_spatial),
+                                        up(detail::BIT_OPTIMISTIC, grad_pooled));
         }
 
         // Head 4: Ownership head (B, 64, C) -> (B, 64, 3)
@@ -1152,7 +1194,7 @@ class AuxHeadBank {
             if (do_backward) {
                 blas_.gemm('N', 'T', C, 3, batch * 64, spatial_trunk, C, buf_down_, 3, d_grads_ + Offsets::own_w,
                            real_t(0));
-                if (grad_spatial) {
+                if (up(detail::BIT_OWNERSHIP, grad_spatial)) {
                     blas_.gemm('N', 'N', C, batch * 64, 3, w_own, C, buf_down_, 3, grad_spatial, real_t(1));
                 }
                 LAUNCH(3, detail::THREADS, detail::k_reduce_cols, buf_down_, batch * 64, 3, d_grads_ + Offsets::own_b);
@@ -1195,7 +1237,7 @@ class AuxHeadBank {
                        buf_dact1_, batch, H);
                 LAUNCH(H, detail::THREADS, detail::k_reduce_cols, buf_dact1_, batch, H, d_grads_ + Offsets::sv_b1);
                 blas_.gemm('N', 'T', P, H, batch, pooled_feats, P, buf_dact1_, H, d_grads_ + Offsets::sv_w1, real_t(0));
-                if (grad_pooled) {
+                if (up(detail::BIT_SHORT_VALUE, grad_pooled)) {
                     blas_.gemm('N', 'N', P, batch, H, w1, P, buf_dact1_, H, grad_pooled, real_t(1));
                 }
             }
@@ -1215,7 +1257,7 @@ class AuxHeadBank {
             if (do_backward) {
                 LAUNCH(3, detail::THREADS, detail::k_reduce_cols, buf_dwdl_, batch, 3, d_grads_ + Offsets::wdl_b);
                 blas_.gemm('N', 'T', P, 3, batch, pooled_feats, P, buf_dwdl_, 3, d_grads_ + Offsets::wdl_w, real_t(0));
-                if (grad_pooled) {
+                if (up(detail::BIT_WDL, grad_pooled)) {
                     blas_.gemm('N', 'N', P, batch, 3, w_wdl, P, buf_dwdl_, 3, grad_pooled, real_t(1));
                 }
             }
@@ -1249,7 +1291,7 @@ class AuxHeadBank {
 
     const int max_batch_;
     AuxConfig cfg_;
-    int64_t steps_ = 0;
+    int64_t steps_[detail::HEADS] = {};  // of each HeadBit's head
     Blas blas_;
 
     real_t *d_params_, *d_grads_, *d_mu_, *d_nu_;

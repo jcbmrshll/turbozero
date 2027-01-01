@@ -91,8 +91,8 @@ struct Sample {
     uint8_t legal[(G::ACTIONS + 7) / 8];
     float result;                                // of the game, for the player to move
     // What the search thought the position was worth to the player to move, in the search's units: from -1
-    // to 1, or a head's own if it has outcome() (heads.cuh). NaN if whoever made it doesn't know. For the
-    // metrics alone: no loss may read it
+    // to 1, or a head's own if it has outcome() (heads.cuh). NaN if whoever made it doesn't know, as in some old
+    // saves: a loss that reads it has to do without it then
     float search_value;
     float labels[G::LABELS ? G::LABELS : 1];  // the game's own
 

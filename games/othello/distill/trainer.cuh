@@ -615,6 +615,7 @@ struct DistillConfig {
     int eval_every = 1;
     int save_every = 0;                     // > 0 => also save weights/%06d.weights every N epochs
     bool quiet = false;
+    bool freeze_trunk = false;              // only the auxiliary heads learn, on --from's network as it is for play
     // Track 3 (targets & losses) & Track 2 (train-only auxiliary heads)
     Track3Config targets;
     AuxConfig aux;
@@ -857,6 +858,7 @@ inline void write_config_json(const std::string& path, const DistillConfig& cfg,
        << "  \"tile\": " << cfg.tile << ",\n"
        << "  \"back_boards\": " << cfg.back_boards << ",\n"
        << "  \"from\": " << in_quotes(cfg.from) << ",\n"
+       << "  \"freeze_trunk\": " << (cfg.freeze_trunk ? "true" : "false") << ",\n"
        << "  \"eval_bins\": " << in_quotes(cfg.eval_bins) << ",\n"
        << "  \"epochs\": " << cfg.epochs << ",\n"
        << "  \"steps_per_epoch\": " << cfg.steps_per_epoch << ",\n"
@@ -931,6 +933,11 @@ class DistillTrainer {
           net_(cfg.batch, Mode::TRAIN), rng_{uint64_t(cfg.seed) * 0x9e3779b97f4a7c15ULL ^ 0x517cc1b727220a95ULL} {
         if (cfg_.out_dir.empty()) throw std::runtime_error("--dir is required");
         if (cfg_.batch <= 0) throw std::runtime_error("--batch must be positive");
+        if (cfg_.freeze_trunk) {
+            if (cfg_.from.empty()) throw std::runtime_error("--freeze-trunk needs --from: the network to fit heads to");
+            if constexpr (requires { aux_.active(); })
+                if (!aux_.active()) throw std::runtime_error("--freeze-trunk needs an auxiliary head with a weight over 0");
+        }
         if (cfg_.epochs < 0) throw std::runtime_error("--epochs must be >= 0");
         if (loader_.total_train_positions() == 0) throw std::runtime_error("no training positions loaded");
 
@@ -974,6 +981,7 @@ class DistillTrainer {
             to_device(gpu_average_, average_.data(), size_);
             to_device(avg_stats_.mean, init_all.data() + size_, Network::STATISTICS);
             to_device(avg_stats_.var, init_all.data() + size_ + Network::STATISTICS, Network::STATISTICS);
+            if (cfg_.freeze_trunk) prepare(net_, state_.weights);
         } else {
             average_ = initial_weights(params_, rng_);
             to_device(state_.weights, average_.data(), size_);
@@ -1009,6 +1017,7 @@ class DistillTrainer {
     }
 
     int run() {
+        if (cfg_.freeze_trunk) return fit_aux_heads();
         const double t0 = seconds_now();
         const int steps_per_epoch =
             cfg_.steps_per_epoch > 0 ? cfg_.steps_per_epoch
@@ -1163,6 +1172,47 @@ class DistillTrainer {
     const AuxHook& aux() const { return aux_; }
 
   private:
+    // Epochs of the auxiliary heads alone. The network's features are those it has for play, by --from's statistics, and
+    // what is saved of it is what --from has
+    int fit_aux_heads() {
+        if constexpr (requires { aux_.active(); net_.aux_spatial_features(); }) {
+            const double t0 = seconds_now();
+            const size_t positions = loader_.total_train_positions();
+            const int steps = cfg_.steps_per_epoch > 0 ? cfg_.steps_per_epoch : std::max(1, int(positions / size_t(cfg_.batch)));
+            for (int ep = 1; ep <= cfg_.epochs; ep++) {
+                const double from = seconds_now();
+                float lr = cfg_.lr;
+                for (int s = 0; s < steps; s++) {
+                    lr = lr_at_step(cfg_, state_.steps++, int64_t(cfg_.epochs) * steps);
+                    prepare_batch();
+                    graph_.run(gpu_batch_, [&] {
+                        LAUNCH(blocks_of(cfg_.batch, trainer_detail::THREADS), trainer_detail::THREADS,
+                               trainer_detail::k_extract_inputs<Sample>, gpu_batch_, cfg_.batch, gpu_inputs_);
+                        net_.forward(Mode::PLAY, state_.weights, avg_stats_, gpu_inputs_, cfg_.batch, outputs_);
+                        aux_.forward({cfg_.batch, gpu_inputs_, outputs_, output_grads_, state_.weights, grads_,
+                                      net_.aux_spatial_features(), net_.aux_pooled_features()});
+                    });
+                    aux_.step(lr, cfg_.head_weight_decay, cfg_.grad_clip);
+                }
+                Metrics m{{"learning_rate", lr}, {"steps", double(state_.steps)},
+                          {"passes", double(state_.steps) * cfg_.batch / double(positions)}};
+                aux_.metrics(m);
+                if (!std::isfinite(m["aux_total_loss"])) throw std::runtime_error("an auxiliary loss isn't finite");
+                m["epoch_seconds"] = seconds_now() - from;
+                write_metrics_row(ep, m);
+                if (cfg_.quiet) continue;
+                printf("epoch %3d/%d:", ep, cfg_.epochs);
+                for (const auto& [name, value] : m) printf(" %s=%.4g", name.c_str(), value);
+                printf("\n"), fflush(stdout);
+            }
+            for (const char* name : {"final", "best"}) save_weights(cfg_.out_dir + "/weights/" + name + ".weights");
+            if (!cfg_.quiet) printf("done in %.1f s -> %s\n", seconds_now() - t0, cfg_.out_dir.c_str());
+            return 0;
+        } else {
+            throw std::runtime_error("--freeze-trunk: this network has no auxiliary heads");
+        }
+    }
+
     struct LoadedEvalBin {
         EvalBinSpec spec;
         std::unique_ptr<EngineScore<Network, Heads>> scorer;
@@ -1353,6 +1403,9 @@ class DistillTrainer {
             pub.insert(pub.end(), h.begin(), h.end());
         }
         write_weights(path, to_tensors(pub, in_files_));
+        // and beside x.weights, which is for play alone, x.aux: the auxiliary heads, for more training
+        if constexpr (requires { aux_.bank()->tensors(); })
+            if (aux_.bank()) write_weights(std::filesystem::path(path).replace_extension(".aux"), aux_.bank()->tensors());
     }
 
     void write_metrics_row(int ep, const Metrics& m) const {
@@ -1445,6 +1498,9 @@ int run_distill_with(const DistillConfig& cfg, TargetBuilder target_builder = {}
                loader.total_holdout_positions(), seconds_now() - t0);
         fflush(stdout);
     }
+    // For play a network takes a tile of boards at a time, each in the place of the one before: the heads need all
+    if constexpr (requires { Network::tile; })
+        if (cfg.freeze_trunk) Network::tile = std::max(Network::tile, cfg.batch);
     DistillTrainer<Network, Heads, TargetBuilder, AuxHook> trainer(cfg, loader, std::move(target_builder),
                                                                    std::move(aux_hook));
     return trainer.run();

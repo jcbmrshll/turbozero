@@ -1,6 +1,7 @@
 // The training step for any game and network: heads' losses, AdamW, and the weights' average.
 #pragma once
 #include <cmath>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,31 @@ struct TrainerState {
     real_t *weights, *mu, *nu;  // the weights, and AdamW's averages of their gradients and squares
     Statistics running;         // zeros at first; divide by 1 - momentum^steps
     int64_t steps = 0;
+};
+
+// What a network may learn beside its heads' outputs, from its insides and in training alone: nothing of it is in
+// the files of weights, and play takes no longer for it. A game's own class has what this one, which learns
+// nothing, has; `run`'s last type names it
+struct NoAuxiliary {
+    struct Options {
+        std::vector<Setting> list() { return {}; }
+    } options;  // the trainer's caller may change them between steps
+
+    explicit NoAuxiliary(int /*batch*/) {}
+    // Before each step: makes what the options ask for. True if launch() has other launches or arguments than
+    // the last time, as it is recorded with the step
+    template <class N>
+    bool prepare(N&) { return false; }
+    // Between the network's forward and its backward, which it can give gradients to. As those two may (network.h)
+    template <class N, class G>
+    void launch(const N&, const Sample<G>*) {}
+    void step(float /*learning_rate*/, float /*head_weight_decay*/) {}  // of its own weights
+    void report(Metrics&) {}  // the steps' since the last call. Waits for them
+    // A save has keep()'s arrays, the first of them KEPT, if learned(). One without them can be gone on from too:
+    // what it learns then begins anew
+    static constexpr const char* KEPT = "";
+    bool learned() const { return false; }
+    void keep(StateFile&) {}
 };
 
 namespace trainer {
@@ -124,10 +150,11 @@ static __global__ void k_pooled(Statistics pooled, const real_t* spread, int siz
 }
 }  // namespace trainer
 
-template <GameLike G, NetworkLike<G> N, class H>
+template <GameLike G, NetworkLike<G> N, class H, class A = NoAuxiliary>
 class Trainer {
   public:
-    explicit Trainer(const TrainerSettings& settings) : settings(settings), net(settings.batch, Mode::TRAIN) {
+    explicit Trainer(const TrainerSettings& settings)
+        : settings(settings), auxiliary(settings.batch), net(settings.batch, Mode::TRAIN) {
         std::vector<Decay> each(size);
         for (const Param& p : N::params())
             for (int i = 0; i < p.size(); i++) each[p.offset + i] = p.frozen ? trainer::FROZEN : p.decay;
@@ -143,6 +170,8 @@ class Trainer {
     const int size = size_of(N::params());
     TrainerState state{device<real_t>(size), device<real_t>(size), device<real_t>(size), statistics()};
     TrainerSettings settings;  // head weights and weight decay may change between steps
+    typename H::Options options;  // the heads' own, which may too
+    A auxiliary;
 
     // One step on settings.batch samples, on the GPU. Doesn't wait for it
     void step(const Sample<G>* batch, float learning_rate) {
@@ -152,13 +181,16 @@ class Trainer {
             head_weights = settings.head_weights;
             to_device(gpu_head_weights, std::vector<real_t>(head_weights.begin(), head_weights.end()).data(), H::COUNT);
         }
+        if (used_options != options) used_options = options, to_device(gpu_options, &options, 1);
+        if (auxiliary.prepare(net)) graph.record_again();
         debias();
         graph.run(batch, [&] {
             forward(state.weights, batch, outputs);
             LAUNCH(blocks_of(count, trainer::THREADS), trainer::THREADS, k_head_losses, batch, count, H{}, gpu_outputs,
-                   gpu_head_weights, gpu_output_grads, losses);
+                   gpu_head_weights, gpu_output_grads, losses, gpu_options);
             LAUNCH(blocks_of(count, trainer::THREADS), trainer::THREADS, trainer::k_measure, batch, count, H{},
                    gpu_outputs, measures);
+            auxiliary.launch(net, batch);
             net.backward(state.weights, inputs, count, output_grads, grads);
         });
         LAUNCH(BLOCKS, trainer::THREADS, trainer::k_running, normal, N::STATISTICS, settings.momentum, state.running);
@@ -166,6 +198,7 @@ class Trainer {
         LAUNCH(parts, trainer::THREADS, trainer::k_adamw, state.weights, state.mu, state.nu, grads, decays, size,
                learning_rate, settings.weight_decay, settings.head_weight_decay, 1 - pow(0.9, state.steps),
                1 - pow(0.999, state.steps), squares);
+        auxiliary.step(learning_rate, settings.head_weight_decay);
         if (reported == REPORTS) fetch_reports();
         LAUNCH(NUMBERS, trainer::THREADS, trainer::k_report, losses, measures, count, H::COUNT, squares, parts,
                gpu_reports + reported * NUMBERS);
@@ -226,6 +259,8 @@ class Trainer {
     real_t **gpu_outputs = device<real_t*>(H::COUNT), **gpu_output_grads = device<real_t*>(H::COUNT);
     std::vector<float> head_weights;  // as last copied to the GPU
     real_t* gpu_head_weights = device<real_t>(H::COUNT);
+    std::optional<typename H::Options> used_options;  // the same
+    typename H::Options* gpu_options = device<typename H::Options>(1);
     real_t* losses = device<real_t>(size_t(settings.batch) * H::COUNT);
     real_t* measures = device<real_t>(size_t(settings.batch) * (H::COUNT + 1));
     real_t* grads = device<real_t>(size);

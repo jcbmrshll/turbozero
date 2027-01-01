@@ -182,6 +182,42 @@ def test_an_empty_buffer_and_the_settings(tmp_path):
     assert settings.items() >= wanted.items()
 
 
+def test_the_auxiliary_heads(tmp_path):
+    """From the file beside the weights, or another, or none."""
+    weights_file(tmp_path / "x.weights", VARIANT)
+    flags = ["--weights", tmp_path / "x.weights", "--buffer", 0]
+    assert not any("auxiliary" in name for name in made(tmp_path, *flags))
+    heads = {"aux.soft_policy.w_sq": (1, 5), "aux.soft_policy.b_pass": (1,), "aux.wdl.w": (3, 2)}  # fmt: skip
+    kinds = {"weights": "", "mean gradients": ".mean_gradient", "mean squares": ".mean_square"}  # fmt: skip
+    shapes = {name + kind: shape for kind in kinds.values() for name, shape in heads.items()}  # fmt: skip
+
+    def file(path: Path, steps: float) -> dict:
+        tensors = {"aux.steps": np.full(6, steps, "<f4"), **weights_file(path, shapes)}
+        head = "".join(f"{n} {' '.join(map(str, t.shape))}\n" for n, t in tensors.items())  # fmt: skip
+        data = b"".join(t.tobytes() for t in tensors.values())
+        path.write_bytes(head.encode() + b"\n" + data)
+        return tensors
+
+    tensors = file(tmp_path / "x.aux", 5000)
+    fields = made(tmp_path, *flags)
+    # where Run::keep and Auxiliary::keep read them, by these names and in this order
+    assert [*fields][-6:] == [
+        "auxiliary heads' steps", "auxiliary weights", "auxiliary mean gradients",
+        "auxiliary mean squares", "steps of this epoch", "their losses' sums",
+    ]  # fmt: skip
+    assert np.frombuffer(fields["auxiliary heads' steps"], "<i8").tolist() == [5000] * 6
+    for what, kind in kinds.items():
+        want = b"".join(tensors[name + kind].tobytes() for name in heads)
+        assert fields[f"auxiliary {what}"] == want
+    assert fields["steps of this epoch"] == bytes(4)
+    assert fields["their losses' sums"] == bytes(80)
+    file(tmp_path / "y.aux", 7)
+    fields = made(tmp_path, *flags, "--aux", tmp_path / "y.aux")
+    assert np.frombuffer(fields["auxiliary heads' steps"], "<i8").tolist() == [7] * 6
+    with pytest.raises(SystemExit, match="isn't a file of auxiliary heads"):
+        made(tmp_path, *flags, "--aux", tmp_path / "x.weights")
+
+
 def test_a_pass(tmp_path):
     """Where no move is legal the policy is all on the pass."""
     weights_file(tmp_path / "x.weights", VARIANT)

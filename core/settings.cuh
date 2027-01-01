@@ -1,6 +1,7 @@
 // Every setting of a run, once: its name, its range, and whether it may change while the run goes
 // on. The command line (--learning-rate 0.001), `live` (learning_rate 0.001), config.json and the
-// saved state are all read or written by this list. A head's weight in the loss is <head>_weight.
+// saved state are all read or written by this list. A head's weight in the loss is <head>_weight. The moves',
+// the endgame's, the heads' and the auxiliary's own are where those are.
 #pragma once
 #include <algorithm>
 
@@ -56,7 +57,7 @@ inline std::string new_lines(const std::string& text, const std::string& before)
     return some;
 }
 
-template <GameLike G, class H, class C = ByTemperature, class E = NoEndgame>
+template <GameLike G, class H, class C = ByTemperature, class E = NoEndgame, class A = NoAuxiliary>
 struct Settings : RunSettings {
     explicit Settings(const RunSettings& defaults, const C& choice = {}, const E& endgame = {})
         : RunSettings(defaults), choice(choice), endgame(endgame) {
@@ -66,6 +67,8 @@ struct Settings : RunSettings {
     Starts<G> starts;  // of self-play's games
     C choice;          // of its moves
     E endgame;         // where it finds outcomes before the end
+    typename H::Options head_options;
+    typename A::Options auxiliary;
 
     std::vector<Setting> list() {
         constexpr bool LIVE = true;
@@ -107,6 +110,8 @@ struct Settings : RunSettings {
         }
         for (int h = 0; h < H::COUNT; h++)
             all.push_back({std::string(H::NAMES[h]) + "_weight", &trainer.head_weights[h], 0, 1e6, LIVE});
+        for (const Setting& s : head_options.list()) all.push_back(s);
+        for (const Setting& s : auxiliary.list()) all.push_back(s);
         return all;
     }
 

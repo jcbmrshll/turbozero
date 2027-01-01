@@ -43,6 +43,7 @@ struct Graph {  // nothing to gain from recording, nor from batches of the same 
     static constexpr bool REPLAYS = false;
     template <class F>
     void run(const void*, F launches) { launches(); }
+    void record_again() {}
 };
 
 struct GpuWork {

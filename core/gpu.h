@@ -107,6 +107,7 @@ class Graph {
         if (batch != recorded) record(launches), recorded = batch;
         CHECK_CUDA(cudaGraphLaunch(graph, stream()));
     }
+    void record_again() { recorded = nullptr; }  // at the next run, as other launches or arguments are due
 
   private:
     void forget() {
