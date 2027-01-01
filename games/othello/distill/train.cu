@@ -273,6 +273,8 @@ void print_usage(const char* prog) {
         "  --list-archs                 print all supported architectures with param/MAC summaries\n\n"
         "Track 4 — Data & sampling options:\n"
         "  --data SPEC                  dirA:0.5,dirB:0.5 or single dir/.games file (required)\n"
+        "                               dirA:0.45:ood,dirB:0.55 uses only dirA's games that start at such an opening:\n"
+        "                               all | ood (GGS can't give it) | hard_ood | soft_ood | in_dist (GGS can)\n"
         "  --dir DIR                    output directory for config.json, metrics.jsonl, weights/ (required)\n"
         "  --from PATH                  optional initial .weights for fine-tuning (default: from scratch)\n"
         "  --max-shards N               cap shards per source (0 = all)\n"

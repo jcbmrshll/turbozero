@@ -1,5 +1,6 @@
 // Multi-dataset loader and Track 4 controls for Othello `.games` distillation:
 //   - Multiple dataset directories/files with configurable mix ratios (--data dirA:0.5,dirB:0.5)
+//   - Per-source opening filter by what each game starts at (--data dirA:0.45:ood,dirB:0.55)
 //   - Game-grouped train/holdout split (--holdout-games / --holdout-shards; zero game leakage)
 //   - Deep-only vs all-positions (--all-positions 0|1) and optional solve-line positions (--include-solve-lines 0|1)
 //   - Canonical 8-fold symmetry deduplication / occurrence cap (--dedup-cap N)
@@ -19,13 +20,30 @@
 #include <utility>
 #include <vector>
 
+#include "../../../core/clock.h"
+#include "../opening_filter.h"
 #include "reader.h"
 
 namespace othello::distill {
 
+// Which games of a source are used, by the class of the position each starts at (opening_filter.h).
+enum class OpeningFilter : uint8_t { ALL, OOD, HARD_OOD, SOFT_OOD, IN_DIST };
+constexpr const char* OPENING_FILTERS[] = {"all", "ood", "hard_ood", "soft_ood", "in_dist"};
+
+inline bool keeps(OpeningFilter filter, OpeningClass c) {
+    switch (filter) {
+        case OpeningFilter::OOD: return c != OpeningClass::IN_DIST;
+        case OpeningFilter::HARD_OOD: return c == OpeningClass::HARD_OOD;
+        case OpeningFilter::SOFT_OOD: return c == OpeningClass::SOFT_OOD;
+        case OpeningFilter::IN_DIST: return c == OpeningClass::IN_DIST;
+        default: return true;
+    }
+}
+
 struct DataSourceSpec {
     std::string path;
     double ratio = 1.0;
+    OpeningFilter filter = OpeningFilter::ALL;
 };
 
 inline std::string expand_user(const std::string& path) {
@@ -36,7 +54,19 @@ inline std::string expand_user(const std::string& path) {
     return path;
 }
 
-// Parses "dirA:0.5,dirB:0.5" or "dirA" (100%) or "file.games" into normalized DataSourceSpecs.
+// Takes ":0.5" off the end of `item`, if it ends in a number.
+inline bool take_ratio(std::string& item, double& ratio) {
+    const size_t colon = item.rfind(':');
+    if (colon == std::string::npos || colon + 1 == item.size()) return false;
+    char* end = nullptr;
+    const double value = std::strtod(item.c_str() + colon + 1, &end);
+    if (*end || !std::isfinite(value)) return false;
+    item.resize(colon), ratio = value;
+    return true;
+}
+
+// Parses "dirA:0.5,dirB:0.5" or "dirA" (100%) or "file.games" into normalized DataSourceSpecs. Each may end in an
+// opening filter, "dirA:0.45:ood" or "dirA:ood". Any other ending is part of the path, but after a ratio it is refused.
 inline std::vector<DataSourceSpec> parse_data_specs(const std::string& raw) {
     if (raw.empty()) throw std::runtime_error("--data cannot be empty");
     std::vector<DataSourceSpec> specs;
@@ -49,22 +79,22 @@ inline std::vector<DataSourceSpec> parse_data_specs(const std::string& raw) {
         if (item.empty()) continue;
 
         DataSourceSpec sp;
-        const size_t colon = item.rfind(':');
-        if (colon != std::string::npos && colon + 1 < item.size()) {
-            const std::string maybe_num = item.substr(colon + 1);
-            char* endp = nullptr;
-            const double val = std::strtod(maybe_num.c_str(), &endp);
-            if (endp && *endp == '\0' && std::isfinite(val)) {
-                sp.path = expand_user(item.substr(0, colon));
-                sp.ratio = val;
-            } else {
-                sp.path = expand_user(item);
-                sp.ratio = 1.0;
+        std::string rest = item;
+        if (const size_t colon = item.rfind(':'); colon != std::string::npos) {
+            const std::string last = item.substr(colon + 1);
+            const auto* known = std::find(std::begin(OPENING_FILTERS), std::end(OPENING_FILTERS), last);
+            std::string before = item.substr(0, colon);
+            double ratio;
+            if (known != std::end(OPENING_FILTERS)) {
+                sp.filter = OpeningFilter(known - OPENING_FILTERS), rest = before;
+            } else if (std::string number = item; !take_ratio(number, ratio) && take_ratio(before, ratio) &&
+                                                  !std::filesystem::exists(expand_user(item))) {
+                throw std::runtime_error("unknown opening filter \"" + last + "\" in --data " + item +
+                                         " (expected all|ood|hard_ood|soft_ood|in_dist)");
             }
-        } else {
-            sp.path = expand_user(item);
-            sp.ratio = 1.0;
         }
+        take_ratio(rest, sp.ratio);
+        sp.path = expand_user(rest);
         if (!(sp.ratio > 0.0)) throw std::runtime_error("data mix ratio must be positive: " + item);
         specs.push_back(std::move(sp));
     }
@@ -75,15 +105,7 @@ inline std::vector<DataSourceSpec> parse_data_specs(const std::string& raw) {
     return specs;
 }
 
-// Lexicographically smallest (me, opp) across all 8 dihedral symmetries.
-inline Othello::Input canonical_board(uint64_t me, uint64_t opp) {
-    Othello::Input best{me, opp};
-    for (int sym = 1; sym < Othello::SYMMETRIES; sym++) {
-        const Othello::Input t = Othello::turn(Othello::Input{me, opp}, sym);
-        if (t.me < best.me || (t.me == best.me && t.opp < best.opp)) best = t;
-    }
-    return best;
-}
+using othello::canonical_board;
 
 // Compact open-addressed exact hash table mapping canonical (me, opp) -> occurrence count.
 // Uses (0, 0) as the empty sentinel (valid Othello boards always have >= 4 discs).
@@ -319,7 +341,7 @@ struct RowView {
 };
 
 struct LoaderConfig {
-    std::string data;                       // "dirA:0.5,dirB:0.5" or "dirA" or "path/to/000000.games"
+    std::string data;                       // "dirA:0.5:ood,dirB:0.5" or "dirA" or "path/to/000000.games"
     int max_shards = 0;                     // cap shards per source (0 = all)
     int holdout_games = 0;                  // trailing games per source held out for validation
     int holdout_shards = 0;                 // trailing shards per source held out (overrides holdout_games if > 0)
@@ -351,6 +373,11 @@ struct SourceStats {
     size_t dedup_dropped = 0;
     size_t unique_canonical = 0;
     size_t holdout_positions = 0;
+    // With a filter only, and of all the source's games: how many start at a position of each OpeningClass
+    OpeningFilter filter = OpeningFilter::ALL;
+    size_t opening_games[3] = {};
+    size_t kept_games = 0;
+    double classify_seconds = 0.0;
 };
 
 class DatasetLoader {
@@ -617,6 +644,7 @@ class DatasetLoader {
         const auto specs = parse_data_specs(cfg_.data);
         sources_.reserve(specs.size());
         stats_.reserve(specs.size());
+        OpeningClassifier classify;  // remembers what it has found, for all sources
 
         for (size_t si = 0; si < specs.size(); si++) {
             const auto shard_paths = discover_shards(specs[si].path, cfg_.max_shards);
@@ -629,6 +657,7 @@ class DatasetLoader {
             st.path = specs[si].path;
             st.ratio = specs[si].ratio;
             st.shards = shard_paths.size();
+            st.filter = specs[si].filter;
 
             size_t total_games_in_src = 0;
             for (const std::string& p : shard_paths) {
@@ -638,7 +667,26 @@ class DatasetLoader {
                 pool.shards.push_back(std::move(sh));
             }
 
-            // Decide game-grouped split boundaries for this source.
+            std::vector<bool> kept;  // by game, if there is a filter
+            if (st.filter != OpeningFilter::ALL) {
+                const double from = seconds_now();
+                kept.reserve(total_games_in_src);
+                for (const auto& sh : pool.shards) {
+                    const auto* me = sh->col<uint64_t>("me");
+                    const auto* opp = sh->col<uint64_t>("opp");
+                    for (size_t g = 0; g < sh->num_games(); g++) {
+                        const uint32_t first = sh->game_start(g);
+                        const OpeningClass c = classify(me[first], opp[first]);
+                        st.opening_games[size_t(c)]++;
+                        kept.push_back(keeps(st.filter, c));
+                        st.kept_games += kept.back();
+                    }
+                }
+                st.classify_seconds = seconds_now() - from;
+            }
+
+            // Decide game-grouped split boundaries for this source. They count the games that a filter leaves out too,
+            // so two sources of one directory with different filters hold out the same games.
             const bool split_by_shards = cfg_.holdout_shards > 0;
             size_t train_shard_limit = pool.shards.size();
             size_t train_game_limit = total_games_in_src;
@@ -672,6 +720,7 @@ class DatasetLoader {
                 const size_t ng = sh.num_games();
 
                 for (size_t g = 0; g < ng; g++, global_game++) {
+                    if (!kept.empty() && !kept[global_game]) continue;
                     const bool is_holdout = split_by_shards ? (shi >= train_shard_limit) : (global_game >= train_game_limit);
                     const uint64_t game_uid = (uint64_t(si) << 48) | uint64_t(global_game);
                     if (is_holdout) st.holdout_games++;
@@ -727,7 +776,9 @@ class DatasetLoader {
             }
 
             if (pool.train.empty())
-                throw std::runtime_error("zero training positions kept from source: " + pool.path);
+                throw std::runtime_error("zero training positions kept from source: " + pool.path +
+                                         (kept.empty() ? "" : std::string(" with the opening filter ") +
+                                                                  OPENING_FILTERS[size_t(st.filter)]));
 
             st.kept_train_positions = pool.train.size();
             st.unique_canonical = dedup ? dedup->unique_count() : 0;

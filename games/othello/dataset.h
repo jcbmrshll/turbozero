@@ -6,7 +6,11 @@
 // `count` rows of `width` little-endian numbers each. The first starts at the next multiple of 64 bytes, and so
 // does each one after it. Types are numpy's: u1, i1, u2, f2, f4, u8.
 #pragma once
+#if __has_include(<cuda_fp16.h>)
 #include <cuda_fp16.h>
+#else
+struct __half;  // files can be read without CUDA's headers
+#endif
 
 #include <map>
 #include <string>
