@@ -1409,6 +1409,10 @@ using Net8x160 = VariantRayNetwork<ArchSpec<8, 160, 2, 1, 1, false, false, false
 using Net16x128 = VariantRayNetwork<ArchSpec<16, 128, 2, 1, 1, false, false, false, 4, 6>>;
 using Net12x192 = VariantRayNetwork<ArchSpec<12, 192, 2, 1, 1, false, false, false, 4, 6>>;
 using Net12x128Exp15 = VariantRayNetwork<ArchSpec<12, 128, 3, 2, 1, false, false, false, 4, 6>>;
+using Net13x128Exp15 = VariantRayNetwork<ArchSpec<13, 128, 3, 2, 1, false, false, false, 4, 6>>;
+using Net14x128Exp15 = VariantRayNetwork<ArchSpec<14, 128, 3, 2, 1, false, false, false, 4, 6>>;
+using Net13x128Exp15Plus = VariantRayNetwork<ArchSpec<13, 128, 3, 2, 1, false, true, false, 8, 10>>;
+using Net14x128Exp15Plus = VariantRayNetwork<ArchSpec<14, 128, 3, 2, 1, false, true, false, 8, 10>>;
 // Gated MLP (ReLU-GLU)
 using Net12x128Gated15 = VariantRayNetwork<ArchSpec<12, 128, 3, 2, 1, false, false, true, 4, 6>>;
 using Net12x128Gated20 = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, false, false, true, 4, 6>>;
@@ -1435,6 +1439,10 @@ static_assert(NetworkLike<Net8x160, Othello>);
 static_assert(NetworkLike<Net16x128, Othello>);
 static_assert(NetworkLike<Net12x192, Othello>);
 static_assert(NetworkLike<Net12x128Exp15, Othello>);
+static_assert(NetworkLike<Net13x128Exp15, Othello>);
+static_assert(NetworkLike<Net14x128Exp15, Othello>);
+static_assert(NetworkLike<Net13x128Exp15Plus, Othello>);
+static_assert(NetworkLike<Net14x128Exp15Plus, Othello>);
 static_assert(NetworkLike<Net12x128Gated15, Othello>);
 static_assert(NetworkLike<Net12x128Gated20, Othello>);
 static_assert(NetworkLike<Net12x128RichHead, Othello>);

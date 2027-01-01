@@ -34,6 +34,10 @@ namespace {
     X("16x128", othello::variants::Net16x128)                          \
     X("12x192", othello::variants::Net12x192)                          \
     X("12x128_exp15", othello::variants::Net12x128Exp15)               \
+    X("13x128_exp15", othello::variants::Net13x128Exp15)               \
+    X("14x128_exp15", othello::variants::Net14x128Exp15)               \
+    X("13x128_exp15_plus", othello::variants::Net13x128Exp15Plus)      \
+    X("14x128_exp15_plus", othello::variants::Net14x128Exp15Plus)      \
     X("12x128_gated15", othello::variants::Net12x128Gated15)           \
     X("12x128_gated20", othello::variants::Net12x128Gated20)           \
     X("12x128_rich_head", othello::variants::Net12x128RichHead)        \
@@ -49,6 +53,13 @@ namespace {
     X("12x128_8r4a", othello::variants::Net12x128_8r4a)                \
     X("12x128_6r6a", othello::variants::Net12x128_6r6a)                \
     X("12x128_12a", othello::variants::Net12x128_12a)
+#elif defined(DISTILL_COMPACT_DEPTH) && DISTILL_COMPACT_DEPTH
+#define DISTILL_ARCH_LIST(X)                                           \
+    X("12x128", GameNetwork)                                           \
+    X("13x128_exp15", othello::variants::Net13x128Exp15)               \
+    X("14x128_exp15", othello::variants::Net14x128Exp15)               \
+    X("13x128_exp15_plus", othello::variants::Net13x128Exp15Plus)      \
+    X("14x128_exp15_plus", othello::variants::Net14x128Exp15Plus)
 #elif defined(DISTILL_HYBRID_LUT) && DISTILL_HYBRID_LUT
 #define DISTILL_ARCH_LIST(X)                                           \
     X("12x128", GameNetwork)                                           \
@@ -78,18 +89,32 @@ void print_archs() {
 #if defined(DISTILL_ALL_ARCHS) && DISTILL_ALL_ARCHS
     constexpr const char* core_tag = "";
     constexpr const char* hybrid_tag = "";
+    constexpr const char* compact_tag = "";
     constexpr const char* extra_tag = "";
+#elif defined(DISTILL_COMPACT_DEPTH) && DISTILL_COMPACT_DEPTH
+    constexpr const char* core_tag = " [build without -DDISTILL_COMPACT_DEPTH=1 or with -DDISTILL_ALL_ARCHS=1]";
+    constexpr const char* hybrid_tag = " [build with -DDISTILL_HYBRID_LUT=1 or -DDISTILL_ALL_ARCHS=1]";
+    constexpr const char* compact_tag = "";
+    constexpr const char* extra_tag = " [build with -DDISTILL_ALL_ARCHS=1 or -DDISTILL_ARCH=...]";
 #elif defined(DISTILL_HYBRID_LUT) && DISTILL_HYBRID_LUT
     constexpr const char* core_tag = " [build without -DDISTILL_HYBRID_LUT=1 or with -DDISTILL_ALL_ARCHS=1]";
     constexpr const char* hybrid_tag = "";
+    constexpr const char* compact_tag = " [build with -DDISTILL_COMPACT_DEPTH=1 or -DDISTILL_ALL_ARCHS=1]";
     constexpr const char* extra_tag = " [build with -DDISTILL_ALL_ARCHS=1 or -DDISTILL_ARCH=...]";
 #else
     constexpr const char* core_tag = "";
     constexpr const char* hybrid_tag = " [build with -DDISTILL_HYBRID_LUT=1 or -DDISTILL_ALL_ARCHS=1]";
+    constexpr const char* compact_tag = " [build with -DDISTILL_COMPACT_DEPTH=1 or -DDISTILL_ALL_ARCHS=1]";
     constexpr const char* extra_tag = " [build with -DDISTILL_ALL_ARCHS=1 or -DDISTILL_ARCH=...]";
 #endif
     printf("Available architectures (--arch NAME):\n");
     othello::variants::Baseline12x128::print_variant_summary("  12x128 (default)");
+    othello::variants::Net13x128Exp15::print_variant_summary((std::string("  13x128_exp15") + compact_tag).c_str());
+    othello::variants::Net14x128Exp15::print_variant_summary((std::string("  14x128_exp15") + compact_tag).c_str());
+    othello::variants::Net13x128Exp15Plus::print_variant_summary(
+        (std::string("  13x128_exp15_plus") + compact_tag).c_str());
+    othello::variants::Net14x128Exp15Plus::print_variant_summary(
+        (std::string("  14x128_exp15_plus") + compact_tag).c_str());
     othello::variants::Net12x128NoPat::print_variant_summary((std::string("  12x128_nopat") + hybrid_tag).c_str());
     othello::variants::Net12x128Pat4::print_variant_summary((std::string("  12x128_pat4") + hybrid_tag).c_str());
     othello::variants::Net12x128ExtPat::print_variant_summary("  12x128_ext_pat");
