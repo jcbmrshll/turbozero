@@ -46,9 +46,10 @@ SAMPLE = np.dtype(
     }
 )
 Tensors = dict[str, np.ndarray]
+Order = tuple[list[str], list[str]]  # names of the weights, and of the normalizations
 
 
-def in_order(tensors: Tensors) -> tuple[list[str], list[str]]:
+def in_order(tensors: Tensors) -> Order:
     """The names of the weights as the program keeps them, one after another, and those of the
     normalizations (12x128/layout.h). It compares the first with its own when it reads the state."""
     blocks = [f"b{i}" for i in range(sum(name.endswith(".rays.w") for name in tensors))]
@@ -77,11 +78,11 @@ def flat(tensors: Tensors, names: list[str]) -> bytes:
     return b"".join(tensors[name].astype("<f4").tobytes() for name in names)
 
 
-def tensor_list(tensors: Tensors) -> str:
+def tensor_list(tensors: Tensors, order: Order) -> str:
     """As Run writes it: a line for each, with where it is in the weights, means and variances."""
-    names, norms = in_order(tensors)
+    names, norms = order
     size = sum(tensors[name].size for name in names)
-    channels = sum(tensors[f"{norm}.a"].size for norm in norms)
+    channels = sum(tensors[f"{norm}.mean"].size for norm in norms)
     rows, at = [], 0
     for name in names:
         rows.append((name, at))
@@ -89,7 +90,7 @@ def tensor_list(tensors: Tensors) -> str:
     at = size
     for norm in norms:
         rows += [(f"{norm}.mean", at), (f"{norm}.var", at + channels)]
-        at += tensors[f"{norm}.a"].size
+        at += tensors[f"{norm}.mean"].size
     return "".join(
         " ".join(map(str, (name, at, *tensors[name].shape))) + "\n" for name, at in rows
     )
@@ -193,21 +194,25 @@ def positions(get: Callable[[str], np.ndarray]) -> np.ndarray:
     out["me"], out["opp"] = discs[:, 0], discs[:, 1]
     legal = column(4)[order]
     out["legal"] = np.packbits(legal, axis=1, bitorder="little")
-    policy = column(3)[order]
-    out["policy"] = policy
+    out["policy"] = column(3)[order]
+    check_samples(out)
+    return out
 
-    margin = out["margin"]
+
+def check_samples(samples: np.ndarray) -> None:
+    """Raises ValueError if a position can't be trained on."""
+    margin, policy = samples["margin"], samples["policy"]
+    legal = np.unpackbits(samples["legal"], axis=1, count=65, bitorder="little") > 0
     for what, wrong in {
         "a margin that isn't known, odd or over 64": ~(np.abs(margin) <= 64)
         | (margin % 2 != 0),
-        "a result that isn't its margin's": np.sign(margin) != out["result"],
-        "two discs on a square": out["me"] & out["opp"] != 0,
+        "a result that isn't its margin's": np.sign(margin) != samples["result"],
+        "two discs on a square": samples["me"] & samples["opp"] != 0,
         "a policy that isn't one": np.abs(policy.sum(1) - 1) > 1e-3,
         "a policy for an illegal move": ((policy != 0) & ~legal).any(1),
     }.items():
         if wrong.any():
             raise ValueError(f"{wrong.sum()} positions have {what}")
-    return out
 
 
 class State:
@@ -236,9 +241,10 @@ def write_state(
     moments: tuple[Tensors, Tensors],
     average: Tensors,
     samples: np.ndarray,
+    order: Order | None = None,
 ) -> None:
-    """As Run::keep, up to where one that starts from it stops reading."""
-    names, norms = in_order(trained)
+    """As Run::keep, up to where one that starts from it stops reading. Without an `order` the network is a 12x128."""
+    names, norms = order = order or in_order(trained)
     means, variances = ([f"{norm}.{s}" for norm in norms] for s in ("mean", "var"))
     state = State(file)
     text = "".join(
@@ -249,7 +255,7 @@ def write_state(
     state.text("the settings", text)
     state.text("`live` as last read", "")
     state.text("the epoch's metrics so far", "")
-    state.text("the network's tensors", tensor_list(trained))
+    state.text("the network's tensors", tensor_list(trained, order))
     state.number("sizes of the logs", "<u8", 0, 0)
     state.number("epoch", "<i4", epoch)
     state.number("whether it has begun", "u1", 0)

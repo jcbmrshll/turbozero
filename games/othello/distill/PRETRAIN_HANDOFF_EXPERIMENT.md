@@ -85,7 +85,7 @@ For scale, #1792 at 256 visits is at 0.258. A positive gap does not by itself me
 
 ## 2. Plumbing: what exists, what is missing
 
-### Works today, with no code
+### Works today
 
 | Need | How |
 |---|---|
@@ -95,13 +95,13 @@ For scale, #1792 at 256 visits is at 0.258. A positive gap does not by itself me
 | Warm Adam's moments | an epoch at `--learning-rate 0 --passes 8`: `k_adamw` updates both moments and leaves the weights. Better than a warmup ramp, about $0.17 |
 | Steps in the learning rate | `live` (`learning_rate`, `weight_decay`, `average_epochs` and `passes` are live). By whole epochs, and it may land a few late: #1792's, planned for 1,260, landed at 1,263 |
 | Anneal corpus → self-play | a buffer full of corpus rows drains by 65,536 an epoch: 100% → 0% in 33.75 epochs at 2,211,840; 67 epochs at twice that |
+| Hand-off state from a distilled network and its data | `games/othello/handoff_state.py`, then `--from <dir>` with `--epochs` above the state's 100 |
+| Duel between two networks | `./build.sh othello/duel.cu`, then `build/duel --weights-a A --weights-b B`; `-DDUEL_ALL_ARCHS=1` or `-DDUEL_ARCH_A`/`-DDUEL_ARCH_B` for other architectures |
 
 ### Missing
 
 | Piece | Where | Size | When |
 |---|---|---:|---|
-| **Hand-off state tool** | new `games/othello/handoff_state.py`, on `write_state`, `SAMPLE` and `State` of `convert_state.py` and `Games.dense` of `dataset.py` | 80–100 lines + test | before 1A |
-| **Duel between two networks** | new `games/othello/duel.cuh` and `duel.cu`, two `Search` objects playing in batches; templated on both networks | about 150 lines + test | before Stage 0 |
 | Corpus share in every batch | `core/settings.cuh` (+4: `corpus`, live `corpus_share`); `core/run.cuh`: a second `Replay<G>` and a split draw in `take_steps` (+15–20) | + 40 of tests | only if 1B runs |
 | Anchor to a frozen network | `core/trainer.cuh`: second network in PLAY mode, kernel adding λ·(softmax(out) − softmax(anchor)) to the output gradient under the legal mask; settings, run | 70–90 + 60 of tests; training 25–30% slower | only if 1A and 1B fail |
 | Phase-decayed value online | `core/game.h` says of `search_value` that "no loss may read it", and it may be NaN; that rule, then `Margin::loss` in `games/othello/12x128/margin.cuh`, which reads the whole-number `labels[0]` | about 15 | not planned |
