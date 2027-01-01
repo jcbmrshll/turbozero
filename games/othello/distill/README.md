@@ -42,6 +42,7 @@ MCTS visits-curve evaluation uses the same binary (supporting `--arch NAME` or a
 - `reader.h` — POSIX `mmap`-backed `.games` shard reader (`GamesShard`) that validates headers and 64-byte column alignment, only faults in accessed columns, converts IEEE-754 `f2` columns on host, and reconstructs dense `[65]` legal-move arrays (handling pass moves `legal == 0` / `action == 64`).
 - `dataset_loader.h` — `DatasetLoader` and zero-copy `RowView`, implementing:
   - Multi-dataset mixing (`--data dirA:0.5,dirB:0.5` or single dir / `.games` file)
+  - Per-source opening filter: `--data flipsight:0.45:ood,ggs:0.55` uses only the FlipSight games whose first position GGS can't give, so no opening is in both. `all` (the default), `ood` (`soft_ood` and `hard_ood` together), `hard_ood`, `soft_ood` or `in_dist`, by the exact rule in `../opening_filter.h`. Holdout games and shards are counted before the filter
   - Game-grouped train/holdout splits (`--holdout-games` or `--holdout-shards`, zero game leakage)
   - Deep-only vs all-positions (`--all-positions 0|1`) and optional exact `solve_line` replay (`--include-solve-lines 0|1`)
   - Canonical 8-fold symmetry deduplication cap (`--dedup-cap N`)

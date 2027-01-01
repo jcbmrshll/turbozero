@@ -49,6 +49,7 @@ struct GenerateSettings {
             all.push_back({k + "value_scale", &search->value_scale, 0.001, 1e6});
         }
         all.push_back({"opening_share", &starts.openings, 0, 1});
+        all.push_back({"opening_ood_only", &starts.opening_ood_only, 0, 1});
         for (const Setting& s : choice.list()) all.push_back(s);
         for (const Setting& s : endgame.list()) all.push_back(s);
         return all;

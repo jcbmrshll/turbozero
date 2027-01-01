@@ -1425,6 +1425,13 @@ int run_distill_with(const DistillConfig& cfg, TargetBuilder target_builder = {}
                    "%zu train pos (%zu solve, %zu dedup dropped), %zu holdout pos\n",
                    st.path.c_str(), st.ratio, st.shards, st.train_games, st.holdout_games, st.kept_train_positions,
                    st.kept_solve_positions, st.dedup_dropped, st.holdout_positions);
+            if (st.filter == OpeningFilter::ALL) continue;
+            const size_t games = st.opening_games[0] + st.opening_games[1] + st.opening_games[2];
+            printf("    openings %s: %zu games kept, %zu skipped (in_dist %.2f%%, soft_ood %.2f%%, hard_ood %.2f%%), "
+                   "classified in %.2f s\n",
+                   OPENING_FILTERS[size_t(st.filter)], st.kept_games, games - st.kept_games,
+                   100.0 * st.opening_games[0] / games, 100.0 * st.opening_games[1] / games,
+                   100.0 * st.opening_games[2] / games, st.classify_seconds);
         }
         printf("loaded %zu train + %zu holdout positions in %.2f s\n", loader.total_train_positions(),
                loader.total_holdout_positions(), seconds_now() - t0);
