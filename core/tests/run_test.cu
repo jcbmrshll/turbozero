@@ -665,6 +665,19 @@ int main() {
 
     check_changes(root);
     check_kept(root), check_trees(root);
+    {  // hyperbolic auto-scaling replay buffer grows buffer_samples along B*N/(H+N)
+        const fs::path grow = root / "buffer_grow";
+        int bad = launch(grow, {"--epochs", "5", "--positions", "512", "--batch", "64", "--buffer", "1500",
+                                "--buffer-half", "1500", "--passes", "1"});
+        const auto rows = lines(grow / "metrics.jsonl");
+        bad += int(rows.size()) != 5;
+        for (int e = 0; e < int(rows.size()); e++) {
+            const int want = std::max(64, buffer_window(1500, 1500, int64_t(e + 1) * 512));
+            const int got = int(std::llround(field(rows[e], "buffer_samples")));
+            bad += got != want;
+        }
+        report("auto-scaling replay buffer window wrong", bad, 0);
+    }
     check_choice();
     check_sizes(root);
     check_idle();

@@ -5,7 +5,8 @@
 
 int main(int argc, char** argv) {
     RunSettings defaults;  // the core's, but for:
-    defaults.buffer = 2'211'840;
+    defaults.buffer = 10'000'000;
+    defaults.buffer_half = 10'000'000;  // W(N) = 10M * N / (10M + N)
     defaults.statistics_batches = 64;
     defaults.selfplay.full.noise = 0.25f;
     defaults.selfplay.fast.visits = 32;

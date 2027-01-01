@@ -1,12 +1,23 @@
 // The newest positions of self-play, on the GPU, and batches drawn from them.
 #pragma once
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 
 #include "files.h"
 #include "game.h"
 #include "gpu.h"
+
+// Hyperbolic auto-scaling replay window: W(N) = max_buffer * N / (buffer_half + N).
+// Exact slope 1 at N = 0 when buffer_half == max_buffer; returns max_buffer when buffer_half <= 0.
+inline int buffer_window(int max_buffer, int buffer_half, int64_t seen) {
+    if (buffer_half <= 0) return max_buffer;
+    if (seen <= 0) return 0;
+    const double b = double(max_buffer), h = double(buffer_half), n = double(seen);
+    return std::clamp(int(std::llround(b * n / (h + n))), 1, max_buffer);
+}
 
 namespace replay {
 constexpr int THREADS = 64;  // a block
@@ -67,6 +78,9 @@ class Replay {
         const int first = std::min(count, capacity - next);
         to_device(rows + next, samples, first), to_device(rows, samples + first, count - first);
         next = (next + count) % capacity, held = std::min(held + count, capacity);
+    }
+    void trim(int limit) {  // drop the oldest so at most `limit` stay; O(1), no copies
+        held = std::min(held, std::clamp(limit, 0, capacity));
     }
     int size() const { return held; }
     // `count` different positions, each through a random one of the game's symmetries, to `out` on

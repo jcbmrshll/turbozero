@@ -107,6 +107,7 @@ def settings_of(meta: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         "positions": round(config["distributed"]["epoch_positions"]),
         "passes": meta["passes_per_position"],
         "buffer": config["distributed"]["buffer_positions"],
+        "buffer_half": 0,
         "batch": config["train_batch_size"],
         "learning_rate": optimizer["learning_rate"],
         "weight_decay": optimizer["weight_decay"],

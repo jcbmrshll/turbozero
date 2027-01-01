@@ -10,7 +10,8 @@ int train_margin(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "curve")
         return othello::visits_curve<N, GameHeads, OthelloEndgame>(argc - 1, argv + 1, {});
     RunSettings defaults;  // the core's, but for:
-    defaults.buffer = 2'211'840;
+    defaults.buffer = 10'000'000;
+    defaults.buffer_half = 10'000'000;  // W(N) = 10M * N / (10M + N)
     defaults.statistics_batches = 64;
     defaults.trainer.head_weights = {1, 0.5f};
     defaults.selfplay.full.noise = 0.25f;

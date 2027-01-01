@@ -199,6 +199,10 @@ class Run {
         measure_made(made, gpu_average, statistics, Random{uint64_t(epoch)}, now);
         now["other_seconds"] += lap();
         replay.add(made.data(), made.size());
+        if (settings.buffer_half > 0) {
+            const int64_t seen = int64_t(epoch + 1) * settings.positions;
+            replay.trim(std::max(settings.trainer.batch, buffer_window(settings.buffer, settings.buffer_half, seen)));
+        }
         owed += made.size() * double(settings.passes);
         now["positions_made"] += made.size();
     }

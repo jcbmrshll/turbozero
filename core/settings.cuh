@@ -13,6 +13,7 @@ struct RunSettings {
     int positions = 65536;  // new ones an epoch, at least
     float passes = 8;       // how often each is trained on, on average
     int buffer = 2'000'000;
+    int buffer_half = 0;  // positions generated when window reaches buffer/2: W(N)=buffer*N/(buffer_half+N); 0: fixed
     float learning_rate = 1e-3f;
     float average_epochs = 4;     // the averaged weights look back over about as many
     int statistics_batches = 32;  // that the averaged weights' statistics are taken over
@@ -74,6 +75,7 @@ struct Settings : RunSettings {
             {"positions", &positions, 1, MANY},
             {"passes", &passes, 0.001, 1000, LIVE},
             {"buffer", &buffer, 1, MANY},
+            {"buffer_half", &buffer_half, 0, MANY, LIVE},
             {"batch", &trainer.batch, 1, MANY},
             {"learning_rate", &learning_rate, 0, 1, LIVE},
             {"weight_decay", &trainer.weight_decay, 0, 100, LIVE},

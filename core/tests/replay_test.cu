@@ -164,6 +164,26 @@ int main() {
         add(replay, 50), added = before, add(again, 50);
         report("and another after more positions", !same(draw(replay, a, COUNT), draw(again, b, COUNT)), 0);
     }
+    {  // trimming keeps the newest rows, and hyperbolic buffer_window() matches B*N/(H+N)
+        Replay<Wheel> trimmed(CAPACITY);
+        const int base = added;
+        add(trimmed, 800);
+        trimmed.trim(350);
+        check_all("trimmed to 350 of 800: wrong", trimmed, random, 350);
+        trimmed.trim(900);  // no-op when limit > held
+        check_all("trim above held is a no-op: wrong", trimmed, random, 350);
+        add(trimmed, 500);  // wraps across capacity after trim
+        trimmed.trim(600);
+        check_all("trimmed to 600 after wrap: wrong", trimmed, random, 600);
+        int w_bad = 0;
+        w_bad += buffer_window(10'000'000, 0, 500'000) != 10'000'000;
+        w_bad += buffer_window(10'000'000, 10'000'000, 0) != 0;
+        w_bad += std::abs(buffer_window(10'000'000, 10'000'000, 10'000'000) - 5'000'000) > 1;
+        w_bad += std::abs(buffer_window(10'000'000, 10'000'000, int64_t(800) * 65536) - 8'398'000) > 1'000;
+        w_bad += std::abs(buffer_window(10'000'000, 10'000'000, int64_t(1500) * 65536) - 9'076'000) > 1'000;
+        report("buffer_window() hyperbolic scaling wrong", w_bad, 0);
+        (void)base;
+    }
 #ifdef __CUDACC__
     {  // a draw returns while the GPU is busy
         static auto* out = device<Sample<Wheel>>(COUNT);

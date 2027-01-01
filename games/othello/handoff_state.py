@@ -42,6 +42,7 @@ FILTERS: dict[str, Callable[[str], bool]] = {
 }
 # Run #1791's, where they aren't the program's defaults
 SETTINGS: dict[str, int | float] = {
+    "buffer_half": 0,
     "learning_rate": 5e-5,
     "weight_decay": 0.025,
     "head_weight_decay": 0.15,
