@@ -185,7 +185,7 @@ None is beyond noise. So N14 earns its self-play offline first:
 2. If G3 passes: the winning Stage 1 recipe for 100 epochs (60 / 20 / 20), **about $18–20**, 35–40 min.
 3. Extend by 100 epochs ($18–20) only if the cooled network is still gaining by G5.
 
-Shipping is a separate cost: donnager has no kernels for the planes, the 1.5x MLP or the richer head. Write them only after G4 passes.
+Writing new kernels (for `donnager` or CUDA) is treated as free and does not weigh against architecture choices; only real playing strength and inference speed decide.
 
 ## 4. How networks are judged
 
@@ -237,7 +237,7 @@ Chances: 1A beats D12 after cooling, 70%; loses more than 15 Elo, 20%; beats 1D,
 | **Stop 1A early** | | duel at epoch 20 or 40 ≤ −40 Elo against D12, loss not finite, or GPU starvation |
 | **G2**, 1A passes | cooled e80 against D12: duel's lower bound > 0 **and** close-board regret not worse by more than 0.010; **and** it beats 1D in the duel (centre ≥ +10) | lost against D12 and fell after epoch 20–34: build and run 1B. Lost from the start: back to Stage 0. Beat D12 but not 1D: **stop, distil instead** |
 | **G3**, before N14 self-play | G2 passed; N14 beats D12 offline by ≥ 0.015 on close boards or ≥ +25 Elo; its target gap ≤ that of the D12 that succeeded; search cost ≤ +12% | no self-play for N14; keep the architecture work offline |
-| **G4**, N14 wins | cooled N14 against `ft2k`: duel's lower bound > 0 at equal visits **and** centre > 0 at equal time **and** close-board regret not worse; holds on the fresh set | no kernels written |
+| **G4**, N14 wins | cooled N14 against `ft2k`: duel's lower bound > 0 at equal visits **and** centre > 0 at equal time **and** close-board regret not worse; holds on the fresh set | do not ship N14 |
 | **G5**, extend N14 | G4 missed, but cooled N14 gained ≥ +25 Elo over its start and is within 30 of `ft2k` | stop |
 
 | | Likely path | Most |
