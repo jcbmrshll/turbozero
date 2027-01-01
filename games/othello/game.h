@@ -187,20 +187,25 @@ struct Othello {
     }
 };
 
-inline Othello::State sample_ood_opening(Random& random);  // opening_filter.h
+inline Othello::State sample_ood_opening(Random& random);          // opening_filter.h
+inline Othello::State sample_non_flipsight_start(Random& random);  // opening_filter.h
 
 // Of self-play's games, `start_file_share` begin at a position from `start_file`, each as likely. Of the others
-// `opening_share` begin as opening() says, and the rest as start() says. With `opening_ood_only` the former are only
-// those that start() can't give, so that no position comes from both. The file is an array of Input, whose `me` is to move: start_file.py writes it
+// `opening_share` begin as opening() says, and the rest as start() says. With `ggs_exclude_flipsight`, the start()
+// games reject the ~4.3% that opening() can also give so FlipSight stays untouched and overlap is zero.
 struct Othello::Starts {
     std::string file;  // none if empty
     float share = 0.15f;
     float openings = 0.5f;  // FlipSight's kind of game is what networks are judged by
     int opening_ood_only = 0;  // or 1
+    int ggs_exclude_flipsight = 0;  // or 1
 
     std::vector<Setting> list() {
-        return {{"start_file", &file}, {"start_file_share", &share, 0, 1, true}, {"opening_share", &openings, 0, 1, true},
-                {"opening_ood_only", &opening_ood_only, 0, 1, true}};
+        return {{"start_file", &file},
+                {"start_file_share", &share, 0, 1, true},
+                {"opening_share", &openings, 0, 1, true},
+                {"opening_ood_only", &opening_ood_only, 0, 1, true},
+                {"ggs_exclude_flipsight", &ggs_exclude_flipsight, 0, 1, true}};
     }
     void load() {
         if (file == loaded) return;
@@ -222,7 +227,8 @@ struct Othello::Starts {
     }
     State start(Random& random) const {
         if (!positions || random.uniform() >= share) {
-            if (!openings || random.uniform() >= openings) return Othello::start(random);
+            if (!openings || random.uniform() >= openings)
+                return ggs_exclude_flipsight ? sample_non_flipsight_start(random) : Othello::start(random);
             return opening_ood_only ? sample_ood_opening(random) : opening(random);
         }
         const Input& at = (*positions)[random.below(positions->size())];

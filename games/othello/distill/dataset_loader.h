@@ -27,8 +27,8 @@
 namespace othello::distill {
 
 // Which games of a source are used, by the class of the position each starts at (opening_filter.h).
-enum class OpeningFilter : uint8_t { ALL, OOD, HARD_OOD, SOFT_OOD, IN_DIST };
-constexpr const char* OPENING_FILTERS[] = {"all", "ood", "hard_ood", "soft_ood", "in_dist"};
+enum class OpeningFilter : uint8_t { ALL, OOD, HARD_OOD, SOFT_OOD, IN_DIST, NON_FLIPSIGHT };
+constexpr const char* OPENING_FILTERS[] = {"all", "ood", "hard_ood", "soft_ood", "in_dist", "non_flipsight"};
 
 inline bool keeps(OpeningFilter filter, OpeningClass c) {
     switch (filter) {
@@ -676,9 +676,15 @@ class DatasetLoader {
                     const auto* opp = sh->col<uint64_t>("opp");
                     for (size_t g = 0; g < sh->num_games(); g++) {
                         const uint32_t first = sh->game_start(g);
-                        const OpeningClass c = classify(me[first], opp[first]);
-                        st.opening_games[size_t(c)]++;
-                        kept.push_back(keeps(st.filter, c));
+                        if (st.filter == OpeningFilter::NON_FLIPSIGHT) {
+                            const bool is_fs = is_flipsight_opening(me[first], opp[first]);
+                            st.opening_games[is_fs ? 0 : 1]++;
+                            kept.push_back(!is_fs);
+                        } else {
+                            const OpeningClass c = classify(me[first], opp[first]);
+                            st.opening_games[size_t(c)]++;
+                            kept.push_back(keeps(st.filter, c));
+                        }
                         st.kept_games += kept.back();
                     }
                 }

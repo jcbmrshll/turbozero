@@ -164,12 +164,39 @@ void test_loader() {
     std::filesystem::remove(path);
 }
 
+void test_non_flipsight() {
+    check("flipsight_opening_set has exact 67,245 canonical openings", othello::flipsight_opening_set().size() == 67245);
+    Random rng{21};
+    bool all_fs = true;
+    for (int i = 0; i < 5000; i++) {
+        const Othello::State s = Othello::opening(rng);
+        all_fs &= othello::is_flipsight_opening(s.me, s.opp);
+    }
+    check("every Othello::opening() draw is in flipsight_opening_set", all_fs);
+    int ggs_in_fs = 0;
+    for (int i = 0; i < 10000; i++) {
+        const Othello::State s = Othello::start(rng);
+        ggs_in_fs += othello::is_flipsight_opening(s.me, s.opp);
+    }
+    check("about 4-5% of Othello::start() draws overlap FlipSight", ggs_in_fs > 300 && ggs_in_fs < 600);
+    bool none_fs = true;
+    for (int i = 0; i < 5000; i++) {
+        const Othello::State s = sample_non_flipsight_start(rng);
+        none_fs &= whole(s) && !othello::is_flipsight_opening(s.me, s.opp);
+    }
+    check("sample_non_flipsight_start rejects all FlipSight overlap", none_fs);
+    auto specs = parse_data_specs("fs:0.75,ggs:0.25:non_flipsight");
+    check("non_flipsight filter parses cleanly", specs.size() == 2 && specs[0].filter == OpeningFilter::ALL &&
+                                                     specs[1].filter == OpeningFilter::NON_FLIPSIGHT);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "classify")) return classify_lines();
     test_classes();
     test_self_play();
     test_specs();
     test_loader();
+    test_non_flipsight();
     printf(failed ? "%d checks FAILED\n" : "all checks passed\n", failed);
     return failed != 0;
 }

@@ -50,6 +50,7 @@ struct GenerateSettings {
         }
         all.push_back({"opening_share", &starts.openings, 0, 1});
         all.push_back({"opening_ood_only", &starts.opening_ood_only, 0, 1});
+        all.push_back({"ggs_exclude_flipsight", &starts.ggs_exclude_flipsight, 0, 1});
         for (const Setting& s : choice.list()) all.push_back(s);
         for (const Setting& s : endgame.list()) all.push_back(s);
         return all;

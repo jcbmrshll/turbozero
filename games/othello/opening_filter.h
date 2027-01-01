@@ -61,6 +61,15 @@ class BoardMap {
         if (is_new) slot = {me, opp, 0}, count++;
         return {&slot.value, is_new};
     }
+    bool has(uint64_t me, uint64_t opp) const {
+        if (!count) return false;
+        uint64_t h = (me ^ std::rotl(opp, 29) * 0x9e3779b97f4a7c15) * 0xbf58476d1ce4e5b9;
+        for (size_t i = h ^ h >> 32;; i++) {
+            const Slot& slot = slots[i & (slots.size() - 1)];
+            if (slot.me == me && slot.opp == opp) return true;
+            if (!(slot.me | slot.opp)) return false;
+        }
+    }
     void clear() {
         if (count) std::fill(slots.begin(), slots.end(), Slot{}), count = 0;
     }
@@ -179,6 +188,43 @@ inline OpeningClass classify_opening(uint64_t me, uint64_t opp) {
     return classifier(me, opp);
 }
 inline bool is_ggs_reachable(uint64_t me, uint64_t opp) { return classify_opening(me, opp) == OpeningClass::IN_DIST; }
+
+// Exact set of all 67,245 canonical 12-disc positions reachable by 8 legal moves from the standard 4-disc start
+// (Othello::opening()). Built once on first use (~25 ms), read-only and thread-safe thereafter.
+inline const openings::BoardMap& flipsight_opening_set() {
+    static const openings::BoardMap set = [] {
+        std::vector<Othello::Input> cur = {canonical_board(0x0000000810000000ull, 0x0000001008000000ull)};
+        for (int ply = 0; ply < 8; ply++) {
+            openings::BoardMap seen;
+            std::vector<Othello::Input> next;
+            for (const Othello::Input& b : cur) {
+                Othello::State s = Othello::position(b.me, b.opp, 0);
+                if (!s.moves) s = Othello::position(b.opp, b.me, 0);
+                for (uint64_t m = s.moves; m; m &= m - 1) {
+                    Othello::State ns = s;
+                    Othello::play(ns, std::countr_zero(m));
+                    const Othello::Input c = canonical_board(ns.me, ns.opp);
+                    if (seen.add(c.me, c.opp).second) next.push_back(c);
+                }
+            }
+            cur.swap(next);
+        }
+        openings::BoardMap out;
+        for (const Othello::Input& b : cur) {
+            const bool swap = !openings::has_move(b.me, b.opp) && openings::has_move(b.opp, b.me);
+            const Othello::Input c = canonical_board(swap ? b.opp : b.me, swap ? b.me : b.opp);
+            out.add(c.me, c.opp);
+        }
+        return out;
+    }();
+    return set;
+}
+
+inline bool is_flipsight_opening(uint64_t me, uint64_t opp) {
+    if ((me & opp) || std::popcount(me | opp) != 12) return false;
+    const Othello::Input c = canonical_board(me, opp);
+    return flipsight_opening_set().has(c.me, c.opp);
+}
 }  // namespace othello
 
 // One of opening()'s that start() can't give, each as likely as it is there. About half are, so this takes 2 tries
@@ -188,4 +234,13 @@ inline Othello::State sample_ood_opening(Random& random) {
         if (!othello::is_ggs_reachable(s.me, s.opp)) return s;
     }
     throw std::runtime_error("no opening outside start()'s in 1024 tries");
+}
+
+// One of start()'s (GGS) that opening() (FlipSight) can't give. ~95.7% pass, so this takes ~1.045 tries
+inline Othello::State sample_non_flipsight_start(Random& random) {
+    for (int tries = 0; tries < 1024; tries++) {
+        const Othello::State s = Othello::start(random);
+        if (!othello::is_flipsight_opening(s.me, s.opp)) return s;
+    }
+    throw std::runtime_error("no GGS start outside FlipSight's in 1024 tries");
 }
