@@ -119,6 +119,13 @@ class StateFile {
         (*this)(name, host.data(), n);
         if (!saving) to_device(values, host.data(), n);
     }
+    bool next_is(const char* name) {  // of a file that is read: for what not every save has
+        char found[64] = {};
+        const long at = ftell(from);
+        const bool whole = fread(found, 1, sizeof found, from) == sizeof found;
+        fseek(from, at, SEEK_SET);
+        return whole && std::string(found, strnlen(found, sizeof found)).starts_with(std::string(name) + ", ");
+    }
     void text(const char* name, std::string& text) {
         size_t size = text.size();
         (*this)("size of a text", &size, 1);

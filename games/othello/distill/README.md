@@ -34,6 +34,13 @@ build/distill \
 ```
 
 Fine-tuning from an existing checkpoint adds `--from path/to/init.weights`.
+
+The auxiliary heads are saved beside each `.weights` file, as `.aux`, and `../handoff_state.py` puts them in the state
+that self-play starts from. For a network whose heads weren't kept, `--freeze-trunk 1 --from path/to/best.weights`
+with the heads' `--aux-*-weight`s fits new ones, and leaves the network as it is. It starts them at random, so give it
+`--lr 5e-3 --lr-min 1e-5`: one pass over 23.5M positions, about 3 minutes on a 5080, came within 0.3% of the losses that
+the 12x128's own heads had after 40,000 steps beside it.
+
 MCTS visits-curve evaluation uses the same binary (supporting `--arch NAME` or automatic `.weights` schema detection):
 `build/distill curve [--arch NAME] <positions.bin> <moves.out> <weights> [visits] [prior_temperature]`.
 

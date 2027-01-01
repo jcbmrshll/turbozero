@@ -385,6 +385,28 @@ void check_e2e_smoke(Report& report) {
         report("smoke: aux weights excluded from .weights & reload finite",
                (!has_aux_tensor && all_finite) ? 0.0 : 1.0, 0.0);
 
+        {  // the heads alone, on the network that was saved
+            DistillConfig fit = cfg;
+            fit.from = wpath, fit.out_dir = cfg.out_dir + "/fit", fit.freeze_trunk = true;
+            fit.epochs = 2, fit.steps_per_epoch = 20, fit.lr = 1e-2f, fit.lr_min = 1e-3f, fit.warmup_steps = 0;
+            report("frozen: run_distill returns 0", run_distill<SmallVarNet, GameHeads>(fit), 0.0);
+            report("frozen: the network's file has other bytes",
+                   read_file(fit.out_dir + "/weights/final.weights") != read_file(wpath), 0.0);
+            std::istringstream rows(read_file(fit.out_dir + "/metrics.jsonl"));
+            double losses[2] = {};
+            std::string row;
+            for (double& loss : losses)
+                if (std::getline(rows, row)) loss = atof(&row[row.find("\"aux_total_loss\": ") + 18]);
+            report("frozen: aux_total_loss of the second epoch, of the first's", losses[1] / losses[0], 0.95);
+            // and the files of heads: of the steps of each head, the parameters and two averages of each
+            const size_t params = AuxHeadBank<SmallVarNet::AUX_CHANNELS, SmallVarNet::AUX_POOLED>::params().size();
+            for (const auto& [dir, steps] : {std::pair{cfg.out_dir, cfg.epochs * cfg.steps_per_epoch}, {fit.out_dir, 40}}) {
+                const std::vector<Tensor> heads = read_weights(dir + "/weights/final.aux");
+                report("aux file: tensors, off by", fabs(double(heads.size()) - (1 + 3 * params)), 0.0);
+                report("aux file: another number of steps", heads[0].name != "aux.steps" || heads[0].values != std::vector<float>(6, steps), 0.0);
+            }
+        }
+
         // Verify Track 3 early_visits + COMPLETED_Q + HYBRID_CE_HUBER target builder on 000000.games
         {
             LoaderConfig lcfg = cfg.loader;

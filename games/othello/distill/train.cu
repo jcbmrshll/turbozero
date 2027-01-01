@@ -263,6 +263,7 @@ void print_usage(const char* prog) {
         "                               all | ood (GGS can't give it) | hard_ood | soft_ood | in_dist (GGS can)\n"
         "  --dir DIR                    output directory for config.json, metrics.jsonl, weights/ (required)\n"
         "  --from PATH                  optional initial .weights for fine-tuning (default: from scratch)\n"
+        "  --freeze-trunk 0|1           train only the auxiliary heads, on --from's network as it is (default: 0)\n"
         "  --max-shards N               cap shards per source (0 = all)\n"
         "  --holdout-games N            trailing games per source held out (0 = none)\n"
         "  --holdout-shards N           trailing shards per source held out (overrides --holdout-games)\n"
@@ -474,6 +475,7 @@ int main(int argc, char** argv) {
             else if (k == "--weight-decay") cfg.weight_decay = std::stof(v);
             else if (k == "--head-weight-decay") cfg.head_weight_decay = std::stof(v);
             else if (k == "--policy-weight-decay") cfg.policy_weight_decay = std::stof(v);
+            else if (k == "--freeze-trunk") cfg.freeze_trunk = std::stoi(v) != 0;
             else if (k == "--table-weight-decay") cfg.table_weight_decay = std::stof(v);
             else if (k == "--grad-clip") cfg.grad_clip = std::stof(v);
             else if (k == "--policy-weight") cfg.policy_weight = std::stof(v);

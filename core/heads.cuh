@@ -8,6 +8,7 @@
 
 #include "game.h"
 #include "gpu.h"
+#include "setting.h"
 
 // clang-format off
 template <class H, class G>
@@ -32,7 +33,52 @@ concept HasOutcome = requires { H::outcome, H::MOST; };
 // over the positions trained on is the metric <NAME>_error
 template <class H, class G>
 concept HasError = requires(const real_t* out, const Sample<G>& s) { { H::error(out, s) } -> std::same_as<real_t>; };
+// A head whose loss has settings of its own, in a struct Options of numbers with a list() and an ==. It has
+// loss(out, sample, options, grad) too, and the shorter one is by the defaults. What depends on where self-play
+// finds outcomes, it takes from the run's `endgame` (endgame.h) in know(endgame), if it has that
+template <class H>
+concept HasOptions = requires(typename H::Options& options) {
+    { options.list() } -> std::same_as<std::vector<Setting>>;
+    { options == options } -> std::same_as<bool>;
+};
 // clang-format on
+
+// The options of all of a list's heads
+template <class H>
+struct OptionsOf {
+    bool operator==(const OptionsOf&) const = default;
+};
+template <HasOptions H>
+struct OptionsOf<H> {
+    typename H::Options options;
+    bool operator==(const OptionsOf&) const = default;
+};
+template <class... H>
+struct HeadOptions : OptionsOf<H>... {
+    bool operator==(const HeadOptions&) const = default;
+    std::vector<Setting> list() {
+        std::vector<Setting> all;
+        each([&](auto& options) {
+            for (const Setting& s : options.list()) all.push_back(s);
+        });
+        return all;
+    }
+    template <class E>
+    void know(const E& endgame) {
+        each([&](auto& options) {
+            if constexpr (requires { options.know(endgame); }) options.know(endgame);
+        });
+    }
+
+  private:
+    template <class F>
+    void each(F f) {
+        auto one = [&]<class Head>() {
+            if constexpr (HasOptions<Head>) f(static_cast<OptionsOf<Head>&>(*this).options);
+        };
+        (one.template operator()<H>(), ...);
+    }
+};
 
 // Cross-entropy with the search's visits, over the legal moves. A game's first head is its policy.
 template <GameLike G>
@@ -73,6 +119,7 @@ struct Heads {
     static constexpr int COUNT = sizeof...(H);
     static constexpr const char* NAMES[] = {H::NAME...};
     static constexpr int OUTPUTS[] = {H::OUTPUTS...};
+    using Options = HeadOptions<H...>;
 };
 template <class G, class... H>
 constexpr bool has_error(Heads<H...>, int head) {
@@ -94,17 +141,22 @@ float as_result(Heads<H...>, int head, float value) {
 }
 
 // Position n's loss under each head, to losses[n, head], and the gradients of the batch's mean
-// loss, each head's times its weight, to grads[head][n]
+// loss, each head's times its weight, to grads[head][n]. Without `options`, by the defaults
 template <class G, class... H>
 __global__ void k_head_losses(const Sample<G>* samples, int count, Heads<H...>, const real_t* const* outputs,
-                              const real_t* weights, real_t* const* grads, real_t* losses) {
+                              const real_t* weights, real_t* const* grads, real_t* losses,
+                              const HeadOptions<H...>* options = nullptr) {
     const int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= count) return;
     int h = 0;
     auto one = [&]<class Head>() {
         real_t* grad = grads[h] + size_t(n) * Head::OUTPUTS;
-        losses[size_t(n) * sizeof...(H) + h] =
-            Head::loss(outputs[h] + size_t(n) * Head::OUTPUTS, samples[n], grad);
+        const real_t* out = outputs[h] + size_t(n) * Head::OUTPUTS;
+        real_t& loss = losses[size_t(n) * sizeof...(H) + h];
+        if constexpr (HasOptions<Head>)
+            loss = options ? Head::loss(out, samples[n], static_cast<const OptionsOf<Head>*>(options)->options, grad)
+                           : Head::loss(out, samples[n], grad);
+        else loss = Head::loss(out, samples[n], grad);
         for (int i = 0; i < Head::OUTPUTS; i++) grad[i] *= weights[h] / count;
         h++;
     };

@@ -29,13 +29,13 @@ using OwnMetrics = std::function<void(const EpochEnd<G>& end, Metrics& metrics)>
 // `Source` makes the positions: SelfPlay, or a test's own class with its constructor, `settings`, `starts`,
 // `choice`, `endgame`, `metrics`, set_network, play, keep and keep_trees. Its play may return none if a stop was asked for.
 // For runs on several machines go_on, `made`, `epoch` and `epochs` too
-template <GameLike G, NetworkLike<G> N, class H, class C, class E, class Source>
+template <GameLike G, NetworkLike<G> N, class H, class C, class E, class Source, class A = NoAuxiliary>
 class Run {
     static_assert(value_head(H{}) < H::COUNT, "no head has a value for the search");
 
   public:
     // `flags` are those of the command lines so far, "name value" a line
-    Run(const std::string& directory, const Settings<G, H, C, E>& settings, const std::string& flags, const OwnMetrics<G>& own)
+    Run(const std::string& directory, const Settings<G, H, C, E, A>& settings, const std::string& flags, const OwnMetrics<G>& own)
         : directory(directory), flags(flags), settings(settings), own(own), random{uint64_t(settings.seed)},
           trainer(settings.trainer), replay(settings.buffer), source(settings.selfplay, settings.starts, value_head(H{}), random.next()) {
         average = initial_weights(N::params(), random);
@@ -82,10 +82,10 @@ class Run {
     // goes on where the run that saved `path` was, by this run's settings from here on
     void resume(const std::string& path) {
         const std::string given = flags;
-        Settings<G, H, C, E> next = settings;
+        Settings<G, H, C, E, A> next = settings;
         StateFile file(path, false);
         keep(file);
-        Settings<G, H, C, E> had = std::exchange(settings, next);
+        Settings<G, H, C, E, A> had = std::exchange(settings, next);
         flags = given;
         const auto changes = settings.json(&had);
         if (had.distributed && actors) actors->keep(file);
@@ -112,13 +112,15 @@ class Run {
     }
     // starts from another run's networks, positions and epoch, with this run's settings and new games
     void branch() {
-        Settings<G, H, C, E> next = settings;
+        Settings<G, H, C, E, A> next = settings;
         const std::string given = flags;
         StateFile file(next.from + "/state", false);
         keep(file);
-        Settings<G, H, C, E> theirs = std::exchange(settings, next);
+        Settings<G, H, C, E, A> theirs = std::exchange(settings, next);
         flags = given, live.clear(), random = {uint64_t(settings.seed)}, owed = 0, begun = false;
         now.clear(), made.clear(), reports.clear();
+        Metrics gone_by;
+        trainer.auxiliary.report(gone_by);
         if (epoch >= settings.epochs)
             throw std::runtime_error("epochs must be over " + std::to_string(epoch) + ", those " + next.from +
                                      " has had: --epochs counts them too");
@@ -164,7 +166,7 @@ class Run {
         if (text == live || text == refused) return;
         try {
             // only what is new in it, as a flag may have changed the others since
-            Settings<G, H, C, E> next = settings.changed(new_lines(text, live), true);
+            Settings<G, H, C, E, A> next = settings.changed(new_lines(text, live), true);
             live = text;
             const auto changes = next.json(&settings);
             if (changes.empty()) return;
@@ -210,7 +212,8 @@ class Run {
     bool training() const { return owed >= settings.trainer.batch; }  // a step at least is still to do
     void take_steps() {
         activity("training");
-        trainer.settings = settings.trainer;
+        trainer.settings = settings.trainer, trainer.auxiliary.options = settings.auxiliary;
+        trainer.options = settings.head_options, trainer.options.know(settings.endgame);
         while (training() && !stop_asked) {
             replay.draw(random, settings.trainer.batch, batch);
             trainer.step(batch, settings.learning_rate);
@@ -220,6 +223,7 @@ class Run {
             if (!std::isfinite(number)) throw std::runtime_error("a loss, the gradient or a weight isn't finite");
             reports.push_back(number);
         }
+        if (!training()) trainer.auxiliary.report(now);  // an epoch may go on in another program
         now["train_seconds"] += lap();
     }
 
@@ -300,7 +304,7 @@ class Run {
     }
     // The means over the epoch's steps, and what a mean hides: the spikes that come before training blows up
     void add_step_metrics() {
-        constexpr int NUMBERS = Trainer<G, N, H>::NUMBERS;
+        constexpr int NUMBERS = Trainer<G, N, H, A>::NUMBERS;
         const int steps = reports.size() / NUMBERS;
         std::vector<double> losses, grads;
         for (int s = 0; s < steps; s++) {
@@ -399,6 +403,7 @@ class Run {
         file.on_gpu("average's means", statistics.mean, N::STATISTICS);
         file.on_gpu("average's variances", statistics.var, N::STATISTICS);
         replay.keep(file);
+        if (file.saving ? trainer.auxiliary.learned() : file.next_is(A::KEPT)) trainer.auxiliary.keep(file);
         if (file.saving) return;
         unknown.clear(), settings = settings.changed(text, false, &unknown);
         to_device(gpu_average, average.data(), size);
@@ -430,11 +435,11 @@ class Run {
     static inline const std::vector<Param> in_files = file_tensors(N::params(), N::STATISTICS);
     const std::string directory;
     std::string flags, unknown;  // the second: the lines of a save's settings that this program hasn't
-    Settings<G, H, C, E> settings;
+    Settings<G, H, C, E, A> settings;
     std::string live, refused, doing = "starting";  // the file as last taken, and as not; the status
     const OwnMetrics<G> own;
     Random random;
-    Trainer<G, N, H> trainer;
+    Trainer<G, N, H, A> trainer;
     Replay<G> replay;
     Source source;
     std::optional<Actors<G>> actors;  // if other machines play too
@@ -501,16 +506,17 @@ S settings_to_go_on(const S& defaults, const std::string& directory, std::string
 
 // The program: starts the run in --dir, or goes on with it if it has a saved state. `C` picks
 // self-play's moves (move_choice.h) and `E` finds outcomes before a game is over (endgame.h), by the
-// settings in `choice` and `endgame` unless the command line has others.
+// settings in `choice` and `endgame` unless the command line has others. `A` is what the network learns
+// beside its heads' outputs (NoAuxiliary, in trainer.cuh).
 // `Speed` times the sizes that depend on the GPU: a test's own makes the speeds up
 template <GameLike G, NetworkLike<G> N, class H, class C = ByTemperature, class E = NoEndgame,
-          class Source = SelfPlay<G, N, H, C, E>, class Speed = Speeds<G, N, H>>
+          class Source = SelfPlay<G, N, H, C, E>, class Speed = Speeds<G, N, H>, class A = NoAuxiliary>
 int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetrics<G>& own = nullptr,
         const C& choice = {}, const E& endgame = {}) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     stop_asked = 0;
     for (int s : {SIGTERM, SIGINT}) std::signal(s, [](int) { stop_asked = 1; });
-    Settings<G, H, C, E> settings(defaults, choice, endgame);
+    Settings<G, H, C, E, A> settings(defaults, choice, endgame);
     if constexpr (requires { N::sizes(); }) settings.sizes = N::sizes();
     std::string directory, plays_for, called, flags;
     std::set<std::string> given;
@@ -545,7 +551,7 @@ int run(int argc, char** argv, const RunSettings& defaults = {}, const OwnMetric
             replace_file(directory + "/config.json", config + "\n}\n");
         }
         settings.place_sizes();
-        Run<G, N, H, C, E, Source> run(directory, settings, flags, own);
+        Run<G, N, H, C, E, Source, A> run(directory, settings, flags, own);
         if (resumes) run.resume(state);
         else if (settings.from.ends_with(".weights")) run.start(settings.from);
         else if (!settings.from.empty()) run.branch();

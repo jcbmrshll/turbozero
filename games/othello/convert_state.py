@@ -36,6 +36,7 @@ from convert_checkpoint import MOMENTUM, PATTERNS, convert, read_arrays
 
 VALUE_SCALE = 6.5  # discs
 PIECE = 1 << 16  # positions, as core/replay.cuh saves them
+AUX_LOSSES = 10  # of the auxiliary heads, their total among them (NUM_LOSS_SLOTS + 1, distill_aux.cuh)
 # as core/README.md says, "Actors of your own"
 SAMPLE = np.dtype(
     {
@@ -243,8 +244,12 @@ def write_state(
     average: Tensors,
     samples: np.ndarray,
     order: Order | None = None,
+    auxiliary: Tensors | None = None,
 ) -> None:
-    """As Run::keep, up to where one that starts from it stops reading. Without an `order` the network is a 12x128."""
+    """As Run::keep, up to where one that starts from it stops reading. Without an `order` the network is a 12x128.
+
+    `auxiliary` is a .aux file of distill/: what the auxiliary heads have learned.
+    """
     names, norms = order = order or in_order(trained)
     means, variances = ([f"{norm}.{s}" for norm in norms] for s in ("mean", "var"))
     state = State(file)
@@ -281,6 +286,20 @@ def write_state(
     state.number("positions", "<i4", len(samples))
     for i in range(0, len(samples), PIECE):
         state.add("some of them", samples[i : i + PIECE].tobytes())
+    if auxiliary is None:
+        return
+    # As AuxHeadBank::keep (distill_aux.cuh), and then what Auxiliary::keep (12x128/auxiliary.cuh) has of an epoch's steps
+    heads = [name for name in auxiliary if not name.endswith((".mean_gradient", ".mean_square"))][1:]  # fmt: skip
+    state.number("auxiliary heads' steps", "<i8", *map(int, auxiliary["aux.steps"]))
+    for what, kind in {
+        "weights": "",
+        "mean gradients": ".mean_gradient",
+        "mean squares": ".mean_square",
+    }.items():
+        names = [name + kind for name in heads]
+        state.add(f"auxiliary {what}", flat(auxiliary, names))
+    state.number("steps of this epoch", "<i4", 0)
+    state.number("their losses' sums", "<f8", *[0] * AUX_LOSSES)
 
 
 def convert_state(
