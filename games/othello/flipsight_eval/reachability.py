@@ -380,3 +380,33 @@ def classify_opening(me: int, opp: int) -> OpeningClassification:
         via_scattered12=False,
         category="soft_ood",
     )
+
+
+@cache
+def flipsight_opening_set() -> frozenset[tuple[int, int]]:
+    """Exact set of all 67,245 canonical 12-disc boards reachable in 8 legal moves from start."""
+    cur: set[tuple[int, int]] = {canonical_board(START_BLACK, START_WHITE)}
+    for _ in range(8):
+        nxt: set[tuple[int, int]] = set()
+        for me, opp in cur:
+            m_me, m_opp = with_a_move(me, opp)
+            mask = legal_moves_mask(m_me, m_opp)
+            while mask:
+                lsb = mask & -mask
+                sq = lsb.bit_length() - 1
+                mask ^= lsb
+                nme, nopp = apply_move(m_me, m_opp, sq)
+                nxt.add(canonical_board(nme, nopp))
+        cur = nxt
+    out: set[tuple[int, int]] = set()
+    for me, opp in cur:
+        m_me, m_opp = with_a_move(me, opp)
+        out.add(canonical_board(m_me, m_opp))
+    return frozenset(out)
+
+
+def is_flipsight_opening(me: int, opp: int) -> bool:
+    """Return True iff ``(me, opp)`` is a 12-disc board reachable by 8 legal moves from start."""
+    if (me & opp) != 0 or (me | opp).bit_count() != 12:
+        return False
+    return canonical_board(me, opp) in flipsight_opening_set()

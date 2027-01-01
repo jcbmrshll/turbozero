@@ -15,6 +15,7 @@
     X("14x128_exp15", othello::variants::Net14x128Exp15)               \
     X("13x128_exp15_plus", othello::variants::Net13x128Exp15Plus)      \
     X("14x128_exp15_plus", othello::variants::Net14x128Exp15Plus)      \
+    X("13x128_exp15_full", othello::variants::Net13x128Exp15Full)      \
     X("12x128_gated15", othello::variants::Net12x128Gated15)           \
     X("12x128_gated20", othello::variants::Net12x128Gated20)           \
     X("12x128_rich_head", othello::variants::Net12x128RichHead)        \
@@ -27,6 +28,7 @@
     X("12x128_extra_planes", othello::variants::Net12x128ExtraPlanes)  \
     X("12x128_full_stem", othello::variants::Net12x128FullStem)        \
     X("12x128_10r2a", othello::variants::Net12x128_10r2a)              \
+    X("12x128_10r2a_full", othello::variants::Net12x128_10r2aFull)     \
     X("12x128_8r4a", othello::variants::Net12x128_8r4a)                \
     X("12x128_6r6a", othello::variants::Net12x128_6r6a)                \
     X("12x128_12a", othello::variants::Net12x128_12a)

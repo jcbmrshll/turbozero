@@ -351,3 +351,44 @@ def test_a_run_starts_from_it(tmp_path):
     config = json.loads((tmp_path / "run/config.json").read_text())
     assert config["weight_decay"] == 0.025 and config["average_epochs"] == 8
     assert config["full_visits"] == 1024 and config["buffer"] == 2_211_840
+
+
+def test_non_flipsight_filter(tmp_path):
+    from flipsight_eval.reachability import (
+        START_BLACK,
+        START_WHITE,
+        apply_move,
+        flipsight_opening_set,
+        legal_moves,
+        with_a_move,
+    )
+
+    assert len(flipsight_opening_set()) == 67_245
+    # Play 8 legal moves from start -> guaranteed FlipSight opening
+    me, opp = START_BLACK, START_WHITE
+    for _ in range(8):
+        me, opp = with_a_move(me, opp)
+        me, opp = apply_move(me, opp, legal_moves(me, opp)[0])
+    me, opp = with_a_move(me, opp)
+    fs_board = (me, opp)
+    # 12-disc scattered board with a corner disc -> guaranteed non-FlipSight
+    non_fs_board = (
+        (1 << 0) | (1 << 27) | (1 << 28) | (1 << 35) | (1 << 36) | (1 << 19),
+        (1 << 20) | (1 << 26) | (1 << 29) | (1 << 34) | (1 << 37) | (1 << 44),
+    )
+    weights_file(tmp_path / "x.weights", VARIANT)
+    games_file(
+        tmp_path / "000000.games", [[fs_board, fs_board], [non_fs_board, non_fs_board]]
+    )
+    flags = [
+        "--weights",
+        tmp_path / "x.weights",
+        "--data",
+        f"{tmp_path / '000000.games'}:1.0:non_flipsight",
+        "--buffer",
+        1,
+        "--holdout-shards",
+        0,
+    ]
+    samples = buffer(made(tmp_path, *flags))
+    assert boards(samples) == [non_fs_board]

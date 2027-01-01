@@ -21,6 +21,12 @@
 #define DUEL_ARCHS(X) X("a", DUEL_ARCH_A) X("b", DUEL_ARCH_B)
 #elif defined(DUEL_ALL_ARCHS) && DUEL_ALL_ARCHS
 #define DUEL_ARCHS(X) OTHELLO_ALL_ARCHS(X)
+#elif defined(DUEL_BAKEOFF) && DUEL_BAKEOFF
+#define DUEL_ARCHS(X)                                                 \
+    X("12x128", GameNetwork)                                          \
+    X("12x128_full_stem", othello::variants::Net12x128FullStem)       \
+    X("13x128_exp15_full", othello::variants::Net13x128Exp15Full)     \
+    X("12x128_10r2a_full", othello::variants::Net12x128_10r2aFull)
 #else
 #define DUEL_ARCHS(X)                                                 \
     X("12x128", GameNetwork)                                          \

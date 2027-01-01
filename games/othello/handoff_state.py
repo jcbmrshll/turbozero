@@ -30,7 +30,7 @@ from pathlib import Path
 import numpy as np
 from convert_state import SAMPLE, Order, Tensors, check_samples, write_state
 from dataset import Games
-from flipsight_eval.reachability import classify_opening
+from flipsight_eval.reachability import classify_opening, is_flipsight_opening
 
 BUFFER = 2_211_840  # positions, the 12x128 runs'
 FILTERS: dict[str, Callable[[str], bool]] = {
@@ -39,6 +39,7 @@ FILTERS: dict[str, Callable[[str], bool]] = {
     "hard_ood": lambda category: category == "hard_ood",
     "soft_ood": lambda category: category == "soft_ood",
     "in_dist": lambda category: category == "in_dist",
+    "non_flipsight": lambda _: True,
 }
 # Run #1791's, where they aren't the program's defaults
 SETTINGS: dict[str, int | float] = {
@@ -155,7 +156,10 @@ def candidates(file: Games, kind: str) -> np.ndarray:
     if kind == "all":
         return file.deep
     starts = np.stack([file["me"][file.first], file["opp"][file.first]], 1).tolist()
-    kept = np.array([FILTERS[kind](category(*start)) for start in starts], bool)
+    if kind == "non_flipsight":
+        kept = np.array([not is_flipsight_opening(*start) for start in starts], bool)
+    else:
+        kept = np.array([FILTERS[kind](category(*start)) for start in starts], bool)
     return file.deep[kept[file.game[file.deep]]]
 
 

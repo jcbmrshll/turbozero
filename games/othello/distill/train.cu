@@ -27,6 +27,12 @@ namespace {
 #ifndef DISTILL_ARCH
 #if defined(DISTILL_ALL_ARCHS) && DISTILL_ALL_ARCHS
 #define DISTILL_ARCH_LIST(X) OTHELLO_ALL_ARCHS(X)
+#elif defined(DISTILL_BAKEOFF) && DISTILL_BAKEOFF
+#define DISTILL_ARCH_LIST(X)                                           \
+    X("12x128", GameNetwork)                                           \
+    X("12x128_full_stem", othello::variants::Net12x128FullStem)        \
+    X("13x128_exp15_full", othello::variants::Net13x128Exp15Full)      \
+    X("12x128_10r2a_full", othello::variants::Net12x128_10r2aFull)
 #elif defined(DISTILL_COMPACT_DEPTH) && DISTILL_COMPACT_DEPTH
 #define DISTILL_ARCH_LIST(X)                                           \
     X("12x128", GameNetwork)                                           \
