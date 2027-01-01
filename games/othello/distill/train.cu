@@ -33,6 +33,12 @@ namespace {
     X("12x128_full_stem", othello::variants::Net12x128FullStem)        \
     X("13x128_exp15_full", othello::variants::Net13x128Exp15Full)      \
     X("12x128_10r2a_full", othello::variants::Net12x128_10r2aFull)
+#elif defined(DISTILL_BAKEOFF2) && DISTILL_BAKEOFF2
+#define DISTILL_ARCH_LIST(X)                                           \
+    X("12x128", GameNetwork)                                           \
+    X("12x128_10r2a_plus", othello::variants::Net12x128_10r2aPlus)     \
+    X("13x128_exp15_plus", othello::variants::Net13x128Exp15Plus)      \
+    X("12x128_full_stem", othello::variants::Net12x128FullStem)
 #elif defined(DISTILL_COMPACT_DEPTH) && DISTILL_COMPACT_DEPTH
 #define DISTILL_ARCH_LIST(X)                                           \
     X("12x128", GameNetwork)                                           \
@@ -468,6 +474,7 @@ int main(int argc, char** argv) {
             else if (k == "--weight-decay") cfg.weight_decay = std::stof(v);
             else if (k == "--head-weight-decay") cfg.head_weight_decay = std::stof(v);
             else if (k == "--policy-weight-decay") cfg.policy_weight_decay = std::stof(v);
+            else if (k == "--table-weight-decay") cfg.table_weight_decay = std::stof(v);
             else if (k == "--grad-clip") cfg.grad_clip = std::stof(v);
             else if (k == "--policy-weight") cfg.policy_weight = std::stof(v);
             else if (k == "--margin-weight") cfg.margin_weight = std::stof(v);

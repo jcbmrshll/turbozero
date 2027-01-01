@@ -28,6 +28,7 @@
     X("12x128_extra_planes", othello::variants::Net12x128ExtraPlanes)  \
     X("12x128_full_stem", othello::variants::Net12x128FullStem)        \
     X("12x128_10r2a", othello::variants::Net12x128_10r2a)              \
+    X("12x128_10r2a_plus", othello::variants::Net12x128_10r2aPlus)     \
     X("12x128_10r2a_full", othello::variants::Net12x128_10r2aFull)     \
     X("12x128_8r4a", othello::variants::Net12x128_8r4a)                \
     X("12x128_6r6a", othello::variants::Net12x128_6r6a)                \

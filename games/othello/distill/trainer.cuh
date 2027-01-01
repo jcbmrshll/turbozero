@@ -606,6 +606,7 @@ struct DistillConfig {
     float weight_decay = 0.25f;
     float head_weight_decay = 0.15f;
     float policy_weight_decay = -1.0f;      // < 0 => use head_weight_decay; >= 0 => decay for square.w / pool_linear.w / pass.w
+    float table_weight_decay = -1.0f;       // < 0 => use head_weight_decay; >= 0 => decay for patterns.*.table
     float grad_clip = 0.0f;                 // <= 0 => disabled; > 0 => global L2 norm clip
     float policy_weight = 1.0f;
     float margin_weight = 0.5f;
@@ -702,10 +703,13 @@ inline const char* close_loss_name(const SampleWeightConfig& w) {
     return "uniform";
 }
 
-enum class DistillDecay : uint8_t { NONE = 0, WEIGHT = 1, HEAD = 2, POLICY_HEAD = 3, FROZEN = 255 };
+enum class DistillDecay : uint8_t { NONE = 0, WEIGHT = 1, HEAD = 2, POLICY_HEAD = 3, PATTERN_TABLE = 4, FROZEN = 255 };
 
 inline bool is_policy_head_param(const std::string& name) {
     return name == "square.w" || name == "pool_linear.w" || name == "pass.w";
+}
+inline bool is_pattern_table_param(const std::string& name) {
+    return name.size() > 6 && name.compare(name.size() - 6, 6, ".table") == 0;
 }
 
 template <class Sample>
@@ -785,8 +789,8 @@ static __global__ void k_grad_clip_scale(const double* __restrict__ block_sq, in
 static __global__ void k_distill_adamw(real_t* __restrict__ w, real_t* __restrict__ mu, real_t* __restrict__ nu,
                                        const real_t* __restrict__ grads, const DistillDecay* __restrict__ decays,
                                        int size, real_t lr, real_t wd, real_t head_wd, real_t policy_wd,
-                                       real_t debias1, real_t debias2, const real_t* __restrict__ grad_scale,
-                                       trainer::Squares* __restrict__ squares) {
+                                       real_t table_wd, real_t debias1, real_t debias2,
+                                       const real_t* __restrict__ grad_scale, trainer::Squares* __restrict__ squares) {
     constexpr real_t BETA1 = 0.9, BETA2 = 0.999, EPSILON = 1e-8;
     const int i = blockIdx.x * THREADS + threadIdx.x;
     trainer::Squares sums{};
@@ -796,10 +800,11 @@ static __global__ void k_distill_adamw(real_t* __restrict__ w, real_t* __restric
         const real_t v = nu[i] = BETA2 * nu[i] + (real_t(1) - BETA2) * g * g;
         const real_t before = w[i];
         const DistillDecay d = decays[i];
-        const real_t decay = d == DistillDecay::WEIGHT        ? wd
-                             : d == DistillDecay::HEAD        ? head_wd
-                             : d == DistillDecay::POLICY_HEAD ? policy_wd
-                                                              : real_t(0);
+        const real_t decay = d == DistillDecay::WEIGHT          ? wd
+                             : d == DistillDecay::HEAD          ? head_wd
+                             : d == DistillDecay::POLICY_HEAD   ? policy_wd
+                             : d == DistillDecay::PATTERN_TABLE ? table_wd
+                                                                : real_t(0);
         w[i] -= lr * (m / debias1 / (sqrt(v / debias2) + EPSILON) + decay * w[i]);
         const real_t update = w[i] - before;
         sums.grad = g * g;
@@ -866,6 +871,7 @@ inline void write_config_json(const std::string& path, const DistillConfig& cfg,
        << "  \"weight_decay\": " << shortest(cfg.weight_decay) << ",\n"
        << "  \"head_weight_decay\": " << shortest(cfg.head_weight_decay) << ",\n"
        << "  \"policy_weight_decay\": " << shortest(cfg.policy_weight_decay) << ",\n"
+       << "  \"table_weight_decay\": " << shortest(cfg.table_weight_decay) << ",\n"
        << "  \"grad_clip\": " << shortest(cfg.grad_clip) << ",\n"
        << "  \"policy_weight\": " << shortest(cfg.policy_weight) << ",\n"
        << "  \"margin_weight\": " << shortest(cfg.margin_weight) << ",\n"
@@ -942,8 +948,9 @@ class DistillTrainer {
             if (p.frozen) d = trainer_detail::DistillDecay::FROZEN;
             else if (p.decay == Decay::WEIGHT) d = trainer_detail::DistillDecay::WEIGHT;
             else if (p.decay == Decay::HEAD)
-                d = trainer_detail::is_policy_head_param(p.name) ? trainer_detail::DistillDecay::POLICY_HEAD
-                                                                 : trainer_detail::DistillDecay::HEAD;
+                d = trainer_detail::is_policy_head_param(p.name)    ? trainer_detail::DistillDecay::POLICY_HEAD
+                    : trainer_detail::is_pattern_table_param(p.name) ? trainer_detail::DistillDecay::PATTERN_TABLE
+                                                                     : trainer_detail::DistillDecay::HEAD;
             for (int i = 0; i < p.size(); i++) host_decays[p.offset + i] = d;
             if (p.name == "square.w") square_w_offset_ = p.offset, square_w_size_ = p.size();
         }
@@ -1008,6 +1015,7 @@ class DistillTrainer {
                                      : std::max(1, int(loader_.total_train_positions() / size_t(cfg_.batch)));
         const int64_t total_steps = int64_t(cfg_.epochs) * int64_t(steps_per_epoch);
         const float eff_policy_wd = cfg_.policy_weight_decay >= 0.0f ? cfg_.policy_weight_decay : cfg_.head_weight_decay;
+        const float eff_table_wd = cfg_.table_weight_decay >= 0.0f ? cfg_.table_weight_decay : cfg_.head_weight_decay;
 
         // Epoch 0 baseline evaluation when fine-tuning or if epochs == 0.
         if (!cfg_.from.empty() || cfg_.epochs == 0) {
@@ -1077,7 +1085,7 @@ class DistillTrainer {
                        real_t(cfg_.grad_clip), gpu_grad_scale_, gpu_grad_norm_);
                 LAUNCH(parts_, trainer_detail::THREADS, trainer_detail::k_distill_adamw, state_.weights, state_.mu,
                        state_.nu, grads_, gpu_decays_, size_, real_t(cur_lr), real_t(cfg_.weight_decay),
-                       real_t(cfg_.head_weight_decay), real_t(eff_policy_wd),
+                       real_t(cfg_.head_weight_decay), real_t(eff_policy_wd), real_t(eff_table_wd),
                        real_t(1.0 - std::pow(0.9, double(state_.steps))),
                        real_t(1.0 - std::pow(0.999, double(state_.steps))), gpu_grad_scale_, squares_);
 

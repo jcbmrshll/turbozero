@@ -1430,6 +1430,7 @@ using Net12x128ExtraPlanes = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, false,
 using Net12x128FullStem = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 4, true, true, false, 4, 6>>;
 // Hybrid ray-scan + full 64x64 MHSA in upper layers (4 heads, d_head=32, D4 pairwise bias)
 using Net12x128_10r2a = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, PatMode::BASE, false, false, 4, 6, 2, 4>>;
+using Net12x128_10r2aPlus = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, PatMode::BASE, true, false, 8, 10, 2, 4>>;
 using Net12x128_10r2aFull = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 4, true, true, false, 8, 10, 2, 4>>;
 using Net12x128_8r4a = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, PatMode::BASE, false, false, 4, 6, 4, 4>>;
 using Net12x128_6r6a = VariantRayNetwork<ArchSpec<12, 128, 2, 1, 1, PatMode::BASE, false, false, 4, 6, 6, 4>>;
@@ -1458,6 +1459,7 @@ static_assert(NetworkLike<Net12x128Pat14, Othello>);
 static_assert(NetworkLike<Net12x128ExtraPlanes, Othello>);
 static_assert(NetworkLike<Net12x128FullStem, Othello>);
 static_assert(NetworkLike<Net12x128_10r2a, Othello>);
+static_assert(NetworkLike<Net12x128_10r2aPlus, Othello>);
 static_assert(NetworkLike<Net12x128_10r2aFull, Othello>);
 static_assert(NetworkLike<Net12x128_8r4a, Othello>);
 static_assert(NetworkLike<Net12x128_6r6a, Othello>);

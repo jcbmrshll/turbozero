@@ -27,6 +27,12 @@
     X("12x128_full_stem", othello::variants::Net12x128FullStem)       \
     X("13x128_exp15_full", othello::variants::Net13x128Exp15Full)     \
     X("12x128_10r2a_full", othello::variants::Net12x128_10r2aFull)
+#elif defined(DUEL_BAKEOFF2) && DUEL_BAKEOFF2
+#define DUEL_ARCHS(X)                                                 \
+    X("12x128", GameNetwork)                                          \
+    X("12x128_10r2a_plus", othello::variants::Net12x128_10r2aPlus)    \
+    X("13x128_exp15_plus", othello::variants::Net13x128Exp15Plus)     \
+    X("12x128_full_stem", othello::variants::Net12x128FullStem)
 #else
 #define DUEL_ARCHS(X)                                                 \
     X("12x128", GameNetwork)                                          \
